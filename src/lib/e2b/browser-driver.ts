@@ -296,8 +296,15 @@ log "checking the browser runtime…"
   # at launch (verified live), which is the 'no running event loop'
   # recurrence. The probe now demands the PINNED VERSIONS exactly:
   # cloakbrowser 0.6.5 + playwright <1.65; anything else → reinstall.
+  # Task 61 fix: the playwright check MUST use importlib.metadata —
+  # playwright has NO module-level __version__ (AttributeError on every
+  # sandbox — the browser_startup_failed regression); cloakbrowser's
+  # __version__ IS real (verified live on 0.6.5 + 0.7.3).
   if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >/dev/null 2>&1 \\
-     && "\$PY" -c "import playwright, sys; sys.exit(0 if tuple(int(p) for p in playwright.__version__.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1 \\
+     && "\$PY" -c "import importlib.metadata, sys
+try: v = importlib.metadata.version('playwright')
+except Exception: sys.exit(1)
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1 \\
      && "\$PY" -c "import patchright" >/dev/null 2>&1; then
     log "browser runtime already installed (cloak 0.6.5 + playwright <1.65 verified)"
     evt "BROWSER_RUNTIME_PRESENT"
@@ -321,10 +328,13 @@ log "checking the browser runtime…"
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
       log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 patchright==1.64.4 playwright>=1.53,<1.65"
-      if \$PIP install --quiet --no-input \$flags "cloakbrowser==0.6.5" "patchright==1.64.4" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
+      if \$PIP install --quiet --no-input --disable-pip-version-check \$flags "cloakbrowser==0.6.5" "patchright==1.64.4" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
         log "pip exited 0 (\${flags:-default}) — verifying the pinned versions…"
         if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >>boot-install.log 2>&1 \\
-           && "\$PY" -c "import playwright, sys; sys.exit(0 if tuple(int(p) for p in playwright.__version__.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1 \\
+           && "\$PY" -c "import importlib.metadata, sys
+try: v = importlib.metadata.version('playwright')
+except Exception: sys.exit(1)
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1 \\
            && "\$PY" -c "import patchright" >>boot-install.log 2>&1; then
           ok=1
           log "browser runtime installed at the pinned versions"

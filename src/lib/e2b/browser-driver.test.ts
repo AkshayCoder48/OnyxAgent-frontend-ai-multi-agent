@@ -585,6 +585,14 @@ describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () =
     // plain import probe) is dead — the probe now checks the VERSION.
     expect(BOOT).toContain("cloakbrowser.__version__ == '0.6.5'");
     expect(BOOT).toContain("(1, 65)");
+    // TASK-61 REGRESSION PIN: playwright exposes NO module-level
+    // __version__ (AttributeError — the browser_startup_failed the user
+    // hit); the probe must read importlib.metadata instead.
+    expect(BOOT).not.toContain("playwright.__version__");
+    expect(BOOT).toContain("importlib.metadata.version('playwright')");
+    // a MISSING playwright must read as probe-failure (exit 1), never a
+    // traceback crash
+    expect(BOOT).toContain("except Exception: sys.exit(1)");
     // LICENSE-FILE QUARANTINE: a stale Task-56-era ~/.cloakbrowser/
     // license.key is moved aside when no env key is set (0.6.5 refuses to
     // downgrade a supplied-but-rejected key — the file must not leak in).
@@ -613,6 +621,9 @@ describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () =
     // version assertions in BOTH the warm probe and the post-install probe
     const n = (BOOT.match(/cloakbrowser.__version__ == '0.6.5'/g) ?? []).length;
     expect(n).toBeGreaterThanOrEqual(2);
+    // BOTH probe sites (warm + post-install) use the metadata API
+    const m = (BOOT.match(/importlib\.metadata\.version\('playwright'\)/g) ?? []).length;
+    expect(m).toBeGreaterThanOrEqual(2);
   });
 });
 

@@ -1598,3 +1598,20 @@ Work Log:
 
 Stage Summary:
 The recurrence is dead at its actual source: warm sandboxes can no longer run the sleep-patching 0.7.x past a version-enforced probe, stale license files can't hijack the keyless default, and py3.14 is avoided. The cloak key is now a first-class OPTIONAL upgrade in Settings → API keys — set it and the browser uses the latest Pro binary; leave it blank and everything stays keyless.
+
+## Task 61 — browser_startup_failed P0 regression: the Task-60 probe crashed on playwright.__version__ (fixed + regression-pinned)
+
+Date: 2026-11-29
+Agent: main (Z.ai Code)
+Task: User hit browser_startup_failed — boot.sh's probe raised AttributeError: module 'playwright' has no attribute '__version__'.
+
+Work Log:
+- REGRESSION CAUSE (mine, Task 60): the version-enforced probe I shipped reads playwright.__version__ — an attribute playwright does NOT expose at module level. Verified live in a fresh venv (playwright 1.64.1): getattr → ABSENT, exactly the user's traceback. Every sandbox with the trio installed failed the warm probe → reinstall → post-install probe crashed again → .boot-failed → browser_startup_failed. (cloakbrowser.__version__ IS real — verified on 0.6.5 and 0.7.3 — so that half of the probe was correct.)
+- SESSION-STATE NOTE: this session's workspace had regressed to a Task-39-era snapshot (HEAD 2ccd5bc, cloakbrowser==0.7.3 era, node_modules + venvs gone). Recovered by fetching (origin/main was still at my 355b9b9 — the Task-60 push DID land) and fast-forwarding; bun install --frozen-lockfile (1199 pkgs) restored the toolchain. No history was rewritten.
+- FIX (boot.sh, both probe sites — warm + post-install): the playwright check now reads importlib.metadata.version('playwright') (the canonical API for any pip-installed dist), wrapped in try/except so a MISSING playwright exits 1 cleanly (probe-failed → reinstall) instead of leaking a PackageNotFoundError traceback. cloakbrowser.__version__ check kept as-is. Also --disable-pip-version-check on the pip install line (the user's boot log showed the pip upgrade nag; --quiet alone doesn't stop the version-check subprocess).
+- VENV PROOF (5/5): (1) old probe reproduces the exact AttributeError; (2) new probe exits 0 on 1.64.1; (3) missing playwright → clean exit 1, no traceback; (4) boundary table 1.53.0/1.64.1/1.64.9 → pass, 1.65.0/1.66.0/2.0.0 → fail (ceiling enforced); (5) cloakbrowser 0.6.5 attribute check OK. bash -n OK on the GENERATED (JS-unescaped) boot.sh.
+- TESTS: regression pins added — boot must NOT contain playwright.__version__, MUST contain importlib.metadata.version('playwright') at BOTH probe sites, and MUST contain the missing-package guard (except Exception: sys.exit(1)).
+- VERIFICATION: 1254/1254 tests green (89 files — includes the 2 new pins), build exit 0, tsc at the pre-existing 204-error baseline (zero new), 11-point acceptance ALL PASS (one initial FAIL was the scan matching 'patchright' in a header comment — ladder order verified correct by rung markers: lp 40456 < cloak 42871 < patchright 47272 < chromium 49798).
+
+Stage Summary:
+The probe is now correct on real APIs: cloakbrowser by its genuine __version__, playwright by importlib.metadata, missing packages as clean probe failures. The version enforcement Task 60 added is fully preserved — this fix only repairs HOW the version is read, not WHAT it enforces.
