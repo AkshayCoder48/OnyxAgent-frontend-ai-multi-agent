@@ -177,13 +177,16 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync("src/lib/e2b/browser-driver.ts", "utf8"),
     );
-    // Primary rung before the stealth engines — and NO cloak rung at all
-    // (Task 58: removed from the keyless ladder entirely).
+    // Primary rung before the stealth engines; the cloak rung (Task 59:
+    // the KEYLESS 0.6.5 — no license code, verified live) sits between.
     const lp = src.indexOf("attempt 0 (PRIMARY): Lightpanda");
+    const cloak = src.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
     const patch = src.indexOf("attempt 2: patchright");
     expect(lp).toBeGreaterThan(-1);
-    expect(patch).toBeGreaterThan(lp);
-    expect(src).not.toContain("from cloakbrowser import");
+    expect(cloak).toBeGreaterThan(lp);
+    expect(patch).toBeGreaterThan(cloak);
+    // Keyless invariant: no license key is read anywhere.
+    expect(src).not.toContain("CLOAKBROWSER_LICENSE_KEY");
     // Install via the OFFICIAL vendor script (pinned).
     expect(src).toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
     // CDP connect + serving probe.

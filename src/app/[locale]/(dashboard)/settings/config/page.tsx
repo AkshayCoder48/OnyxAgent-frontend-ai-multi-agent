@@ -371,15 +371,14 @@ export default function ConfigSettingsPage() {
       )}
 
       {/* E2B Sandbox + SkillsMP + LangSearch API keys moved to the
-          dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 58): the CloakBrowser license key was
-          REMOVED with cloakbrowser itself — every distribution requires a
-          key (even the free tier is an email-claimed one) and its patched
-          sleep was the root cause of 'no running event loop'. The browser
-          ladder is keyless (Lightpanda → patchright → Chromium); this
-          card now just states that — nothing to configure. */}
+          dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 59): nothing to configure — the browser
+          ladder is keyless end-to-end (Lightpanda → CloakBrowser 0.6.5
+          free → patchright → Chromium). The old license-key input was
+          removed: 0.7.x demanded a key and its sleep patch caused
+          'no running event loop'; 0.6.5 needs no key at all. */}
       <SectionCard
         title="Browser"
-        description="The browser tool is keyless — Lightpanda (fast DOM+JS) with stealth-Chromium fallbacks. No license or API key is required."
+        description="The browser tool is keyless — Lightpanda (fast DOM+JS) with stealth-Chromium engines (CloakBrowser free + patchright) as fallbacks. No license or API key is required."
       >
         <p className="text-muted-foreground text-sm">
           Nothing to configure: all browser engines install and run

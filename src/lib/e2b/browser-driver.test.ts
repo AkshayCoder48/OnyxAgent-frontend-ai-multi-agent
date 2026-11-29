@@ -485,28 +485,36 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
   it("boot_browser tries the engines in ladder ORDER", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
+    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
     const patchAt = boot.indexOf("from patchright.sync_api import sync_playwright as pr_sync");
     const stockAt = boot.indexOf("attempt 3: stock Playwright Chromium");
     expect(lpAt).toBeGreaterThan(-1);
+    expect(cloakAt).toBeGreaterThan(-1);
     expect(patchAt).toBeGreaterThan(-1);
     expect(stockAt).toBeGreaterThan(-1);
-    // Lightpanda is tried FIRST, the stealth engine after it, stock last.
-    expect(lpAt).toBeLessThan(patchAt);
+    // Lightpanda FIRST, cloak (keyless stealth) second, patchright third,
+    // stock last.
+    expect(lpAt).toBeLessThan(cloakAt);
+    expect(cloakAt).toBeLessThan(patchAt);
     expect(patchAt).toBeLessThan(stockAt);
   });
 
-  it("NO cloakbrowser code remains in the execution path (Task 58 removal)", () => {
+  it("cloakbrowser 0.6.5 rung is KEYLESS — no license code anywhere (Task 59)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    expect(boot).not.toContain("from cloakbrowser import");
+    // The rung imports and launches…
+    expect(boot).toContain("from cloakbrowser import launch_persistent_context as cb_launch");
+    // …but NO key plumbing: no env read, no resolver, no validation, no
+    // persistence, no license_key= kwarg. 0.6.5 never needs one.
     expect(boot).not.toContain("CLOAKBROWSER_LICENSE_KEY");
-    expect(boot).not.toContain("cb_launch");
+    expect(boot).not.toContain("resolve_license_key");
+    expect(boot).not.toContain("validate_license");
+    expect(boot).not.toContain("save_license_key");
+    expect(boot).not.toContain("license_key=");
     expect(boot).not.toContain("CloakBrowserLicenseError");
-    // The whole python: no live cloak imports anywhere (docstring history
-    // mentions are fine — imports are what execute).
-    expect(SRC).not.toMatch(/^\s*(from|import)\s+cloakbrowser/m);
-    // The removal marker documents WHY (the PRD's keyless requirement +
-    // the no-running-event-loop root cause).
-    expect(SRC).toContain("(REMOVED 2026-11-29, Task 58) the CloakBrowser rung");
+    // humanize=True is SAFE on 0.6.5 (verified live: no time.sleep patch —
+    // that was 0.7.x-only) and geoip coherence is on.
+    expect(boot).toContain("humanize=True");
+    expect(boot).toContain("geoip=True");
   });
 
   it("runtime names identify the actual engine (lightpanda / patchright / chromium)", () => {
@@ -566,12 +574,15 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
 });
 
 describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () => {
-  it("installs the pinned KEYLESS pair (patchright + playwright range, NO cloak)", () => {
+  it("installs the pinned KEYLESS trio (cloak 0.6.5 + patchright + playwright<1.65)", () => {
+    expect(BOOT).toContain("cloakbrowser==0.6.5");
     expect(BOOT).toContain("patchright==1.64.4");
-    expect(BOOT).toContain("playwright>=1.53,<1.66");
-    expect(BOOT).not.toContain("cloakbrowser==");
+    // The <1.65 ceiling is REQUIRED: cloak 0.6.5 imports
+    // playwright._impl._js_handle, removed in playwright 1.65 (verified
+    // live: imports OK on 1.64.1, ModuleNotFoundError on 1.65.2).
+    expect(BOOT).toContain("playwright>=1.53,<1.65");
+    // And still no key anywhere.
     expect(BOOT).not.toContain("CLOAKBROWSER_LICENSE_KEY");
-    expect(BOOT).not.toContain("import cloakbrowser");
   });
 
   it("pre-fetches the patchright stealth binary FIRST, then lightpanda, then stock", () => {
@@ -587,9 +598,9 @@ describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () =
     expect(BOOT).toContain('.local/bin/lightpanda" ]');
   });
 
-  it("runtime probe checks the keyless pair only", () => {
+  it("runtime probe accepts either stealth engine (cloak or patchright pair)", () => {
+    expect(BOOT).toContain("import cloakbrowser");
     expect(BOOT).toContain("import patchright");
-    expect(BOOT).not.toContain("import cloakbrowser");
   });
 });
 
@@ -611,13 +622,16 @@ describe("browser-driver: the 'no running event loop' fix (permanent guards)", (
     expect(SRC).toContain("restored the pristine time.sleep");
   });
 
-  it("captures the OS-level sleep reference at import (pristine forever)", () => {
+  it("captures the OS-level sleep reference before any cloakbrowser import", () => {
     expect(SRC).toContain("_REAL_SLEEP = time.sleep");
-    // No cloak import exists to patch it anymore — but the capture stays
-    // BEFORE every function that could run (import-time ordering).
+    // 0.6.5 has NO sleep patch (verified live — post-SIGKILL sleeps keep
+    // working), but the capture ordering is kept as a PERMANENT invariant:
+    // if a future cloak/playwright version patches time.sleep again, the
+    // pristine reference already exists BEFORE the import can run.
     const captureAt = SRC.indexOf("_REAL_SLEEP = time.sleep");
+    const cloakImportAt = SRC.indexOf("from cloakbrowser import");
     expect(captureAt).toBeGreaterThan(-1);
-    expect(SRC).not.toMatch(/^\s*(from|import)\s+cloakbrowser/m);
+    expect(cloakImportAt).toBeGreaterThan(captureAt);
   });
 
   it("_reset_browser_state clears BOTH hazards (sleep patch + loop flag)", () => {

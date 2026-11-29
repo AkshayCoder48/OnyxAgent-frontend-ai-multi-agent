@@ -6,7 +6,7 @@
 // Every browser capability (navigation, interaction, screenshots,
 // snapshots, DOM inspection, JS evaluation, forms, tabs, downloads,
 // uploads) rides this single action-based tool. The runtime underneath
-// (Lightpanda → patchright → standard Chromium, all keyless) executes
+// (Lightpanda → cloak 0.6.5 keyless → patchright → standard Chromium — all keyless) executes
 // INSIDE the E2B sandbox and is an implementation detail the model never
 // sees — there are no separate browser_navigate / browser_click / … tools.
 //

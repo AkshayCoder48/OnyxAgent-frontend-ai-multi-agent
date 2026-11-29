@@ -3,16 +3,21 @@
  *
  * A long-running Python process INSIDE the E2B sandbox that owns a
  * persistent-profile stealth browser with a KEYLESS engine ladder
- * (Task 58, 2026-11-29 — cloakbrowser REMOVED: every distribution requires
- * a license key, even the free tier (email-claimed cb_... key), and its
- * humanize sleep-patch was the ROOT CAUSE of the recurring
- * 'browser_error — : no running event loop'):
+ * (Task 59, 2026-11-29 — cloakbrowser 0.6.5 RESTORED as the keyless
+ * stealth rung: verified LIVE that 0.6.5 needs no key — it runs the free
+ * stealth Chromium v146 binary and its humanize does NOT patch time.sleep
+ * (the 0.7.x-only root cause of 'browser_error — : no running event
+ * loop'); 0.7.x itself stays REMOVED — the key is mandatory there):
  *
  *   1. Lightpanda — the from-scratch headless engine for AI agents: full
  *      DOM + JS execution over CDP, NO visual rendering (no screenshots,
  *      canvas, or real scrolling — the capability gate answers honestly
  *      with the wanted_capabilities=['visual'] escape hatch). PRIMARY.
- *   2. patchright — the free (Apache-2.0) patched-Playwright fork: a
+ *   2. cloakbrowser 0.6.5 — keyless stealth Chromium with humanized
+ *      input (humanize=True) and geoip fingerprint coherence; the free
+ *      v146 binary downloads automatically — no key, no license file,
+ *      no account.
+ *   3. patchright — the free (Apache-2.0) patched-Playwright fork: a
  *      drop-in `from patchright.sync_api import sync_playwright` whose
  *      Chromium patches (isolated execution contexts, automation-flag
  *      hygiene) make it present as real Chrome (verified locally: UA
@@ -20,9 +25,9 @@
  *      TRADE-OFF: patchright disables Console.enable by design, so
  *      per-page console capture is dark on this engine (network/page
  *      events still flow).
- *   3. stock Playwright Chromium — last-resort fallback.
+ *   4. stock Playwright Chromium — last-resort fallback.
  *
- * All three rungs are KEYLESS (no license, no API key, no subscription).
+ * All four rungs are KEYLESS (no license, no API key, no subscription).
  *
  * serving the file protocol:
  *
@@ -261,33 +266,39 @@ rm -f .boot-failed
 
 log "checking the browser runtime…"
   fresh_install=0
-  # KEYLESS RUNTIME (Task 58, 2026-11-29): cloakbrowser is REMOVED — every
-  # distribution requires a license key (even the free tier is an
-  # email-claimed cb_... key), and its humanize sleep-patch was the root
-  # cause of the recurring 'no running event loop'. The runtime pair is
-  # keyless: patchright (FREE Apache-2.0 playwright fork with
-  # bot-detection patches baked in) on the pinned playwright wheel.
+  # KEYLESS RUNTIME (Task 59, 2026-11-29 — the user's correction, verified
+  # LIVE): cloakbrowser 0.6.5 is KEYLESS — no key resolves, the launch
+  # downloads the free stealth Chromium (v146) and runs; only the NEWER
+  # Pro binary (v155) wants a key, and we never ask for one. The 0.7.x
+  # line (the version Task 58 removed) made the key mandatory AND
+  # introduced the humanize time.sleep patch that caused 'no running
+  # event loop' — 0.6.5 has NEITHER (verified: post-SIGKILL sleeps keep
+  # working on 0.6.5). Ladder: lightpanda → cloak 0.6.5 (keyless) →
+  # patchright → stock chromium. ALL rungs keyless, no key env anywhere.
   # Lightpanda (the ladder's primary rung) is a self-contained static
   # binary the DRIVER installs on first use — nothing to pip here.
-  if "\$PY" -c "import patchright, playwright" >/dev/null 2>&1; then
+  if "\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && { "\$PY" -c "import cloakbrowser" >/dev/null 2>&1 || "\$PY" -c "import patchright, playwright" >/dev/null 2>&1; }; then
     log "browser runtime already installed"
     evt "BROWSER_RUNTIME_PRESENT"
   else
     fresh_install=1
     evt "BROWSER_DOWNLOAD_START"
     log "installing the browser runtime (first run — can take a few minutes)…"
-    # PINNED PAIR (browser_startup_failed, 2026-11-20): patchright 1.64.4
-    # declares playwright>=1.53,<1.66 itself; the EXPLICIT range pins the
-    # pair AND self-heals drift — a sandbox that later carries an
-    # out-of-range playwright gets corrected by this very install line.
-    # Runtime ladder in driver.py: lightpanda → patchright → stock
-    # playwright chromium — ALL keyless.
+    # PINNED TRIO + the playwright CEILING (browser_startup_failed lineage):
+    # cloakbrowser 0.6.5 imports playwright._impl._js_handle — an internal
+    # module playwright REMOVED in 1.65 — so the ceiling is <1.65 (verified
+    # live: 0.6.5 imports on playwright 1.64.1 and fails on 1.65.2).
+    # patchright 1.64.4 rides the same <1.66-compatible wheel. The EXPLICIT
+    # range pins the trio AND self-heals drift — a sandbox that later
+    # carries an out-of-range playwright gets corrected by this very
+    # install line. Runtime ladder in driver.py: lightpanda → cloak
+    # (keyless 0.6.5) → patchright → stock playwright chromium.
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
-      log "\$PIP install \${flags:-default}: patchright==1.64.4 playwright>=1.53,<1.66"
-      if \$PIP install --quiet --no-input \$flags "patchright==1.64.4" "playwright>=1.53,<1.66" >> boot-install.log 2>&1; then
+      log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 patchright==1.64.4 playwright>=1.53,<1.65"
+      if \$PIP install --quiet --no-input \$flags "cloakbrowser==0.6.5" "patchright==1.64.4" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
         log "pip exited 0 (\${flags:-default}) — verifying the import…"
-        if "\$PY" -c "import patchright, playwright" >>boot-install.log 2>&1; then
+        if "\$PY" -c "import cloakbrowser" >>boot-install.log 2>&1 || "\$PY" -c "import patchright, playwright" >>boot-install.log 2>&1; then
           ok=1
           log "browser runtime installed and importable"
           evt "BROWSER_DOWNLOAD_COMPLETE"
@@ -302,9 +313,9 @@ log "checking the browser runtime…"
     if [ "\$ok" != "1" ]; then
       evt "BROWSER_DOWNLOAD_FAILED"
       {
-        echo "pip could not install patchright==1.64.4 + playwright>=1.53,<1.66 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
+        echo "pip could not install cloakbrowser==0.6.5 + patchright==1.64.4 + playwright>=1.53,<1.65 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
         echo "---- probe error ----"
-        "\$PY" -c "import patchright, playwright" 2>&1 | tail -n 8
+        "\$PY" -c "import cloakbrowser" 2>&1 | tail -n 8
         echo "---- last 40 lines of boot-install.log ----"
         tail -n 40 boot-install.log 2>/dev/null
       } > .boot-failed
@@ -320,13 +331,26 @@ log "checking the browser runtime…"
 # to the old lazy-download behavior.
 if [ "\$fresh_install" = "1" ]; then
   log "pre-fetching the browser binaries (~200 MB — the slow part of a cold boot)…"
-  # patchright FIRST — the primary stealth engine: its chromium build is
-  # the patched stealth binary (bundled driver, no license key needed).
+  # patchright FIRST — the always-available stealth fallback: its chromium
+  # build is the patched stealth binary (bundled driver, no license key).
   if "\$PY" -m patchright install chromium >> boot-install.log 2>&1; then
     log "patchright stealth Chromium cached — the browser will launch instantly"
     evt "BROWSER_BINARY_CACHED"
   else
     log "patchright binary pre-fetch failed — the driver will download it on first launch"
+  fi
+  # cloakbrowser (KEYLESS, Task 59): ensure_binary() with NO key
+  # downloads the free stealth Chromium v146 from cloakbrowser.dev
+  # (GitHub-release fallback). Pre-fetch it so the cloak rung launches
+  # instantly too — the driver never asks for a key, and a failed fetch
+  # just leaves the rung to its own lazy download.
+  if "\$PY" -c "import cloakbrowser" >/dev/null 2>&1; then
+    log "pre-fetching the cloakbrowser free stealth binary (keyless v146)…"
+    if "\$PY" -c "from cloakbrowser import ensure_binary; ensure_binary()" >> boot-install.log 2>&1; then
+      log "cloakbrowser free stealth binary cached (keyless rung ready)"
+    else
+      log "cloakbrowser binary pre-fetch failed — the rung will download it on first launch"
+    fi
   fi
   # Lightpanda (the ladder's PRIMARY rung): official static binary (~40 MB)
   # into ~/.local/bin. Pre-fetch it here so the first action is instant
@@ -1095,6 +1119,7 @@ LIGHTPANDA_UNSUPPORTED = {
 # Rung display name per runtime value (UI badge + logs).
 RUNG_NAMES = {
     "lightpanda": "Lightpanda (headless, DOM+JS, CDP)",
+    "cloakbrowser": "stealth Chromium (CloakBrowser 0.6.5, keyless)",
     "patchright": "stealth Chromium (patchright)",
     "chromium": "Chromium (Playwright stock)",
 }
@@ -1305,7 +1330,8 @@ def _condense_launch_error(e):
 
 def boot_browser():
     """Launch the persistent-profile browser on the KEYLESS engine ladder:
-    Lightpanda first, patchright, then stock Playwright Chromium.
+    Lightpanda first, cloakbrowser 0.6.5 (keyless stealth), patchright,
+    then stock Playwright Chromium.
 
     Boot hardening (the 'Sync API inside the asyncio loop' fix):
     - stale profile locks are cleared first (a hard-killed Chromium's
@@ -1356,7 +1382,7 @@ def boot_browser():
     # tried FIRST unless the current command asks for visual capabilities
     # (screenshots/recording/scroll-visual), in which case the Chromium
     # stealth rungs serve better and lightpanda is skipped honestly.
-    # On failure the ladder falls through to patchright → chromium
+    # On failure the ladder falls through to cloak (keyless) → patchright → chromium
     # AND the boot error names lightpanda's failure (fallback disclosure —
     # the PRD forbids silently replacing a requested engine).
     _unpoison_asyncio()
@@ -1394,15 +1420,49 @@ def boot_browser():
     else:
         log("visual capabilities requested — skipping lightpanda (no rendering) for a Chromium rung")
 
-    # -- (REMOVED 2026-11-29, Task 58) the CloakBrowser rung -------------
-    # cloakbrowser was REMOVED from the execution path entirely: every
-    # distribution of it (verified against the 0.7.3 wheel's own
-    # license.py) requires a license key — even the free tier is an
-    # email-claimed cb_... key (exit 77 without one). It was also the
-    # ROOT CAUSE of the recurring 'browser_error — : no running event
-    # loop': humanize=True patches time.sleep to pump Playwright's loop,
-    # and a dead loop poisoned every later sleep. The ladder is now
-    # keyless end-to-end: lightpanda → patchright → stock chromium.
+    # -- attempt 1: cloakbrowser 0.6.5 (KEYLESS stealth, humanize) --------
+    # Task 59 (2026-11-29, the user's correction — verified LIVE): 0.6.5 is
+    # the keyless line. With NO key anywhere it downloads and runs the free
+    # stealth Chromium v146 (Windows-coherent UA, navigator.webdriver=false,
+    # fingerprint patches at the binary level); only the NEWER Pro binary
+    # (v155) wants a key, and this rung NEVER asks for one. The 0.7.x line
+    # (what Task 58 removed) is different software on this axis: key
+    # mandatory AND humanize patched time.sleep globally — the root cause
+    # of 'no running event loop'. 0.6.5 has NO sleep patch (verified: a
+    # SIGKILL of the browser leaves plain time.sleep working; dead
+    # contexts raise normal TargetClosedError, which the command loop's
+    # dead-loop recovery resets and retries). Requirements: playwright
+    # <1.65 (0.6.5 imports playwright._impl._js_handle, removed in 1.65 —
+    # boot.sh pins the ceiling). geoip=True aligns timezone/locale to the
+    # egress IP; NO user_agent/locale/timezone overrides (cloak's own
+    # fingerprint coherence owns the set).
+    _unpoison_asyncio()
+    event("BROWSER_INITIALIZATION", phase="start", engine="cloakbrowser", headed=HEADED)
+    try:
+        from cloakbrowser import launch_persistent_context as cb_launch
+        context = _launch_with_profile_retry(
+            lambda: cb_launch(
+                PROFILE,
+                humanize=True,
+                headless=not HEADED,
+                args=LAUNCH_ARGS,
+                viewport={"width": 1280, "height": 800},
+                geoip=True,
+            ),
+            "cloakbrowser",
+        )
+        runtime = "cloakbrowser"
+        _mark_ready("cloakbrowser")
+        log("booted cloakbrowser 0.6.5 runtime (keyless free binary, humanize=True, geoip, persistent profile)")
+        return
+    except Exception as e:
+        # cloakbrowser stops its internal playwright instance on launch
+        # failure, but that stop can itself fail (warning path) — unpoison
+        # so the fallback below gets a clean thread either way.
+        _unpoison_asyncio()
+        boot_error = "cloakbrowser launch failed: %s" % (_condense_launch_error(e),)
+        log(boot_error)
+        event("BROWSER_ACTION_FAILED", phase="boot", engine="cloakbrowser", detail=_condense_launch_error(e))
 
     # -- attempt 2: patchright (FREE patched-Playwright stealth) ----------
     # The Apache-2.0 playwright fork: isolated execution contexts, automation

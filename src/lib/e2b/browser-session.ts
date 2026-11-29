@@ -225,8 +225,8 @@ async function execInSandbox(
       // driver's engine ladder, arbitrary user commands all see them).
       // The E2B exec env REPLACES nothing (it merges per-exec), so
       // passing the full user dict is safe; sanitizeEnvs on the server
-      // already caps it. (Task 58: CLOAKBROWSER_LICENSE_KEY is no longer
-      // special — cloakbrowser was removed from the keyless ladder.)
+      // already caps it. (Task 59: no browser env var is special — the
+      // ladder is keyless; cloakbrowser 0.6.5 never reads a key.)
       ...(envs && Object.keys(envs).length > 0 ? { envs } : {}),
     });
     // Bound the WHOLE stream consumption — a fetch that never yields a
@@ -360,10 +360,11 @@ const BOOT_POLL_CMD = [
 const RUNTIME_PROBE_CMD = [
   `PY=python3; command -v python3 >/dev/null 2>&1 || PY=python3.12`,
   `command -v "\$PY" >/dev/null 2>&1 || PY=python`,
-  // The keyless pair (Task 58): patchright + playwright. Both importable →
-  // warm (lightpanda, the primary rung, is a static binary the driver
-  // installs itself — not part of the pip runtime probe).
-  `"\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING`,
+  // The keyless trio (Task 59): cloakbrowser OR patchright on playwright
+  // → warm (lightpanda, the primary rung, is a static binary the driver
+  // installs itself — not part of the pip runtime probe). Either stealth
+  // engine importable counts: a warm sandbox may predate the trio.
+  `"\$PY" -c "import cloakbrowser" >/dev/null 2>&1 && echo RUNTIME_PRESENT || { "\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING; }`,
 ].join("; ");
 
 /** True while boot.sh is STILL RUNNING in this sandbox (the .boot-lock
@@ -397,8 +398,8 @@ export async function ensureBrowserDriver(
       try {
         // USER ENVS: every sandbox exec in this boot carries the user's
         // env vars (boot.sh, the driver ladder and user commands all see
-        // them). (Task 58: no browser env is special anymore — the ladder
-        // is keyless; cloakbrowser was removed entirely.)
+        // them). (Task 59: no browser env is special — the ladder is
+        // keyless; cloakbrowser 0.6.5 never reads a key.)
         const bootEnvs = envs && Object.keys(envs).length > 0 ? envs : undefined;
         if (await driverAlive(client)) {
           if (await driverUpToDate(client)) return { ok: true };
@@ -472,7 +473,7 @@ export async function ensureBrowserDriver(
         onProgress?.(
           runtimePresent
             ? "Browser runtime found in the sandbox — starting the browser driver…"
-            : "No browser runtime in this sandbox yet — installing the keyless engine stack (patchright stealth Chromium + playwright) and pre-fetching the browser binaries (first run only, up to ~10 minutes)…",
+            : "No browser runtime in this sandbox yet — installing the keyless engine stack (cloakbrowser free stealth + patchright + playwright) and pre-fetching the browser binaries (first run only, up to ~10 minutes)…",
         );
 
         // DETACHED BOOT (the use_browser-runs-forever fix): boot.sh MUST be
@@ -675,7 +676,8 @@ export async function sendBrowserCommand(
      *  resolves immediately with a structured cancelled result. */
     signal?: AbortSignal;
     /** User env vars forwarded into the driver boot (the keyless ladder
-     *  needs none of them; they serve user-configured tooling). */
+     *  needs none of them; they serve user-configured tooling — no
+     *  browser license key exists in this architecture). */
     envs?: Record<string, string>;
   },
 ): Promise<BrowserCommandResult> {

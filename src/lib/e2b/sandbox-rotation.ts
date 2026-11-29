@@ -216,7 +216,7 @@ export async function ensureFreshSandbox(
       // boot.sh's .boot-lock makes the double-kick harmless, and this one
       // covers rotation flows that reuse an existing server instance.
       // ctx.envVars ride the kick so the background pre-fetch can pull
-      // the keyless engine stack (patchright binaries, lightpanda)
+      // the keyless engine stack (cloak free binary, patchright, lightpanda)
       // when the user configured a license (Settings → Agent → Browser).
       prepareBrowserInBackground(
         targetE2BClient(t),
