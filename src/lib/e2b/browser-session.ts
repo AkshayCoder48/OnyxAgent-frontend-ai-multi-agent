@@ -348,6 +348,12 @@ const BOOT_POLL_CMD = [
   `if [ -f ${BOOT_FAIL_PATH} ]; then echo "BOOT_FAILED"`,
   `sed -n '1,60p' ${BOOT_FAIL_PATH}`,
   `elif test -f ${READY_PATH} && pgrep -f "[d]river.py" >/dev/null 2>&1; then echo "READY"`,
+  // DRIVER_DEAD (Task 64): the driver wrote .ready then DIED (a crash
+  // after a failed preboot — e.g. the geoip2 ImportError). Without this
+  // branch the poll narrated the last boot.log line for the FULL window
+  // (the 2-minute browser_startup_failed spin) before timing out with the
+  // same text. One sighting → fail fast with the tail.
+  `elif test -f ${READY_PATH}; then echo "DRIVER_DEAD"; tail -n 5 ${BOOT_LOG_PATH} 2>/dev/null; true`,
   `else tail -n 1 ${BOOT_LOG_PATH} 2>/dev/null; true; fi`,
 ].join("; ");
 
@@ -445,7 +451,7 @@ export async function ensureBrowserDriver(
           // Clear the last boot's markers so the polls below read fresh state.
           await execInSandbox(
             client,
-            `rm -f ${READY_PATH} ${BOOT_FAIL_PATH} ${BOOT_LOG_PATH}`,
+            `rm -f ${READY_PATH} ${BOOT_FAIL_PATH} ${BOOT_LOG_PATH} ${INSTALL_LOG_PATH}`,
             15,
           ).catch(() => undefined);
         } else {
@@ -548,6 +554,17 @@ export async function ensureBrowserDriver(
             return {
               ok: false,
               error: `Failed to install the browser runtime in the sandbox: ${detail.slice(-400) || "the installer exited without detail (boot-install.log in ~/.onyx/browser has the full log)."}`,
+            };
+          }
+          // DRIVER_DEAD (Task 64): .ready was written but the driver
+          // process is gone — a post-ready crash. Waiting the rest of the
+          // window cannot help (nothing is running); fail now with the
+          // boot.log tail so the user sees the real cause immediately.
+          if (hasStandaloneLine(out, "DRIVER_DEAD")) {
+            const detail = out.split("\n").slice(1).join("\n").trim();
+            return {
+              ok: false,
+              error: `The sandbox browser driver started but then exited: ${detail.slice(-400) || "no boot log was captured. The sandbox may have rebooted mid-boot — retry the action; if it persists, restart the sandbox session."}`,
             };
           }
           // LINE-wise READY match — the strict `out === "READY"` never matched

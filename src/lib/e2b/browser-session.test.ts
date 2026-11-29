@@ -490,3 +490,32 @@ describe("browser-session: user envs (CLOAKBROWSER_LICENSE_KEY) reach the sandbo
     expect(client.commandEnvs[launchIdx]).toBeUndefined();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 64: dead-driver fast-fail — .ready written then the driver died →
+// the poll must STOP IMMEDIATELY with the boot.log tail instead of
+// narrating the last line for the full window (the 2-minute spin), and
+// the stale append-only install log must be cleared on redeploy.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("browser-session: dead-driver fast-fail + stale install log (Task 64)", () => {
+  it("the boot poll command detects DRIVER_DEAD (.ready present, driver process gone)", async () => {
+    const src = await import("node:fs").then((fs) =>
+      fs.readFileSync("src/lib/e2b/browser-session.ts", "utf8"),
+    );
+    expect(src).toContain('echo "DRIVER_DEAD"');
+    // the poll COMMAND branch carries the 5-line log tail…
+    const echoAt = src.indexOf('echo "DRIVER_DEAD"');
+    const cmdBranch = src.slice(echoAt, echoAt + 300);
+    expect(cmdBranch).toContain("tail -n 5");
+    // …and the poll loop fails fast with the tail as diagnostics.
+    expect(src).toContain("The sandbox browser driver started but then exited");
+  });
+
+  it("session redeploy clears the stale append-only install log", async () => {
+    const src = await import("node:fs").then((fs) =>
+      fs.readFileSync("src/lib/e2b/browser-session.ts", "utf8"),
+    );
+    const rm = src.match(/rm -f \$\{READY_PATH\} \$\{BOOT_FAIL_PATH\} \$\{BOOT_LOG_PATH\} \$\{INSTALL_LOG_PATH\}/);
+    expect(rm).not.toBeNull();
+  });
+});

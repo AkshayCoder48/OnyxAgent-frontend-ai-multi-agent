@@ -572,7 +572,7 @@ describe("browser-driver single engine (cloakbrowser 0.6.5, Task 63)", () => {
 
 describe("browser-driver boot.sh engine install (cloak-only, Task 63)", () => {
   it("boot.sh: version-ENFORCED install + quarantine + py<3.14 (Task 60)", () => {
-    expect(BOOT).toContain("cloakbrowser==0.6.5");
+    expect(BOOT).toContain("cloakbrowser[geoip]==0.6.5");
     expect(BOOT).not.toContain("patchright==1.64.4");
     // The <1.65 ceiling is REQUIRED: cloak 0.6.5 imports
     // playwright._impl._js_handle, removed in playwright 1.65 (verified
@@ -804,5 +804,57 @@ describe("browser-driver: Task 60 — recurrence fix + optional latest-binary ke
     // the license failure lands in the GENERIC except → boot_error +
     // fall-through, never a raise past the rung
     expect(boot).toContain("cloakbrowser launch failed:");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 64 (2026-11-29): the 'geoip2 is required for geoip=True' incident —
+// the driver launched cloakbrowser with geoip=True on a sandbox WITHOUT
+// the [geoip] extra (bare pip pin), every cloak launch died at preboot,
+// the poll burned the full 2-minute window on a dead driver, and the
+// timeout error quoted a PREVIOUS build's installer output (a retired
+// engine) because boot-install.log is append-only across boots.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("browser-driver geoip + stale-log + dead-driver fixes (Task 64)", () => {
+  it("boot.sh installs the [geoip] extra so geoip=True can never ImportError", () => {
+    expect(BOOT).toContain("cloakbrowser[geoip]==0.6.5");
+    expect(BOOT).not.toContain('"cloakbrowser==0.6.5"');
+    // BOTH probes (warm-sandbox + post-install) demand geoip2 importable —
+    // a warm-but-geoipless sandbox self-heals via reinstall.
+    const probes = BOOT.match(/import geoip2\.database/g) ?? [];
+    expect(probes.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("boot.sh truncates the append-only install log at boot start", () => {
+    // a previous build's installer output must never leak into this
+    // boot's error messages (the stale lightpanda-text incident).
+    expect(BOOT).toContain(": > boot-install.log");
+    const truncateAt = BOOT.indexOf(": > boot-install.log");
+    const firstAppend = BOOT.indexOf(">> boot-install.log");
+    expect(truncateAt).toBeGreaterThan(-1);
+    expect(firstAppend).toBeGreaterThan(truncateAt);
+  });
+
+  it("the cloak rung degrades honestly when the geoip extra is missing", () => {
+    const boot = section("def boot_browser", "def ensure_pages");
+    // geoip on by default (fingerprint coherence)…
+    expect(boot).toContain("geoip=True,");
+    // …the EXACT sandbox error is recognized…
+    expect(boot).toContain('"geoip2 is required" in str(e)');
+    // …one retry with geoip=False, narrated (boot_log + event)…
+    const retryAt = boot.indexOf("geoip-degraded-retry");
+    expect(retryAt).toBeGreaterThan(-1);
+    const retryBlock = boot.slice(Math.max(0, retryAt - 500), retryAt + 1400);
+    expect(retryBlock).toContain("geoip=False");
+    expect(retryBlock).toContain("boot_log(");
+    // …the degraded boot is DISCLOSED as its own event (never a silent
+    // substitution), and a failed retry still raises BootFailure.
+    expect(boot).toContain('event("BROWSER_GEOIP_DEGRADED"');
+    expect(boot).toContain("raise BootFailure(boot_error)");
+  });
+
+  it("the driver version is bumped so warm sandboxes redeploy the fix", () => {
+    expect(BROWSER_DRIVER_VERSION).toBe("2026.11.29-geoip");
+    expect(SRC).toContain(`DRIVER_VERSION = "${BROWSER_DRIVER_VERSION}"`);
   });
 });

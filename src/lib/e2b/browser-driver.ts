@@ -74,7 +74,7 @@
  * stamp is killed and redeployed. Bump whenever the Python source changes
  * meaningfully.
  */
-export const BROWSER_DRIVER_VERSION = "2026.11.29-cloak-only";
+export const BROWSER_DRIVER_VERSION = "2026.11.29-geoip";
 
 /** Sandbox-side paths (shared by the client session manager and the
  *  server-side prepare hook — single source of truth). */
@@ -218,10 +218,10 @@ export const BROWSER_BOOT_SH_SOURCE = `#!/bin/bash
 # Onyx sandbox browser boot — DETACHED installer + daemon launcher.
 # Idempotent: the .boot-lock makes a second kick (client-side boot while the
 # creation-time kick is still running) exit quietly — both see the same .ready.
-cd "$(dirname "$0")" || exit 1
+cd "\$(dirname "\$0")" || exit 1
 
 log() { echo "[boot \$(date +%H:%M:%S)] \$*"; }
-evt() { printf '{"ts":%s000,"event":"%s"}\n' "\$(date +%s)" "\$1" >> events.jsonl 2>/dev/null || true; }
+evt() { printf '{"ts":%s000,"event":"%s"}\\n' "\$(date +%s)" "\$1" >> events.jsonl 2>/dev/null || true; }
 
 # Resolve the interpreter FIRST — every pip call AND the probe use it.
 # PY3.14 GUARD (Task 60, 2026-11-29 — the user's research): Python 3.14
@@ -259,6 +259,12 @@ if [ -f .boot-lock ] && kill -0 "\$(cat .boot-lock 2>/dev/null)" 2>/dev/null; th
   exit 0
 fi
 echo \$\$ > .boot-lock
+
+# INSTALL-LOG TRUNCATION (Task 64): boot-install.log is append-only across
+# boots and used to leak a PREVIOUS build's installer output (e.g. a
+# retired engine) into every later error message. Start each boot's log
+# fresh so the tail the client quotes is always THIS boot's story.
+: > boot-install.log
 
 # Clear the LAST boot's failure marker BEFORE doing anything else: the
 # runner's use_browser wait treats .boot-failed as a fast-fail signal, so a
@@ -298,7 +304,8 @@ log "checking the browser runtime…"
      && "\$PY" -c "import importlib.metadata, sys
 try: v = importlib.metadata.version('playwright')
 except Exception: sys.exit(1)
-sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1; then
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1 \\
+     && "\$PY" -c "import geoip2.database" >/dev/null 2>&1; then
     log "browser runtime already installed (cloak 0.6.5 + playwright <1.65 verified)"
     evt "BROWSER_RUNTIME_PRESENT"
   else
@@ -318,14 +325,15 @@ sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/n
     # Single engine in driver.py (Task 63): cloakbrowser 0.6.5 only.
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
-      log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 playwright>=1.53,<1.65"
-      if \$PIP install --quiet --no-input --disable-pip-version-check \$flags "cloakbrowser==0.6.5" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
+      log "\$PIP install \${flags:-default}: cloakbrowser[geoip]==0.6.5 playwright>=1.53,<1.65"
+      if \$PIP install --quiet --no-input --disable-pip-version-check \$flags "cloakbrowser[geoip]==0.6.5" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
         log "pip exited 0 (\${flags:-default}) — verifying the pinned versions…"
         if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >>boot-install.log 2>&1 \\
            && "\$PY" -c "import importlib.metadata, sys
 try: v = importlib.metadata.version('playwright')
 except Exception: sys.exit(1)
-sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1; then
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1 \\
+           && "\$PY" -c "import geoip2.database" >>boot-install.log 2>&1; then
           ok=1
           log "browser runtime installed at the pinned versions"
           evt "BROWSER_DOWNLOAD_COMPLETE"
@@ -340,7 +348,7 @@ sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-
     if [ "\$ok" != "1" ]; then
       evt "BROWSER_DOWNLOAD_FAILED"
       {
-        echo "pip could not install cloakbrowser==0.6.5 + playwright>=1.53,<1.65 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
+        echo "pip could not install cloakbrowser[geoip]==0.6.5 + playwright>=1.53,<1.65 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
         echo "---- probe error ----"
         "\$PY" -c "import cloakbrowser" 2>&1 | tail -n 8
         echo "---- last 40 lines of boot-install.log ----"
@@ -1210,6 +1218,12 @@ def boot_browser():
                 pass
             log("cloakbrowser key present — using the latest Pro binary (v155); keyless free binary is the default when unset")
 
+        # GEOIP-AWARE LAUNCH (Task 64): geoip=True aligns timezone/locale
+        # with the egress IP (fingerprint coherence) but needs the
+        # cloakbrowser[geoip] extra. A sandbox without it used to die here
+        # ('geoip2 is required for geoip=True' — the browser_startup_failed
+        # of 2026-11-29); now the launch degrades HONESTLY: one retry with
+        # geoip=False, narrated in boot.log + events, browser still up.
         context = _launch_with_profile_retry(
             lambda: cb_launch(
                 PROFILE,
@@ -1230,9 +1244,42 @@ def boot_browser():
     except Exception as e:
         # cloakbrowser stops its internal playwright instance on launch
         # failure, but that stop can itself fail (warning path) — unpoison
-        # either way. Single engine (Task 63): NO fallback rung — a failed
-        # cloak launch raises BootFailure so the driver exits cleanly and
-        # the next command retries the boot with the REAL error surfaced.
+        # either way. GEOIP DEGRADATION (Task 64): the missing-extra
+        # ImportError gets ONE geoip=False retry before giving up — the
+        # browser works, only timezone/locale stop auto-following the
+        # egress IP. boot.sh installs the extra on the next install; this
+        # retry keeps warm sandboxes alive until then.
+        _geoip_missing = "geoip2 is required" in str(e) or (
+            isinstance(e, ImportError) and "geoip" in str(e).lower()
+        )
+        if _geoip_missing:
+            boot_log("geoip extra missing (cloakbrowser[geoip] not installed) — retrying with geoip=False (timezone/locale no longer auto-follow the egress IP)")
+            event("BROWSER_ACTION_FAILED", phase="geoip-degraded-retry", engine="cloakbrowser", detail=_condense_launch_error(e))
+            try:
+                context = _launch_with_profile_retry(
+                    lambda: cb_launch(
+                        PROFILE,
+                        humanize=True,
+                        headless=not HEADED,
+                        args=LAUNCH_ARGS,
+                        viewport={"width": 1280, "height": 800},
+                        geoip=False,
+                        **_cb_kwargs,
+                    ),
+                    "cloakbrowser",
+                )
+                runtime = "cloakbrowser"
+                _mark_ready("cloakbrowser")  # emits the single BROWSER_READY
+                _log_suffix = "latest Pro binary (key set)" if _cb_key else "keyless free binary"
+                event("BROWSER_GEOIP_DEGRADED", engine="cloakbrowser", reason="geoip2 extra missing — geoip=False for this boot")
+                log("booted cloakbrowser 0.6.5 runtime (%s, humanize=True, geoip=False — extra missing, degraded)" % (_log_suffix,))
+                return
+            except Exception as e2:
+                _unpoison_asyncio()
+                boot_error = "cloakbrowser launch failed (geoip=False retry): %s" % (_condense_launch_error(e2),)
+                log(boot_error)
+                event("BROWSER_ACTION_FAILED", phase="boot", engine="cloakbrowser", detail=_condense_launch_error(e2))
+                raise BootFailure(boot_error)
         _unpoison_asyncio()
         boot_error = "cloakbrowser launch failed: %s" % (_condense_launch_error(e),)
         log(boot_error)

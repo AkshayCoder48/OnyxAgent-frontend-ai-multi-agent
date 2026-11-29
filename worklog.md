@@ -1665,3 +1665,28 @@ Stage Summary:
 Single engine: CloakBrowser 0.6.5 — keyless free stealth Chromium v146 by default; the optional key (Settings → API keys) upgrades to the latest Pro binary. The 300s×2 lightpanda installer path is gone: warm sandboxes (cloak present) boot in seconds, cold installs pre-fetch only cloak's binary. 1256/1256 green, build exit 0, driver.py (ast.parse) + boot.sh (bash -n) verified, zero removed-engine references in both deployed sources.
 
 Verification: vitest full suite; next build; ast/bash syntax checks; acceptance greps.
+
+## Task 64 — browser_startup_failed fix: geoip2 extra + stale install-log leak + dead-driver 2-min poll spin
+
+Date: 2026-11-29
+Agent: main (Z.ai Code)
+Task: User report — "Why it's saying lightpanda and what is this error... The sandbox browser runtime did not finish booting within 2 minutes. Boot log: ... preboot failed: cloakbrowser launch failed: geoip2 is required for geoip=True. Install it with: pip install 'cloakbrowser[geoip]' ... Install log: ... lightpanda installed successfully."
+
+Diagnosis (verified against local cloakbrowser 0.6.5 + 0.7.3 installs):
+1. LIGHTPANDA TEXT: not from this codebase (zero refs in src/ — Task 63 removed the engine). The sandbox's boot-install.log is append-only across boots and was never truncated by the session's redeploy cleanup, so a PREVIOUS deployed build's installer output (the retired lightpanda engine) leaked into the timeout error via its log-tail quote.
+2. REAL FAILURE: the Task-63 driver launches cloakbrowser 0.6.5 with geoip=True (fingerprint coherence), which requires the [geoip] extra (geoip2 + the mmdb). boot.sh pinned BARE cloakbrowser==0.6.5 — the extra was missing → ImportError at launch ('geoip2 is required for geoip=True', geoip.py:109) → preboot failed.
+3. THE 2-MIN SPIN: the driver wrote .ready then died post-preboot-failure; the poll's READY check requires .ready AND a live driver process, so it narrated the last boot.log line for the FULL 2-minute fast window before timing out with the same text.
+
+INFRA INCIDENT (fixed during the task): this sandbox's local main was a STALE fork (an old base + an Android/UI workstream); the true lineage lives on origin/main (33 commits incl. Tasks 59-63). Push rejected → rebase conflict → local main reset to origin/main (backup branch: task64-stale-base-backup), Task 64 re-applied onto the true Task-63 cloak-only HEAD.
+
+Work Log:
+- boot.sh: pip pin → cloakbrowser[geoip]==0.6.5 (verified locally on 0.6.5 with the playwright<1.65 ceiling: geoip2 installs + imports clean); BOTH probes (warm-sandbox + post-install) now require `import geoip2.database` — a warm-but-geoipless sandbox self-heals via reinstall; `: > boot-install.log` truncation right after the boot-lock write so each boot's log tells only its own story.
+- driver.py: GEOIP DEGRADATION — on the exact 'geoip2 is required' ImportError (or ImportError+geoip), ONE retry with geoip=False: honest degradation narrated via boot_log + event(geoip-degraded-retry) + a BROWSER_GEOIP_DEGRADED disclosure event; the browser still boots, timezone/locale just stop auto-following the egress IP until the next fresh install. A failed retry still raises BootFailure (single engine — no silent substitution). Retry logic EXEC-VERIFIED in a stub harness with the exact error string.
+- DRIVER_VERSION → 2026.11.29-geoip (warm sandboxes redeploy the fixed source on next use).
+- session: BOOT_POLL_CMD gains a DRIVER_DEAD branch (.ready present, driver process gone → echo DRIVER_DEAD + tail -n 5 boot.log); the poll loop fails FAST with the tail as diagnostics instead of spinning the window. Redeploy cleanup now also rm's boot-install.log.
+- Tests: 6 new pins — [geoip] extra in the pin + both probes, truncation-before-first-append ordering, geoip=True default + degradation retry (geoip=False + boot_log + BROWSER_GEOIP_DEGRADED + BootFailure on failed retry), version bump, DRIVER_DEAD poll branch, install-log clearing. Task-60's bare-version pin updated to the [geoip] form.
+
+Stage Summary:
+The browser tool can no longer die on a missing geoip extra (it is installed, and even a sandbox without it degrades to geoip=False instead of failing), stale installer output from previous builds cannot leak into error messages, and a post-ready driver crash fails in seconds with the real cause instead of a 2-minute silent spin. 1262/1262 tests, build exit 0, driver.py (ast.parse) + boot.sh (bash -n) verified.
+
+Verification: vitest full suite; next build; ast/bash syntax checks; exec-harness for the retry logic; local pip installs of the [geoip] extra on 0.6.5 and 0.7.3.
