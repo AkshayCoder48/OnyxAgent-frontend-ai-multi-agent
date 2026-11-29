@@ -173,35 +173,31 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(src).toContain("Forbidden passive exits");
   });
 
-  it("browser-driver.ts has the Lightpanda primary rung + capability gate", async () => {
+  it("browser-driver.ts is the single cloakbrowser engine (Task 63: ladder removed)", async () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync("src/lib/e2b/browser-driver.ts", "utf8"),
     );
-    // Primary rung before the stealth engines; the cloak rung (Task 59:
-    // the KEYLESS 0.6.5 — no license code, verified live) sits between.
-    const lp = src.indexOf("attempt 0 (PRIMARY): Lightpanda");
-    const cloak = src.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
-    const patch = src.indexOf("attempt 2: patchright");
-    expect(lp).toBeGreaterThan(-1);
-    expect(cloak).toBeGreaterThan(lp);
-    expect(patch).toBeGreaterThan(cloak);
+    // SINGLE ENGINE: cloakbrowser 0.6.5 is the only launch path.
+    expect(src).toContain("from cloakbrowser import launch_persistent_context as cb_launch");
+    // The removed rungs must not reappear (the lightpanda installer's
+    // 300s timeout was the 4-5 min browser-tool latency).
+    expect(src).not.toContain("LIGHTPANDA_CDP");
+    expect(src).not.toContain("def _lightpanda_serving");
+    expect(src).not.toContain("def _stop_lightpanda");
+    expect(src).not.toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
+    expect(src).not.toContain('if runtime == "lightpanda"');
+    expect(src).not.toContain("attempt 2: patchright");
+    expect(src).not.toContain("attempt 3: stock Playwright Chromium");
+    // A failed cloak launch raises BootFailure (no silent fallback).
+    expect(src).toContain("raise BootFailure(boot_error)");
     // OPTIONAL-key invariant (Task 60): the key is read ONLY as an
     // optional upgrade to the latest Pro binary; when it is unset the
-    // rung stays on the KEYLESS free binary (the default). The key must
+    // engine stays on the KEYLESS free binary (the default). The key must
     // never be REQUIRED: strip() + empty-check + default-off kwargs.
     expect(src).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()');
     expect(src).toContain('_cb_kwargs = {}');
-    // Install via the OFFICIAL vendor script (pinned).
-    expect(src).toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
-    // CDP connect + serving probe.
-    expect(src).toContain('connect_over_cdp(LIGHTPANDA_CDP)');
-    expect(src).toContain("def _lightpanda_serving");
-    // Capability gate with escape hatch + port handover.
+    // The capability gate stays as a pass-through call site.
     expect(src).toContain("def capability_gate");
-    expect(src).toContain("wanted_capabilities");
-    expect(src).toContain("def _stop_lightpanda");
-    // Live cast skipped on the non-rendering engine.
-    expect(src).toContain('if runtime == "lightpanda"');
   });
 
   it("use_browser.ts exposes wanted_capabilities in the schema", async () => {
@@ -210,7 +206,10 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     );
     expect(src).toContain("wanted_capabilities");
     expect(src).toContain('enum: ["visual"]');
-    expect(src).toContain("Lightpanda");
+    // Task 63: the field is wire-compat only (accepted + ignored) — the
+    // single stealth engine renders pixels, so no engine selection text.
+    expect(src).not.toContain("Lightpanda");
+    expect(src).toContain("renders real pixels");
   });
 
   it("runtime.ts: the optional cloak key rides the sandbox env, user-set env wins (Task 60)", async () => {

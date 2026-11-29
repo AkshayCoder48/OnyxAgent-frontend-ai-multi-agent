@@ -1,14 +1,15 @@
 "use client";
 
-// use_browser — THE ONE AI-facing browser tool (keyless engine ladder + E2B,
-// reimplementation 2026-11-01).
+// use_browser — THE ONE AI-facing browser tool (single CloakBrowser
+// engine + E2B, reimplementation 2026-11-01; Task 63 removed the ladder).
 //
 // Every browser capability (navigation, interaction, screenshots,
 // snapshots, DOM inspection, JS evaluation, forms, tabs, downloads,
 // uploads) rides this single action-based tool. The runtime underneath
-// (Lightpanda → cloak 0.6.5 keyless → patchright → standard Chromium — all keyless) executes
-// INSIDE the E2B sandbox and is an implementation detail the model never
-// sees — there are no separate browser_navigate / browser_click / … tools.
+// (CloakBrowser 0.6.5 stealth Chromium — keyless by default, latest Pro
+// binary when a license key is set) executes INSIDE the E2B sandbox and is
+// an implementation detail the model never sees — there are no separate
+// browser_navigate / browser_click / … tools.
 //
 // REWRITE GUARANTEES (the "infinite execution, no output" incident):
 //   • the handler NEVER throws — every failure resolves to a structured
@@ -123,7 +124,7 @@ const ACTION_TIMEOUT_MS: Record<BrowserAction, number> = {
   screen_record: 320_000, // 'stop' installs the encoder + assembles the video
 };
 
-const USE_BROWSER_DESCRIPTION = `Browse and interact with websites in a real browser running INSIDE the sandbox — default engine Lightpanda (fast, DOM+JS, no visual rendering; forms/SPAs/logins/clicks/typing all work; for screenshots/canvas/real scrolling pass wanted_capabilities: ["visual"] to use a Chromium engine) — one persistent session (cookies/localStorage kept), multiple tabs, page inspection, forms, uploads and downloads.
+const USE_BROWSER_DESCRIPTION = `Browse and interact with websites in a real stealth browser running INSIDE the sandbox — one persistent session (cookies/localStorage kept), multiple tabs, page inspection, forms, uploads and downloads, screenshots and recording included (the engine renders real pixels).
 
 WHEN TO USE: ONLY when the page needs real interaction — clicking, typing, logging in, JS-rendered apps, anti-bot walls, downloads/uploads. For simply READING a page's text (articles, docs, APIs) use web_fetch instead — it is the default for reading and much faster/cheaper.
 
@@ -201,8 +202,7 @@ registerTool(
         type: "array",
         items: { type: "string", enum: ["visual"] },
         description:
-          "Engine capabilities the action needs. Default engine is Lightpanda (fast DOM+JS, no rendering — forms/SPAs/clicks/typing fine). " +
-          'Pass ["visual"] for actions that need real pixels (screenshots, recording, real scrolling, canvas) to run on a Chromium engine instead.',
+          "Kept for compatibility with older conversations. The single stealth engine renders real pixels, so every action — including screenshots, recording and real scrolling — runs on it; no value is required.",
       },
     },
     required: ["action"],
@@ -297,9 +297,9 @@ registerTool(
       "value",
       "files",
       "tab",
-      // LIGHTPANDA ESCAPE HATCH (2026-11-28): pass ["visual"] to run the
-      // action on a Chromium rung (screenshots/recording/real scrolling)
-      // instead of the default Lightpanda DOM+JS engine.
+      // WIRE COMPATIBILITY (Task 63): wanted_capabilities used to select
+      // the visual rung on the lightpanda ladder. The single cloak engine
+      // renders pixels natively, so the field is accepted and ignored.
       "wanted_capabilities",
     ] as const) {
       if (args[k] !== undefined) cmd[k] = args[k];
@@ -316,11 +316,11 @@ registerTool(
         timeoutMs: ACTION_TIMEOUT_MS[action],
         onProgress: progress,
         signal: ctx.signal,
-        // USER ENVS: ctx.envVars carries the
-        // user's decrypted env vars (runtime.ts resolves them from settings)
-        // user-configured values. Forwarded into the driver boot
-        // (the keyless ladder needs none of them; they serve user tooling
-        // stealth engine); without it the ladder falls to patchright.
+        // USER ENVS: ctx.envVars carries the user's decrypted env vars
+        // (runtime.ts resolves them from settings). Forwarded into the
+        // driver boot: the engine itself is keyless, but a
+        // CLOAKBROWSER_LICENSE_KEY (if set) upgrades it to the latest
+        // Pro binary — and user tooling envs ride along.
         envs: ctx.envVars && Object.keys(ctx.envVars).length > 0 ? ctx.envVars : undefined,
       });
     } catch (e) {

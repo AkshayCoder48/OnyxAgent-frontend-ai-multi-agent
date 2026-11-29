@@ -442,8 +442,8 @@ export function SectionApiKeys() {
             </Button>
           </KeyRow>
 
-          {/* ── CloakBrowser REMOVED (Task 58): the browser ladder is keyless
-              (Lightpanda → patchright → Chromium). No license key row. ── */}
+          {/* ── CloakBrowser: optional latest-binary key (row at the bottom);
+              keyless free stealth Chromium by default. ── */}
 
           {/* ── Pollinations ── */}
           <KeyRow

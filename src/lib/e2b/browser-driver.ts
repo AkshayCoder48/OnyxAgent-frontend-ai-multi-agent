@@ -2,33 +2,25 @@
  * The OnyxAgent BROWSER DRIVER — reimplementation (2026-11-01 PRD).
  *
  * A long-running Python process INSIDE the E2B sandbox that owns a
- * persistent-profile stealth browser with a KEYLESS engine ladder
- * (Task 59, 2026-11-29 — cloakbrowser 0.6.5 RESTORED as the keyless
- * stealth rung: verified LIVE that 0.6.5 needs no key — it runs the free
- * stealth Chromium v146 binary and its humanize does NOT patch time.sleep
- * (the 0.7.x-only root cause of 'browser_error — : no running event
- * loop'); 0.7.x itself stays REMOVED — the key is mandatory there):
+ * persistent-profile stealth browser with a SINGLE engine
+ * (Task 63, 2026-11-29 — user directive "remove lightpanda and make it
+ * use cloak browser only, keyless, and with key for latest binary if
+ * added"; the lightpanda rung — whose curl|bash installer with
+ * timeout=300s plus its 300s fallback download inside EVERY boot was the
+ * 4-5 minute browser-tool latency — is REMOVED, as are the patchright
+ * and stock-chromium fallback rungs):
  *
- *   1. Lightpanda — the from-scratch headless engine for AI agents: full
- *      DOM + JS execution over CDP, NO visual rendering (no screenshots,
- *      canvas, or real scrolling — the capability gate answers honestly
- *      with the wanted_capabilities=['visual'] escape hatch). PRIMARY.
- *   2. cloakbrowser 0.6.5 — keyless stealth Chromium with humanized
- *      input (humanize=True) and geoip fingerprint coherence; the free
- *      v146 binary downloads automatically — no key, no license file,
- *      no account.
- *   3. patchright — the free (Apache-2.0) patched-Playwright fork: a
- *      drop-in `from patchright.sync_api import sync_playwright` whose
- *      Chromium patches (isolated execution contexts, automation-flag
- *      hygiene) make it present as real Chrome (verified locally: UA
- *      Chrome/156.0.0.0, navigator.webdriver=false) with NO license key.
- *      TRADE-OFF: patchright disables Console.enable by design, so
- *      per-page console capture is dark on this engine (network/page
- *      events still flow).
- *   4. stock Playwright Chromium — last-resort fallback.
+ *   cloakbrowser 0.6.5 — stealth Chromium with humanized input
+ *   (humanize=True) and geoip fingerprint coherence. KEYLESS by default:
+ *   the free stealth Chromium v146 binary downloads automatically — no
+ *   key, no license file, no account. When the user sets a
+ *   CloakBrowser key (Settings → API keys → CLOAKBROWSER_LICENSE_KEY),
+ *   the SAME rung launches the LATEST Pro binary (v155) instead — one
+ *   engine, two binaries, chosen by the presence of the key.
  *
- * All four rungs are KEYLESS (no license, no API key, no subscription).
- *
+ * Single-engine trade-off, accepted by the directive: a failed cloak
+ * launch is a hard BootFailure (no silent fallback) — the driver exits
+ * and the next command retries the boot with the real error surfaced.
  * serving the file protocol:
  *
  *   /home/user/.onyx/browser/driver.py      — this source (started detached)
@@ -82,7 +74,7 @@
  * stamp is killed and redeployed. Bump whenever the Python source changes
  * meaningfully.
  */
-export const BROWSER_DRIVER_VERSION = "2026.11.24";
+export const BROWSER_DRIVER_VERSION = "2026.11.29-cloak-only";
 
 /** Sandbox-side paths (shared by the client session manager and the
  *  server-side prepare hook — single source of truth). */
@@ -205,7 +197,7 @@ export function buildDetachedSpawnCommand(opts: {
  * MUST target the SAME interpreter — on the E2B code-interpreter template
  * a bare `pip` can install into a different Python than `python3` (the
  * kernel venv vs the system interpreter), so the install "succeeded" while
- * `python3 -c "import patchright"` failed on every ladder attempt (the
+ * `python3 -c "import cloakbrowser"` failed on every ladder attempt (the
  * recurring browser_startup_failed). `python3 -m pip` is therefore the
  * PRIMARY resolver — bare pip is only a last resort. No `| tail` on the
  * pip calls — a pipe would mask pip's exit code; success is verified with
@@ -216,11 +208,11 @@ export function buildDetachedSpawnCommand(opts: {
  * pip exiting 0 does NOT mean the runtime imports. The lesson (learned
  * via cloakbrowser 0.6.1 vs playwright 1.65.x — an unpinned "playwright"
  * let pip keep an incompatible newest version while the probe died):
- * pin the RANGE explicitly — patchright==1.64.4 with
- * playwright>=1.53,<1.66 written out — so the install line itself
+ * pin the RANGE explicitly — cloakbrowser==0.6.5 with
+ * playwright>=1.53,<1.65 written out — so the install line itself
  * corrects any drifted sandbox (pip up/downgrades to a compatible pair)
- * instead of no-op'ing past it. (cloakbrowser itself was REMOVED in
- * Task 58: keyless ladder only.)
+ * instead of no-op'ing past it. (Task 63: cloakbrowser 0.6.5 is the
+ * single engine; the patchright/lightpanda/chromium rungs are gone.)
  */
 export const BROWSER_BOOT_SH_SOURCE = `#!/bin/bash
 # Onyx sandbox browser boot — DETACHED installer + daemon launcher.
@@ -285,10 +277,12 @@ log "checking the browser runtime…"
   # line (the version Task 58 removed) made the key mandatory AND
   # introduced the humanize time.sleep patch that caused 'no running
   # event loop' — 0.6.5 has NEITHER (verified: post-SIGKILL sleeps keep
-  # working on 0.6.5). Ladder: lightpanda → cloak 0.6.5 (keyless) →
-  # patchright → stock chromium. ALL rungs keyless, no key env anywhere.
-  # Lightpanda (the ladder's primary rung) is a self-contained static
-  # binary the DRIVER installs on first use — nothing to pip here.
+  # working on 0.6.5). SINGLE ENGINE (Task 63, user directive 2026-11-29):
+  # cloakbrowser 0.6.5 only — keyless by default (free stealth Chromium
+  # v146), latest Pro binary when CLOAKBROWSER_LICENSE_KEY is set. The
+  # former primary rung (a curl|bash installer with timeout=300s — the
+  # source of the 4-5 minute browser-tool latency) and every fallback
+  # rung are REMOVED.
   #
   # VERSION-ENFORCED PROBE (Task 60, 2026-11-29): the Task-59 probe was
   # VERSION-BLIND — a plain import probe passes on the 0.7.3 that warm
@@ -304,8 +298,7 @@ log "checking the browser runtime…"
      && "\$PY" -c "import importlib.metadata, sys
 try: v = importlib.metadata.version('playwright')
 except Exception: sys.exit(1)
-sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1 \\
-     && "\$PY" -c "import patchright" >/dev/null 2>&1; then
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1; then
     log "browser runtime already installed (cloak 0.6.5 + playwright <1.65 verified)"
     evt "BROWSER_RUNTIME_PRESENT"
   else
@@ -315,27 +308,24 @@ sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >/dev/n
     fresh_install=1
     evt "BROWSER_DOWNLOAD_START"
     log "installing the browser runtime (first run — can take a few minutes)…"
-    # PINNED TRIO + the playwright CEILING (browser_startup_failed lineage):
+    # PINNED PAIR + the playwright CEILING (browser_startup_failed lineage):
     # cloakbrowser 0.6.5 imports playwright._impl._js_handle — an internal
     # module playwright REMOVED in 1.65 — so the ceiling is <1.65 (verified
     # live: 0.6.5 imports on playwright 1.64.1 and fails on 1.65.2).
-    # patchright 1.64.4 rides the same <1.66-compatible wheel. The EXPLICIT
-    # range pins the trio AND self-heals drift — a sandbox that later
-    # carries an out-of-range playwright gets corrected by this very
-    # install line (pip downgrades playwright back under the ceiling).
-    # Runtime ladder in driver.py: lightpanda → cloak (keyless 0.6.5) →
-    # patchright → stock playwright chromium.
+    # The EXPLICIT range pins the pair AND self-heals drift — a sandbox
+    # that later carries an out-of-range playwright gets corrected by this
+    # very install line (pip downgrades playwright back under the ceiling).
+    # Single engine in driver.py (Task 63): cloakbrowser 0.6.5 only.
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
-      log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 patchright==1.64.4 playwright>=1.53,<1.65"
-      if \$PIP install --quiet --no-input --disable-pip-version-check \$flags "cloakbrowser==0.6.5" "patchright==1.64.4" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
+      log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 playwright>=1.53,<1.65"
+      if \$PIP install --quiet --no-input --disable-pip-version-check \$flags "cloakbrowser==0.6.5" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
         log "pip exited 0 (\${flags:-default}) — verifying the pinned versions…"
         if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >>boot-install.log 2>&1 \\
            && "\$PY" -c "import importlib.metadata, sys
 try: v = importlib.metadata.version('playwright')
 except Exception: sys.exit(1)
-sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1 \\
-           && "\$PY" -c "import patchright" >>boot-install.log 2>&1; then
+sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1; then
           ok=1
           log "browser runtime installed at the pinned versions"
           evt "BROWSER_DOWNLOAD_COMPLETE"
@@ -350,7 +340,7 @@ sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-
     if [ "\$ok" != "1" ]; then
       evt "BROWSER_DOWNLOAD_FAILED"
       {
-        echo "pip could not install cloakbrowser==0.6.5 + patchright==1.64.4 + playwright>=1.53,<1.65 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
+        echo "pip could not install cloakbrowser==0.6.5 + playwright>=1.53,<1.65 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
         echo "---- probe error ----"
         "\$PY" -c "import cloakbrowser" 2>&1 | tail -n 8
         echo "---- last 40 lines of boot-install.log ----"
@@ -381,14 +371,6 @@ sys.exit(0 if tuple(int(p) for p in v.split('.')[:2]) < (1, 65) else 1)" >>boot-
 # to the old lazy-download behavior.
 if [ "\$fresh_install" = "1" ]; then
   log "pre-fetching the browser binaries (~200 MB — the slow part of a cold boot)…"
-  # patchright FIRST — the always-available stealth fallback: its chromium
-  # build is the patched stealth binary (bundled driver, no license key).
-  if "\$PY" -m patchright install chromium >> boot-install.log 2>&1; then
-    log "patchright stealth Chromium cached — the browser will launch instantly"
-    evt "BROWSER_BINARY_CACHED"
-  else
-    log "patchright binary pre-fetch failed — the driver will download it on first launch"
-  fi
   # cloakbrowser (KEYLESS, Task 59): ensure_binary() with NO key
   # downloads the free stealth Chromium v146 from cloakbrowser.dev
   # (GitHub-release fallback). Pre-fetch it so the cloak rung launches
@@ -398,26 +380,10 @@ if [ "\$fresh_install" = "1" ]; then
     log "pre-fetching the cloakbrowser free stealth binary (keyless v146)…"
     if "\$PY" -c "from cloakbrowser import ensure_binary; ensure_binary()" >> boot-install.log 2>&1; then
       log "cloakbrowser free stealth binary cached (keyless rung ready)"
+      evt "BROWSER_BINARY_CACHED"
     else
       log "cloakbrowser binary pre-fetch failed — the rung will download it on first launch"
     fi
-  fi
-  # Lightpanda (the ladder's PRIMARY rung): official static binary (~40 MB)
-  # into ~/.local/bin. Pre-fetch it here so the first action is instant
-  # too; on failure the driver's own installer retries (with its
-  # direct-release fallback) on first use.
-  if command -v curl >/dev/null 2>&1 && [ ! -x "\$HOME/.local/bin/lightpanda" ]; then
-    log "pre-fetching the lightpanda binary (primary rung)…"
-    if bash -c 'curl -fsSL https://pkg.lightpanda.io/install.sh | bash -s "1.0.6"' >> boot-install.log 2>&1; then
-      log "lightpanda binary cached (primary rung ready)"
-    else
-      log "lightpanda pre-fetch failed — the driver installer will retry on first use"
-    fi
-  fi
-  if "\$PY" -m playwright install chromium >> boot-install.log 2>&1; then
-    log "stock Chromium (fallback runtime) cached"
-  else
-    log "playwright chromium pre-fetch failed — the fallback will self-install if needed"
   fi
 fi
 
@@ -434,9 +400,10 @@ log "driver launched (pid \$!) — it will preboot the browser before reporting 
 `;
 
 export const BROWSER_DRIVER_PY_SOURCE = String.raw`#!/usr/bin/env python3
-# OnyxAgent browser driver — keyless ladder (Lightpanda → patchright →
-# profile, Playwright-driven, file-protocol command loop with a per-action
-# WATCHDOG that guarantees every command eventually resolves.
+# OnyxAgent browser driver — SINGLE ENGINE (cloakbrowser 0.6.5, Task 63):
+# stealth Chromium with persistent profile, Playwright-driven,
+# file-protocol command loop with a per-action WATCHDOG that guarantees
+# every command eventually resolves.
 import asyncio
 import base64
 import json
@@ -469,40 +436,7 @@ for d in (DIR, SHOTS, DOWNLOADS, RECORDINGS):
 
 LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled", "--remote-debugging-port=9222"]
 
-
-def _stop_lightpanda():
-    """Stop OUR lightpanda serve when a Chromium rung takes over — both
-    bind 127.0.0.1:9222 (Chromium's remote-debugging port collides with
-    lightpanda's CDP endpoint), so the takeover REQUIRES the handover.
-    Only the process WE started is stopped (pid file + tracked proc);
-    an externally-started server is left alone (the PRD's 'do not kill
-    unrelated processes') — in that case the chromium rung's port may
-    still collide and boot_browser's next rung handles the failure."""
-    global _lightpanda_proc
-    if _lightpanda_proc is not None:
-        try:
-            _lightpanda_proc.terminate()
-            _lightpanda_proc.wait(timeout=5)
-            log("stopped our lightpanda serve — a Chromium rung takes over port 9222")
-        except Exception as e:
-            log("lightpanda terminate failed (%s) — continuing" % (e,))
-        finally:
-            _lightpanda_proc = None
-    elif os.path.exists(LIGHTPANDA_PID):
-        # Started by an earlier driver process: reap by pid, best-effort.
-        try:
-            with open(LIGHTPANDA_PID) as f:
-                old = int(f.read().strip() or 0)
-            if old > 0:
-                os.kill(old, 15)
-                log("reaped lightpanda serve pid %d (earlier driver) for the Chromium rung" % old)
-        except Exception:
-            pass
-        try:
-            os.remove(LIGHTPANDA_PID)
-        except Exception:
-            pass
-
+# ── MODULE STATE (single-engine driver state; PRD §11 events below) ──────
 context = None
 pw = None
 pages = []            # ordered tab list: [{ id, page }]
@@ -531,7 +465,6 @@ NAV_LOG_MAX = 120
 
 EVT_LOCK = threading.Lock()
 
-
 def event(name, **fields):
     """Append a structured lifecycle event. Safe from any thread.
     PRD §8 diagnostics: every row carries the emitting thread id and the
@@ -557,14 +490,12 @@ def event(name, **fields):
     except Exception:
         pass
 
-
 def log(msg):
     try:
         with open(os.path.join(DIR, "driver.log"), "a") as f:
             f.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
     except Exception:
         pass
-
 
 def boot_log(msg):
     """Append a preboot progress line to boot.log — the file the session
@@ -576,7 +507,6 @@ def boot_log(msg):
             f.write("[driver %s] %s\n" % (time.strftime("%H:%M:%S"), msg))
     except Exception:
         pass
-
 
 def record_console(etype, text):
     t = str(text or "")[:500]
@@ -590,12 +520,10 @@ def record_console(etype, text):
     if len(console_log) > CONSOLE_MAX:
         console_log.pop(0)
 
-
 def record_network(entry):
     network_log.append(entry)
     if len(network_log) > NETWORK_MAX:
         network_log.pop(0)
-
 
 def attach_page_listeners(p):
     def on_console(msg):
@@ -630,7 +558,6 @@ def attach_page_listeners(p):
     p.on("response", on_response)
     p.on("requestfailed", on_requestfailed)
 
-
 # ── LIVE CAST (realtime browser view) ───────────────────────────────────────
 # A side thread streams JPEG frames of the ACTIVE tab via CDP
 # Page.startScreencast (frames pushed on repaint) into live.jpg, while the
@@ -656,7 +583,6 @@ LIVE_STATE = {
     "lastFrameAt": 0.0,
 }
 LIVE_DIRTY = True
-
 
 def refresh_live_pages():
     """MAIN THREAD ONLY: copy the active tab's identity (url/title/
@@ -692,12 +618,10 @@ def refresh_live_pages():
     except Exception:
         pass
 
-
 def _mark_live_dirty():
     global LIVE_DIRTY
     with LIVE_LOCK:
         LIVE_DIRTY = True
-
 
 def live_pub_loop():
     """The ONLY live.json writer (single-writer — no file races): every
@@ -723,7 +647,6 @@ def live_pub_loop():
         except Exception:
             pass
 
-
 def live_frame_seen():
     """LIVE THREAD: a screencast frame was captured — bump frameSeq so
     the polling reader knows a fresh live.jpg exists."""
@@ -732,7 +655,6 @@ def live_frame_seen():
         LIVE_STATE["frameSeq"] = LIVE_STATE.get("frameSeq", 0) + 1
         LIVE_STATE["lastFrameAt"] = time.time()
         LIVE_DIRTY = True
-
 
 def publish_live(action=None, cursor=None):
     """MAIN THREAD: publish an interaction event (cursor in viewport px)
@@ -751,14 +673,12 @@ def publish_live(action=None, cursor=None):
     except Exception:
         pass
 
-
 def cursor_of_box(box):
     """Center of an interacted element's box, in viewport px."""
     try:
         return (box["x"] + box["w"] / 2.0, box["y"] + box["h"] / 2.0)
     except Exception:
         return None
-
 
 def mark_active_tab():
     """Stamp the ACTIVE page with a marker the live thread can find from its
@@ -768,7 +688,6 @@ def mark_active_tab():
         p.evaluate("window.__onyx_active_tab = %r" % pages[active_idx]["id"])
     except Exception:
         pass
-
 
 def live_pick_page(live_browser):
     """The live thread's page picker: marker match, then URL, then first."""
@@ -801,20 +720,13 @@ def live_pick_page(live_browser):
                 pass
     return fallback if fallback is not None else first
 
-
 def live_cast_loop():
     """The live-cast daemon: own CDP connection, Page.startScreencast on the
     active tab, frames → live.jpg (atomic). Reconnects forever; a failure
-    here never affects the command loop.
-    LIGHTPANDA (2026-11-28): the default engine does not render — there are
-    NO frames to cast, and it owns ws://127.0.0.1:9222 (which the Chromium
-    rungs use for their own remote debugging). The loop therefore only
-    casts on the VISUAL rungs; on lightpanda it publishes the state JSON
-    only (the live panel shows engine badge + URL + actions, no JPEG)."""
+    here never affects the command loop. (Task 63: cloakbrowser renders
+    pixels, so the cast always has frames — the no-render skip is gone
+    with the removed rung.)"""
     while True:
-        if runtime == "lightpanda":
-            _safe_sleep(2.0)
-            continue
         pwp = None
         try:
             from playwright.sync_api import sync_playwright
@@ -880,14 +792,12 @@ def live_cast_loop():
                 pass
         _safe_sleep(3.0)
 
-
 class BootFailure(RuntimeError):
     """Browser boot failed after both engines. The command loop reports
     the error, then EXITS the driver process: a failed boot may leave
     leaked Playwright instances / node driver processes parked in this
     process, and the session manager boots a FRESH driver on the next
     command (the persistent profile keeps the session state)."""
-
 
 def _unpoison_asyncio():
     """Clear THIS thread's running-loop flag.
@@ -912,12 +822,11 @@ def _unpoison_asyncio():
     task parked on a non-running loop that busy-wedged the command loop
     forever. _untrack_cloak_sleep_owners() below restores the REAL
     time.sleep; this function additionally clears the flag so the
-    survivors (patchright/playwright launches) start clean."""
+    survivors (playwright launches) start clean."""
     try:
         asyncio._set_running_loop(None)
     except Exception:
         pass
-
 
 def _untrack_cloak_sleep_owners():
     """Restore the REAL time.sleep (the 'no running event loop' fix).
@@ -939,11 +848,9 @@ def _untrack_cloak_sleep_owners():
         except Exception:
             pass
 
-
 # The OS-level sleep, captured at import time — the one reference that
 # is guaranteed pristine for _safe_sleep, whatever any library patches.
 _REAL_SLEEP = time.sleep
-
 
 def _safe_sleep(seconds):
     """time.sleep that SURVIVES a stale sleep patch (the permanent 'no
@@ -1008,7 +915,6 @@ def _reap_orphan_chromium(verify_sec=3.0):
     except Exception:
         return False
 
-
 def _is_profile_in_use_error(msg):
     """True when a launch failure is Chromium's ProcessSingleton refusal:
     'Opening in existing browser session' / 'profile is already in use'
@@ -1020,7 +926,6 @@ def _is_profile_in_use_error(msg):
             or "profile is already in use" in m
             or "processsingleton" in m
             or "singletonlock" in m)
-
 
 def _launch_with_profile_retry(launch_fn, engine):
     """launch_persistent_context with ONE same-rung retry on the
@@ -1039,7 +944,6 @@ def _launch_with_profile_retry(launch_fn, engine):
             _clear_stale_profile_locks()
             return launch_fn()
         raise
-
 
 def _clear_stale_profile_locks():
     """Remove Chromium's stale ProcessSingleton lock FILES before
@@ -1061,7 +965,6 @@ def _clear_stale_profile_locks():
         except Exception:
             pass
 
-
 def _context_alive():
     """Cheap liveness probe: a REAL CDP roundtrip (page.title()). Cached
     properties like context.pages stay readable after the connection dies,
@@ -1082,7 +985,6 @@ def _context_alive():
             return False
         # Page-level transient error on a LIVE context — do not nuke it.
         return True
-
 
 def _reset_browser_state():
     """Drop a dead browser context/pages/pw so boot_browser() can rebuild
@@ -1110,7 +1012,6 @@ def _reset_browser_state():
     _untrack_cloak_sleep_owners()
     _unpoison_asyncio()
 
-
 def _display_alive(n):
     """True when the X socket /tmp/.X11-unix/X<n> exists (a filesystem probe —
     needs no xset/xdpyinfo binaries)."""
@@ -1118,7 +1019,6 @@ def _display_alive(n):
         return os.path.exists(os.path.join("/tmp/.X11-unix", "X%d" % n))
     except Exception:
         return False
-
 
 # HEADED MODE (user directive 2026-10-21): the browser must run with
 # headless=False on a real (virtual) display — a headed stealth Chromium is
@@ -1129,183 +1029,19 @@ def _display_alive(n):
 # works on lean base templates without xvfb).
 HEADED = None
 
-
-# ── LIGHTPANDA (user directive 2026-11-28: the PRIMARY browser rung) ───────
-# Lightpanda is a from-scratch headless engine for AI agents: full DOM +
-# JS execution (~80% of Chrome's Web Platform Tests at v1.0) with NO
-# graphical rendering — forms, SPAs (React/Next/Vue), clicks and typing
-# all work through standard CDP; pixels/geometry do NOT (screenshots,
-# canvas, coordinate clicks, scroll positions stay 0, no iframes/popups,
-# weak against aggressive anti-bot fingerprinting).
-#
-# CAPABILITY GATING: the visual actions declare themselves UNSUPPORTED on
-# this rung (capability_gate() below) instead of failing opaquely — and
-# the message offers the escape hatch: pass wanted_capabilities=["visual"]
-# (or screenshot actions) to reboot onto the Chromium stealth rungs.
-#
-# INSTALL (official, verified 2026-11-28): a single static binary from
-# GitHub releases via the vendor script —
-#   curl -fsSL https://pkg.lightpanda.io/install.sh | bash -s "1.0.6"
-# lands ~/.local/bin/lightpanda (linux x86_64/aarch64, macos). Serve:
-#   lightpanda serve            # CDP on ws://127.0.0.1:9222
-# Connect: playwright.chromium.connect_over_cdp("ws://127.0.0.1:9222").
-
-LIGHTPANDA_BIN = os.path.expanduser("~/.local/bin/lightpanda")
-LIGHTPANDA_CDP = "ws://127.0.0.1:9222"
-LIGHTPANDA_PID = os.path.join(DIR, "lightpanda.pid")
-# Actions Lightpanda cannot do meaningfully without rendering. 'snapshot'
-# is LISTED but soft-gated: the DOM/accessibility-tree parts work — only
-# its screenshot component is skipped (handled inside do_snapshot).
-LIGHTPANDA_UNSUPPORTED = {
-    "screenshot": "Lightpanda does not render pixels — no screenshots. "
-                  "Re-run with the browser tool's wanted_capabilities=['visual'] "
-                  "(or use read/extract_text/get_elements for DOM-based inspection).",
-    "screen_record": "Lightpanda does not render pixels — no screen recording. "
-                     "Re-run with wanted_capabilities=['visual'] for a Chromium rung.",
-    "scroll": "Lightpanda keeps scroll positions at 0 (no layout engine) — "
-              "scrolling has no effect. Use evaluate to trigger scroll events, "
-              "or wanted_capabilities=['visual'] for real scrolling.",
-}
-# Rung display name per runtime value (UI badge + logs).
+# Rung display name per runtime value (UI badge + logs). Single engine
+# (Task 63): cloakbrowser only — keyless free v146 by default, latest Pro
+# binary when a CLOAKBROWSER_LICENSE_KEY is set.
 RUNG_NAMES = {
-    "lightpanda": "Lightpanda (headless, DOM+JS, CDP)",
-    "cloakbrowser": "stealth Chromium (CloakBrowser 0.6.5, keyless)",
-    "patchright": "stealth Chromium (patchright)",
-    "chromium": "Chromium (Playwright stock)",
+    "cloakbrowser": "stealth Chromium (CloakBrowser 0.6.5)",
 }
-
-_lightpanda_proc = None  # our serve subprocess, if WE started it
-
-
-def _lightpanda_installed():
-    return os.path.isfile(LIGHTPANDA_BIN) and os.access(LIGHTPANDA_BIN, os.X_OK)
-
-
-def _lightpanda_install():
-    """Install the official binary (best-effort, bounded). Two-step ladder,
-    both pinned to the stable tag for reproducibility:
-      1. the vendor install script (checksum-verified by the vendor);
-      2. VERIFIED-FALLBACK (2026-11-28, tested in-sandbox): the script
-         hard-fails when the GitHub RELEASES API is unreachable (its
-         checksum lookup lives there) — in that case download the same
-         release binary directly and verify it RUNS ('lightpanda version'),
-         which is the stronger check anyway. The binary is static (no deps).
-    Returns an error string on failure, None on success."""
-    tag = "1.0.6"
-    try:
-        event("BROWSER_DOWNLOAD_START", phase="lightpanda-install")
-        r = subprocess.run(
-            ["bash", "-c",
-             'curl -fsSL https://pkg.lightpanda.io/install.sh | bash -s "%s"' % tag],
-            capture_output=True, text=True, timeout=300,
-        )
-        if r.returncode == 0 and _lightpanda_installed():
-            log("lightpanda install ok (vendor script, tag %s)" % tag)
-            event("BROWSER_DOWNLOAD_COMPLETE", phase="lightpanda-install", ok=True)
-            return None
-        log("lightpanda vendor script failed (%s) — trying the direct release download"
-            % ((r.stderr or r.stdout or "no output")[-200:],))
-    except Exception as e:
-        log("lightpanda vendor script error: %s — trying the direct release download" % (e,))
-    # Fallback: direct, run-verified download of the same release asset.
-    try:
-        import platform
-        arch = "x86_64" if platform.machine() in ("x86_64", "AMD64") else (
-            "aarch64" if platform.machine() in ("aarch64", "arm64") else "")
-        if not arch:
-            return "unsupported architecture for lightpanda: %s" % platform.machine()
-        url = ("https://github.com/lightpanda-io/browser/releases/download/%s/lightpanda-%s-linux" % (tag, arch))
-        os.makedirs(os.path.dirname(LIGHTPANDA_BIN), exist_ok=True)
-        d = subprocess.run(["bash", "-c",
-                            'curl -s --fail -L -o "%s" "%s" && chmod +x "%s"'
-                            % (LIGHTPANDA_BIN, url, LIGHTPANDA_BIN)],
-                           capture_output=True, text=True, timeout=300)
-        if d.returncode != 0 or not _lightpanda_installed():
-            event("BROWSER_DOWNLOAD_COMPLETE", phase="lightpanda-install", ok=False)
-            return ("direct download failed: " + (d.stderr or d.stdout or "unknown")[-200:])
-        # RUN-verification beats a checksum we cannot fetch offline.
-        v = subprocess.run([LIGHTPANDA_BIN, "version"], capture_output=True, text=True, timeout=30)
-        if v.returncode != 0 or not (v.stdout or "").strip().startswith("1."):
-            event("BROWSER_DOWNLOAD_COMPLETE", phase="lightpanda-install", ok=False)
-            return ("installed binary failed run-verification: " + (v.stdout or v.stderr or "no output")[:120])
-        log("lightpanda install ok (direct release, version %s)" % (v.stdout or "").strip())
-        event("BROWSER_DOWNLOAD_COMPLETE", phase="lightpanda-install", ok=True)
-        return None
-    except Exception as e:
-        event("BROWSER_DOWNLOAD_COMPLETE", phase="lightpanda-install", ok=False)
-        return "install error: %s" % (e,)
-
-
-def _lightpanda_serving():
-    """True when the CDP endpoint answers. Cheap probe: a raw HTTP GET to
-    the JSON version endpoint (Lightpanda implements /json/version like
-    Chromium's remote debugging interface)."""
-    try:
-        import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=3) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
-
-
-def _ensure_lightpanda_serving():
-    """Start 'lightpanda serve' if not already answering. An existing
-    server is REUSED (never killed — the PRD's 'do not reset a working
-    browser session'). Returns (ok, error)."""
-    global _lightpanda_proc
-    if _lightpanda_serving():
-        return True, None
-    if not _lightpanda_installed():
-        err = _lightpanda_install()
-        if err:
-            return False, err
-    try:
-        env = dict(os.environ)
-        env.setdefault("NO_COLOR", "1")
-        _lightpanda_proc = subprocess.Popen(
-            [LIGHTPANDA_BIN, "serve"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        with open(LIGHTPANDA_PID, "w") as f:
-            f.write(str(_lightpanda_proc.pid))
-        for _ in range(40):  # ≤8s for the CDP endpoint to answer
-            _safe_sleep(0.2)
-            if _lightpanda_serving():
-                log("lightpanda serve up (pid %d, CDP ws://127.0.0.1:9222)" % _lightpanda_proc.pid)
-                return True, None
-        return False, "lightpanda serve did not answer on 127.0.0.1:9222 within 8s"
-    except Exception as e:
-        return False, "lightpanda serve start failed: %s" % (e,)
-
 
 def capability_gate(action):
-    """LIGHTPANDA CAPABILITY GATE: on the lightpanda rung, visual actions
-    return an HONEST unsupported-capability error (with the escape hatch)
-    instead of a confusing deep failure. On every other rung it passes.
-    Returns an err_payload dict to return, or None when allowed."""
-    if runtime != "lightpanda" or action not in LIGHTPANDA_UNSUPPORTED:
-        return None
-    return err_payload(
-        "unsupported_capability",
-        LIGHTPANDA_UNSUPPORTED[action],
-        True,  # recoverable: the fallback rung CAN do it
-    )
-
-
-def _lightpanda_requested():
-    """Did the user/agent explicitly request the Chromium rungs this boot?
-    wanted_capabilities=["visual"] in the LAST command file (the session
-    manager writes it next to the command before boot) opts out of
-    lightpanda for actions that need real rendering."""
-    try:
-        with open(CMD, "r") as f:
-            cmd = json.load(f)
-        caps = cmd.get("wanted_capabilities") or []
-        return isinstance(caps, list) and "visual" in caps
-    except Exception:
-        return False
-
+    """CAPABILITY GATE (Task 63): the no-rendering gate is RETIRED with
+    the removed rung — cloakbrowser renders pixels, so
+    screenshots / recording / real scrolling all work natively. Kept as a
+    pass-through so the command loop's call site stays stable."""
+    return None
 
 def _ensure_display():
     """Provide an X display for headless=False. An inherited DISPLAY wins;
@@ -1339,7 +1075,6 @@ def _ensure_display():
     except Exception as e:
         log("Xvfb start failed: %s" % e)
     return False
-
 
 def _condense_launch_error(e):
     """Extract the DIAGNOSTIC line from a Playwright launch failure.
@@ -1377,11 +1112,11 @@ def _condense_launch_error(e):
         return msg[:300]
     return " | ".join(keep)[:600]
 
-
 def boot_browser():
-    """Launch the persistent-profile browser on the KEYLESS engine ladder:
-    Lightpanda first, cloakbrowser 0.6.5 (keyless stealth), patchright,
-    then stock Playwright Chromium.
+    """Launch the persistent-profile browser on the SINGLE engine:
+    cloakbrowser 0.6.5 — keyless free stealth Chromium v146 by default,
+    latest Pro binary when CLOAKBROWSER_LICENSE_KEY is set (Task 63 —
+    every other rung removed by directive).
 
     Boot hardening (the 'Sync API inside the asyncio loop' fix):
     - stale profile locks are cleared first (a hard-killed Chromium's
@@ -1412,14 +1147,8 @@ def boot_browser():
         HEADED = _ensure_display()
 
     def _mark_ready(rt):
-        """Common READY bookkeeping shared by every engine rung."""
+        """READY bookkeeping for the single cloakbrowser engine."""
         runtime = rt
-        if rt != "lightpanda":
-            # PORT HANDOVER (2026-11-28): every Chromium rung binds
-            # 127.0.0.1:9222 for its own remote debugging — the same port
-            # lightpanda serves CDP on. Stop OUR lightpanda so the Chromium
-            # launch never collides with a stale server.
-            _stop_lightpanda()
         with LIVE_LOCK:
             LIVE_STATE["booted"] = True
             LIVE_STATE["closed"] = False
@@ -1427,50 +1156,7 @@ def boot_browser():
         event("BROWSER_READY", runtime=rt, headed=HEADED)
         return runtime
 
-    # -- attempt 0 (PRIMARY): Lightpanda — DOM+JS over CDP, no rendering ──
-    # User directive 2026-11-28: Lightpanda is the PRIMARY engine. It is
-    # tried FIRST unless the current command asks for visual capabilities
-    # (screenshots/recording/scroll-visual), in which case the Chromium
-    # stealth rungs serve better and lightpanda is skipped honestly.
-    # On failure the ladder falls through to cloak (keyless) → patchright → chromium
-    # AND the boot error names lightpanda's failure (fallback disclosure —
-    # the PRD forbids silently replacing a requested engine).
-    _unpoison_asyncio()
-    if not _lightpanda_requested():
-        event("BROWSER_INITIALIZATION", phase="start", engine="lightpanda", headed=False)
-        lp_ok, lp_err = _ensure_lightpanda_serving()
-        if lp_ok:
-            try:
-                from playwright.sync_api import sync_playwright as lp_sync
-                pw = lp_sync().start()
-                lp_browser = pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)
-                # connect_over_cdp returns a Browser; ONE context plays the
-                # persistent-context role (pages/tabs are managed by the
-                # driver's tab list, exactly like the other rungs).
-                context = lp_browser.contexts[0] if lp_browser.contexts else lp_browser.new_context()
-                runtime = "lightpanda"
-                _mark_ready("lightpanda")
-                log("booted lightpanda runtime (DOM+JS over CDP ws://127.0.0.1:9222, no visual rendering)")
-                return
-            except Exception as e:
-                _unpoison_asyncio()
-                try:
-                    if pw is not None:
-                        pw.stop()
-                except Exception:
-                    pass
-                pw = None
-                boot_error = "lightpanda CDP connect failed: %s" % (_condense_launch_error(e),)
-                log(boot_error)
-                event("BROWSER_ACTION_FAILED", phase="boot", engine="lightpanda", detail=_condense_launch_error(e))
-        else:
-            boot_error = "lightpanda unavailable: %s" % (lp_err,)
-            log(boot_error + " — falling through to the stealth Chromium rungs")
-            event("BROWSER_ACTION_FAILED", phase="boot", engine="lightpanda", detail=str(lp_err)[:200])
-    else:
-        log("visual capabilities requested — skipping lightpanda (no rendering) for a Chromium rung")
-
-    # -- attempt 1: cloakbrowser 0.6.5 (KEYLESS stealth, humanize) --------
+    # -- THE ENGINE: cloakbrowser 0.6.5 (keyless stealth, humanize) --------
     # Task 59 (2026-11-29, the user's correction — verified LIVE): 0.6.5 is
     # the keyless line. With NO key anywhere it downloads and runs the free
     # stealth Chromium v146 (Windows-coherent UA, navigator.webdriver=false,
@@ -1493,7 +1179,7 @@ def boot_browser():
         # VERSION ASSERT (Task 60): boot.sh enforces the pin, but the driver
         # double-checks — a warm sandbox that somehow still carries 0.7.x
         # (the sleep-patching, key-mandatory line) must NEVER launch: fall
-        # through to patchright instead of poisoning this thread's sleep.
+        # instead of poisoning this thread's sleep (the rung is gone).
         if _cb.__version__ != "0.6.5":
             raise ImportError(
                 "cloakbrowser %s present — the pinned keyless 0.6.5 is required "
@@ -1508,7 +1194,7 @@ def boot_browser():
         # exists nowhere in the 0.6.5 wheel, keyed or keyless). No key →
         # keyless free v146 binary (the default, unchanged). An invalid key
         # raises CloakBrowserLicenseError — caught by the generic handler
-        # below, falling through to patchright (never wedges the thread).
+        # below (never wedges the thread — no fallback rung exists).
         _cb_key = os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()
         _cb_kwargs = {}
         if _cb_key:
@@ -1544,127 +1230,14 @@ def boot_browser():
     except Exception as e:
         # cloakbrowser stops its internal playwright instance on launch
         # failure, but that stop can itself fail (warning path) — unpoison
-        # so the fallback below gets a clean thread either way.
+        # either way. Single engine (Task 63): NO fallback rung — a failed
+        # cloak launch raises BootFailure so the driver exits cleanly and
+        # the next command retries the boot with the REAL error surfaced.
         _unpoison_asyncio()
         boot_error = "cloakbrowser launch failed: %s" % (_condense_launch_error(e),)
         log(boot_error)
         event("BROWSER_ACTION_FAILED", phase="boot", engine="cloakbrowser", detail=_condense_launch_error(e))
-
-    # -- attempt 2: patchright (FREE patched-Playwright stealth) ----------
-    # The Apache-2.0 playwright fork: isolated execution contexts, automation
-    # flag hygiene — launches a Chromium that presents as real Chrome
-    # (verified: UA Chrome/156.0.0.0, navigator.webdriver=false). Its own
-    # bundled driver means it does NOT need stock playwright running.
-    # KNOWN TRADE-OFF: patchright disables Console.enable, so per-page
-    # console capture is dead on this engine (network/page events fine).
-    _unpoison_asyncio()
-    try:
-        from patchright.sync_api import sync_playwright as pr_sync
-        pw = pr_sync().start()
-        try:
-            context = _launch_with_profile_retry(
-                lambda: pw.chromium.launch_persistent_context(
-                    PROFILE,
-                    headless=not HEADED,
-                    args=LAUNCH_ARGS,
-                    viewport={"width": 1280, "height": 800},
-                ),
-                "patchright",
-            )
-        except Exception:
-            # Binary missing on this sandbox — fetch patchright's patched
-            # Chromium once and retry (same self-install shape as the stock
-            # playwright rung below).
-            event("BROWSER_DOWNLOAD_START", phase="patchright-deps")
-            subprocess.run(
-                [sys.executable, "-m", "patchright", "install", "chromium"],
-                capture_output=True, timeout=900,
-            )
-            event("BROWSER_DOWNLOAD_COMPLETE", phase="patchright-deps")
-            context = _launch_with_profile_retry(
-                lambda: pw.chromium.launch_persistent_context(
-                    PROFILE,
-                    headless=not HEADED,
-                    args=LAUNCH_ARGS,
-                    viewport={"width": 1280, "height": 800},
-                ),
-                "patchright",
-            )
-        runtime = "patchright"
-        _mark_ready("patchright")
-        log("booted patchright stealth runtime (patched Chromium, persistent profile)")
-    except Exception as e:
-        try:
-            if pw is not None:
-                pw.stop()
-        except Exception:
-            pass
-        pw = None
-        _unpoison_asyncio()
-        boot_error = (boot_error + " | patchright launch failed: %s" % (_condense_launch_error(e),)) if boot_error else ("patchright launch failed: %s" % (_condense_launch_error(e),))
-        log(boot_error)
-        event("BROWSER_ACTION_FAILED", phase="boot", engine="patchright", detail=_condense_launch_error(e))
-
-    # -- attempt 3: stock Playwright Chromium (runtime-agnostic fallback) --
-    _unpoison_asyncio()
-    try:
-        from playwright.sync_api import sync_playwright
-        pw = sync_playwright().start()
-        try:
-            context = _launch_with_profile_retry(
-                lambda: pw.chromium.launch_persistent_context(
-                    PROFILE,
-                    headless=not HEADED,
-                    args=LAUNCH_ARGS,
-                    viewport={"width": 1280, "height": 800},
-                ),
-                "chromium",
-            )
-        except Exception:
-            # Missing browser binaries OR missing SYSTEM LIBRARIES on a
-            # fresh sandbox — install BOTH once and retry. The old
-            # "playwright install chromium" only fetched the binary: on
-            # lean base images (the default code-interpreter template
-            # WITHOUT the custom onyx template's apt layer) the browser
-            # then still failed to exec with "Failed to launch the
-            # browser process" — the missing shared libs (libnss3,
-            # libatk, …) were never installed. --with-deps runs the
-            # distro package install (the sandbox runs as root).
-            event("BROWSER_DOWNLOAD_START", phase="fallback-deps")
-            subprocess.run(
-                [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
-                capture_output=True, timeout=900,
-            )
-            event("BROWSER_DOWNLOAD_COMPLETE", phase="fallback-deps")
-            context = _launch_with_profile_retry(
-                lambda: pw.chromium.launch_persistent_context(
-                    PROFILE,
-                    headless=not HEADED,
-                    args=LAUNCH_ARGS,
-                    viewport={"width": 1280, "height": 800},
-                ),
-                "chromium",
-            )
-        runtime = "chromium"
-        _mark_ready("chromium")
-        log("booted standard chromium fallback runtime (persistent profile)")
-    except Exception as e:
-        # STOP the instance — a leaked sync_playwright() parks its greenlet
-        # inside run_until_complete and leaves this thread's running-loop
-        # flag set forever (every later boot then fails with 'Sync API
-        # inside the asyncio loop'). stop() itself can fail — unpoison
-        # again after it.
-        try:
-            if pw is not None:
-                pw.stop()
-        except Exception:
-            pass
-        pw = None
-        _unpoison_asyncio()
-        boot_error = (boot_error + " | chromium fallback failed: %s" % (e,)) if boot_error else str(e)
-        event("BROWSER_ACTION_FAILED", phase="boot", engine="chromium", detail=_condense_launch_error(e))
         raise BootFailure(boot_error)
-
 
 def ensure_pages():
     """Make sure at least one tab exists (persistent contexts start empty
@@ -1690,14 +1263,12 @@ def ensure_pages():
     except Exception:
         pass
 
-
 def add_popup(p):
     global tab_seq
     tab_seq += 1
     attach_page_listeners(p)
     pages.append({"id": "tab_%d" % tab_seq, "page": p})
     log("popup tab attached: tab_%d" % tab_seq)
-
 
 def active_page():
     # global is REQUIRED: this function clamps active_idx, and any assignment
@@ -1711,7 +1282,6 @@ def active_page():
     if active_idx >= len(pages):
         active_idx = len(pages) - 1
     return pages[active_idx]["page"]
-
 
 def tab_summary():
     out = []
@@ -1727,7 +1297,6 @@ def tab_summary():
             title = ""
         out.append({"tabId": t["id"], "index": i, "url": url, "title": title, "active": i == active_idx})
     return out
-
 
 def state_payload(extra=None):
     p = active_page()
@@ -1758,7 +1327,6 @@ def state_payload(extra=None):
         out.update(extra)
     return out
 
-
 def err_payload(etype, message, recoverable=True):
     return {
         "success": False,
@@ -1767,7 +1335,6 @@ def err_payload(etype, message, recoverable=True):
         # one-line output the chat UI can render directly.
         "output": "%s: %s" % (etype, str(message)[:300]),
     }
-
 
 # ── Element targeting (semantic first, CSS/XPath/ref fallback) ──
 
@@ -1782,7 +1349,6 @@ def _ref_locator(page, rid):
             "Valid refs right now: %s. Call inspect/get_elements again and use a fresh ref." % (
                 rid, (", ".join(sorted(ref_map.keys()))) or "none — inspect first"))
     return page.locator(sel)
-
 
 def resolve_target(page, target):
     """Resolve a target spec into a Playwright locator.
@@ -1845,7 +1411,6 @@ def resolve_target(page, target):
             return page.locator(str(target["selector"]))
     raise RuntimeError("Unsupported target: %r" % (target,))
 
-
 def target_label(target):
     if isinstance(target, str):
         return target[:80]
@@ -1854,7 +1419,6 @@ def target_label(target):
             if target.get(k):
                 return "%s=%s" % (k, str(target[k])[:60])
     return "element"
-
 
 def loc_box(loc):
     """Best-effort element bounding box in VIEWPORT pixels — the chat UI
@@ -2028,7 +1592,6 @@ FORMS_JS = """
 })()
 """
 
-
 def playw_err(e):
     """Map a Playwright/Python error into a structured error payload."""
     cls = type(e).__name__
@@ -2047,7 +1610,6 @@ def playw_err(e):
     if "net::ERR" in msg or "Navigation failed" in msg:
         return err_payload("navigation_failed", msg)
     return err_payload("browser_error", msg, True)
-
 
 def _is_dead_loop_error(msg):
     """True when an exception message is the dead-asyncio-loop signature.
@@ -2068,10 +1630,9 @@ def _is_dead_loop_error(msg):
             or "attached to a different loop" in m
             or "event loop is bound" in m)
 
-
 # ── Cloudflare challenge settle (the "Just a moment..." incident, 2026-11-02) ──
-# patchright defeats FINGERPRINT checks, but the sandbox egress is a
-# datacenter IP, so Cloudflare still interstitials on IP reputation. The
+# the stealth engine defeats FINGERPRINT checks, but the sandbox egress is
+# a datacenter IP, so Cloudflare still interstitials on IP reputation. The
 # PASSIVE challenge auto-clears after ~3-10 s of JS — AFTER domcontentloaded,
 # the exact moment goto() returns; without a settle the agent reads the
 # interstitial and reports the page as stuck. An escalated Turnstile checkbox
@@ -2087,7 +1648,6 @@ CF_SELECTORS = (
 CF_IFRAME_SEL = "iframe[src*='challenges.cloudflare.com']"
 MAX_TURNSTILE_CLICKS = 2
 
-
 def _env_int(name, default, cap):
     """Env-tunable milliseconds, clamped to a hard cap so goto + settle can
     never exceed the action's watchdog budget."""
@@ -2096,7 +1656,6 @@ def _env_int(name, default, cap):
     except Exception:
         raw = default
     return max(0, min(raw, cap))
-
 
 def _challenge_level(p):
     """'interactive' (Turnstile checkbox visible), 'running' (interstitial
@@ -2123,7 +1682,6 @@ def _challenge_level(p):
             pass
     return "clear"
 
-
 def _click_turnstile(p):
     """One HUMANIZED click attempt on the Turnstile checkbox. The widget is
     cross-origin: try the checkbox inside the frame first, then the widget
@@ -2138,7 +1696,6 @@ def _click_turnstile(p):
         return True
     except Exception:
         return False
-
 
 def _settle_challenge(p, budget_ms):
     """Wait out a Cloudflare interstitial; click an escalated Turnstile
@@ -2161,7 +1718,6 @@ def _settle_challenge(p, budget_ms):
         if (time.time() - started) * 1000 >= budget_ms:
             return (level, "stuck", int((time.time() - started) * 1000))
         p.wait_for_timeout(500)
-
 
 def do_navigate(cmd):
     url = str(cmd.get("url") or "").strip()
@@ -2198,7 +1754,6 @@ def do_navigate(cmd):
         out["output"] += " The page is STILL on a Cloudflare challenge after %.0fs — wait a few seconds and read again, retry navigate once, or click the verification checkbox." % (waited / 1000.0)
     return out
 
-
 def do_click(cmd):
     target = cmd.get("target")
     loc = resolve_target(active_page(), target)
@@ -2212,7 +1767,6 @@ def do_click(cmd):
         out["box"] = box
     out["output"] = "Clicked %s." % target_label(target)
     return out
-
 
 def do_type(cmd):
     target = cmd.get("target")
@@ -2239,7 +1793,6 @@ def do_type(cmd):
     out["output"] = "Typed %d characters into %s%s." % (len(text), target_label(target), " and pressed Enter" if cmd.get("submit") else "")
     return out
 
-
 def do_press(cmd):
     key = str(cmd.get("key") or "Enter")
     p = active_page()
@@ -2249,7 +1802,6 @@ def do_press(cmd):
     out = state_payload({"success": True, "action": "press", "key": key})
     out["output"] = "Pressed %s." % key
     return out
-
 
 def do_scroll(cmd):
     p = active_page()
@@ -2264,7 +1816,6 @@ def do_scroll(cmd):
     out = state_payload({"success": True, "action": "scroll", "direction": direction, "amount": amount})
     out["output"] = "Scrolled %s by %dpx." % (direction, amount)
     return out
-
 
 def do_wait(cmd):
     p = active_page()
@@ -2285,7 +1836,6 @@ def do_wait(cmd):
     out["output"] = "Waited for %s — condition met." % what
     return out
 
-
 def do_screenshot(cmd):
     global shot_n
     p = active_page()
@@ -2305,7 +1855,6 @@ def do_screenshot(cmd):
     })
     out["output"] = "Screenshot captured to %s (%s, %d KB)." % (path, "full page" if full else "viewport", len(b64) * 3 // 4 // 1024)
     return out
-
 
 # ── SCREEN RECORDING ─────────────────────────────────────────────────────
 # screen_record.start/stop/status — captures the ACTIVE tab at ~2fps through
@@ -2328,7 +1877,6 @@ REC = {
 }
 REC_MAX_BYTES = 220 * 1024 * 1024   # ~55 min at 2fps/30KB — hard ceiling
 REC_MIN_INTERVAL = 0.45             # ~2 fps keep rate
-
 
 def rec_cast_loop(stop_evt):
     """The recording daemon: own CDP connection, Page.startScreencast on the
@@ -2408,7 +1956,6 @@ def rec_cast_loop(stop_evt):
         except Exception:
             pass
 
-
 def _ensure_ffmpeg():
     """imageio-ffmpeg ships a static ffmpeg binary as a wheel — install on
     demand. Returns True when the encoder is importable."""
@@ -2426,7 +1973,6 @@ def _ensure_ffmpeg():
         return True
     except Exception:
         return False
-
 
 def do_screen_record(cmd):
     op = str(cmd.get("operation") or cmd.get("op") or "status").strip().lower()
@@ -2542,7 +2088,6 @@ def do_screen_record(cmd):
     out["output"] = "Recording is %s (%d frames buffered)." % ("ON" if on else "off", n)
     return state_payload(out)
 
-
 def do_get_page(cmd):
     p = active_page()
     # Self-healing read: if the read lands mid-challenge, wait briefly for
@@ -2562,13 +2107,11 @@ def do_get_page(cmd):
         out["output"] += " — WARNING: the page still shows a Cloudflare challenge; the text above is the interstitial, NOT the content. Wait a few seconds and read again."
     return out
 
-
 def do_read(cmd):
     """Alias of get_page (unified verb surface)."""
     out = do_get_page(cmd)
     out["action"] = "read"
     return out
-
 
 def do_extract_text(cmd):
     """extract_text (PRD §5): the VISIBLE page text, whitespace-normalized,
@@ -2597,7 +2140,6 @@ def do_extract_text(cmd):
     if status == "stuck":
         out["output"] += " — WARNING: the page still shows a Cloudflare challenge; the text is the interstitial, NOT the content."
     return out
-
 
 def do_remember_page(cmd):
     """remember_page — capture the CURRENT page for the Knowledge Base:
@@ -2639,7 +2181,6 @@ def do_remember_page(cmd):
         out["output"] += " — WARNING: the page still shows a Cloudflare challenge; the text is the interstitial, NOT the content."
     return out
 
-
 def do_snapshot(cmd):
     """snapshot (PRD §5): the page STRUCTURE — title, heading outline,
     element counts, top interactive elements, and a compact text excerpt."""
@@ -2666,7 +2207,6 @@ def do_snapshot(cmd):
         len(headings), counts.get("links", 0), counts.get("buttons", 0), len(interactive))
     return out
 
-
 def do_get_elements(cmd):
     global ref_map
     p = active_page()
@@ -2687,13 +2227,11 @@ def do_get_elements(cmd):
     res["output"] = "Found %d interactive elements (refs e1…e%d usable as targets)." % (len(out), len(out))
     return res
 
-
 def do_inspect(cmd):
     """Alias of get_elements (unified verb surface)."""
     out = do_get_elements(cmd)
     out["action"] = "inspect"
     return out
-
 
 def do_forms(cmd):
     p = active_page()
@@ -2704,7 +2242,6 @@ def do_forms(cmd):
     out = state_payload({"success": True, "action": "forms", "count": len(forms), "forms": forms})
     out["output"] = "Found %d form controls." % len(forms)
     return out
-
 
 def do_evaluate(cmd):
     code = str(cmd.get("code") or "").strip()
@@ -2724,7 +2261,6 @@ def do_evaluate(cmd):
         out["output"] = "JavaScript evaluation failed: %s" % str((result or {}).get("error"))[:300]
     return out
 
-
 def do_select(cmd):
     target = cmd.get("target")
     loc = resolve_target(active_page(), target)
@@ -2740,7 +2276,6 @@ def do_select(cmd):
         out["box"] = box
     out["output"] = "Selected %s in %s." % (value if value is not None else values, target_label(target))
     return out
-
 
 def do_upload(cmd):
     files = cmd.get("files") or []
@@ -2766,7 +2301,6 @@ def do_upload(cmd):
         out["box"] = box
     out["output"] = "Uploaded %d file(s) to %s." % (len(paths), target_label(target))
     return out
-
 
 def do_download(cmd):
     p = active_page()
@@ -2816,7 +2350,6 @@ def do_download(cmd):
                 return err_payload("download_failed", "%s | fallback: %s" % (e, e2))
         return playw_err(e)
 
-
 def do_new_tab(cmd):
     global tab_seq, active_idx
     ensure_pages()
@@ -2833,7 +2366,6 @@ def do_new_tab(cmd):
     out = state_payload({"success": True, "action": "new_tab", "tabId": tid})
     out["output"] = "Opened a new tab (%s)%s." % (tid, " at " + str(url) if url else "")
     return out
-
 
 def pick_tab(cmd):
     global active_idx
@@ -2852,7 +2384,6 @@ def pick_tab(cmd):
             return None
     return err_payload("bad_request", "Unknown tab id: %s" % tab, False)
 
-
 def do_switch_tab(cmd):
     ensure_pages()
     publish_live("switch_tab")
@@ -2863,7 +2394,6 @@ def do_switch_tab(cmd):
     out = state_payload({"success": True, "action": "switch_tab"})
     out["output"] = "Switched to tab %d of %d." % (active_idx + 1, len(pages))
     return out
-
 
 def do_close_tab(cmd):
     global active_idx, tab_seq
@@ -2900,7 +2430,6 @@ def do_close_tab(cmd):
     out["output"] = "Closed the tab (%d remain)." % len(pages)
     return out
 
-
 def do_history(cmd):
     p = active_page()
     publish_live(str(cmd.get("action") or "refresh"))
@@ -2917,7 +2446,6 @@ def do_history(cmd):
     out["output"] = "%s — now on %s." % (verb, out.get("url") or "the previous page")
     return out
 
-
 def do_console(cmd):
     global console_log, seen_console
     n = max(1, min(80, int(cmd.get("limit") or 40)))
@@ -2929,7 +2457,6 @@ def do_console(cmd):
     out["output"] = "Console log: %d entries (errors/warnings only)." % len(entries)
     return out
 
-
 def do_network(cmd):
     global network_log
     n = max(1, min(60, int(cmd.get("limit") or 30)))
@@ -2940,12 +2467,10 @@ def do_network(cmd):
     out["output"] = "Network log: %d failed/blocked requests." % len(entries)
     return out
 
-
 def do_state(cmd):
     out = state_payload({"success": True, "action": "get_state", "profileDir": PROFILE, "downloadsDir": DOWNLOADS})
     out["output"] = "Browser state: runtime=%s, tabs=%d, url=%s." % (runtime, len(pages), out.get("url") or "-")
     return out
-
 
 def do_get_url(cmd):
     """get_url (PRD §5): the ACTIVE tab's current URL + title — the cheap
@@ -2961,7 +2486,6 @@ def do_get_url(cmd):
     out = state_payload({"success": True, "action": "get_url", "url": url, "title": title})
     out["output"] = url or "(no page)"
     return out
-
 
 def do_close(cmd):
     global context, pages, active_idx, ref_map
@@ -2986,7 +2510,6 @@ def do_close(cmd):
         "message": "Browser session closed. The persistent profile was kept.",
         "output": "Browser session closed. The persistent profile was kept.",
     }
-
 
 HANDLERS = {
     "navigate": do_navigate,
@@ -3056,7 +2579,7 @@ ACTION_BUDGETS = {
     "screen_record": 300,   # 'stop' assembles a video (encoder + ffmpeg)
 }
 DEFAULT_ACTION_BUDGET = 60
-PREBOOT_BUDGET = 300        # cold first launch may download ~200 MB
+PREBOOT_BUDGET = 120        # cloak launch only (Task 63): the ~200 MB binary pre-fetch lives in boot.sh; the removed rung's 300s installer is gone
 
 WATCHDOG_LOCK = threading.Lock()
 WATCHDOG = {
@@ -3066,7 +2589,6 @@ WATCHDOG = {
     "answered": set(),    # command ids the watchdog already answered
 }
 
-
 def _arm_watchdog(cid, action, budget_sec):
     with WATCHDOG_LOCK:
         WATCHDOG["cid"] = cid
@@ -3074,12 +2596,10 @@ def _arm_watchdog(cid, action, budget_sec):
         WATCHDOG["deadline"] = time.monotonic() + max(5, int(budget_sec))
         WATCHDOG["answered"].discard(cid)
 
-
 def _disarm_watchdog():
     with WATCHDOG_LOCK:
         WATCHDOG["cid"] = None
         WATCHDOG["deadline"] = 0.0
-
 
 def _kill_browser_processes(reason):
     """SIGKILL every Chromium holding OUR profile. Returns True when at
@@ -3102,7 +2622,6 @@ def _kill_browser_processes(reason):
         pass
     return killed
 
-
 def _write_json_atomic(path, payload):
     """Write a JSON file atomically (tmp + rename) — concurrent writers
     (loop vs watchdog) never leave a torn file for the client to parse."""
@@ -3114,7 +2633,6 @@ def _write_json_atomic(path, payload):
         return True
     except Exception:
         return False
-
 
 def watchdog_loop():
     """The watchdog daemon (PRD §6/§7: every action eventually resolves;
@@ -3179,7 +2697,6 @@ def watchdog_loop():
         except Exception:
             log("watchdog error: %s" % traceback.format_exc()[-200:])
 
-
 def _sweep_stale_results():
     """Remove res-*.json files older than 10 minutes — orphaned replies
     (the client already timed out and moved on) must not accumulate."""
@@ -3196,7 +2713,6 @@ def _sweep_stale_results():
                 pass
     except Exception:
         pass
-
 
 def main():
     # STARTUP PREBOOT: when boot.sh left a .preboot marker, boot the BROWSER
@@ -3258,10 +2774,10 @@ def main():
             if handler is None:
                 result = err_payload("bad_request", "Unknown action: %s (supported: %s)" % (action, ", ".join(sorted(HANDLERS))), False)
             else:
-                # LIGHTPANDA CAPABILITY GATE (2026-11-28): visual actions on
-                # the lightpanda rung return an honest unsupported-capability
-                # error (recoverable — the escape hatch names it) instead of
-                # a confusing deep rendering failure. The driver stays up.
+                # # CAPABILITY GATE (Task 63): a pass-through now that the single
+                # cloakbrowser engine renders pixels (the
+                # no-rendering gate retired with the removed rung). Kept so future
+                # engines can gate actions here without touching the loop.
                 gate = capability_gate(action)
                 if gate is not None:
                     result = gate
@@ -3369,7 +2885,6 @@ def main():
         except Exception:
             log("loop error: %s" % traceback.format_exc()[-300:])
             _safe_sleep(0.5)
-
 
 if __name__ == "__main__":
     main()

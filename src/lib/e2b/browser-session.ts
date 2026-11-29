@@ -3,8 +3,8 @@
 /**
  * Browser session manager (client side) — REIMPLEMENTATION (2026-11-01 PRD).
  *
- * Boots the sandbox-side browser driver (keyless ladder: Lightpanda →
- * persistent profile) over the existing E2B infrastructure and shuttles
+ * Boots the sandbox-side browser driver (single engine: CloakBrowser
+ * 0.6.5, persistent profile) over the existing E2B infrastructure and shuttles
  * commands to it through the file protocol:
  *
  *   write /home/user/.onyx/browser/driver.py   (the Python driver source)
@@ -353,18 +353,15 @@ const BOOT_POLL_CMD = [
 
 /** Detects whether the browser runtime is already importable in the
  *  sandbox (onyx browser template, or a warm sandbox that installed it
- *  earlier — the keyless patchright/playwright pair) so the poll window
- *  matches reality: template-warm boots in seconds, cold installs
- *  legitimately need minutes. One short command; ANY probe failure
- *  assumes the slow path (safe default). */
+ *  earlier) so the poll window matches reality: template-warm boots in
+ *  seconds, cold installs legitimately need minutes. One short command;
+ *  ANY probe failure assumes the slow path (safe default). */
 const RUNTIME_PROBE_CMD = [
   `PY=python3; command -v python3 >/dev/null 2>&1 || PY=python3.12`,
   `command -v "\$PY" >/dev/null 2>&1 || PY=python`,
-  // The keyless trio (Task 59): cloakbrowser OR patchright on playwright
-  // → warm (lightpanda, the primary rung, is a static binary the driver
-  // installs itself — not part of the pip runtime probe). Either stealth
-  // engine importable counts: a warm sandbox may predate the trio.
-  `"\$PY" -c "import cloakbrowser" >/dev/null 2>&1 && echo RUNTIME_PRESENT || { "\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING; }`,
+  // Single engine (Task 63): cloakbrowser importable = warm. The
+  // lightpanda/patchright/chromium rungs are gone — cloak is the runtime.
+  `"\$PY" -c "import cloakbrowser" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING`,
 ].join("; ");
 
 /** True while boot.sh is STILL RUNNING in this sandbox (the .boot-lock
@@ -473,7 +470,7 @@ export async function ensureBrowserDriver(
         onProgress?.(
           runtimePresent
             ? "Browser runtime found in the sandbox — starting the browser driver…"
-            : "No browser runtime in this sandbox yet — installing the keyless engine stack (cloakbrowser free stealth + patchright + playwright) and pre-fetching the browser binaries (first run only, up to ~10 minutes)…",
+            : "No browser runtime in this sandbox yet — installing CloakBrowser (the stealth Chromium engine) and pre-fetching its binary (first run only, up to ~10 minutes)…",
         );
 
         // DETACHED BOOT (the use_browser-runs-forever fix): boot.sh MUST be

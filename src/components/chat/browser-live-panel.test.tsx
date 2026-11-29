@@ -52,25 +52,14 @@ describe("BrowserLivePanel runtime badge (engine naming)", () => {
     expect(tooltip(container)).toContain("Stealth Chromium");
   });
 
-  it("maps lightpanda → 'lightpanda' (the primary rung, 2026-11-28)", () => {
-    setState("lightpanda");
+  it("maps the single engine cloakbrowser → 'stealth' (Task 63: the ladder is gone)", () => {
+    // The removed rungs never render: any legacy runtime string that a
+    // stale live.json might still carry falls through to itself, but the
+    // badge only special-cases cloakbrowser.
+    setState("cloakbrowser");
     const { container } = render(React.createElement(BrowserLivePanel));
-    expect(badge(container)).toBe("lightpanda");
-    expect(tooltip(container)).toContain("no visual rendering");
-  });
-
-  it("maps patchright → 'chrome' (presents as real Chrome)", () => {
-    setState("patchright");
-    const { container } = render(React.createElement(BrowserLivePanel));
-    expect(badge(container)).toBe("chrome");
-    expect(tooltip(container)).toContain("presents as real Chrome");
-  });
-
-  it("maps chromium → 'chromium' (honest fallback label)", () => {
-    setState("chromium");
-    const { container } = render(React.createElement(BrowserLivePanel));
-    expect(badge(container)).toBe("chromium");
-    expect(tooltip(container)).toContain("stealth engine unavailable");
+    expect(badge(container)).toBe("stealth");
+    expect(tooltip(container)).toContain("CloakBrowser");
   });
 
   it("renders no badge when the runtime is unknown", () => {

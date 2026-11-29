@@ -619,12 +619,11 @@ registerTool(
     ].join("\n");
 
     const pythonSnippet = [
-      "# Alternative: patchright (patched Playwright, no license) — the",
-      "# same stealth engine the use_browser tool's ladder prefers.",
-      "pip install patchright",
-      "patchright install chromium",
+      "# Alternative: cloakbrowser 0.6.5 (keyless stealth Chromium) — the",
+      "# same stealth engine the use_browser tool runs.",
+      "pip install cloakbrowser==0.6.5 playwright>=1.53,<1.65",
       "",
-      "from patchright.sync_api import sync_playwright",
+      "from cloakbrowser import launch_persistent_context",
       "",
       "with sync_playwright() as p:",
       "    browser = p.chromium.launch(headless=False, args=['--disable-blink-features=AutomationControlled'])",

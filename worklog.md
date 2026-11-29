@@ -1637,3 +1637,31 @@ Stage Summary:
 The two execution tools now present as one visual family: "Execute Code" and "Execute Python Code", both under the SquareTerminal icon. 1258/1258 green (89 files), build exit 0, acceptance scan ALL PASS, zero stale labels in user-facing surfaces.
 
 Verification: full vitest suite; next build; grep acceptance (no "Run terminal command"/"Running a terminal command"/"Ran a command"/"Terminal (run_terminal)" outside tests).
+
+## Task 63 — browser tool: remove lightpanda + fallback rungs; cloak-only engine (4-5 min latency fix)
+
+Date: 2026-11-29
+Agent: main (Z.ai Code)
+Task: User directive — "browser tool is taking 4-5 mins... remove lightpanda and make it use cloak browser only, keyless and with key for latest binary if added."
+
+Diagnosis (T63-1/2):
+- The 4-5 min signature traced to the lightpanda rung: `_lightpanda_install()` ran `curl | bash` with timeout=300s plus a 300s direct-download fallback inside EVERY driver boot when the binary was missing/unreachable, all inside PREBOOT_BUDGET=300. A sandbox where lightpanda's CDN/GitHub was slow burned ~5 min before the ladder ever reached cloak.
+- Ref map: driver.ts (108 lightpanda refs), boot.sh (pre-fetch + pip pins), session probe/narration, use_browser schema/description, live-panel badge, api-keys/config strings, sandbox-rotation comment, captcha snippet, 3 test files.
+
+Work Log (T63-3):
+- driver.py: removed `_lightpanda_installed/_install/_serving/_ensure_lightpanda_serving/_lightpanda_requested/_stop_lightpanda`, LIGHTPANDA_* constants, LIGHTPANDA_UNSUPPORTED, attempt-0 lightpanda block, patchright rung, stock-chromium rung. boot_browser is now a single cloak launch: keyless free v146 default, CLOAKBROWSER_LICENSE_KEY → latest Pro binary (unchanged Task-60 semantics); failure raises BootFailure (no silent substitution).
+- capability_gate → pass-through (kept for the loop's call site); live_cast_loop's lightpanda skip removed (cloak renders).
+- PREBOOT_BUDGET 300→120 (launch budget; the ~200 MB binary pre-fetch lives in boot.sh).
+- BROWSER_DRIVER_VERSION → "2026.11.29-cloak-only" (forces redeploy on warm sandboxes).
+- boot.sh: pip pins cloak==0.6.5 + playwright>=1.53,<1.65 only; probe/verify two-condition; pre-fetch = cloak ensure_binary() only, + BROWSER_BINARY_CACHED event.
+- INCIDENT during the cut (fixed): the `_stop_lightpanda` excision also swallowed the module-globals block (context/pw/pages/nav_log/CONSOLE_MAX/NAV_LOG_MAX/EVT_LOCK) — caught by the nav-log test + an ast name check, restored in full. Also fixed two dangling backslash continuations and a doubled `fi` in boot.sh (bash -n now clean).
+- session.ts: RUNTIME_PROBE_CMD = `import cloakbrowser` only; install narration rewritten; docstrings.
+- use_browser.ts: description now single stealth engine (screenshots/recording/real scrolling native); wanted_capabilities kept as accepted-and-ignored wire compat.
+- UI: live-panel badge cloak-only; api-keys/config-page strings updated (key row already existed); captcha_solver snippet → cloakbrowser.
+- recovery-orchestrator: NO functional change — its lightpanda keywords parse USER text (objective/method split, failure classification), not engine selection.
+- Tests: rewrote ladder-order/prefetch-order/patchright-self-install/Events/schema pins to single-engine equivalents; new pins: BootFailure-on-cloak-failure, PREBOOT_BUDGET=120, zero-removed-rung asserts (LIGHTPANDA_CDP/_lightpanda_serving/patchright install lines).
+
+Stage Summary:
+Single engine: CloakBrowser 0.6.5 — keyless free stealth Chromium v146 by default; the optional key (Settings → API keys) upgrades to the latest Pro binary. The 300s×2 lightpanda installer path is gone: warm sandboxes (cloak present) boot in seconds, cold installs pre-fetch only cloak's binary. 1256/1256 green, build exit 0, driver.py (ast.parse) + boot.sh (bash -n) verified, zero removed-engine references in both deployed sources.
+
+Verification: vitest full suite; next build; ast/bash syntax checks; acceptance greps.

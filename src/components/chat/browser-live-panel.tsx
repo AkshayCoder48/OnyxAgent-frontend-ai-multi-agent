@@ -71,23 +71,9 @@ export function BrowserLivePanel() {
         {state?.runtime ? (
           <span
             className="rounded-full bg-foreground/[0.05] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
-            title={
-              state.runtime === "lightpanda"
-                ? "Lightpanda (headless, DOM+JS — no visual rendering)"
-                : state.runtime === "patchright"
-                  ? "Stealth Chromium (patchright — presents as real Chrome)"
-                  : state.runtime === "chromium"
-                    ? "Stock Chromium (stealth engine unavailable)"
-                    : "Stealth Chromium"
-            }
+            title="Stealth Chromium (CloakBrowser)"
           >
-            {state.runtime === "lightpanda"
-              ? "lightpanda"
-              : state.runtime === "cloakbrowser"
-                ? "stealth"
-                : state.runtime === "patchright"
-                  ? "chrome"
-                  : state.runtime}
+            {state.runtime === "cloakbrowser" ? "stealth" : state.runtime}
           </span>
         ) : null}
         {typeof state?.tabCount === "number" && state.tabCount > 0 ? (

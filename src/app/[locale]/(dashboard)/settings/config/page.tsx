@@ -371,20 +371,18 @@ export default function ConfigSettingsPage() {
       )}
 
       {/* E2B Sandbox + SkillsMP + LangSearch API keys moved to the
-          dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 59): nothing to configure — the browser
-          ladder is keyless end-to-end (Lightpanda → CloakBrowser 0.6.5
-          free → patchright → Chromium). The old license-key input was
-          removed: 0.7.x demanded a key and its sleep patch caused
-          'no running event loop'; 0.6.5 needs no key at all. */}
+          dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 63): single engine — CloakBrowser 0.6.5.
+          Keyless by default (free stealth Chromium v146); setting the
+          optional CloakBrowser key (Settings → API keys) upgrades to the
+          latest Pro binary. */}
       <SectionCard
         title="Browser"
-        description="The browser tool is keyless — Lightpanda (fast DOM+JS) with stealth-Chromium engines (CloakBrowser free + patchright) as fallbacks. No license or API key is required."
+        description="The browser tool runs CloakBrowser 0.6.5 (stealth Chromium) — keyless by default. Setting the optional CloakBrowser key in API keys upgrades it to the latest Pro binary."
       >
         <p className="text-muted-foreground text-sm">
-          Nothing to configure: all browser engines install and run
-          automatically inside your sandbox. For visual tasks (screenshots,
-          real scrolling) the agent switches engines on its own via
-          <span className="font-mono"> wanted_capabilities</span>.
+          Nothing to configure: the engine installs and runs automatically
+          inside your sandbox and renders real pixels — screenshots,
+          recording and real scrolling all work without any switches.
         </p>
       </SectionCard>
 

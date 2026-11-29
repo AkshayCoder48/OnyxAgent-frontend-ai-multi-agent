@@ -60,41 +60,39 @@ describe("browser-driver boot hardening (asyncio poisoning fix)", () => {
     expect(SRC).toContain("SingletonLock");
     const boot = section("def boot_browser", "def ensure_pages");
     const locksAt = boot.indexOf("_clear_stale_profile_locks()");
-    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
+    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
     expect(locksAt).toBeGreaterThan(-1);
-    expect(lpAt).toBeGreaterThan(-1);
-    // Locks are cleared BEFORE the first launch attempt.
-    expect(locksAt).toBeLessThan(lpAt);
+    expect(cloakAt).toBeGreaterThan(-1);
+    // Locks are cleared BEFORE the cloak launch attempt.
+    expect(locksAt).toBeLessThan(cloakAt);
   });
 
   it("unpoisons the asyncio running-loop flag before EVERY launch attempt", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const unpoisonCalls = all(boot, "_unpoison_asyncio()");
-    expect(unpoisonCalls.length).toBeGreaterThanOrEqual(3);
-    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
-    const patchAt = boot.indexOf("from patchright.sync_api import sync_playwright as pr_sync");
-    const fallbackStartAt = boot.indexOf("pw = sync_playwright().start()");
-    expect(lpAt).toBeGreaterThan(-1);
-    expect(patchAt).toBeGreaterThan(lpAt);
-    // One call BEFORE the first (lightpanda) attempt…
-    expect(unpoisonCalls[0]!).toBeLessThan(lpAt);
-    // …one between the lightpanda failure and the patchright start…
-    const between = unpoisonCalls.find((i) => i > lpAt && i < patchAt);
-    expect(between).toBeDefined();
-    // …and the fallback's own except path unpoisons after a failed stop.
-    const fallbackExceptAt = boot.indexOf("except Exception as e:", fallbackStartAt);
-    expect(fallbackExceptAt).toBeGreaterThan(-1);
-    const afterFallback = unpoisonCalls.find((i) => i > fallbackExceptAt);
-    expect(afterFallback).toBeDefined();
+    expect(unpoisonCalls.length).toBeGreaterThanOrEqual(2);
+    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
+    expect(cloakAt).toBeGreaterThan(-1);
+    // One call BEFORE the cloak attempt…
+    expect(unpoisonCalls[0]!).toBeLessThan(cloakAt);
+    // …and the cloak except path unpoisons (the single engine has no
+    // fallback rung — a failed launch raises BootFailure).
+    const cloakExceptAt = boot.indexOf("except Exception as e:", cloakAt);
+    expect(cloakExceptAt).toBeGreaterThan(-1);
+    const afterExcept = unpoisonCalls.find((i) => i > cloakExceptAt);
+    expect(afterExcept).toBeDefined();
   });
 
-  it("STOPS the fallback's playwright instance on failure (never leaks)", () => {
+  it("the cloak launch failure path unpoisons the thread (never leaks a loop flag)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    const fallbackStartAt = boot.indexOf("pw = sync_playwright().start()");
-    const pwStopAt = boot.indexOf("pw.stop()", fallbackStartAt);
-    expect(pwStopAt).toBeGreaterThan(-1);
-    // …and it happens INSIDE the failure path, after the launch attempt.
-    expect(pwStopAt).toBeGreaterThan(boot.indexOf('runtime = "chromium"'));
+    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
+    const cloakExceptAt = boot.indexOf("except Exception as e:", cloakAt);
+    expect(cloakExceptAt).toBeGreaterThan(-1);
+    // The failure path unpoisons AND raises BootFailure (single engine:
+    // no fallback rung — the driver exits, the next command retries).
+    const unpoisonAt = boot.indexOf("_unpoison_asyncio()", cloakExceptAt);
+    expect(unpoisonAt).toBeGreaterThan(-1);
+    expect(boot.indexOf("raise BootFailure(boot_error)", cloakExceptAt)).toBeGreaterThan(-1);
   });
 
   it("a total boot failure raises BootFailure and the driver exits AFTER writing the reply", () => {
@@ -200,8 +198,6 @@ describe("browser-driver guaranteed output + structured events (PRD §5/§11)", 
       "BROWSER_DRIVER_START",
       "BROWSER_INITIALIZATION",
       "BROWSER_READY",
-      "BROWSER_DOWNLOAD_START",
-      "BROWSER_DOWNLOAD_COMPLETE",
       "BROWSER_ACTION_START",
       "BROWSER_ACTION_COMPLETE",
       "BROWSER_ACTION_FAILED",
@@ -211,6 +207,10 @@ describe("browser-driver guaranteed output + structured events (PRD §5/§11)", 
     ]) {
       expect(SRC).toContain(ev);
     }
+    // Download events moved to boot.sh's evt() when the lightpanda
+    // installer left driver.py (Task 63) — assert them there.
+    expect(BOOT).toContain("BROWSER_DOWNLOAD_START");
+    expect(BOOT).toContain("BROWSER_DOWNLOAD_COMPLETE");
   });
 
   it("the full PRD action surface is registered (plus compat aliases)", () => {
@@ -280,13 +280,16 @@ describe("browser-driver boot.sh (creation-time parallel prepare)", () => {
     expect(BOOT).toContain("another boot is already running");
   });
 
-  it("emits structured download events and pre-fetches the binaries", () => {
+  it("emits structured download events and pre-fetches the cloak binary", () => {
     expect(BOOT).toContain("BROWSER_DOWNLOAD_START");
     expect(BOOT).toContain("BROWSER_DOWNLOAD_COMPLETE");
     expect(BOOT).toContain("BROWSER_BINARY_CACHED");
-    expect(BOOT).toContain("pkg.lightpanda.io/install.sh");
-    expect(BOOT).toContain("patchright install chromium");
-    expect(BOOT).toContain("playwright install chromium");
+    // Single engine (Task 63): only cloakbrowser's binary is pre-fetched —
+    // the lightpanda/patchright/stock-chromium fetchers are gone.
+    expect(BOOT).toContain("from cloakbrowser import ensure_binary; ensure_binary()");
+    expect(BOOT).not.toContain("pkg.lightpanda.io");
+    expect(BOOT).not.toContain("patchright install chromium");
+    expect(BOOT).not.toContain("playwright install chromium");
   });
 
   it("writes the .preboot marker so .ready means 'browser usable'", () => {
@@ -476,35 +479,35 @@ describe.skipIf(!hasPython || !hasPlaywright)(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ENGINE LADDER (Task 58, 2026-11-29 — KEYLESS, cloak REMOVED): Lightpanda
-// PRIMARY (DOM+JS engine for AI agents, no visual rendering), then the
-// stealth Chromium rungs: patchright (free patched Playwright), stock
-// Chromium last. NO license key, NO API key anywhere in the ladder.
+// SINGLE ENGINE (Task 63, 2026-11-29 — user directive): cloakbrowser 0.6.5
+// ONLY — keyless free stealth Chromium v146 by default, latest Pro binary
+// when CLOAKBROWSER_LICENSE_KEY is set. The lightpanda rung (its 300s
+// curl|bash installer was the 4-5 min browser-tool latency), patchright
+// and stock-chromium fallbacks are REMOVED.
 // ─────────────────────────────────────────────────────────────────────────────
-describe("browser-driver engine ladder (lightpanda → patchright → chromium, ALL keyless)", () => {
-  it("boot_browser tries the engines in ladder ORDER", () => {
+describe("browser-driver single engine (cloakbrowser 0.6.5, Task 63)", () => {
+  it("boot_browser launches cloakbrowser ONLY — no ladder, no fallback rungs", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
     const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
-    const patchAt = boot.indexOf("from patchright.sync_api import sync_playwright as pr_sync");
-    const stockAt = boot.indexOf("attempt 3: stock Playwright Chromium");
-    expect(lpAt).toBeGreaterThan(-1);
     expect(cloakAt).toBeGreaterThan(-1);
-    expect(patchAt).toBeGreaterThan(-1);
-    expect(stockAt).toBeGreaterThan(-1);
-    // Lightpanda FIRST, cloak (keyless stealth) second, patchright third,
-    // stock last.
-    expect(lpAt).toBeLessThan(cloakAt);
-    expect(cloakAt).toBeLessThan(patchAt);
-    expect(patchAt).toBeLessThan(stockAt);
+    // The removed rungs must NOT reappear as CODE (Task-63 comments may
+    // name them historically)…
+    expect(boot).not.toContain("LIGHTPANDA_CDP");
+    expect(boot).not.toContain("pr_sync");
+    expect(boot).not.toContain("attempt 3: stock Playwright Chromium");
+    // …and a failed cloak launch is a hard BootFailure (single engine: no
+    // silent substitution — the driver exits, the next command retries).
+    const cloakExceptAt = boot.indexOf("except Exception as e:", cloakAt);
+    const bootFailAt = boot.indexOf("raise BootFailure(boot_error)", cloakExceptAt);
+    expect(bootFailAt).toBeGreaterThan(-1);
   });
 
-  it("cloakbrowser rung: pinned 0.6.5 ONLY + OPTIONAL user key (Task 60)", () => {
+  it("cloakbrowser engine: pinned 0.6.5 ONLY + OPTIONAL user key (Task 60)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    // The rung imports and launches…
+    // The engine imports and launches…
     expect(boot).toContain("from cloakbrowser import launch_persistent_context as cb_launch");
     // …enforces the PINNED VERSION — a warm sandbox carrying 0.7.x (the
-    // sleep-patching, key-mandatory line) must fall through, never launch.
+    // sleep-patching, key-mandatory line) must fail the boot, never launch.
     expect(boot).toContain('_cb.__version__ != "0.6.5"');
     // OPTIONAL KEY (Task 60): the user's key, when set in Settings → API
     // keys, unlocks the LATEST Pro binary; when unset, the keyless free
@@ -517,17 +520,15 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
     expect(boot).toContain("geoip=True");
   });
 
-  it("runtime names identify the actual engine (lightpanda / patchright / chromium)", () => {
+  it("the runtime name identifies the engine (cloakbrowser)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    expect(boot).toContain('runtime = "lightpanda"');
-    expect(boot).toContain('runtime = "patchright"');
-    expect(boot).toContain('runtime = "chromium"');
-    // READY bookkeeping is shared: _mark_ready(rt) emits BROWSER_READY with
-    // the engine's runtime name, and every rung routes through it.
+    expect(boot).toContain('runtime = "cloakbrowser"');
+    // READY bookkeeping: _mark_ready(rt) emits BROWSER_READY with the
+    // engine's runtime name — the single call site routes through it.
     const markFnAt = boot.indexOf("def _mark_ready(rt):");
     expect(markFnAt).toBeGreaterThan(-1);
     const marks = all(boot, "_mark_ready(");
-    expect(marks.length).toBeGreaterThanOrEqual(4); // def + 3 call sites
+    expect(marks.length).toBeGreaterThanOrEqual(2); // def + call site
     // The mark emits with the EXACT runtime string passed in.
     expect(boot).toContain('event("BROWSER_READY", runtime=rt, headed=HEADED)');
   });
@@ -557,15 +558,11 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
     expect(fn).toContain('"title"');
   });
 
-  it("the patchright rung self-installs its binary when missing (like stock chromium)", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    const patchSection = boot.slice(
-      boot.indexOf("attempt 2: patchright"),
-      boot.indexOf("attempt 3: stock Playwright"),
-    );
-    expect(patchSection).toContain('"-m", "patchright", "install", "chromium"');
-    // A failed patchright rung STOPs its playwright instance (never leaks).
-    expect(patchSection).toContain("pw.stop()");
+  it("the preboot budget is sized for a LAUNCH, not a download (Task 63 latency fix)", () => {
+    // The ~200 MB binary pre-fetch lives in boot.sh; the lightpanda 300s
+    // installer is gone. The preboot watchdog budget must stay a LAUNCH
+    // budget (120s) — a 300s value would reintroduce the 4-5 min stall.
+    expect(SRC).toContain("PREBOOT_BUDGET = 120");
   });
 
   it("humanized typing still prefers press_sequentially (all engines support it)", () => {
@@ -573,10 +570,10 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
   });
 });
 
-describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () => {
+describe("browser-driver boot.sh engine install (cloak-only, Task 63)", () => {
   it("boot.sh: version-ENFORCED install + quarantine + py<3.14 (Task 60)", () => {
     expect(BOOT).toContain("cloakbrowser==0.6.5");
-    expect(BOOT).toContain("patchright==1.64.4");
+    expect(BOOT).not.toContain("patchright==1.64.4");
     // The <1.65 ceiling is REQUIRED: cloak 0.6.5 imports
     // playwright._impl._js_handle, removed in playwright 1.65 (verified
     // live: imports OK on 1.64.1, ModuleNotFoundError on 1.65.2).
@@ -602,22 +599,17 @@ describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () =
     expect(BOOT).toContain("sys.version_info < (3, 14)");
   });
 
-  it("pre-fetches the patchright stealth binary FIRST, then lightpanda, then stock", () => {
-    const patchFetchAt = BOOT.indexOf("-m patchright install chromium");
-    const lpFetchAt = BOOT.indexOf("pkg.lightpanda.io/install.sh");
-    const stockFetchAt = BOOT.indexOf("-m playwright install chromium");
-    expect(patchFetchAt).toBeGreaterThan(-1);
-    expect(lpFetchAt).toBeGreaterThan(-1);
-    expect(stockFetchAt).toBeGreaterThan(-1);
-    expect(patchFetchAt).toBeLessThan(stockFetchAt);
-    // The lightpanda pre-fetch is skipped when the binary already exists
-    // (idempotent — never re-download what is cached).
-    expect(BOOT).toContain('.local/bin/lightpanda" ]');
+  it("pre-fetches ONLY the cloakbrowser binary (single engine)", () => {
+    expect(BOOT).toContain("from cloakbrowser import ensure_binary; ensure_binary()");
+    expect(BOOT).not.toContain("pkg.lightpanda.io");
+    expect(BOOT).not.toContain("-m patchright install chromium");
+    expect(BOOT).not.toContain("-m playwright install chromium");
   });
 
   it("runtime probe demands the pinned versions exactly", () => {
     expect(BOOT).toContain("import cloakbrowser");
-    expect(BOOT).toContain("import patchright");
+    // Single engine (Task 63): patchright is not installed or probed.
+    expect(BOOT).not.toContain("import patchright");
     // version assertions in BOTH the warm probe and the post-install probe
     const n = (BOOT.match(/cloakbrowser.__version__ == '0.6.5'/g) ?? []).length;
     expect(n).toBeGreaterThanOrEqual(2);
@@ -771,12 +763,11 @@ describe("browser-driver: profile-in-use recovery on EVERY engine rung (Task 55)
     // …and the retry re-raises anything that is NOT the refusal (missing
     // libs must still fall through the ladder).
     expect(fn).toContain("return launch_fn()");
-    // ALL launch sites are wrapped (patchright + stock + the post-install
-    // retry — lightpanda CONNECTS over CDP rather than launching): no
-    // direct launch_persistent_context call remains outside a lambda
-    // passed to the wrapper.
+    // ALL launch sites are wrapped (the single cloak engine — lightpanda
+    // and its CDP connect are gone): no direct launch_persistent_context
+    // call remains outside a lambda passed to the wrapper.
     const wrapped = all(SRC, "_launch_with_profile_retry(").length;
-    expect(wrapped).toBeGreaterThanOrEqual(4); // def + call sites
+    expect(wrapped).toBeGreaterThanOrEqual(2); // def + cloak call site
     const bare = SRC.split("\n").filter(
       (l) =>
         /launch_persistent_context\(/.test(l) &&
@@ -785,12 +776,12 @@ describe("browser-driver: profile-in-use recovery on EVERY engine rung (Task 55)
     expect(bare).toEqual([]);
   });
 
-  it("boot_browser reaps with verification up front too (before the ladder)", () => {
+  it("boot_browser reaps with verification up front too (before the launch)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const reapAt = boot.indexOf("_reap_orphan_chromium()");
-    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
+    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
     expect(reapAt).toBeGreaterThan(-1);
-    expect(lpAt).toBeGreaterThan(reapAt);
+    expect(cloakAt).toBeGreaterThan(reapAt);
   });
 });
 
