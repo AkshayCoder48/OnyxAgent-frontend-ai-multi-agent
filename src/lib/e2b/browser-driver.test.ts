@@ -499,18 +499,18 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
     expect(patchAt).toBeLessThan(stockAt);
   });
 
-  it("cloakbrowser 0.6.5 rung is KEYLESS — no license code anywhere (Task 59)", () => {
+  it("cloakbrowser rung: pinned 0.6.5 ONLY + OPTIONAL user key (Task 60)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     // The rung imports and launches…
     expect(boot).toContain("from cloakbrowser import launch_persistent_context as cb_launch");
-    // …but NO key plumbing: no env read, no resolver, no validation, no
-    // persistence, no license_key= kwarg. 0.6.5 never needs one.
-    expect(boot).not.toContain("CLOAKBROWSER_LICENSE_KEY");
-    expect(boot).not.toContain("resolve_license_key");
-    expect(boot).not.toContain("validate_license");
-    expect(boot).not.toContain("save_license_key");
-    expect(boot).not.toContain("license_key=");
-    expect(boot).not.toContain("CloakBrowserLicenseError");
+    // …enforces the PINNED VERSION — a warm sandbox carrying 0.7.x (the
+    // sleep-patching, key-mandatory line) must fall through, never launch.
+    expect(boot).toContain('_cb.__version__ != "0.6.5"');
+    // OPTIONAL KEY (Task 60): the user's key, when set in Settings → API
+    // keys, unlocks the LATEST Pro binary; when unset, the keyless free
+    // binary runs. The key path is additive — never required.
+    expect(boot).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()');
+    expect(boot).toContain('_cb_kwargs["license_key"] = _cb_key');
     // humanize=True is SAFE on 0.6.5 (verified live: no time.sleep patch —
     // that was 0.7.x-only) and geoip coherence is on.
     expect(boot).toContain("humanize=True");
@@ -574,15 +574,24 @@ describe("browser-driver engine ladder (lightpanda → patchright → chromium, 
 });
 
 describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () => {
-  it("installs the pinned KEYLESS trio (cloak 0.6.5 + patchright + playwright<1.65)", () => {
+  it("boot.sh: version-ENFORCED install + quarantine + py<3.14 (Task 60)", () => {
     expect(BOOT).toContain("cloakbrowser==0.6.5");
     expect(BOOT).toContain("patchright==1.64.4");
     // The <1.65 ceiling is REQUIRED: cloak 0.6.5 imports
     // playwright._impl._js_handle, removed in playwright 1.65 (verified
     // live: imports OK on 1.64.1, ModuleNotFoundError on 1.65.2).
     expect(BOOT).toContain("playwright>=1.53,<1.65");
-    // And still no key anywhere.
-    expect(BOOT).not.toContain("CLOAKBROWSER_LICENSE_KEY");
+    // VERSION-ENFORCED PROBE: the warm-sandbox recurrence (0.7.3 passing a
+    // plain import probe) is dead — the probe now checks the VERSION.
+    expect(BOOT).toContain("cloakbrowser.__version__ == '0.6.5'");
+    expect(BOOT).toContain("(1, 65)");
+    // LICENSE-FILE QUARANTINE: a stale Task-56-era ~/.cloakbrowser/
+    // license.key is moved aside when no env key is set (0.6.5 refuses to
+    // downgrade a supplied-but-rejected key — the file must not leak in).
+    expect(BOOT).toContain("license.key.quarantined");
+    // PY3.14 GUARD: prefer an interpreter older than 3.14 (Python 3.14
+    // changed asyncio internals; Playwright sync API predates it).
+    expect(BOOT).toContain("sys.version_info < (3, 14)");
   });
 
   it("pre-fetches the patchright stealth binary FIRST, then lightpanda, then stock", () => {
@@ -598,9 +607,12 @@ describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () =
     expect(BOOT).toContain('.local/bin/lightpanda" ]');
   });
 
-  it("runtime probe accepts either stealth engine (cloak or patchright pair)", () => {
+  it("runtime probe demands the pinned versions exactly", () => {
     expect(BOOT).toContain("import cloakbrowser");
     expect(BOOT).toContain("import patchright");
+    // version assertions in BOTH the warm probe and the post-install probe
+    const n = (BOOT.match(/cloakbrowser.__version__ == '0.6.5'/g) ?? []).length;
+    expect(n).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -768,5 +780,27 @@ describe("browser-driver: profile-in-use recovery on EVERY engine rung (Task 55)
     const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
     expect(reapAt).toBeGreaterThan(-1);
     expect(lpAt).toBeGreaterThan(reapAt);
+  });
+});
+
+describe("browser-driver: Task 60 — recurrence fix + optional latest-binary key", () => {
+  it("boot.sh quarantines a stale license file ONLY when no env key is set", () => {
+    // the quarantine is gated on the env var being absent — the user's
+    // fresh key must never be moved aside by the stale-file logic
+    expect(BOOT).toContain('[ -z "$CLOAKBROWSER_LICENSE_KEY" ]');
+    expect(BOOT).toContain("license.key.quarantined");
+  });
+
+  it("driver persists the user key to cloak's own 0600 key file when set", () => {
+    const boot = section("def boot_browser", "def ensure_pages");
+    expect(boot).toContain('keyfile.chmod(0o600)');
+    expect(boot).toContain('"license.key"');
+  });
+
+  it("an invalid key falls through to patchright (no wedge, no abort)", () => {
+    const boot = section("def boot_browser", "def ensure_pages");
+    // the license failure lands in the GENERIC except → boot_error +
+    // fall-through, never a raise past the rung
+    expect(boot).toContain("cloakbrowser launch failed:");
   });
 });

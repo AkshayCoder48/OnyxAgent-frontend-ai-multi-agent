@@ -30,6 +30,7 @@ export type PlatformMark =
   | "composio"
   | "langsearch"
   | "skillsmp"
+  | "cloakbrowser"
   | "generic";
 
 const MARKS: Record<PlatformMark, React.ReactNode> = {
@@ -157,6 +158,18 @@ const MARKS: Record<PlatformMark, React.ReactNode> = {
       <path d="M5.2 18.6 8 15.8" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
     </g>
   ),
+  // CloakBrowser — the cloaked eye (stealth browser).
+  cloakbrowser: (
+    <g>
+      <path
+        d="M12 4.5c4.4 0 7.6 2.9 9 7.5-1.4 4.6-4.6 7.5-9 7.5s-7.6-2.9-9-7.5c1.4-4.6 4.6-7.5 9-7.5Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+      />
+      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="2" />
+    </g>
+  ),
   generic: null,
 };
 
@@ -171,6 +184,7 @@ export function resolvePlatformMark(name: string | null | undefined): PlatformMa
   if (n.includes("gemini") || n.includes("google")) return "gemini";
   if (n.includes("groq")) return "groq";
   if (n.includes("mistral") || n.includes("mixtral")) return "mistral";
+  if (n.includes("cloak")) return "cloakbrowser";
   if (n.includes("deepseek")) return "deepseek";
   if (n.includes("xai") || n.includes("grok")) return "xai";
   if (n.includes("openrouter")) return "openrouter";

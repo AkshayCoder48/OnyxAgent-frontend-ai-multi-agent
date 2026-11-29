@@ -232,10 +232,22 @@ log() { echo "[boot \$(date +%H:%M:%S)] \$*"; }
 evt() { printf '{"ts":%s000,"event":"%s"}\n' "\$(date +%s)" "\$1" >> events.jsonl 2>/dev/null || true; }
 
 # Resolve the interpreter FIRST — every pip call AND the probe use it.
-PY="python3"
-command -v python3 >/dev/null 2>&1 || PY="python3.12"
+# PY3.14 GUARD (Task 60, 2026-11-29 — the user's research): Python 3.14
+# changed internal asyncio loop behavior; Playwright's Sync API (which
+# cloakbrowser and the driver both ride) predates it and can throw
+# loop-detection errors ('no running event loop' family). Prefer the
+# newest interpreter OLDER than 3.14; fall back to whatever exists.
+PY=""
+for cand in python3.13 python3.12 python3.11 python3; do
+  if command -v "\$cand" >/dev/null 2>&1; then
+    if "\$cand" -c "import sys; sys.exit(0 if sys.version_info < (3, 14) else 1)" 2>/dev/null; then
+      PY="\$cand"; break
+    fi
+  fi
+done
+[ -n "\$PY" ] || PY="python3"
 command -v "\$PY" >/dev/null 2>&1 || PY="python"
-log "interpreter: \$PY (\$(\$PY -V 2>&1)) at \$(command -v \$PY)"
+log "interpreter: \$PY (\$(\$PY -V 2>&1)) at \$(command -v \$PY) (3.14+ avoided for Playwright sync API)"
 
 # pip MODULE of THAT interpreter (never a bare pip binary first — it can
 # target a different site-packages than \$PY reads).
@@ -277,10 +289,22 @@ log "checking the browser runtime…"
   # patchright → stock chromium. ALL rungs keyless, no key env anywhere.
   # Lightpanda (the ladder's primary rung) is a self-contained static
   # binary the DRIVER installs on first use — nothing to pip here.
-  if "\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && { "\$PY" -c "import cloakbrowser" >/dev/null 2>&1 || "\$PY" -c "import patchright, playwright" >/dev/null 2>&1; }; then
-    log "browser runtime already installed"
+  #
+  # VERSION-ENFORCED PROBE (Task 60, 2026-11-29): the Task-59 probe was
+  # VERSION-BLIND — a plain import probe passes on the 0.7.3 that warm
+  # sandboxes still carry from Task-56 era, and 0.7.3 patches time.sleep
+  # at launch (verified live), which is the 'no running event loop'
+  # recurrence. The probe now demands the PINNED VERSIONS exactly:
+  # cloakbrowser 0.6.5 + playwright <1.65; anything else → reinstall.
+  if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >/dev/null 2>&1 \\
+     && "\$PY" -c "import playwright, sys; sys.exit(0 if tuple(int(p) for p in playwright.__version__.split('.')[:2]) < (1, 65) else 1)" >/dev/null 2>&1 \\
+     && "\$PY" -c "import patchright" >/dev/null 2>&1; then
+    log "browser runtime already installed (cloak 0.6.5 + playwright <1.65 verified)"
     evt "BROWSER_RUNTIME_PRESENT"
   else
+    if "\$PY" -c "import cloakbrowser" >/dev/null 2>&1; then
+      log "cloakbrowser is the WRONG version (\$(\$PY -c 'import cloakbrowser; print(cloakbrowser.__version__)' 2>/dev/null)) — replacing it with the pinned 0.6.5"
+    fi
     fresh_install=1
     evt "BROWSER_DOWNLOAD_START"
     log "installing the browser runtime (first run — can take a few minutes)…"
@@ -291,20 +315,23 @@ log "checking the browser runtime…"
     # patchright 1.64.4 rides the same <1.66-compatible wheel. The EXPLICIT
     # range pins the trio AND self-heals drift — a sandbox that later
     # carries an out-of-range playwright gets corrected by this very
-    # install line. Runtime ladder in driver.py: lightpanda → cloak
-    # (keyless 0.6.5) → patchright → stock playwright chromium.
+    # install line (pip downgrades playwright back under the ceiling).
+    # Runtime ladder in driver.py: lightpanda → cloak (keyless 0.6.5) →
+    # patchright → stock playwright chromium.
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
       log "\$PIP install \${flags:-default}: cloakbrowser==0.6.5 patchright==1.64.4 playwright>=1.53,<1.65"
       if \$PIP install --quiet --no-input \$flags "cloakbrowser==0.6.5" "patchright==1.64.4" "playwright>=1.53,<1.65" >> boot-install.log 2>&1; then
-        log "pip exited 0 (\${flags:-default}) — verifying the import…"
-        if "\$PY" -c "import cloakbrowser" >>boot-install.log 2>&1 || "\$PY" -c "import patchright, playwright" >>boot-install.log 2>&1; then
+        log "pip exited 0 (\${flags:-default}) — verifying the pinned versions…"
+        if "\$PY" -c "import cloakbrowser, sys; sys.exit(0 if cloakbrowser.__version__ == '0.6.5' else 1)" >>boot-install.log 2>&1 \\
+           && "\$PY" -c "import playwright, sys; sys.exit(0 if tuple(int(p) for p in playwright.__version__.split('.')[:2]) < (1, 65) else 1)" >>boot-install.log 2>&1 \\
+           && "\$PY" -c "import patchright" >>boot-install.log 2>&1; then
           ok=1
-          log "browser runtime installed and importable"
+          log "browser runtime installed at the pinned versions"
           evt "BROWSER_DOWNLOAD_COMPLETE"
           break
         else
-          log "import probe FAILED after a successful pip run — the installed combination is incompatible (see boot-install.log)"
+          log "post-install probe FAILED — the pinned combination did not come up (see boot-install.log)"
         fi
       else
         log "pip run failed (\${flags:-default}) — trying the next variant"
@@ -322,6 +349,19 @@ log "checking the browser runtime…"
       log "FATAL: browser runtime install failed (details in .boot-failed)"
       exit 1
     fi
+  fi
+
+  # LICENSE-FILE QUARANTINE (Task 60): Task-56-era sandboxes carry
+  # ~/.cloakbrowser/license.key with a key the app no longer manages.
+  # cloakbrowser reads that file on its OWN (file > keyless in its
+  # resolution chain), and 0.6.5's own policy NEVER downgrades a
+  # supplied-but-rejected key to keyless — a stale key makes the rung
+  # ABORT instead of running the free binary. The user's key (if set)
+  # arrives via the env and is written FRESH by the driver; the stale
+  # file is moved aside so it cannot interfere. Keyless stays default.
+  if [ -f "\$HOME/.cloakbrowser/license.key" ] && [ -z "\$CLOAKBROWSER_LICENSE_KEY" ]; then
+    mv "\$HOME/.cloakbrowser/license.key" "\$HOME/.cloakbrowser/license.key.quarantined" 2>/dev/null && \\
+      log "quarantined a stale cloak license file (Task-56 era) — keyless free binary is the default; set a key in Settings → API keys to use the latest binary"
   fi
 
 # BINARY PRE-FETCH: after a FRESH install the ~200 MB browser binaries are
@@ -1439,7 +1479,41 @@ def boot_browser():
     _unpoison_asyncio()
     event("BROWSER_INITIALIZATION", phase="start", engine="cloakbrowser", headed=HEADED)
     try:
+        import cloakbrowser as _cb
+        # VERSION ASSERT (Task 60): boot.sh enforces the pin, but the driver
+        # double-checks — a warm sandbox that somehow still carries 0.7.x
+        # (the sleep-patching, key-mandatory line) must NEVER launch: fall
+        # through to patchright instead of poisoning this thread's sleep.
+        if _cb.__version__ != "0.6.5":
+            raise ImportError(
+                "cloakbrowser %s present — the pinned keyless 0.6.5 is required "
+                "(0.7.x patches time.sleep and requires a key; boot.sh reinstalls 0.6.5)" % (_cb.__version__,)
+            )
         from cloakbrowser import launch_persistent_context as cb_launch
+
+        # OPTIONAL LATEST-BINARY KEY (Task 60, user request): if the user set
+        # a CloakBrowser key in Settings → API keys, it arrives via the env.
+        # 0.6.5 accepts license_key= and uses the NEWER Pro binary (v155)
+        # with it — SAME wrapper, still NO sleep patch (verified: the patch
+        # exists nowhere in the 0.6.5 wheel, keyed or keyless). No key →
+        # keyless free v146 binary (the default, unchanged). An invalid key
+        # raises CloakBrowserLicenseError — caught by the generic handler
+        # below, falling through to patchright (never wedges the thread).
+        _cb_key = os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()
+        _cb_kwargs = {}
+        if _cb_key:
+            _cb_kwargs["license_key"] = _cb_key
+            try:
+                # persist for later boots (0600, same file cloak itself uses)
+                import cloakbrowser.config as _cb_cfg
+                keyfile = _cb_cfg.get_cache_dir() / "license.key"
+                keyfile.parent.mkdir(parents=True, exist_ok=True)
+                keyfile.write_text(_cb_key)
+                keyfile.chmod(0o600)
+            except Exception:
+                pass
+            log("cloakbrowser key present — using the latest Pro binary (v155); keyless free binary is the default when unset")
+
         context = _launch_with_profile_retry(
             lambda: cb_launch(
                 PROFILE,
@@ -1448,12 +1522,14 @@ def boot_browser():
                 args=LAUNCH_ARGS,
                 viewport={"width": 1280, "height": 800},
                 geoip=True,
+                **_cb_kwargs,
             ),
             "cloakbrowser",
         )
         runtime = "cloakbrowser"
         _mark_ready("cloakbrowser")
-        log("booted cloakbrowser 0.6.5 runtime (keyless free binary, humanize=True, geoip, persistent profile)")
+        _log_suffix = "latest Pro binary (key set)" if _cb_key else "keyless free binary"
+        log("booted cloakbrowser 0.6.5 runtime (%s, humanize=True, geoip, persistent profile)" % (_log_suffix,))
         return
     except Exception as e:
         # cloakbrowser stops its internal playwright instance on launch

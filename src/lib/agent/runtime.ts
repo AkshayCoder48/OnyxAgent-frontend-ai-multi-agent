@@ -2100,6 +2100,20 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
   }
 
+  // OPTIONAL CLOAK KEY (Task 60): the user's CloakBrowser key (Settings →
+  // API keys) rides the sandbox env so boot.sh and the driver's cloak rung
+  // see CLOAKBROWSER_LICENSE_KEY — when set, the LATEST Pro binary is used;
+  // when unset, the KEYLESS free binary (the default). An explicit user-set
+  // env var of the same name always wins (checked first).
+  if (envVars && !envVars.CLOAKBROWSER_LICENSE_KEY && opts.userId) {
+    try {
+      const cloakKey = await settingsService.getDecryptedCloakBrowserApiKey(opts.userId);
+      if (cloakKey) envVars.CLOAKBROWSER_LICENSE_KEY = cloakKey;
+    } catch {
+      // non-fatal — the keyless free binary is the default
+    }
+  }
+
   const toolCtx: ToolContext = opts.toolContext ?? {
     userId: opts.userId,
     emit,

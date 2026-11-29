@@ -185,8 +185,12 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(lp).toBeGreaterThan(-1);
     expect(cloak).toBeGreaterThan(lp);
     expect(patch).toBeGreaterThan(cloak);
-    // Keyless invariant: no license key is read anywhere.
-    expect(src).not.toContain("CLOAKBROWSER_LICENSE_KEY");
+    // OPTIONAL-key invariant (Task 60): the key is read ONLY as an
+    // optional upgrade to the latest Pro binary; when it is unset the
+    // rung stays on the KEYLESS free binary (the default). The key must
+    // never be REQUIRED: strip() + empty-check + default-off kwargs.
+    expect(src).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()');
+    expect(src).toContain('_cb_kwargs = {}');
     // Install via the OFFICIAL vendor script (pinned).
     expect(src).toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
     // CDP connect + serving probe.
@@ -207,6 +211,18 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(src).toContain("wanted_capabilities");
     expect(src).toContain('enum: ["visual"]');
     expect(src).toContain("Lightpanda");
+  });
+
+  it("runtime.ts: the optional cloak key rides the sandbox env, user-set env wins (Task 60)", async () => {
+    const src = await import("node:fs").then((fs) =>
+      fs.readFileSync("src/lib/agent/runtime.ts", "utf8"),
+    );
+    // injected only when the user has not set their own env var of the
+    // same name, and only when a key is actually saved
+    expect(src).toContain("!envVars.CLOAKBROWSER_LICENSE_KEY");
+    expect(src).toContain("getDecryptedCloakBrowserApiKey");
+    // and it NEVER blocks the run on failure — the keyless binary is the default
+    expect(src).toContain("the keyless free binary is the default");
   });
 
   it("chat header has no browser button; the ⋮ menu keeps access", async () => {

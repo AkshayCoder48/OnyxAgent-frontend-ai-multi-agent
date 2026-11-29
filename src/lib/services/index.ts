@@ -1361,6 +1361,7 @@ export interface UserSettings {
    *  keyless DuckDuckGo search — yielding richer summaries and better recall.
    *  When absent, the tool uses the keyless DuckDuckGo search instead. */
   langsearch_api_key_present: boolean;
+  cloakbrowser_api_key_present: boolean;
   /** Env vars — read shape is the metadata array; the update patch accepts
    *  a `Record<string, string>` (the service converts to the DB shape). */
   env_vars:
@@ -1470,6 +1471,7 @@ export const settingsService = {
       tavily_api_key_present: !!row.tavily_api_key_encrypted,
       embeddings_api_key_present: !!row.embeddings_api_key_encrypted,
       skillsmp_api_key_present: !!row.extra?.skillsmp_api_key_encrypted,
+      cloakbrowser_api_key_present: !!row.extra?.cloakbrowser_api_key_encrypted,
       langsearch_api_key_present: !!row.extra?.langsearch_api_key_encrypted,
       env_vars: Object.entries(row.env_vars ?? {}).map(([name, v]) => ({
         name,
@@ -1893,6 +1895,46 @@ export const settingsService = {
       extra,
       updated_at: nowISO(),
     });
+  },
+
+  /** Store (or clear, when key is null) the CloakBrowser license key,
+   *  encrypted with the user's vault key. Stored under
+   *  `extra.cloakbrowser_api_key_encrypted` (same pattern as LangSearch —
+   *  no schema migration). OPTIONAL (Task 60): when set, the sandbox
+   *  browser's cloak rung uses the LATEST Pro stealth binary (v155);
+   *  when unset, the KEYLESS free binary (v146) is used — the browser
+   *  works fully without any key. */
+  async setCloakBrowserApiKey(userId: string, key: string | null): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    if (!row) throw new Error("Could not initialize user settings");
+    const encrypted = key ? await vaultEncrypt(key) : null;
+    const extra = { ...(row.extra ?? {}), cloakbrowser_api_key_encrypted: encrypted };
+    await db.user_settings.update(row.id, {
+      extra,
+      updated_at: nowISO(),
+    });
+  },
+
+  /** Decrypt + return the CloakBrowser license key, or null if none is
+   *  stored. Tries to restore the vault from session before decrypting. */
+  async getDecryptedCloakBrowserApiKey(userId: string): Promise<string | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) return null;
+    const encrypted = row.extra?.cloakbrowser_api_key_encrypted;
+    if (typeof encrypted !== "string" || !encrypted) return null;
+    try {
+      if (!isVaultUnlocked()) {
+        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+        await restoreVaultFromSession();
+      }
+      return await vaultDecrypt(encrypted);
+    } catch {
+      return null;
+    }
   },
 
   /** Decrypt + return the LangSearch API key, or null if none is stored.

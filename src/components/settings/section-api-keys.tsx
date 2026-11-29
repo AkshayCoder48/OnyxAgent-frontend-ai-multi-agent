@@ -204,6 +204,7 @@ export function SectionApiKeys() {
     composio: !!settings?.composio_api_key_present,
     langsearch: !!(settings as { langsearch_api_key_present?: boolean } | null)?.langsearch_api_key_present,
     skillsmp: !!(settings as { skillsmp_api_key_present?: boolean } | null)?.skillsmp_api_key_present,
+    cloakbrowser: !!(settings as { cloakbrowser_api_key_present?: boolean } | null)?.cloakbrowser_api_key_present,
   };
 
   // ── E2B ─────────────────────────────────────────────────────────────────
@@ -323,7 +324,7 @@ export function SectionApiKeys() {
 
   // ── Composio / LangSearch / SkillsMP ───────────────────────────────────
   async function saveSimple(
-    row: "composio" | "langsearch" | "skillsmp",
+    row: "composio" | "langsearch" | "skillsmp" | "cloakbrowser",
     saver: (key: string) => Promise<void>,
     okLabel: string,
   ) {
@@ -638,6 +639,49 @@ export function SectionApiKeys() {
                 className="text-destructive hover:text-destructive"
                 onClick={() => userId && void settingsService.setSkillsMPApiKey(userId, null)}
                 disabled={busy.skillsmp}
+              >
+                <Trash2 className="mr-0.5 size-3.5" /> Clear
+              </Button>
+            )}
+          </KeyRow>
+
+          {/* ── CloakBrowser (optional latest-binary key; Task 60) ── */}
+          <KeyRow
+            platform="cloakbrowser"
+            title="CloakBrowser"
+            href="https://cloakbrowser.dev"
+            badge={<StatusBadge state={flags.cloakbrowser ? "connected" : "off"} label={flags.cloakbrowser ? "key set · latest binary" : "optional · keyless"} />}
+            description="Optional — the sandbox browser runs the KEYLESS free stealth Chromium by default. Set a key to unlock the LATEST Pro binary (newest Chromium + patches). Keys start with cb_."
+          >
+            <KeyInput
+              id="api-key-cloakbrowser"
+              value={values.cloakbrowser ?? ""}
+              onChange={(v) => setValue("cloakbrowser", v)}
+              revealed={!!revealed.cloakbrowser}
+              onToggleReveal={() => toggleReveal("cloakbrowser")}
+              placeholder={flags.cloakbrowser ? "•••••••• (saved) — enter a new key to replace" : "cb_…"}
+            />
+            <Button
+              size="sm"
+              onClick={() =>
+                userId &&
+                void saveSimple(
+                  "cloakbrowser",
+                  (k) => settingsService.setCloakBrowserApiKey(userId, k),
+                  "CloakBrowser key saved — the latest Pro binary will be used on the next browser boot",
+                )
+              }
+              disabled={busy.cloakbrowser || !(values.cloakbrowser ?? "").trim()}
+            >
+              {spin("cloakbrowser")} Save
+            </Button>
+            {flags.cloakbrowser && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive hover:text-destructive"
+                onClick={() => userId && void settingsService.setCloakBrowserApiKey(userId, null)}
+                disabled={busy.cloakbrowser}
               >
                 <Trash2 className="mr-0.5 size-3.5" /> Clear
               </Button>
