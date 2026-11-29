@@ -59,7 +59,6 @@ function rowsToEnvVars(rows: EnvRow[]): Record<string, string> {
  *  writes here so users get a labeled, explained input instead of having
  *  to know the variable name. Stored vault-encrypted like every other
  *  env var (the service flags KEY-named vars as secrets). */
-const CLOAK_LICENSE_ENV = "CLOAKBROWSER_LICENSE_KEY";
 
 export function SectionAgentSettings() {
   const { settings, loading, update } = useSettings();
@@ -70,7 +69,6 @@ export function SectionAgentSettings() {
   const [thinkingEffort, setThinkingEffort] = React.useState<ThinkingEffort>("medium");
   const [systemPrompt, setSystemPrompt] = React.useState("");
   const [systemPromptEnabled, setSystemPromptEnabled] = React.useState(false);
-  const [cloakLicense, setCloakLicense] = React.useState("");
   const [envRows, setEnvRows] = React.useState<EnvRow[]>([]);
   const [saving, setSaving] = React.useState(false);
   const [hydrated, setHydrated] = React.useState(false);
@@ -108,9 +106,6 @@ export function SectionAgentSettings() {
             value: values[row.key] ?? "",
           })),
         );
-        // The dedicated CloakBrowser license field mirrors the same env
-        // var (it IS env_vars.CLOAKBROWSER_LICENSE_KEY under the hood).
-        setCloakLicense((prev) => (prev ? prev : values[CLOAK_LICENSE_ENV] ?? ""));
       } catch {
         // vault locked or error — leave values empty
       }
@@ -136,9 +131,6 @@ export function SectionAgentSettings() {
       // also wins over any manually-added env row of the same name (one
       // source of truth, no divergent duplicates).
       const envVars = rowsToEnvVars(envRows);
-      const trimmedLicense = cloakLicense.trim();
-      if (trimmedLicense) envVars[CLOAK_LICENSE_ENV] = trimmedLicense;
-      else delete envVars[CLOAK_LICENSE_ENV];
       const patch: Partial<UserSettings> = {
         default_model: defaultModel.trim() || null,
         default_temperature: temperature,
@@ -218,30 +210,8 @@ export function SectionAgentSettings() {
 
       <Separator />
 
-      {/* ── Browser: CloakBrowser license key ── */}
-      <section className="space-y-1.5">
-        <Label htmlFor="cloak-license">CloakBrowser license key</Label>
-        <Input
-          id="cloak-license"
-          type="password"
-          value={cloakLicense}
-          onChange={(e) => setCloakLicense(e.target.value)}
-          placeholder="cb_… (get one free at cloakbrowser.dev)"
-          autoComplete="off"
-          spellCheck={false}
-          className="font-mono text-sm"
-        />
-        <p className="text-muted-foreground text-xs">
-          The browser tool runs CloakBrowser (stealth Chromium, humanized input) when a
-          license key is set — it needs one even on the free tier. Without a key the
-          browser falls back to patchright (a patched stealth Chromium), then stock
-          Chromium. Stored encrypted as the{" "}
-          <code className="font-mono text-[11px]">CLOAKBROWSER_LICENSE_KEY</code> env
-          var and injected into the sandbox automatically. Clearing the field removes it.
-        </p>
-      </section>
-
-      <Separator />
+      {/* ── Browser (keyless, Task 58) — the CloakBrowser license field was
+          REMOVED with cloakbrowser itself; nothing to configure. ── */}
 
       {/* ── Advanced: thinking + environment variables ── */}
       <MoreOptions>

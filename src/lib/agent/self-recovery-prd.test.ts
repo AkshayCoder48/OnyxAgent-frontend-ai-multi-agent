@@ -177,11 +177,13 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync("src/lib/e2b/browser-driver.ts", "utf8"),
     );
-    // Primary rung before the stealth engines.
+    // Primary rung before the stealth engines — and NO cloak rung at all
+    // (Task 58: removed from the keyless ladder entirely).
     const lp = src.indexOf("attempt 0 (PRIMARY): Lightpanda");
-    const cloak = src.indexOf("attempt 1: CloakBrowser");
+    const patch = src.indexOf("attempt 2: patchright");
     expect(lp).toBeGreaterThan(-1);
-    expect(cloak).toBeGreaterThan(lp);
+    expect(patch).toBeGreaterThan(lp);
+    expect(src).not.toContain("from cloakbrowser import");
     // Install via the OFFICIAL vendor script (pinned).
     expect(src).toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
     // CDP connect + serving probe.

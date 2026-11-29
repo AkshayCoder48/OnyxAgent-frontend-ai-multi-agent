@@ -103,7 +103,7 @@ const OP_LABELS: Record<string, string> = {
   extract_text: "Extract",
   remember_page: "Remember",
   // snapshot was removed 2026-10-21, then RE-ADDED by the 2026-11-01
-  // CloakBrowser reimplementation (real page-structure capture).
+  // browser reimplementation (real page-structure capture).
   snapshot: "Snapshot",
   screenshot: "Screenshot",
   screen_record: "Record",
@@ -139,7 +139,7 @@ const ACTION_LABELS: Record<string, string> = {
   extract_text: "Extracted text",
   remember_page: "Remembered page",
   // snapshot was removed 2026-10-21, then RE-ADDED by the 2026-11-01
-  // CloakBrowser reimplementation (real page-structure capture).
+  // browser reimplementation (real page-structure capture).
   snapshot: "Page snapshot",
   screenshot: "Screenshot",
   screen_record: "Screen record",

@@ -170,7 +170,7 @@ export function AgentBrowserCard({
       <div className="flex min-h-12 flex-col gap-0.5 p-4 pt-2">
         {state?.runtime ? (
           <span className="w-fit rounded-full bg-foreground/[0.05] px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-            {state.runtime === "cloakbrowser" ? "cloak" : state.runtime}
+            {state.runtime === "cloakbrowser" ? "stealth" : state.runtime}
           </span>
         ) : null}
         {state?.url ? (

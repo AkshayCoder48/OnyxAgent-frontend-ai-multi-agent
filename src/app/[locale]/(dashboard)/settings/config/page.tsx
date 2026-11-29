@@ -35,7 +35,6 @@ import {
   Switch,
 } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
-import { SectionBrowserLicense } from "@/components/settings/section-browser-license";
 import { SystemPromptSection } from "@/components/settings/system-prompt-editor";
 import { MoreOptions } from "@/components/settings/more-options";
 import { ProviderDiagnosticsDialog } from "@/components/settings/provider-diagnostics";
@@ -372,17 +371,22 @@ export default function ConfigSettingsPage() {
       )}
 
       {/* E2B Sandbox + SkillsMP + LangSearch API keys moved to the
-          dedicated /settings/api-keys page (PRD §11). */}
-
-      {/* CloakBrowser license key (Task 53: "add input in main setting
-          page") — the browser tool's stealth-Chromium credential. Same
-          env var + encrypted storage as the in-app overlay's Agent
-          Settings field, reachable from the route settings at last. */}
+          dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 58): the CloakBrowser license key was
+          REMOVED with cloakbrowser itself — every distribution requires a
+          key (even the free tier is an email-claimed one) and its patched
+          sleep was the root cause of 'no running event loop'. The browser
+          ladder is keyless (Lightpanda → patchright → Chromium); this
+          card now just states that — nothing to configure. */}
       <SectionCard
         title="Browser"
-        description="The browser tool's CloakBrowser license — stealth Chromium with humanized input for web tasks."
+        description="The browser tool is keyless — Lightpanda (fast DOM+JS) with stealth-Chromium fallbacks. No license or API key is required."
       >
-        <SectionBrowserLicense />
+        <p className="text-muted-foreground text-sm">
+          Nothing to configure: all browser engines install and run
+          automatically inside your sandbox. For visual tasks (screenshots,
+          real scrolling) the agent switches engines on its own via
+          <span className="font-mono"> wanted_capabilities</span>.
+        </p>
       </SectionCard>
 
       {/* System prompt — the user-facing override for the built-in Onyx

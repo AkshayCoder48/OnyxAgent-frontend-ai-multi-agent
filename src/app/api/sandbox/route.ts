@@ -51,9 +51,9 @@ import {
   SANDBOX_TODOS_PATH,
   RUNNER_PGREP_PATTERN,
 } from "@/lib/e2b/headless-agent";
-// BROWSER RUNTIME PREPARE (CloakBrowser + E2B reimplementation, 2026-11-01):
+// BROWSER RUNTIME PREPARE (browser + E2B reimplementation, 2026-11-01):
 // the driver source + detached installer shipped to every fresh sandbox so
-// the CloakBrowser runtime install + ~200 MB binary download run in the
+// the browser runtime install + ~200 MB binary download run in the
 // background WHILE the user chats — the first use_browser call then finds
 // a ready browser instead of paying the whole install behind its own
 // timeout. browser-driver.ts is plain constants (no "use client") so it is
@@ -212,7 +212,7 @@ interface CacheEntry {
  *  the master library (/home/user/skills, 55) BY DEFAULT + new actions
  *  catalog / search_marketplace / install_from_marketplace (live SkillsMP
  *  directory, hundreds of skills); analyze_workspace skill_marketplace.
- *  Version 11 = use_browser digest row updated for the CloakBrowser
+ *  Version 11 = use_browser digest row updated for the browser
  *  reimplementation (PRD action surface: navigate/click/type/extract_text/
  *  inspect/snapshot/screenshot/wait/back/forward/close + compat aliases). */
 const AGENT_MD_VERSION = 11;
@@ -1127,10 +1127,10 @@ async function readJsonFile(sandbox: Sandbox, path: string): Promise<unknown> {
 }
 
 // ============================================================================
-// BROWSER RUNTIME PREPARE — the zero-startup-delay kick (CloakBrowser + E2B
+// BROWSER RUNTIME PREPARE — the zero-startup-delay kick (browser + E2B
 // reimplementation, 2026-11-01).
 //
-// "Make the CloakBrowser download at the same time the sandbox starts": at
+// "Make the browser download at the same time the sandbox starts": at
 // sandbox CREATION we deploy the browser driver + its detached installer and
 // launch boot.sh under nohup INSIDE the sandbox. The minutes-long runtime
 // install + ~200 MB stealth-Chromium binary download then run in the
@@ -1141,7 +1141,7 @@ async function readJsonFile(sandbox: Sandbox, path: string): Promise<unknown> {
 // an instant nohup launch): a failure NEVER breaks sandbox creation, and
 // the client-side ensureBrowserDriver path re-deploys + re-launches the
 // same files on first use anyway (boot.sh's .boot-lock makes double-kicks
-// idempotent). Sandboxes created from the onyx-cloakbrowser template
+// idempotent). Sandboxes created from the browser template
 // (E2B_TEMPLATE_ID) already have everything baked in — boot.sh then only
 // starts the driver with a browser preboot, which is even faster.
 // ============================================================================
@@ -1228,8 +1228,8 @@ async function createAndCacheSandbox(
     // always-fresh authoritative source — this create-time set is a
     // best-effort baseline for connected sandboxes.
     //
-    // CUSTOM TEMPLATE (CloakBrowser PRD §2.1): when E2B_TEMPLATE_ID is set
-    // (the operator built e2b-template/Dockerfile — cloakbrowser + the
+    // CUSTOM TEMPLATE (browser PRD §2.1): when E2B_TEMPLATE_ID is set
+    // (the operator built e2b-template/Dockerfile — the runtime + the
     // stealth Chromium binary baked in), sandboxes start from it and the
     // browser tool skips its ~280s runtime pip-install. Unset → the default
     // code-interpreter template, and the browser runtime self-installs on
@@ -1328,7 +1328,7 @@ async function createAndCacheSandbox(
   // skill tools retry on next use if they beat it.
   ensureMasterSkillsInBackground(sandbox);
 
-  // BROWSER RUNTIME PREPARE — best-effort background kick (CloakBrowser
+  // BROWSER RUNTIME PREPARE — best-effort background kick (browser
   // driver + boot.sh under the detached Popen launcher). The
   // client-side ensureBrowserDriver path re-deploys on first use anyway.
   void prepareBrowserRuntime(sandbox).catch(() => {
@@ -1754,7 +1754,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ sandboxId: sandbox.sandboxId });
       }
 
-      // BROWSER PREPARE (CloakBrowser + E2B reimplementation): explicit
+      // BROWSER PREPARE (browser + E2B reimplementation): explicit
       // client-triggered kick of the detached browser runtime install —
       // the same prepare createAndCacheSandbox performs at creation, for
       // the reconnect/rotation paths where no fresh create happens.

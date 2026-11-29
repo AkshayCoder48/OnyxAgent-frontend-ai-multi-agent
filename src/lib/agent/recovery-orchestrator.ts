@@ -271,7 +271,6 @@ export function objectiveVsMethod(userPrompt: string): {
     "chromium",
     "chrome",
     "selenium",
-    "cloakbrowser",
     "patchright",
     "python",
     "node",

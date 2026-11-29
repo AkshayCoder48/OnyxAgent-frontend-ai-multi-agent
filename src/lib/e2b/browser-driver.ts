@@ -2,23 +2,27 @@
  * The OnyxAgent BROWSER DRIVER — reimplementation (2026-11-01 PRD).
  *
  * A long-running Python process INSIDE the E2B sandbox that owns a
- * persistent-profile stealth browser with a THREE-STEP engine ladder
- * (2026-11-24, the "browser shows Chromium" fix):
+ * persistent-profile stealth browser with a KEYLESS engine ladder
+ * (Task 58, 2026-11-29 — cloakbrowser REMOVED: every distribution requires
+ * a license key, even the free tier (email-claimed cb_... key), and its
+ * humanize sleep-patch was the ROOT CAUSE of the recurring
+ * 'browser_error — : no running event loop'):
  *
- *   1. CloakBrowser (humanize=True) — the richest stealth runtime (fingerprint
- *      seed, humanized input). STILL PRIMARY, but 0.7.3 now demands a claimed
- *      license key even for the free tier (CloakBrowserLicenseError on
- *      launch without one) — so it only runs when a key is actually
- *      available (CLOAKBROWSER_LICENSE_KEY or a cached license).
+ *   1. Lightpanda — the from-scratch headless engine for AI agents: full
+ *      DOM + JS execution over CDP, NO visual rendering (no screenshots,
+ *      canvas, or real scrolling — the capability gate answers honestly
+ *      with the wanted_capabilities=['visual'] escape hatch). PRIMARY.
  *   2. patchright — the free (Apache-2.0) patched-Playwright fork: a
  *      drop-in `from patchright.sync_api import sync_playwright` whose
  *      Chromium patches (isolated execution contexts, automation-flag
  *      hygiene) make it present as real Chrome (verified locally: UA
  *      Chrome/156.0.0.0, navigator.webdriver=false) with NO license key.
- *      It is the new workhorse when no cloak key exists. TRADE-OFF:
- *      patchright disables Console.enable by design, so per-page console
- *      capture is dark on this engine (network/page events still flow).
+ *      TRADE-OFF: patchright disables Console.enable by design, so
+ *      per-page console capture is dark on this engine (network/page
+ *      events still flow).
  *   3. stock Playwright Chromium — last-resort fallback.
+ *
+ * All three rungs are KEYLESS (no license, no API key, no subscription).
  *
  * serving the file protocol:
  *
@@ -178,7 +182,7 @@ export function buildDetachedSpawnCommand(opts: {
  *
  * ZERO-STARTUP-DELAY ARCHITECTURE: the server kicks this script AT SANDBOX
  * CREATION (createAndCacheSandbox → prepareBrowserRuntime) so the runtime
- * install + the ~200 MB CloakBrowser binary download run in the background
+ * install + the ~200 MB engine binary downloads run in the background
  * WHILE the user chats — the first use_browser call then finds a ready
  * browser instead of paying the whole install behind its own timeout. The
  * client's ensureBrowserDriver uses the same script; the .boot-lock makes
@@ -196,24 +200,22 @@ export function buildDetachedSpawnCommand(opts: {
  * MUST target the SAME interpreter — on the E2B code-interpreter template
  * a bare `pip` can install into a different Python than `python3` (the
  * kernel venv vs the system interpreter), so the install "succeeded" while
- * `python3 -c "import cloakbrowser"` failed on every ladder attempt (the
+ * `python3 -c "import patchright"` failed on every ladder attempt (the
  * recurring browser_startup_failed). `python3 -m pip` is therefore the
  * PRIMARY resolver — bare pip is only a last resort. No `| tail` on the
  * pip calls — a pipe would mask pip's exit code; success is verified with
  * the import probe instead, and probe failures log the actual ImportError
  * so boot-install.log always says WHY.
  *
- * VERSION PAIRING (2026-11-20, the OTHER browser_startup_failed class):
- * pip exiting 0 does NOT mean the runtime imports — cloakbrowser 0.6.1
- * imported playwright._impl._js_handle, which playwright 1.65.x removed,
- * and 0.6.1's metadata carries no playwright upper bound. An unpinned
- * "playwright" therefore let pip keep the incompatible newest version
- * ("already satisfied" — a no-op install) while the probe died with
- * ModuleNotFoundError on every ladder rung. The requirement is now a
- * PINNED PAIR — cloakbrowser==0.7.3 (whose own metadata declares
- * playwright>=1.53,<1.66) with the range written explicitly — so the
- * install line itself corrects any drifted sandbox (pip up/downgrades to
- * a compatible pair) instead of no-op'ing past it.
+ * VERSION PAIRING (2026-11-20, the other browser_startup_failed class):
+ * pip exiting 0 does NOT mean the runtime imports. The lesson (learned
+ * via cloakbrowser 0.6.1 vs playwright 1.65.x — an unpinned "playwright"
+ * let pip keep an incompatible newest version while the probe died):
+ * pin the RANGE explicitly — patchright==1.64.4 with
+ * playwright>=1.53,<1.66 written out — so the install line itself
+ * corrects any drifted sandbox (pip up/downgrades to a compatible pair)
+ * instead of no-op'ing past it. (cloakbrowser itself was REMOVED in
+ * Task 58: keyless ladder only.)
  */
 export const BROWSER_BOOT_SH_SOURCE = `#!/bin/bash
 # Onyx sandbox browser boot — DETACHED installer + daemon launcher.
@@ -259,36 +261,33 @@ rm -f .boot-failed
 
 log "checking the browser runtime…"
   fresh_install=0
-  if "\$PY" -c "import patchright" >/dev/null 2>&1 && { "\$PY" -c "import cloakbrowser, playwright" >/dev/null 2>&1 || "\$PY" -c "import patchright, playwright" >/dev/null 2>&1; }; then
+  # KEYLESS RUNTIME (Task 58, 2026-11-29): cloakbrowser is REMOVED — every
+  # distribution requires a license key (even the free tier is an
+  # email-claimed cb_... key), and its humanize sleep-patch was the root
+  # cause of the recurring 'no running event loop'. The runtime pair is
+  # keyless: patchright (FREE Apache-2.0 playwright fork with
+  # bot-detection patches baked in) on the pinned playwright wheel.
+  # Lightpanda (the ladder's primary rung) is a self-contained static
+  # binary the DRIVER installs on first use — nothing to pip here.
+  if "\$PY" -c "import patchright, playwright" >/dev/null 2>&1; then
     log "browser runtime already installed"
     evt "BROWSER_RUNTIME_PRESENT"
   else
     fresh_install=1
     evt "BROWSER_DOWNLOAD_START"
     log "installing the browser runtime (first run — can take a few minutes)…"
-    # PINNED PAIR (browser_startup_failed, 2026-11-20): cloakbrowser 0.6.1
-    # imports playwright._impl._js_handle — an internal module REMOVED by
-    # modern playwright (1.65.x), and 0.6.1's metadata has no upper bound,
-    # so an unpinned "playwright" let pip keep the newest (broken) version
-    # ("already satisfied" — a no-op install) and every import probe died
-    # with ModuleNotFoundError. cloakbrowser 0.7.3 declares
-    # playwright>=1.53,<1.66 itself; the EXPLICIT range pins the pair AND
-    # self-heals drift — a sandbox that later carries an out-of-range
-    # playwright gets corrected (up/downgraded) by this very install line.
-    #
-    # patchright==1.64.4 (2026-11-24, the "browser shows Chromium" fix) is
-    # the FREE Apache-2.0 stealth engine — a playwright fork with the
-    # bot-detection patches baked in (no license key, unlike cloakbrowser
-    # 0.7.3's mandatory claimed key). It rides the SAME pinned playwright
-    # wheel when present but ships its own driver bundle, so the probe
-    # accepts EITHER pair. Runtime ladder in driver.py: cloakbrowser (only
-    # when a license key exists) → patchright → stock playwright.
+    # PINNED PAIR (browser_startup_failed, 2026-11-20): patchright 1.64.4
+    # declares playwright>=1.53,<1.66 itself; the EXPLICIT range pins the
+    # pair AND self-heals drift — a sandbox that later carries an
+    # out-of-range playwright gets corrected by this very install line.
+    # Runtime ladder in driver.py: lightpanda → patchright → stock
+    # playwright chromium — ALL keyless.
     ok=0
     for flags in "" "--break-system-packages" "--user --break-system-packages" "--user"; do
-      log "\$PIP install \${flags:-default}: cloakbrowser==0.7.3 patchright==1.64.4 playwright>=1.53,<1.66"
-      if \$PIP install --quiet --no-input \$flags "cloakbrowser==0.7.3" "patchright==1.64.4" "playwright>=1.53,<1.66" >> boot-install.log 2>&1; then
+      log "\$PIP install \${flags:-default}: patchright==1.64.4 playwright>=1.53,<1.66"
+      if \$PIP install --quiet --no-input \$flags "patchright==1.64.4" "playwright>=1.53,<1.66" >> boot-install.log 2>&1; then
         log "pip exited 0 (\${flags:-default}) — verifying the import…"
-        if "\$PY" -c "import patchright, cloakbrowser, playwright" >>boot-install.log 2>&1 || "\$PY" -c "import patchright, playwright" >>boot-install.log 2>&1; then
+        if "\$PY" -c "import patchright, playwright" >>boot-install.log 2>&1; then
           ok=1
           log "browser runtime installed and importable"
           evt "BROWSER_DOWNLOAD_COMPLETE"
@@ -303,7 +302,7 @@ log "checking the browser runtime…"
     if [ "\$ok" != "1" ]; then
       evt "BROWSER_DOWNLOAD_FAILED"
       {
-        echo "pip could not install cloakbrowser==0.7.3 + patchright==1.64.4 + playwright>=1.53,<1.66 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
+        echo "pip could not install patchright==1.64.4 + playwright>=1.53,<1.66 into \$PY (\$(command -v \$PY), \$(\$PY -V 2>&1))."
         echo "---- probe error ----"
         "\$PY" -c "import patchright, playwright" 2>&1 | tail -n 8
         echo "---- last 40 lines of boot-install.log ----"
@@ -321,21 +320,24 @@ log "checking the browser runtime…"
 # to the old lazy-download behavior.
 if [ "\$fresh_install" = "1" ]; then
   log "pre-fetching the browser binaries (~200 MB — the slow part of a cold boot)…"
-  # patchright FIRST — the primary no-license engine: its chromium build is
-  # the patched stealth binary (bundled driver). cloakbrowser's binary
-  # download needs its license key even to FETCH, so it is only worth
-  # pre-fetching when a key is present (the driver ladder then uses it).
+  # patchright FIRST — the primary stealth engine: its chromium build is
+  # the patched stealth binary (bundled driver, no license key needed).
   if "\$PY" -m patchright install chromium >> boot-install.log 2>&1; then
     log "patchright stealth Chromium cached — the browser will launch instantly"
     evt "BROWSER_BINARY_CACHED"
   else
     log "patchright binary pre-fetch failed — the driver will download it on first launch"
   fi
-  if [ -n "\${CLOAKBROWSER_LICENSE_KEY:-}" ] || { "\$PY" -c "import cloakbrowser" >/dev/null 2>&1 && [ -f "\$HOME/.config/cloakbrowser/license.key" -o -f "\$HOME/.cloakbrowser/license.key" ]; }; then
-    if "\$PY" -m cloakbrowser install >> boot-install.log 2>&1; then
-      log "cloakbrowser stealth binary cached (license present)"
+  # Lightpanda (the ladder's PRIMARY rung): official static binary (~40 MB)
+  # into ~/.local/bin. Pre-fetch it here so the first action is instant
+  # too; on failure the driver's own installer retries (with its
+  # direct-release fallback) on first use.
+  if command -v curl >/dev/null 2>&1 && [ ! -x "\$HOME/.local/bin/lightpanda" ]; then
+    log "pre-fetching the lightpanda binary (primary rung)…"
+    if bash -c 'curl -fsSL https://pkg.lightpanda.io/install.sh | bash -s "1.0.6"' >> boot-install.log 2>&1; then
+      log "lightpanda binary cached (primary rung ready)"
     else
-      log "cloakbrowser binary pre-fetch failed — the driver ladder will use patchright"
+      log "lightpanda pre-fetch failed — the driver installer will retry on first use"
     fi
   fi
   if "\$PY" -m playwright install chromium >> boot-install.log 2>&1; then
@@ -358,7 +360,7 @@ log "driver launched (pid \$!) — it will preboot the browser before reporting 
 `;
 
 export const BROWSER_DRIVER_PY_SOURCE = String.raw`#!/usr/bin/env python3
-# OnyxAgent browser driver — CloakBrowser (humanize=True) over a persistent
+# OnyxAgent browser driver — keyless ladder (Lightpanda → patchright →
 # profile, Playwright-driven, file-protocol command loop with a per-action
 # WATCHDOG that guarantees every command eventually resolves.
 import asyncio
@@ -457,9 +459,19 @@ EVT_LOCK = threading.Lock()
 
 
 def event(name, **fields):
-    """Append a structured lifecycle event. Safe from any thread."""
+    """Append a structured lifecycle event. Safe from any thread.
+    PRD §8 diagnostics: every row carries the emitting thread id and the
+    current runtime engine — the two facts the 'no running event loop'
+    forensics always needed (the poison was always THREAD-local: a patched
+    sleep on the command thread, a dead loop on a helper)."""
     try:
-        row = {"ts": int(time.time() * 1000), "event": str(name)}
+        row = {
+            "ts": int(time.time() * 1000),
+            "event": str(name),
+            "thread": threading.current_thread().name,
+        }
+        if runtime is not None and "engine" not in fields:
+            row["engine"] = runtime
         for k, v in fields.items():
             if v is None:
                 continue
@@ -816,7 +828,7 @@ def _unpoison_asyncio():
     uses (EventInfo.value calls asyncio._set_running_loop); per-thread, so
     the live-cast and recording threads are unaffected.
 
-    2026-11-28 — the 'no running event loop' fix: cloakbrowser ALSO
+    2026-11-28 — the 'no running event loop' fix: cloakbrowser ALSO (now
     monkey-patches time.sleep while one of its contexts is open
     (_pumping_sleep routes sleeps >= 0.1s through owner._sync so Windows
     challenge pages keep pumping). After the watchdog SIGKILLs the browser
@@ -836,58 +848,41 @@ def _unpoison_asyncio():
 def _untrack_cloak_sleep_owners():
     """Restore the REAL time.sleep (the 'no running event loop' fix).
 
-    cloakbrowser (humanize=True) replaces time.sleep with _pumping_sleep
-    while any of its contexts is open on this thread, routing sleeps
-    through Playwright's event loop. When that loop dies (watchdog kill,
-    crash, sandbox pause) the patch is STALE: every later time.sleep on
-    this thread ran owner._sync on the dead loop, which raised
-    'no running event loop' / 'Event loop is closed' — or, worse, parked a
-    task on a non-running loop and BUSY-WEDGED the command loop (the
-    browser tool hanging with no output). cloak's own cleanup
-    (_close_with_cleanup -> _untrack_sleep_owner) only runs on a CLEAN
-    context.close(); _reset_browser_state's best-effort close can miss it
-    when the context is already dead. Un-track EVERYTHING through
-    cloak's own API (idempotent, no-op when unpatched/absent) so this
-    thread's sleeps are plain OS sleeps again."""
-    try:
-        from cloakbrowser.browser import (
-            _sleep_owners,
-            _real_sleep,
-            _untrack_sleep_owner,
-        )
-        for owners in list(_sleep_owners.values()):
-            for owner in list(owners):
-                try:
-                    _untrack_sleep_owner(owner)
-                except Exception:
-                    pass
-        if time.sleep is not _real_sleep:
-            time.sleep = _real_sleep
-    except Exception:
-        # cloakbrowser absent (patchright/playwright engine) or its
-        # internals changed — nothing to restore; a patched sleep cannot
-        # exist without the module that patched it.
-        pass
+    HISTORICAL ROOT CAUSE (now REMOVED, Task 58 2026-11-29): cloakbrowser's
+    humanize=True patched time.sleep with _pumping_sleep while any context
+    was open on this thread, routing every sleep through Playwright's event
+    loop; a dead loop left the patch STALE and every later sleep raised
+    'no running event loop' / 'Event loop is closed' or busy-wedged the
+    command loop. cloakbrowser is GONE from the ladder, so the patch source
+    is gone too — this is now pure belt-and-braces: if ANY future library
+    patches time.sleep and the patched call raises, restore the pristine
+    reference captured below and retry. (Historical name kept: this was
+    cloakbrowser's patch when the bug was live.)"""
+    if time.sleep is not _REAL_SLEEP:
+        time.sleep = _REAL_SLEEP
+        try:
+            log("restored the pristine time.sleep (a stale patch was detected)")
+        except Exception:
+            pass
 
 
-# The OS-level sleep, captured BEFORE any cloakbrowser import can patch
-# it — the one reference that is guaranteed unpatched for _safe_sleep.
+# The OS-level sleep, captured at import time — the one reference that
+# is guaranteed pristine for _safe_sleep, whatever any library patches.
 _REAL_SLEEP = time.sleep
 
 
 def _safe_sleep(seconds):
-    """time.sleep that SURVIVES a stale cloakbrowser patch (the 'no
-    running event loop' fix). With a LIVE cloak context the patched sleep
-    is correct (it pumps Playwright's loop) and is used as-is. If the
-    patch raises (dead loop) or a cloak context is gone while time.sleep
-    is still patched, the owners are untracked (restoring the real sleep)
-    and the sleep retried once. The command loop's 0.3s polls go through
-    here so a browser kill can never wedge the driver."""
+    """time.sleep that SURVIVES a stale sleep patch (the permanent 'no
+    running event loop' defense). The patch source (cloakbrowser) was
+    removed in Task 58, but the guard stays: if any library ever patches
+    time.sleep and its patch raises on a dead loop, restore the pristine
+    sleep and retry once. Every driver poll goes through here so no
+    future patch can wedge the command loop."""
     try:
         time.sleep(seconds)
         return
     except Exception as e:
-        log("sleep poisoned (stale cloakbrowser patch: %s) — restoring the real sleep" % (e,))
+        log("sleep poisoned (stale sleep patch: %s) — restoring the real sleep" % (e,))
     _untrack_cloak_sleep_owners()
     _REAL_SLEEP(seconds)
 def _reap_orphan_chromium(verify_sec=3.0):
@@ -897,7 +892,7 @@ def _reap_orphan_chromium(verify_sec=3.0):
     The 'Opening in existing browser session' incident (2026-11-28): the
     old reap fired ONCE at boot_browser() entry with a fixed 0.4s settle.
     But each engine rung can spawn and tear down its OWN chrome (a failed
-    cloak launch leaves its chrome children mid-teardown when rung 2
+    a killed stealth launch leaves its chrome children mid-teardown when rung 2
     fires), and SIGKILL release of the SingletonSocket is asynchronous —
     under load 0.4s raced the ProcessSingleton handshake and the next
     rung's launch was REFUSED with 'profile is already in use'. This
@@ -1036,7 +1031,7 @@ def _reset_browser_state():
     pages = []
     active_idx = 0
     # A dead-but-unstoppable instance can leave the running-loop flag set
-    # AND cloakbrowser's time.sleep patch pointing at the dead loop (the
+    # AND any stale time.sleep patch pointing at the dead loop (the
     # 'no running event loop' wedge) — clear both.
     _untrack_cloak_sleep_owners()
     _unpoison_asyncio()
@@ -1100,7 +1095,6 @@ LIGHTPANDA_UNSUPPORTED = {
 # Rung display name per runtime value (UI badge + logs).
 RUNG_NAMES = {
     "lightpanda": "Lightpanda (headless, DOM+JS, CDP)",
-    "cloakbrowser": "stealth Chromium (CloakBrowser)",
     "patchright": "stealth Chromium (patchright)",
     "chromium": "Chromium (Playwright stock)",
 }
@@ -1310,8 +1304,8 @@ def _condense_launch_error(e):
 
 
 def boot_browser():
-    """Launch the persistent-profile browser: CloakBrowser with
-    humanize=True first, stock Playwright Chromium as the fallback.
+    """Launch the persistent-profile browser on the KEYLESS engine ladder:
+    Lightpanda first, patchright, then stock Playwright Chromium.
 
     Boot hardening (the 'Sync API inside the asyncio loop' fix):
     - stale profile locks are cleared first (a hard-killed Chromium's
@@ -1362,7 +1356,7 @@ def boot_browser():
     # tried FIRST unless the current command asks for visual capabilities
     # (screenshots/recording/scroll-visual), in which case the Chromium
     # stealth rungs serve better and lightpanda is skipped honestly.
-    # On failure the ladder falls through to cloak → patchright → chromium
+    # On failure the ladder falls through to patchright → chromium
     # AND the boot error names lightpanda's failure (fallback disclosure —
     # the PRD forbids silently replacing a requested engine).
     _unpoison_asyncio()
@@ -1400,113 +1394,15 @@ def boot_browser():
     else:
         log("visual capabilities requested — skipping lightpanda (no rendering) for a Chromium rung")
 
-    # -- attempt 1: CloakBrowser (richest stealth — only when licensed) ----
-    # 0.7.3 REQUIRES a license key (env CLOAKBROWSER_LICENSE_KEY or a cached
-    # license file) even for the free tier; without one the launch raises
-    # CloakBrowserLicenseError AFTER a network round-trip. Probing first
-    # keeps unlicensed sandboxes off that path entirely (the browser boots
-    # straight to patchright instead of failing through cloak first).
-    # 2026-11-28 (Settings → CloakBrowser license key): the key now ALSO
-    # arrives via the per-exec env (execInSandbox envs → boot.sh spawn →
-    # driver), and once seen it is PERSISTED to cloak's own default file
-    # (~/.cloakbrowser/license.key, 0600) — the Pro binary reads that file
-    # directly, so later boots + the detached live-cast CDP connection work
-    # even when the env is not re-forwarded on a reconnect.
-    cloak_key = os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()
-    if not cloak_key:
-        try:
-            from cloakbrowser.license import resolve_license_key as _cb_key
-            cloak_key = _cb_key() or ""
-        except Exception:
-            cloak_key = ""
-    # LICENSE VALIDATION GATE (2026-11-28, Cloak completion): a key alone
-    # proves nothing — an invalid/expired one cost a network round-trip
-    # AND a full Pro-binary launch attempt on EVERY boot before falling to
-    # patchright. validate_license() is the module's own gate (24h local
-    # cache, stale-cache fallback when the server is unreachable — so the
-    # offline-sandbox case still boots cloak). A definitive invalid/expired
-    # answer disables cloak for THIS driver process (the session manager
-    # boots a fresh driver when the key changes); an unreachable server
-    # (None) is NOT a denial — the launch itself re-checks.
-    cloak_disabled = False
-    if cloak_key:
-        try:
-            from cloakbrowser.license import validate_license as _cb_validate
-            info = _cb_validate(cloak_key)
-            if info is not None and not info.valid:
-                cloak_disabled = True
-                log("cloak license key REJECTED by the license server (plan: %s) — using the free stealth engine; fix the key in Settings → Browser" % (getattr(info, "plan", "?"),))
-                event("BROWSER_ACTION_FAILED", phase="license", engine="cloakbrowser", detail="license rejected")
-            elif info is not None:
-                log("cloak license valid (plan: %s, expires: %s)" % (info.plan, info.expires))
-        except Exception as e:
-            log("cloak license validation unavailable (%s) — attempting the launch anyway" % (e,))
-    if cloak_key and not cloak_disabled:
-        try:
-            # Persist for cross-boot use. Never logs the key itself.
-            from cloakbrowser.license import save_license_key as _cb_save
-            _cb_save(cloak_key)
-        except Exception as e:
-            log("cloak license key cache write skipped: %s" % (e,))
-    _unpoison_asyncio()
-    event("BROWSER_INITIALIZATION", phase="start", engine="cloakbrowser" if (cloak_key and not cloak_disabled) else "skipped-no-license", headed=HEADED)
-    if cloak_key and not cloak_disabled:
-        try:
-            from cloakbrowser import launch_persistent_context as cb_launch
-            context = _launch_with_profile_retry(
-                lambda: cb_launch(
-                    PROFILE,
-                    humanize=True,
-                    headless=not HEADED,
-                    args=LAUNCH_ARGS,
-                    viewport={"width": 1280, "height": 800},
-                    # THE COMPLETION (2026-11-28): the launch signature accepts
-                    # far more than we passed. What's added vs before:
-                    #   · license_key — ONE key source for the Pro binary,
-                    #     the validation cache AND the launch (env/file
-                    #     forwarding can drop between boot and reconnect; the
-                    #     explicit arg is authoritative).
-                    #   · geoip=True — aligns timezone/locale/geolocation to
-                    #     the egress IP. Without it a mismatched timezone is
-                    #     the cheapest bot signal a site can check (and the
-                    #     sandbox egress region differs from the user's).
-                    # What is deliberately NOT set: proxy (no app proxy infra),
-                    # user_agent/locale/timezone overrides (cloak's own
-                    # fingerprint coherence owns them — overriding one breaks
-                    # the set), human_preset ('default' is the tuned-for-agents
-                    # balance; 'fast' drops too much of the input realism),
-                    # stealth_args (True = the product's full patch set).
-                    license_key=cloak_key,
-                    geoip=True,
-                ),
-                "cloakbrowser",
-            )
-            runtime = "cloakbrowser"
-            _mark_ready("cloakbrowser")
-            log("booted cloakbrowser runtime (humanize=True, geoip, persistent profile)")
-            return
-        except Exception as e:
-            # cloakbrowser stops its internal playwright instance on launch
-            # failure, but that stop can itself fail (warning path) — unpoison
-            # so the fallback below gets a clean thread either way.
-            _unpoison_asyncio()
-            # LICENSE-SPECIFIC FAILURES get their own clear diagnosis: the
-            # Pro binary exits 76-79 for license reasons and cloak wraps
-            # them in CloakBrowserLicenseError with a human-readable
-            # reason (expired, seats exhausted, revoked…). Everything else
-            # is a genuine launch failure (missing binary, sandbox libs…)
-            # and keeps the generic message.
-            if type(e).__name__ == "CloakBrowserLicenseError":
-                log("cloakbrowser LICENSE failure: %s — using the free stealth engine; check Settings → Browser" % (e,))
-                event("BROWSER_ACTION_FAILED", phase="license", engine="cloakbrowser", detail=str(e)[:200])
-            else:
-                boot_error = "cloakbrowser launch failed: %s" % (_condense_launch_error(e),)
-                log(boot_error)
-                event("BROWSER_ACTION_FAILED", phase="boot", engine="cloakbrowser", detail=_condense_launch_error(e))
-    elif cloak_key:
-        log("cloak license key disabled for this session — skipping to the free stealth engine (patchright)")
-    else:
-        log("no cloakbrowser license key — skipping to the free stealth engine (patchright)")
+    # -- (REMOVED 2026-11-29, Task 58) the CloakBrowser rung -------------
+    # cloakbrowser was REMOVED from the execution path entirely: every
+    # distribution of it (verified against the 0.7.3 wheel's own
+    # license.py) requires a license key — even the free tier is an
+    # email-claimed cb_... key (exit 77 without one). It was also the
+    # ROOT CAUSE of the recurring 'browser_error — : no running event
+    # loop': humanize=True patches time.sleep to pump Playwright's loop,
+    # and a dead loop poisoned every later sleep. The ladder is now
+    # keyless end-to-end: lightpanda → patchright → stock chromium.
 
     # -- attempt 2: patchright (FREE patched-Playwright stealth) ----------
     # The Apache-2.0 playwright fork: isolated execution contexts, automation
@@ -1992,7 +1888,7 @@ def playw_err(e):
     cls = type(e).__name__
     msg = str(e)
     if _is_dead_loop_error(msg):
-        # The dead-cloak-loop signature (see _is_dead_loop_error): the
+        # The dead-loop signature (see _is_dead_loop_error): the
         # action ran against a context whose asyncio loop is gone. It is
         # NEVER a permanent action failure — the command loop catches it
         # separately, resets the browser state and retries once. This
@@ -2011,8 +1907,8 @@ def _is_dead_loop_error(msg):
     """True when an exception message is the dead-asyncio-loop signature.
 
     The residual 'browser_error — : no running event loop' reports: an
-    action ran against a cloak context whose loop already died (watchdog
-    SIGKILL of the browser, crash, sandbox pause). cloak's patched
+    action ran against a browser context whose loop already died (watchdog
+    SIGKILL of the browser, crash, sandbox pause). A patched
     dispatcher surfaces the RAW asyncio error — 'no running event loop',
     'Event loop is closed', a task 'attached to a different loop', or
     'Event loop is bound' — which used to fall into the generic
@@ -2028,7 +1924,7 @@ def _is_dead_loop_error(msg):
 
 
 # ── Cloudflare challenge settle (the "Just a moment..." incident, 2026-11-02) ──
-# CloakBrowser defeats FINGERPRINT checks, but the sandbox egress is a
+# patchright defeats FINGERPRINT checks, but the sandbox egress is a
 # datacenter IP, so Cloudflare still interstitials on IP reputation. The
 # PASSIVE challenge auto-clears after ~3-10 s of JS — AFTER domcontentloaded,
 # the exact moment goto() returns; without a settle the agent reads the
@@ -2182,7 +2078,7 @@ def do_type(cmd):
     if clear:
         loc.first.fill("", timeout=12000)
     # Humanized per-character typing when the runtime supports it
-    # (CloakBrowser humanize=True); stock Playwright types instantly.
+    # (humanized engines); stock Playwright types instantly.
     try:
         loc.first.press_sequentially(text, delay=45, timeout=12000)
     except Exception:
@@ -2905,6 +2801,22 @@ def do_state(cmd):
     return out
 
 
+def do_get_url(cmd):
+    """get_url (PRD §5): the ACTIVE tab's current URL + title — the cheap
+    'where am I' action (no boot, no navigation, works on every rung)."""
+    boot_browser()
+    p = active_page()
+    url = p.url or ""
+    title = ""
+    try:
+        title = p.title() or ""
+    except Exception:
+        pass
+    out = state_payload({"success": True, "action": "get_url", "url": url, "title": title})
+    out["output"] = url or "(no page)"
+    return out
+
+
 def do_close(cmd):
     global context, pages, active_idx, ref_map
     # FULL teardown (asyncio-poisoning fix): stopping pw here is essential
@@ -2963,6 +2875,7 @@ HANDLERS = {
     "console": do_console,
     "network": do_network,
     "get_state": do_state,
+    "get_url": do_get_url,
     "close": do_close,
 }
 # ── PER-ACTION WATCHDOG (PRD §6: eliminate infinite execution) ─────────────
@@ -3170,9 +3083,10 @@ def main():
     log("driver loop started (pid %d, watchdog armed)" % os.getpid())
     seen = ""
     sweep_n = 0
+    dead_loop_hits = 0  # dead-loop errors THIS process (2+ → exit, fresh driver)
     while True:
         try:
-            # POLL SLEEP GUARD (the 'no running event loop' fix): a cloak
+            # POLL SLEEP GUARD (the 'no running event loop' fix): a patched
             # context that died between commands (watchdog kill, crash,
             # sandbox pause) leaves time.sleep patched at the dead loop —
             # this poll's 0.3s sleep would raise 'no running event loop'
@@ -3222,15 +3136,17 @@ def main():
                     except Exception as e:
                         if _is_dead_loop_error(str(e)):
                             # DEAD-LOOP RECOVERY (the residual 'browser_error —
-                            # : no running event loop'): the action hit a cloak
+                            # : no running event loop'): the action hit a patched
                             # context whose asyncio loop is gone. NOT an action
                             # failure — reset the browser state (drops the dead
                             # context, restores the real sleep, clears the
                             # poisoned loop flag) and RETRY THE SAME HANDLER
                             # once; boot_browser() inside rebuilds on the
                             # persistent profile and the action goes through.
-                            log("dead event loop detected mid-action (%s) — resetting the browser state and retrying once" % (e,))
-                            event("BROWSER_ACTION_FAILED", phase="dead-loop-retry", action=action, commandId=cid, detail=str(e)[:200])
+                            dead_loop_hits += 1
+                            log("dead event loop detected mid-action (%s) — resetting the browser state and retrying once (hit %d this process)" % (e, dead_loop_hits))
+                            event("BROWSER_ACTION_FAILED", phase="dead-loop-retry", action=action, commandId=cid,
+                                  detail=str(e)[:200], hits=dead_loop_hits)
                             _reset_browser_state()
                             try:
                                 result = handler(cmd)
@@ -3274,8 +3190,20 @@ def main():
             # with this process. The session manager's liveness check sees
             # a dead driver and boots a FRESH one for the next command; the
             # lock cleanup + unpoison in that fresh boot make it succeed.
-            if boot_failed:
-                log("exiting after browser boot failure — a fresh driver boots on the next command")
+            # POISONED-PROCESS EXIT (Task 58, the permanent
+            # 'no running event loop' fix): a dead-loop error that
+            # recurs (2+ hits in ONE driver process) means this
+            # interpreter is untrustworthy — some patch/loop state is
+            # stale beyond in-process repair. Reply first (the client
+            # gets its answer), then EXIT: the session manager's
+            # liveness check sees a dead driver and boots a FRESH
+            # process for the next command. A poisoned process is
+            # never trusted twice.
+            if boot_failed or dead_loop_hits >= 2:
+                why = ("browser boot failure" if boot_failed
+                       else "recurrent dead-loop poisoning (%d hits)" % dead_loop_hits)
+                log("exiting after %s — a fresh driver boots on the next command" % (why,))
+                event("BROWSER_DRIVER_EXIT", reason=why, hits=dead_loop_hits)
                 try:
                     os.remove(READY)
                 except Exception:

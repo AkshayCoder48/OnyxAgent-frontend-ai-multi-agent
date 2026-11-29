@@ -170,7 +170,7 @@ export async function ensureFreshSandbox(
     conversationId?: string | null;
     mode?: "shared" | "separate";
     /** User env vars forwarded to the background browser prepare
-     *  (CLOAKBROWSER_LICENSE_KEY activates the cloakbrowser pre-fetch). */
+     *  (user-configured browser tooling rides along). */
     envVars?: Record<string, string>;
   },
 ): Promise<void> {
@@ -207,16 +207,16 @@ export async function ensureFreshSandbox(
       // or creates a new one.
       await targetE2BClient(t).createSandbox();
       setStoredCreatedAt(t, Date.now());
-      // ZERO-STARTUP-DELAY PREPARE (CloakBrowser + E2B reimplementation):
+      // ZERO-STARTUP-DELAY PREPARE (browser runtime + E2B reimplementation):
       // the sandbox just came up — kick the detached browser runtime
-      // install NOW so the CloakBrowser download runs while the user
+      // install NOW so the browser download runs while the user
       // chats. Fire-and-forget; failures are swallowed (the tool-side
       // boot path reports real errors). The server performs the same
       // kick at creation (createAndCacheSandbox → prepareBrowserRuntime);
       // boot.sh's .boot-lock makes the double-kick harmless, and this one
       // covers rotation flows that reuse an existing server instance.
-      // ctx.envVars (CLOAKBROWSER_LICENSE_KEY above all) ride the kick so
-      // the background pre-fetch can pull the cloakbrowser stealth binary
+      // ctx.envVars ride the kick so the background pre-fetch can pull
+      // the keyless engine stack (patchright binaries, lightpanda)
       // when the user configured a license (Settings → Agent → Browser).
       prepareBrowserInBackground(
         targetE2BClient(t),
@@ -350,7 +350,7 @@ async function performRotation(
         return;
       }
       // A REAL rotation happened (id changed or same-id replacement):
-      // the old sandbox is gone. BROWSER SESSION CACHE (CloakBrowser
+      // the old sandbox is gone. BROWSER SESSION CACHE (browser driver
       // integration): the old driver (and its cached boot promise) is
       // dead. Without this reset the first post-rotation browser action
       // pays a full command timeout (~90s) against a dead driver before
@@ -378,7 +378,7 @@ async function performRotation(
         // prepare in the background so the browser is warm before the
         // next use_browser call (the restored ~/.onyx/browser/profile
         // backup keeps the session state across the swap). envVars ride
-        // along (CLOAKBROWSER_LICENSE_KEY → cloak pre-fetch, same as the
+        // along (user browser envs → pre-fetch, same as the
         // creation-time kick above).
         prepareBrowserInBackground(
           targetE2BClient(t),
@@ -449,7 +449,7 @@ export async function chatSandboxForCtx(
     mode: ctx.sandboxMode ?? "shared",
   };
   // ctx.envVars ride the freshness check (the creation-time background
-  // browser prepare uses them — CLOAKBROWSER_LICENSE_KEY above all).
+  // browser prepare uses them).
   await ensureFreshSandbox(apiKey, {
     ...target,
     envVars: ctx.envVars && Object.keys(ctx.envVars).length > 0 ? ctx.envVars : undefined,
@@ -521,10 +521,10 @@ export async function prewarmSandbox(opts?: {
     const apiKey = userId ? await getEffectiveE2BKey(userId) : null;
     if (!apiKey) return false;
 
-    // USER ENVS (CloakBrowser license fix): resolve the same env-var dict
+    // USER ENVS: resolve the same env-var dict
     // the first tool call will see, so the creation-time browser prepare
-    // this prewarm triggers can pre-fetch the cloakbrowser stealth binary
-    // when CLOAKBROWSER_LICENSE_KEY is configured. Best-effort.
+    // this prewarm triggers can pre-fetch the keyless engine binaries.
+    // Best-effort.
     let envVars: Record<string, string> | undefined;
     try {
       const { settingsService } = await import("@/lib/services");

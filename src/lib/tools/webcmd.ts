@@ -4,9 +4,9 @@
 //
 // OnyxAgent ships two browser engines with different homes:
 //
-//   use_browser  → CloakBrowser INSIDE the user's E2B sandbox (cloud, needs
+//   use_browser  → the sandbox browser INSIDE the user's E2B sandbox (cloud, needs
 //                  an E2B API key) — the default interactive surface.
-//   webcmd       → CloakBrowser on THIS host via the webcmd daemon: no E2B
+//   webcmd       → the stealth browser on THIS host via the webcmd daemon: no E2B
 //                  key required, persistent cookie PROFILES across turns,
 //                  explicit SESSIONS (independent browser windows), Playwright-
 //                  style `browser run` programs, accessibility snapshots, and
@@ -111,7 +111,7 @@ function looksLikeDeadSession(r: WebcmdRouteResult): boolean {
 
 const ACTIONS = ["run", "snapshot", "tabs", "session", "status", "memory"] as const;
 
-const DESCRIPTION = `Drive a REAL stealth browser (CloakBrowser via webcmd) running locally on the server — persistent logged-in sessions, full interactivity, and self-learning site memory. No sandbox key required.
+const DESCRIPTION = `Drive a REAL stealth browser (via webcmd) running locally on the server — persistent logged-in sessions, full interactivity, and self-learning site memory. No sandbox key required.
 
 WHEN TO USE:
 - Sites that need LOGIN or cookies kept across steps (the session + profile persist between calls).

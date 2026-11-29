@@ -60,26 +60,26 @@ describe("browser-driver boot hardening (asyncio poisoning fix)", () => {
     expect(SRC).toContain("SingletonLock");
     const boot = section("def boot_browser", "def ensure_pages");
     const locksAt = boot.indexOf("_clear_stale_profile_locks()");
-    const cloakAt = boot.indexOf("from cloakbrowser import");
+    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
     expect(locksAt).toBeGreaterThan(-1);
-    expect(cloakAt).toBeGreaterThan(-1);
+    expect(lpAt).toBeGreaterThan(-1);
     // Locks are cleared BEFORE the first launch attempt.
-    expect(locksAt).toBeLessThan(cloakAt);
+    expect(locksAt).toBeLessThan(lpAt);
   });
 
   it("unpoisons the asyncio running-loop flag before EVERY launch attempt", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const unpoisonCalls = all(boot, "_unpoison_asyncio()");
     expect(unpoisonCalls.length).toBeGreaterThanOrEqual(3);
-    const cloakImportAt = boot.indexOf("from cloakbrowser import launch_persistent_context");
-    const cloakLaunchAt = boot.indexOf("_launch_with_profile_retry(");
+    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
+    const patchAt = boot.indexOf("from patchright.sync_api import sync_playwright as pr_sync");
     const fallbackStartAt = boot.indexOf("pw = sync_playwright().start()");
-    expect(cloakImportAt).toBeGreaterThan(-1);
-    expect(fallbackStartAt).toBeGreaterThan(cloakImportAt);
-    // One call BEFORE the CloakBrowser attempt…
-    expect(unpoisonCalls[0]!).toBeLessThan(cloakImportAt);
-    // …one after the CloakBrowser failure but BEFORE the fallback start…
-    const between = unpoisonCalls.find((i) => i > cloakLaunchAt && i < fallbackStartAt);
+    expect(lpAt).toBeGreaterThan(-1);
+    expect(patchAt).toBeGreaterThan(lpAt);
+    // One call BEFORE the first (lightpanda) attempt…
+    expect(unpoisonCalls[0]!).toBeLessThan(lpAt);
+    // …one between the lightpanda failure and the patchright start…
+    const between = unpoisonCalls.find((i) => i > lpAt && i < patchAt);
     expect(between).toBeDefined();
     // …and the fallback's own except path unpoisons after a failed stop.
     const fallbackExceptAt = boot.indexOf("except Exception as e:", fallbackStartAt);
@@ -112,9 +112,10 @@ describe("browser-driver boot hardening (asyncio poisoning fix)", () => {
     const exitAt = mainFn.indexOf("os._exit(1)");
     expect(resWriteAt).toBeGreaterThan(-1);
     expect(exitAt).toBeGreaterThan(resWriteAt);
-    // The exit is gated on the boot-failure flag (normal actions keep the
-    // driver alive) — and the flag is initialized for EVERY command path.
-    expect(mainFn).toContain("if boot_failed:");
+    // The exit is gated on the boot-failure flag OR recurrent dead-loop
+    // poisoning (normal actions keep the driver alive) — and the flag is
+    // initialized for EVERY command path.
+    expect(mainFn).toContain("if boot_failed or dead_loop_hits >= 2:");
     expect(mainFn).toContain("boot_failed = False");
     // The reported error is marked recoverable so the model retries.
     expect(mainFn).toContain('"browser_startup_failed"');
@@ -283,7 +284,8 @@ describe("browser-driver boot.sh (creation-time parallel prepare)", () => {
     expect(BOOT).toContain("BROWSER_DOWNLOAD_START");
     expect(BOOT).toContain("BROWSER_DOWNLOAD_COMPLETE");
     expect(BOOT).toContain("BROWSER_BINARY_CACHED");
-    expect(BOOT).toContain("cloakbrowser install");
+    expect(BOOT).toContain("pkg.lightpanda.io/install.sh");
+    expect(BOOT).toContain("patchright install chromium");
     expect(BOOT).toContain("playwright install chromium");
   });
 
@@ -474,48 +476,42 @@ describe.skipIf(!hasPython || !hasPlaywright)(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ENGINE LADDER: Lightpanda PRIMARY (user directive 2026-11-28 — the
-// DOM+JS engine for AI agents, no visual rendering), then the stealth
-// Chromium rungs: cloakbrowser ONLY when a license key exists, patchright
-// (free patched Playwright), stock Chromium last. boot.sh installs the
-// pinned trio and pre-fetches patchright's binary.
+// ENGINE LADDER (Task 58, 2026-11-29 — KEYLESS, cloak REMOVED): Lightpanda
+// PRIMARY (DOM+JS engine for AI agents, no visual rendering), then the
+// stealth Chromium rungs: patchright (free patched Playwright), stock
+// Chromium last. NO license key, NO API key anywhere in the ladder.
 // ─────────────────────────────────────────────────────────────────────────────
-describe("browser-driver engine ladder (lightpanda → cloak-if-licensed → patchright → chromium)", () => {
+describe("browser-driver engine ladder (lightpanda → patchright → chromium, ALL keyless)", () => {
   it("boot_browser tries the engines in ladder ORDER", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
-    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
     const patchAt = boot.indexOf("from patchright.sync_api import sync_playwright as pr_sync");
-    // The STOCK rung's playwright import (the lightpanda rung also imports
-    // playwright — anchor on the rung's own comment to disambiguate).
     const stockAt = boot.indexOf("attempt 3: stock Playwright Chromium");
     expect(lpAt).toBeGreaterThan(-1);
-    expect(cloakAt).toBeGreaterThan(-1);
     expect(patchAt).toBeGreaterThan(-1);
     expect(stockAt).toBeGreaterThan(-1);
-    // Lightpanda is tried FIRST, the stealth engines after it, stock last.
-    expect(lpAt).toBeLessThan(cloakAt);
-    expect(cloakAt).toBeLessThan(patchAt);
+    // Lightpanda is tried FIRST, the stealth engine after it, stock last.
+    expect(lpAt).toBeLessThan(patchAt);
     expect(patchAt).toBeLessThan(stockAt);
   });
 
-  it("the cloakbrowser rung only launches when a license key exists", () => {
+  it("NO cloakbrowser code remains in the execution path (Task 58 removal)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    // Key resolution (env + cloakbrowser's own resolver) gates the attempt.
-    expect(boot).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()');
-    expect(boot).toContain("resolve_license_key as _cb_key");
-    // The gate wraps the launch: 'if cloak_key:' before the cb_launch import.
-    const gateAt = boot.indexOf("if cloak_key:");
-    const importAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
-    expect(gateAt).toBeGreaterThan(-1);
-    expect(importAt).toBeGreaterThan(gateAt);
-    // Skipping (no key) logs and falls through — no BootFailure raise on skip.
-    expect(boot).toContain('log("no cloakbrowser license key');
+    expect(boot).not.toContain("from cloakbrowser import");
+    expect(boot).not.toContain("CLOAKBROWSER_LICENSE_KEY");
+    expect(boot).not.toContain("cb_launch");
+    expect(boot).not.toContain("CloakBrowserLicenseError");
+    // The whole python: no live cloak imports anywhere (docstring history
+    // mentions are fine — imports are what execute).
+    expect(SRC).not.toMatch(/^\s*(from|import)\s+cloakbrowser/m);
+    // The removal marker documents WHY (the PRD's keyless requirement +
+    // the no-running-event-loop root cause).
+    expect(SRC).toContain("(REMOVED 2026-11-29, Task 58) the CloakBrowser rung");
   });
 
-  it("runtime names identify the actual engine (cloakbrowser / patchright / chromium)", () => {
+  it("runtime names identify the actual engine (lightpanda / patchright / chromium)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
-    expect(boot).toContain('runtime = "cloakbrowser"');
+    expect(boot).toContain('runtime = "lightpanda"');
     expect(boot).toContain('runtime = "patchright"');
     expect(boot).toContain('runtime = "chromium"');
     // READY bookkeeping is shared: _mark_ready(rt) emits BROWSER_READY with
@@ -526,6 +522,31 @@ describe("browser-driver engine ladder (lightpanda → cloak-if-licensed → pat
     expect(marks.length).toBeGreaterThanOrEqual(4); // def + 3 call sites
     // The mark emits with the EXACT runtime string passed in.
     expect(boot).toContain('event("BROWSER_READY", runtime=rt, headed=HEADED)');
+  });
+
+  it("the poisoned-process exit: 2+ dead-loop hits end the driver (fresh process next)", () => {
+    // The counter increments on every dead-loop detection…
+    expect(SRC).toContain("dead_loop_hits += 1");
+    // …the exit gate covers poisoning (not just boot failure)…
+    expect(SRC).toContain("if boot_failed or dead_loop_hits >= 2:");
+    expect(SRC).toContain("recurrent dead-loop poisoning");
+    // …and the exit is a hard process exit (never serve from a poisoned
+    // interpreter) with a structured event for the forensics trail.
+    expect(SRC).toContain('event("BROWSER_DRIVER_EXIT", reason=why, hits=dead_loop_hits)');
+    expect(SRC).toMatch(/os\._exit\(1\)/);
+  });
+
+  it("structured events carry thread + engine diagnostics (PRD §8)", () => {
+    expect(SRC).toContain("threading.current_thread().name");
+    expect(SRC).toContain('row["engine"] = runtime');
+  });
+
+  it("get_url action (PRD §5): registered, budgeted, structured reply", () => {
+    expect(SRC).toContain("def do_get_url");
+    expect(SRC).toContain('"get_url": do_get_url');
+    const fn = section("def do_get_url", "def do_close");
+    expect(fn).toContain('"url"');
+    expect(fn).toContain('"title"');
   });
 
   it("the patchright rung self-installs its binary when missing (like stock chromium)", () => {
@@ -544,55 +565,59 @@ describe("browser-driver engine ladder (lightpanda → cloak-if-licensed → pat
   });
 });
 
-describe("browser-driver boot.sh engine ladder install", () => {
-  it("installs the pinned trio (cloakbrowser + patchright + playwright range)", () => {
-    expect(BOOT).toContain("cloakbrowser==0.7.3");
+describe("browser-driver boot.sh engine ladder install (keyless, Task 58)", () => {
+  it("installs the pinned KEYLESS pair (patchright + playwright range, NO cloak)", () => {
     expect(BOOT).toContain("patchright==1.64.4");
     expect(BOOT).toContain("playwright>=1.53,<1.66");
+    expect(BOOT).not.toContain("cloakbrowser==");
+    expect(BOOT).not.toContain("CLOAKBROWSER_LICENSE_KEY");
+    expect(BOOT).not.toContain("import cloakbrowser");
   });
 
-  it("pre-fetches the patchright stealth binary FIRST (the free engine)", () => {
+  it("pre-fetches the patchright stealth binary FIRST, then lightpanda, then stock", () => {
     const patchFetchAt = BOOT.indexOf("-m patchright install chromium");
+    const lpFetchAt = BOOT.indexOf("pkg.lightpanda.io/install.sh");
     const stockFetchAt = BOOT.indexOf("-m playwright install chromium");
     expect(patchFetchAt).toBeGreaterThan(-1);
+    expect(lpFetchAt).toBeGreaterThan(-1);
     expect(stockFetchAt).toBeGreaterThan(-1);
     expect(patchFetchAt).toBeLessThan(stockFetchAt);
-    // The cloakbrowser binary fetch is gated on a license key being present.
-    expect(BOOT).toContain("CLOAKBROWSER_LICENSE_KEY");
+    // The lightpanda pre-fetch is skipped when the binary already exists
+    // (idempotent — never re-download what is cached).
+    expect(BOOT).toContain('.local/bin/lightpanda" ]');
   });
 
-  it("runtime probe accepts EITHER patchright or the cloak pair as warm", () => {
+  it("runtime probe checks the keyless pair only", () => {
     expect(BOOT).toContain("import patchright");
+    expect(BOOT).not.toContain("import cloakbrowser");
   });
 });
 
-// ── CLOAK LICENSE PLUMBING + THE 'no running event loop' FIX (Task 51) ──────
-// Two regressions pinned here:
-//   1. cloakbrowser 0.7.3 monkey-patches time.sleep (_pumping_sleep →
-//      owner._sync) while a humanized context is open. After the watchdog
-//      SIGKILLs the browser or the context dies, the patch pointed at the
-//      dead loop — the driver's own time.sleep(0.3) poll then raised
-//      'no running event loop' / 'Event loop is closed' or busy-wedged the
-//      command loop forever.
-//   2. The license key configured in Settings never REACHED the sandbox:
-//      execInSandbox never forwarded envs, so boot.sh skipped the cloak
-//      binary pre-fetch and the driver ladder fell to patchright even for
-//      licensed users.
-describe("browser-driver: the 'no running event loop' fix (cloak sleep patch)", () => {
-  it("restores the REAL time.sleep when cloak owners die (_untrack_cloak_sleep_owners)", () => {
+// ── THE 'no running event loop' FIX (Task 51) + PERMANENT RETIREMENT (Task 58) ──
+// The historical root cause: cloakbrowser 0.7.3 monkey-patched time.sleep
+// (_pumping_sleep → owner._sync) while a humanized context was open; after
+// the watchdog SIGKILLed the browser the patch pointed at a dead loop and
+// every later sleep raised 'no running event loop'. Task 58 REMOVED
+// cloakbrowser entirely (the patch source is gone), but the guards stay
+// forever: _safe_sleep routes every poll through a self-healing wrapper,
+// the pristine reference is captured at import, and a twice-poisoned
+// process exits so a fresh driver takes over.
+describe("browser-driver: the 'no running event loop' fix (permanent guards)", () => {
+  it("restores the REAL time.sleep when a stale patch is detected", () => {
     expect(SRC).toContain("def _untrack_cloak_sleep_owners");
-    // It goes through cloak's OWN API (idempotent, no-op when absent)…
-    expect(SRC).toContain("_untrack_sleep_owner");
-    // …and force-restores the real sleep if anything remains patched.
-    expect(SRC).toContain("_real_sleep");
+    // It force-restores the pristine sleep if anything remains patched.
+    expect(SRC).toContain("time.sleep = _REAL_SLEEP");
+    // …and logs the restoration for the forensics trail.
+    expect(SRC).toContain("restored the pristine time.sleep");
   });
 
-  it("captures the OS-level sleep reference BEFORE any cloak import can patch it", () => {
+  it("captures the OS-level sleep reference at import (pristine forever)", () => {
     expect(SRC).toContain("_REAL_SLEEP = time.sleep");
+    // No cloak import exists to patch it anymore — but the capture stays
+    // BEFORE every function that could run (import-time ordering).
     const captureAt = SRC.indexOf("_REAL_SLEEP = time.sleep");
-    const firstCloakImportAt = SRC.indexOf("from cloakbrowser import");
     expect(captureAt).toBeGreaterThan(-1);
-    expect(firstCloakImportAt).toBeGreaterThan(captureAt);
+    expect(SRC).not.toMatch(/^\s*(from|import)\s+cloakbrowser/m);
   });
 
   it("_reset_browser_state clears BOTH hazards (sleep patch + loop flag)", () => {
@@ -624,138 +649,12 @@ describe("browser-driver: the 'no running event loop' fix (cloak sleep patch)", 
   });
 });
 
-describe("browser-driver: the cloak license key reaches the sandbox", () => {
-  it("boot_browser persists a seen license to cloak's own default file (cross-boot)", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    // The key is resolved from env OR cloak's resolver…
-    expect(boot).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY"');
-    // …and once seen, persisted via cloak's own save (0600, default file —
-    // the Pro binary reads it directly on later boots without env re-forward).
-    expect(boot).toContain("save_license_key as _cb_save");
-    expect(boot).toContain("_cb_save(cloak_key)");
-    // Never logged: the persist failure logs the ERROR, never the key.
-    const persistSlice = boot.slice(
-      boot.indexOf("save_license_key as _cb_save"),
-      boot.indexOf("_unpoison_asyncio()", boot.indexOf("save_license_key as _cb_save")),
-    );
-    expect(persistSlice).not.toMatch(/log\([^)]*cloak_key/);
-  });
-});
-
-// ── CLOAK COMPLETION (Task 54: "re read cloak implementation and add
-// completely") — the missing pieces of the cloakbrowser 0.7.3 integration
-// found by reading the module's real API surface: a pre-launch license
-// VALIDATION gate (validate_license: 24h cache, stale-fallback), explicit
-// license_key= on the launch (one key source), geoip fingerprint
-// coherence, and CloakBrowserLicenseError-specific diagnosis (Pro binary
-// exit codes 76-79). Also the residual 'no running event loop': the Task
-// 51 fix only hardened the command-loop poll; NINE other raw time.sleep
-// sites (live-cast threads, watchdog daemon, boot waits, profile cleanup)
-// still hit cloak's stale monkey-patch after a browser kill.
-describe("browser-driver: cloak completion (license gate + tuned launch)", () => {
-  it("validates the license BEFORE launching cloak (a bad key skips straight to patchright)", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    expect(boot).toContain("validate_license as _cb_validate");
-    // The gate runs BEFORE the launch import and before the key is even
-    // persisted (no point caching a rejected key).
-    const gateAt = boot.indexOf("validate_license as _cb_validate");
-    const importAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
-    const persistAt = boot.indexOf("save_license_key as _cb_save");
-    expect(importAt).toBeGreaterThan(gateAt);
-    expect(persistAt).toBeGreaterThan(gateAt);
-    // A definitive invalid answer disables the cloak rung for the process…
-    expect(boot).toContain("cloak_disabled = True");
-    // …but a server-unreachable (None) result does NOT (offline sandboxes
-    // still launch — the launch itself re-checks).
-    expect(boot).toMatch(/info is not None and not info\.valid/);
-  });
-
-  it("passes license_key explicitly to the launch (one authoritative key source)", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    // Task 55 wrapped the launch in _launch_with_profile_retry (lambda) —
-    // anchor on the rung's import, not the old cb_launch( call.
-    const launch = boot.slice(
-      boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch"),
-      boot.indexOf("runtime = \"cloakbrowser\""),
-    );
-    expect(launch).toContain("license_key=cloak_key");
-  });
-
-  it("enables geoip fingerprint coherence (timezone/locale follow the egress IP)", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    const launch = boot.slice(
-      boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch"),
-      boot.indexOf("runtime = \"cloakbrowser\""),
-    );
-    expect(launch).toContain("geoip=True");
-    // …but does NOT override locale/timezone/user_agent piecemeal (cloak's
-    // own fingerprint coherence owns the set — one override breaks it).
-    expect(launch).not.toMatch(/locale\s*=/);
-    expect(launch).not.toMatch(/timezone\s*=/);
-    expect(launch).not.toMatch(/user_agent\s*=/);
-  });
-
-  it("diagnoses CloakBrowserLicenseError distinctly from launch failures", () => {
-    const boot = section("def boot_browser", "def ensure_pages");
-    // The Pro binary's license exit codes (76-79) arrive as
-    // CloakBrowserLicenseError — matched by type name (the class cannot be
-    // imported before the module is known-present)…
-    expect(boot).toContain('type(e).__name__ == "CloakBrowserLicenseError"');
-    // …logged with the license diagnosis (pointing at Settings → Browser)
-    // instead of a generic launch-failed string.
-    expect(boot).toContain("cloakbrowser LICENSE failure");
-    // And the generic path survives for genuine launch failures.
-    expect(boot).toContain("cloakbrowser launch failed:");
-  });
-});
-
-describe("browser-driver: EVERY sleep survives the stale cloak patch (Task 54 residual fix)", () => {
-  it("no raw time.sleep( call sites remain outside _safe_sleep/_REAL_SLEEP", () => {
-    // The python driver body: every sleep site must route through
-    // _safe_sleep so cloak's dead-loop patch can never wedge ANY thread —
-    // the live-cast flusher/attach loops, the watchdog daemon, the boot
-    // waits and the profile cleanup all run OUTSIDE the command loop the
-    // Task 51 fix covered.
-    //
-    // Line-based scan of the driver source (SRC IS the python template):
-    // a raw sleep is an EXECUTION line starting with optional whitespace
-    // then `time.sleep(`. Comment/docstring mentions of time.sleep never
-    // start a line that way, and `_REAL_SLEEP = time.sleep` is excluded
-    // by name.
-    const lines = SRC.split("\n");
-    const raw: number[] = [];
-    lines.forEach((l, i) => {
-      if (/^\s*time\.sleep\(/.test(l)) raw.push(i);
-    });
-    // The ONE survivor is the try-arm inside _safe_sleep itself.
-    expect(raw.length).toBe(1);
-    const fnStart = lines.findIndex((l) => l.startsWith("def _safe_sleep"));
-    const fnEnd = lines.findIndex((l, i) => i > fnStart && /^def /.test(l));
-    expect(raw[0]!).toBeGreaterThan(fnStart);
-    expect(raw[0]!).toBeLessThan(fnEnd);
-    // The captured real-sleep reference survives (the retry arm).
-    expect(SRC).toContain("_REAL_SLEEP = time.sleep");
-  });
-
-  it("the forever-loops (watchdog daemon, live-cast) use _safe_sleep", () => {
-    // Watchdog daemon: a 0.5s poll that runs for the process lifetime —
-    // if it ever hits the stale patch raw, the watchdog dies silently and
-    // pending actions hang forever (exactly the class of wedge Task 51
-    // fixed for the command loop).
-    expect(SRC).toContain("def watchdog_loop");
-    const wdStart = SRC.indexOf("def watchdog_loop");
-    const wdEnd = SRC.indexOf("\ndef ", wdStart + 4);
-    const wd = SRC.slice(wdStart, wdEnd);
-    expect(wd).toContain("_safe_sleep(0.5)");
-    expect(wd).not.toMatch(/^\s*time\.sleep\(/m);
-    // Live-cast threads: the flusher poll + the attach/retry backoffs.
-    const liveStart = SRC.indexOf("def live_cast_loop");
-    const liveEnd = SRC.indexOf("\ndef ", liveStart + 4);
-    const live = SRC.slice(liveStart, liveEnd);
-    expect(live).toContain("_safe_sleep(");
-    expect(live).not.toMatch(/^\s*time\.sleep\(/m);
-  });
-});
+// ── (REMOVED, Task 58) the cloak-license plumbing describes — the license
+// gate, the key persistence, the validate-license gate, license_key= on
+// the launch, geoip coherence and the CloakBrowserLicenseError diagnosis
+// all tested code that no longer exists: cloakbrowser was removed from
+// the execution path (keyless ladder). The 'no running event loop' guards
+// it shared a file with live on above and below.
 
 // ── TASK 55: the residual 'no running event loop' + 'profile is already
 // in use' browser_startup_failed reports (2026-11-28) ──────────────────────
@@ -835,11 +734,12 @@ describe("browser-driver: profile-in-use recovery on EVERY engine rung (Task 55)
     // …and the retry re-raises anything that is NOT the refusal (missing
     // libs must still fall through the ladder).
     expect(fn).toContain("return launch_fn()");
-    // ALL FIVE launch sites are wrapped (3 rungs + 2 post-install
-    // retries): no direct launch_persistent_context call remains outside
-    // a lambda passed to the wrapper.
+    // ALL launch sites are wrapped (patchright + stock + the post-install
+    // retry — lightpanda CONNECTS over CDP rather than launching): no
+    // direct launch_persistent_context call remains outside a lambda
+    // passed to the wrapper.
     const wrapped = all(SRC, "_launch_with_profile_retry(").length;
-    expect(wrapped).toBeGreaterThanOrEqual(6); // def + 5 call sites
+    expect(wrapped).toBeGreaterThanOrEqual(4); // def + call sites
     const bare = SRC.split("\n").filter(
       (l) =>
         /launch_persistent_context\(/.test(l) &&
@@ -851,8 +751,8 @@ describe("browser-driver: profile-in-use recovery on EVERY engine rung (Task 55)
   it("boot_browser reaps with verification up front too (before the ladder)", () => {
     const boot = section("def boot_browser", "def ensure_pages");
     const reapAt = boot.indexOf("_reap_orphan_chromium()");
-    const cloakAt = boot.indexOf("from cloakbrowser import launch_persistent_context as cb_launch");
+    const lpAt = boot.indexOf("pw.chromium.connect_over_cdp(LIGHTPANDA_CDP)");
     expect(reapAt).toBeGreaterThan(-1);
-    expect(cloakAt).toBeGreaterThan(reapAt);
+    expect(lpAt).toBeGreaterThan(reapAt);
   });
 });

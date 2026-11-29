@@ -1,12 +1,12 @@
 "use client";
 
-// use_browser — THE ONE AI-facing browser tool (CloakBrowser + E2B PRD,
+// use_browser — THE ONE AI-facing browser tool (keyless engine ladder + E2B,
 // reimplementation 2026-11-01).
 //
 // Every browser capability (navigation, interaction, screenshots,
 // snapshots, DOM inspection, JS evaluation, forms, tabs, downloads,
 // uploads) rides this single action-based tool. The runtime underneath
-// (CloakBrowser with humanize=True, standard-Chromium fallback) executes
+// (Lightpanda → patchright → standard Chromium, all keyless) executes
 // INSIDE the E2B sandbox and is an implementation detail the model never
 // sees — there are no separate browser_navigate / browser_click / … tools.
 //
@@ -39,6 +39,7 @@ const NO_KEY_ERROR =
 /** PRD §5 core action surface. */
 const CORE_ACTIONS = [
   "navigate",
+  "get_url",
   "screenshot",
   "snapshot",
   "click",
@@ -86,6 +87,7 @@ type BrowserAction = (typeof ACTIONS)[number];
  * deadline stays the hard backstop that guarantees a result.
  */
 const ACTION_TIMEOUT_MS: Record<BrowserAction, number> = {
+  get_url: 30_000,
   // navigate: 45 s goto + up to 30 s Cloudflare-settle cap (driver budget 80 s).
   navigate: 105_000,
   screenshot: 65_000,
@@ -127,6 +129,7 @@ WHEN TO USE: ONLY when the page needs real interaction — clicking, typing, log
 
 Pass \`action\` plus only the fields that action needs:
 
+- "get_url" () — the current page URL + title (where am I).
 - "navigate" (url) — open a URL (https://… or http://localhost:PORT for sandbox-local servers). Cloudflare "Just a moment..." interstitials are settled automatically: the passive check is waited out (default ≤ 18 s) and an escalated Turnstile checkbox is clicked humanized; the reply reports the challenge status.
 - "screenshot" (fullPage?) — capture a PNG of the page.
 - "snapshot" () — the page STRUCTURE: title, heading outline, element counts, top interactive elements + a text excerpt.
@@ -313,10 +316,10 @@ registerTool(
         timeoutMs: ACTION_TIMEOUT_MS[action],
         onProgress: progress,
         signal: ctx.signal,
-        // USER ENVS (the CloakBrowser license fix): ctx.envVars carries the
+        // USER ENVS: ctx.envVars carries the
         // user's decrypted env vars (runtime.ts resolves them from settings)
-        // — CLOAKBROWSER_LICENSE_KEY among them. Forwarded into the driver
-        // boot, the key activates the cloakbrowser engine rung (the PRIMARY
+        // user-configured values. Forwarded into the driver boot
+        // (the keyless ladder needs none of them; they serve user tooling
         // stealth engine); without it the ladder falls to patchright.
         envs: ctx.envVars && Object.keys(ctx.envVars).length > 0 ? ctx.envVars : undefined,
       });

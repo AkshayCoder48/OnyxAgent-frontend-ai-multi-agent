@@ -3,7 +3,7 @@
 /**
  * Browser session manager (client side) — REIMPLEMENTATION (2026-11-01 PRD).
  *
- * Boots the sandbox-side browser driver (CloakBrowser, humanize=True,
+ * Boots the sandbox-side browser driver (keyless ladder: Lightpanda →
  * persistent profile) over the existing E2B infrastructure and shuttles
  * commands to it through the file protocol:
  *
@@ -35,7 +35,7 @@
  *     browser install AT SANDBOX CREATION (see /api/sandbox
  *     createAndCacheSandbox); the client additionally calls
  *     prepareBrowserInBackground() after sandbox creation/rotation. The
- *     CloakBrowser download therefore runs WHILE the user chats — the
+ *     runtime download therefore runs WHILE the user chats — the
  *     first use_browser call finds a ready browser instead of paying the
  *     whole install behind its own timeout.
  *
@@ -86,7 +86,7 @@ export const BROWSER_TIMEOUTS = {
    *  progressing instead of hanging the tool call forever. */
   httpCallMs: 25_000,
   /** Boot-poll ceiling when the runtime is ALREADY importable (the
-   *  onyx-cloakbrowser template, or a warm sandbox that installed it
+   *  browser template, or a warm sandbox that installed it
    *  earlier) — the driver starts in seconds; anything past this window
    *  means the sandbox is wedged. */
   bootPollFastMs: 2 * 60_000,
@@ -221,12 +221,12 @@ async function execInSandbox(
   try {
     const stream = client.runCommandStream(command, {
       timeout: timeoutSec,
-      // `envs` (the CloakBrowser license fix): user env vars — crucially
-      // CLOAKBROWSER_LICENSE_KEY — ride EVERY sandbox exec so boot.sh's
-      // binary pre-fetch, the driver's engine ladder AND `python -m
-      // cloakbrowser install` all see the key. The E2B exec env REPLACES
-      // nothing (it merges per-exec), so passing the full user dict is
-      // safe; sanitizeEnvs on the server already caps it.
+      // `envs`: user env vars ride EVERY sandbox exec (boot.sh, the
+      // driver's engine ladder, arbitrary user commands all see them).
+      // The E2B exec env REPLACES nothing (it merges per-exec), so
+      // passing the full user dict is safe; sanitizeEnvs on the server
+      // already caps it. (Task 58: CLOAKBROWSER_LICENSE_KEY is no longer
+      // special — cloakbrowser was removed from the keyless ladder.)
       ...(envs && Object.keys(envs).length > 0 ? { envs } : {}),
     });
     // Bound the WHOLE stream consumption — a fetch that never yields a
@@ -352,17 +352,18 @@ const BOOT_POLL_CMD = [
 ].join("; ");
 
 /** Detects whether the browser runtime is already importable in the
- *  sandbox (onyx-cloakbrowser template, or a warm sandbox that installed it
- *  earlier — cloakbrowser OR patchright, either importable runtime counts)
- *  so the poll window matches reality: template-warm boots in
- *  seconds, cold installs legitimately need minutes. One short command;
- *  ANY probe failure assumes the slow path (safe default). */
+ *  sandbox (onyx browser template, or a warm sandbox that installed it
+ *  earlier — the keyless patchright/playwright pair) so the poll window
+ *  matches reality: template-warm boots in seconds, cold installs
+ *  legitimately need minutes. One short command; ANY probe failure
+ *  assumes the slow path (safe default). */
 const RUNTIME_PROBE_CMD = [
   `PY=python3; command -v python3 >/dev/null 2>&1 || PY=python3.12`,
   `command -v "\$PY" >/dev/null 2>&1 || PY=python`,
-  // patchright is the primary no-license engine (2026-11-24); cloakbrowser
-  // rides along when its license key exists. Either importable → warm.
-  `"\$PY" -c "import patchright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || { "\$PY" -c "import cloakbrowser, playwright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING; }`,
+  // The keyless pair (Task 58): patchright + playwright. Both importable →
+  // warm (lightpanda, the primary rung, is a static binary the driver
+  // installs itself — not part of the pip runtime probe).
+  `"\$PY" -c "import patchright, playwright" >/dev/null 2>&1 && echo RUNTIME_PRESENT || echo RUNTIME_MISSING`,
 ].join("; ");
 
 /** True while boot.sh is STILL RUNNING in this sandbox (the .boot-lock
@@ -394,13 +395,10 @@ export async function ensureBrowserDriver(
   if (!state.bootPromise) {
     state.bootPromise = (async () => {
       try {
-        // USER ENVS (the CloakBrowser license fix): every sandbox exec in
-        // this boot carries the user's env vars — most importantly
-        // CLOAKBROWSER_LICENSE_KEY, which gates the cloakbrowser engine
-        // rung (0.7.3 demands a key even for the free tier). boot.sh uses
-        // it to pre-fetch the stealth binary; the driver ladder uses it
-        // to launch cloakbrowser as the PRIMARY engine and to cache the
-        // key where the sandboxed binary reads it.
+        // USER ENVS: every sandbox exec in this boot carries the user's
+        // env vars (boot.sh, the driver ladder and user commands all see
+        // them). (Task 58: no browser env is special anymore — the ladder
+        // is keyless; cloakbrowser was removed entirely.)
         const bootEnvs = envs && Object.keys(envs).length > 0 ? envs : undefined;
         if (await driverAlive(client)) {
           if (await driverUpToDate(client)) return { ok: true };
@@ -458,7 +456,7 @@ export async function ensureBrowserDriver(
 
         // PRE-FLIGHT RUNTIME PROBE: pick a poll window that matches
         // reality instead of a fixed ceiling for everyone. A template-warm
-        // sandbox (onyx-cloakbrowser) boots in seconds → tight ceiling,
+        // sandbox (browser template) boots in seconds → tight ceiling,
         // wedged sandboxes fail fast. A cold install legitimately needs
         // minutes (pip ladder + ~200 MB binary pre-fetch) → honest ceiling
         // + honest narration.
@@ -474,7 +472,7 @@ export async function ensureBrowserDriver(
         onProgress?.(
           runtimePresent
             ? "Browser runtime found in the sandbox — starting the browser driver…"
-            : "No browser runtime in this sandbox yet — installing patchright (stealth Chromium) + cloakbrowser + playwright and pre-fetching the browser binaries (first run only, up to ~10 minutes)…",
+            : "No browser runtime in this sandbox yet — installing the keyless engine stack (patchright stealth Chromium + playwright) and pre-fetching the browser binaries (first run only, up to ~10 minutes)…",
         );
 
         // DETACHED BOOT (the use_browser-runs-forever fix): boot.sh MUST be
@@ -494,10 +492,10 @@ export async function ensureBrowserDriver(
                 logPath: BOOT_LOG_PATH,
               }) + " && echo booting",
               20,
-              // The license env rides the LAUNCH exec so the DETACHED
-              // boot.sh (pip install + cloakbrowser binary pre-fetch +
-              // driver launch) inherits it — envs on a spawn propagate to
-              // the whole detached process tree.
+              // User envs ride the LAUNCH exec so the DETACHED boot.sh
+              // (pip install + binary pre-fetch + driver launch)
+              // inherits them — envs on a spawn propagate to the whole
+              // detached process tree.
               bootEnvs,
             ),
             t_("httpCallMs"),
@@ -592,7 +590,7 @@ export async function ensureBrowserDriver(
 
 /**
  * Kick the browser boot WITHOUT waiting for it. Called at sandbox creation
- * and after sandbox rotation (see sandbox-rotation.ts) so the CloakBrowser
+ * and after sandbox rotation (see sandbox-rotation.ts) so the browser
  * runtime install + binary download run in the background WHILE the user
  * chats; the first use_browser call then typically finds a READY driver.
  * Fire-and-forget: every failure is swallowed (the awaited
@@ -676,9 +674,8 @@ export async function sendBrowserCommand(
     /** Cancellation — the agent tool context's abort signal. Aborting
      *  resolves immediately with a structured cancelled result. */
     signal?: AbortSignal;
-    /** User env vars (CLOAKBROWSER_LICENSE_KEY above all) forwarded into
-     *  the driver boot so the cloakbrowser engine rung activates when a
-     *  license is configured. */
+    /** User env vars forwarded into the driver boot (the keyless ladder
+     *  needs none of them; they serve user-configured tooling). */
     envs?: Record<string, string>;
   },
 ): Promise<BrowserCommandResult> {

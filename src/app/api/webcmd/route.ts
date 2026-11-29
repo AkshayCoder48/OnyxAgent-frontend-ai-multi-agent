@@ -2,9 +2,9 @@
  * WEBCMD BRIDGE — server-side executor for the webcmd agent-browser CLI
  * (https://github.com/agentrhq/webcmd).
  *
- * OnyxAgent's primary browser surface (`use_browser`) executes CloakBrowser
+ * OnyxAgent's primary browser surface (`use_browser`) executes the sandbox browser
  * inside the user's E2B sandbox. webcmd is the complementary LOCAL engine:
- * a self-learning browser daemon (CloakBrowser stealth Chromium, headed)
+ * a self-learning browser daemon (stealth Chromium, headed)
  * running on THIS host, with persistent cookie profiles, explicit sessions,
  * Playwright-style `browser run` programs and per-site sitemap memory.
  *
@@ -89,7 +89,7 @@ function spawnDetached(command: string, args: string[]) {
   return child;
 }
 
-/** Ensure the Xvfb virtual display is up (headed CloakBrowser needs it). */
+/** Ensure the Xvfb virtual display is up (headed browsers need it). */
 async function ensureXvfb(): Promise<void> {
   if (await x11Alive()) return;
   try {

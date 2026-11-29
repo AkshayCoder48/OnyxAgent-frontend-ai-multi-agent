@@ -32,7 +32,7 @@
 /** Bump when the runner script below changes — the deploy path rewrites the
  *  file into the sandbox whenever the stamp mismatches. v2: FR-1.3 api_key_pool
  *  rotation (429/401 → advance to the next key in the pool, up to 3 rotations).
- *  v3: native use_browser — the background agent can drive the CloakBrowser
+ *  v3: native use_browser — the background agent can drive the sandbox browser
  *  driver through its file protocol (PRD §10: browser tasks survive the
  *  frontend disconnecting).
  *  v7: EXECUTION-PROOF TELEMETRY (PRD §3/§7/§8) — every provider request
@@ -106,7 +106,7 @@ READ_CHUNK_CHARS = 24000
 # ---------------------------------------------------------------------------
 # Tool schemas (OpenAI function format) — the sandbox-native surface. These
 # are ALL sandbox-confined operations (terminal + filesystem inside the
-# sandbox + the todos manifest + the sandbox-resident CloakBrowser driver
+# sandbox + the todos manifest + the sandbox-resident browser driver
 # via its file protocol), which is what makes an UNATTENDED loop safe: there
 # is no host access from in here.
 # ---------------------------------------------------------------------------
@@ -207,7 +207,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "use_browser",
-            "description": "Browse and interact with websites in the sandbox's real browser (CloakBrowser) — persistent session (cookies kept), multiple tabs. Actions: navigate (url), click (target), type (target, text, submit?), press (key), scroll (direction?, amount?), wait (ms? | selector? | text?), extract_text (), read (), inspect (filter?, limit?) — interactive elements with refs, snapshot () — page structure, screenshot (fullPage?), evaluate (code), select (target, value), upload (target, files), download (url? | target?), new_tab (url?), switch_tab (tab), close_tab (tab?), back / forward / reload, close. Targets: CSS selector, 'text=…', 'xpath=…', 'ref=eNN', or objects like {role, name} / {text} / {label} / {placeholder}. Only for pages needing real interaction; plain reading of static pages should use run_terminal with curl instead when possible.",
+            "description": "Browse and interact with websites in the sandbox's real browser (keyless engine ladder) — persistent session (cookies kept), multiple tabs. Actions: navigate (url), get_url (), click (target), type (target, text, submit?), press (key), scroll (direction?, amount?), wait (ms? | selector? | text?), extract_text (), read (), inspect (filter?, limit?) — interactive elements with refs, snapshot () — page structure, screenshot (fullPage?), evaluate (code), select (target, value), upload (target, files), download (url? | target?), new_tab (url?), switch_tab (tab), close_tab (tab?), back / forward / reload, close. Targets: CSS selector, 'text=…', 'xpath=…', 'ref=eNN', or objects like {role, name} / {text} / {label} / {placeholder}. Only for pages needing real interaction; plain reading of static pages should use run_terminal with curl instead when possible.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -666,7 +666,7 @@ def save_todos(todos):
 TODO_STATUSES = ("not_planned", "in_progress", "done", "not_done")
 
 # ---------------------------------------------------------------------------
-# use_browser — native bridge to the sandbox-resident CloakBrowser driver
+# use_browser — native bridge to the sandbox-resident browser driver
 # (PRD §10: browser tasks survive the frontend disconnecting). The driver
 # (deployed at sandbox creation by /api/sandbox prepareBrowserRuntime)
 # speaks the file protocol: write cmd.json → poll res-<id>.json. The
