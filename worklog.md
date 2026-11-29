@@ -1615,3 +1615,25 @@ Work Log:
 
 Stage Summary:
 The probe is now correct on real APIs: cloakbrowser by its genuine __version__, playwright by importlib.metadata, missing packages as clean probe failures. The version enforcement Task 60 added is fully preserved — this fix only repairs HOW the version is read, not WHAT it enforces.
+
+## Task 62 — tool rename (UI-only): run_terminal → "Execute Code", run_python → "Execute Python Code", shared SquareTerminal icon
+
+Date: 2026-11-29
+Agent: main (Z.ai Code)
+Task: User directive — "Change the run terminal tool name to Execute Code and same svg and Execute Python Code": the terminal tool's displayed name becomes "Execute Code" with the SAME icon as the Python tool, and the Python tool reads "Execute Python Code".
+
+Work Log:
+- Per the 2026-11-01 plain-names directive, this is UI-ONLY: registry names (run_terminal / run_python), dispatch, persistence, and permissions are untouched — only what renders changes.
+- tool-call-card.tsx: run_terminal gets an exact label branch "Execute Code" (previously fell through the humanizer as "Run Terminal"); run_python branch updated "Execute Python code" → "Execute Python Code"; icon: run_terminal now uses SquareTerminal (same SVG as run_python; was generic Wrench).
+- approval-gate.ts: operationLabelFor(run_terminal) "Run terminal command" → "Execute Code" (approval prompt title).
+- agent-step-captions.ts: live caption "Running a terminal command" → "Executing code" (parallel with "Executing Python code").
+- agent-friendly-steps.ts: timeline verbs "Ran a command / Running a command" → "Ran code / Executing code" (SquareTerminal already shared here).
+- tool-stack-summaries.ts: "Ran N Command(s)" → "Ran N Code Execution(s)"; run_python aligned → "Ran N Python Code Execution(s)".
+- create-project-dialog.tsx: resources picker "Terminal (run_terminal)" → "Execute Code (terminal)".
+- Stale comments updated (tool-call-card live-caption example, project.ts label example).
+- TESTS: 4 regression pins added (tool-display-names.test.ts) — operationLabelFor, step captions, stack-summary nouns, and a banned-phrase scan ("terminal command"/"Run Terminal"/"Execute Python code") over TOOL_DISPLAY_NAMES. One pin initially used require() in ESM (my bug) — rewritten as an import-based banned-phrase scan.
+
+Stage Summary:
+The two execution tools now present as one visual family: "Execute Code" and "Execute Python Code", both under the SquareTerminal icon. 1258/1258 green (89 files), build exit 0, acceptance scan ALL PASS, zero stale labels in user-facing surfaces.
+
+Verification: full vitest suite; next build; grep acceptance (no "Run terminal command"/"Running a terminal command"/"Ran a command"/"Terminal (run_terminal)" outside tests).

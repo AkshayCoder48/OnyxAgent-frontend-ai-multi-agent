@@ -106,7 +106,7 @@ const RULES: Record<string, TenseRule> = {
   create_file_chunk: { past: "Created a file", present: "Creating a file", icon: FilePlus },
   delete_file: { past: "Removed a file", present: "Removing a file", icon: FileMinus },
   create_folder: { past: "Created a folder", present: "Creating a folder", icon: FolderOpen },
-  run_terminal: { past: "Ran a command", present: "Running a command", icon: SquareTerminal },
+  run_terminal: { past: "Ran code", present: "Executing code", icon: SquareTerminal },
   run_python: { past: "Ran Python code", present: "Executing Python code", icon: SquareTerminal },
 
   // ── Charts, questions, plans ───────────────────────────────────────────

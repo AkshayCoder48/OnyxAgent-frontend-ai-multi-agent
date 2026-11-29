@@ -142,7 +142,7 @@ export function operationLabelFor(
   if (toolName === "composio_execute_tool") return "Run connector action";
   if (toolName === "delete_file") return "Delete sandbox file";
   if (toolName === "delete_folder") return "Delete sandbox folder";
-  if (toolName === "run_terminal") return "Run terminal command";
+  if (toolName === "run_terminal") return "Execute Code";
   if (toolName === "manage_chats") return "Manage conversations";
   // Generic: "manage_todo" → "Manage todo".
   const pretty = toolName

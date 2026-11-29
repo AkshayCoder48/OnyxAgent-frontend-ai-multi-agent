@@ -341,7 +341,7 @@ export function CreateProjectDialog({
             key: "terminal:terminal",
             resource_type: "terminal",
             resource_id: "terminal",
-            label: "Terminal (run_terminal)",
+            label: "Execute Code (terminal)",
             defaultPermission: perm("run_terminal"),
             hint: "Command execution inside the sandbox.",
           },

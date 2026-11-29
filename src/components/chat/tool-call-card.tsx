@@ -1071,7 +1071,9 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
                                 : toolCall.name === "web_fetch" || toolCall.name === "fetch_url"
                                   ? "Web Page"
                                   : toolCall.name === "run_python"
-                    ? "Execute Python code"
+                    ? "Execute Python Code"
+                    : toolCall.name === "run_terminal"
+                    ? "Execute Code"
                     : !toolCall.name || toolCall.name.startsWith("pending-")
                       ? "Composing…"
                       : // UI-ONLY plain display name (user directive 2026-11-01):
@@ -1106,7 +1108,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
                 ? MessageCircleQuestion
                 : isFileDownload
                   ? Download
-                  : isRunPython
+                  : isRunPython || toolCall.name === "run_terminal"
                     ? SquareTerminal
                     : toolCall.name === "create_file" || toolCall.name === "write_file" || toolCall.name === "create_file_chunk"
                       ? FilePlus
@@ -1417,7 +1419,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
 // Long-running tools (run_terminal, run_python) sit in this state for tens of
 // seconds; without a dedicated panel the expanded card would be visually
 // empty. The panel surfaces:
-//   - A spinner + the live caption (e.g. "Running a terminal command")
+//   - A spinner + the live caption (e.g. "Executing code")
 //   - The most relevant arg (command / code / url / query) so the user can
 //     see exactly what's executing
 //   - LIVE streaming output (stdout/stderr) as it arrives via `tool_output`

@@ -73,8 +73,8 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   code_web_session: rule("Ran", "Web Session"),
 
   // Code exec & app building
-  run_python: rule("Ran", "Python Script", "Python Scripts"),
-  run_terminal: rule("Ran", "Command"),
+  run_python: rule("Ran", "Python Code Execution", "Python Code Executions"),
+  run_terminal: rule("Ran", "Code Execution", "Code Executions"),
   webcmd: rule("Ran", "Command"),
   create_app: rule("Created", "App"),
   run_build: rule("Ran", "Build"),

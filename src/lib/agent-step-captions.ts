@@ -32,7 +32,7 @@ const EXACT_CAPTIONS: Record<string, string> = {
   list_files: "Listing files",
   create_folder: "Creating a folder",
   delete_folder: "Deleting a folder",
-  run_terminal: "Running a terminal command",
+  run_terminal: "Executing code",
   set_env_var: "Setting an environment variable",
   list_chats: "Looking up past chats",
   read_chat: "Reading a past chat",

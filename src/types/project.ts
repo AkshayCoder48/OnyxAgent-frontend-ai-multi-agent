@@ -100,7 +100,7 @@ export interface ApprovalRequest {
   id: string;
   project_id: string | null;
   conversation_id: string;
-  /** Human label, e.g. "Run terminal command". */
+  /** Human label, e.g. "Execute Code". */
   operation_type: string;
   tool_name: string;
   operation_parameters: Record<string, unknown>;

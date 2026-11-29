@@ -14,7 +14,39 @@
  *   - empty/garbage inputs pass through safely.
  */
 import { describe, expect, it } from "vitest";
-import { toolDisplayName } from "./tool-display-names";
+import { toolDisplayName, TOOL_DISPLAY_NAMES } from "./tool-display-names";
+
+// TASK-62 PIN (user directive 2026-11-29): run_terminal / run_python render
+// as "Execute Code" / "Execute Python Code" — same plain-language family,
+// same SquareTerminal icon (asserted in tool-call-card), never the raw
+// registry identifier or "Run terminal command".
+describe("execute-code labels (Task 62)", () => {
+  it("approval-gate operationLabelFor renders the new labels", async () => {
+    const { operationLabelFor } = await import("./agent/approval-gate");
+    expect(operationLabelFor("run_terminal")).toBe("Execute Code");
+  });
+
+  it("step captions use the executing-code phrasing", async () => {
+    const mod = await import("./agent-step-captions");
+    expect(mod.toolCaption("run_terminal")).toBe("Executing code");
+    expect(mod.toolCaption("run_python")).toBe("Executing Python code");
+  });
+
+  it("stack summaries use the code-execution nouns", async () => {
+    const { TOOL_SUMMARY_RULES } = await import("./tool-stack-summaries");
+    expect(TOOL_SUMMARY_RULES.run_terminal.one).toBe("Code Execution");
+    expect(TOOL_SUMMARY_RULES.run_python.one).toBe("Python Code Execution");
+  });
+
+  it("registry names never leak (no 'terminal command' phrasing anywhere)", () => {
+    // If an override is ever added for run_terminal / run_python it must
+    // be the Execute-Code family — never "Run terminal command" style.
+    const banned = ["terminal command", "Run Terminal", "Execute Python code"];
+    for (const [name, label] of Object.entries(TOOL_DISPLAY_NAMES)) {
+      for (const b of banned) expect(`${name}:${label}`).not.toContain(b);
+    }
+  });
+});
 
 describe("toolDisplayName — the called-out custom-tools family", () => {
   it("renders the umbrella and every granular as the plain noun", () => {
