@@ -14,8 +14,8 @@ import type { ToolCall } from "@/types";
  *    model's source of truth), behind the same whole-row disclosure
  *    pattern every tool uses.
  *  - No iframe, no webpage snapshot — visual browsing belongs to the
- *    Browser tool (BrowserLivePanel + use_browser cards). Web Fetch
- *    retrieves information; it does not preview sites.
+ *    cloak-browser skill (run_python). Web Fetch retrieves information;
+ *    it does not preview sites.
  *
  * Event-driven only: everything shown comes from the tool call's own args
  * and result payload.

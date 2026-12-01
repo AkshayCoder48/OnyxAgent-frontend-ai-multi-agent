@@ -78,8 +78,8 @@ describe("filterToolsForRequest — surfaces", () => {
     expect(got.has("delete_file")).toBe(false); // hidden granular (files umbrella action)
     expect(got.has("subagents")).toBe(false); // CORE EXTRA umbrella — no intent in "hello there"
     expect(got.has("workflow")).toBe(false); // CORE EXTRA — intent-gated on small models
-    // …while ESSENTIAL tools stay.
-    expect(got.has("use_browser")).toBe(true);
+    // …while ESSENTIAL tools stay (granular names stay hidden behind
+    // their umbrellas — use_browser's retirement changed none of that).
     expect(got.has("web")).toBe(true); // the umbrella carrying web_search/image_search/video_search/web_fetch
     expect(got.has("code_exec")).toBe(true); // the umbrella carrying run_python/run_terminal
   });
@@ -103,7 +103,6 @@ describe("filterToolsForRequest — intent routing", () => {
       lastUserText: "open example.com and click the login button",
       modelContextWindow: 32_000,
     })));
-    expect(got.has("use_browser")).toBe(true);
     expect(got.has("web")).toBe(true); // web_fetch rides as the umbrella's action
   });
 
@@ -185,8 +184,8 @@ describe("usedToolNamesFromHistory", () => {
 
 describe("priorToolUseAnnotation", () => {
   it("renders a compact deduped one-liner", () => {
-    expect(priorToolUseAnnotation(["web_search", "use_browser", "web_search"]))
-      .toBe("[Used tools: web_search, use_browser]");
+    expect(priorToolUseAnnotation(["web_search", "run_python", "web_search"]))
+      .toBe("[Used tools: web_search, run_python]");
   });
 
   it("is empty when no tools were used", () => {

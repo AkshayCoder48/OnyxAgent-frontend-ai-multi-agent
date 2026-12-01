@@ -34,7 +34,6 @@ import {
   sandboxIdStorageKey,
   type E2BClient,
 } from "./client";
-import { prepareBrowserInBackground, resetBrowserSessionCache } from "./browser-session";
 import type { ToolContext } from "@/lib/tools/registry";
 
 // 50 minutes — rotate BEFORE the 1-hour E2B sandbox timeout kills the sandbox.
@@ -207,22 +206,9 @@ export async function ensureFreshSandbox(
       // or creates a new one.
       await targetE2BClient(t).createSandbox();
       setStoredCreatedAt(t, Date.now());
-      // ZERO-STARTUP-DELAY PREPARE (browser runtime + E2B reimplementation):
-      // the sandbox just came up — kick the detached browser runtime
-      // install NOW so the browser download runs while the user
-      // chats. Fire-and-forget; failures are swallowed (the tool-side
-      // boot path reports real errors). The server performs the same
-      // kick at creation (createAndCacheSandbox → prepareBrowserRuntime);
-      // boot.sh's .boot-lock makes the double-kick harmless, and this one
-      // covers rotation flows that reuse an existing server instance.
-      // ctx.envVars ride the kick so the background pre-fetch can pull
-      // the engine stack (cloakbrowser 0.6.5 — the single engine, Task 63)
-      // when the user configured a license (Settings → Agent → Browser).
-      prepareBrowserInBackground(
-        targetE2BClient(t),
-        undefined,
-        envVars && Object.keys(envVars).length > 0 ? envVars : undefined,
-      );
+      // (The retired use_browser tool's detached runtime prepare used to
+      // kick here — the browser now runs through the cloak-browser skill
+      // via run_python/run_terminal, nothing to prewarm.)
     } catch {
       // best-effort — don't block the operation. The next call will retry.
     }
@@ -350,19 +336,11 @@ async function performRotation(
         return;
       }
       // A REAL rotation happened (id changed or same-id replacement):
-      // the old sandbox is gone. BROWSER SESSION CACHE (browser driver
-      // integration): the old driver (and its cached boot promise) is
-      // dead. Without this reset the first post-rotation browser action
-      // pays a full command timeout (~90s) against a dead driver before
-      // the reconnect path re-boots it. The restored
-      // ~/.onyx/browser/profile backup keeps cookies + localStorage
-      // across the rotation.
+      // the old sandbox is gone. (The browser session cache reset retired
+      // with the use_browser tool — the cloak-browser skill's persistent
+      // profile under /home/user/browser-profile survives rotations via
+      // the sandbox backup/restore either way.)
       if (idChanged) {
-        try {
-          resetBrowserSessionCache();
-        } catch {
-          // best-effort — module init order should never break rotation
-        }
         if (t.mode === "separate" && t.conversationId) {
           // Precise eviction — only THIS chat's client is dropped (it
           // reloads its id from its per-chat slot, which we just updated).
@@ -374,17 +352,8 @@ async function performRotation(
           // to pick up the new id (the legacy behavior — unchanged).
           evictAllE2BClients();
         }
-        // The replacement sandbox just came up — kick its browser
-        // prepare in the background so the browser is warm before the
-        // next use_browser call (the restored ~/.onyx/browser/profile
-        // backup keeps the session state across the swap). envVars ride
-        // along (user browser envs → pre-fetch, same as the
-        // creation-time kick above).
-        prepareBrowserInBackground(
-          targetE2BClient(t),
-          undefined,
-          envVars && Object.keys(envVars).length > 0 ? envVars : undefined,
-        );
+        // (Browser prewarm retired with use_browser — the cloak-browser
+        // skill self-installs through run_python/run_terminal when used.)
       }
       // Record the rotation time so we rotate again after the rotation age.
       setStoredCreatedAt(t, Date.now());

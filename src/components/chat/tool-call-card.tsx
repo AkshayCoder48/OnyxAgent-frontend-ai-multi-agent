@@ -47,7 +47,6 @@ import { EditFileDiff } from "./tool-results/edit-diff";
 import { MemoryResult } from "./tool-results/memory";
 import { KnowledgeBaseResult } from "./tool-results/knowledge-base";
 import { WebSessionResult, parseWebSessionResult } from "./tool-results/web-session";
-import { BrowserResult, parseBrowserResult } from "./tool-results/use-browser";
 import { WebPageResult } from "./tool-results/web-page";
 import { ImageInspectionResult } from "./tool-results/image-inspection";
 import { MediaGenerationResult, mediaOperationLabel } from "./tool-results/media-generation";
@@ -965,16 +964,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     [toolCall.name, toolCall.status, toolCall.result],
   );
   const isWebSessionResult = webSessionResultSpec !== null;
-  // use_browser — the ONE unified browser tool: its result card carries the
-  // 🌐 Browser identity (never a Composio integration, PRD §21/§25).
-  const browserResultSpec = useMemo(
-    () =>
-      toolCall.name === "use_browser" && toolCall.status === "completed"
-        ? parseBrowserResult(toolCall.result)
-        : null,
-    [toolCall.name, toolCall.status, toolCall.result],
-  );
-  const isBrowserResult = browserResultSpec !== null;
   // A chart that finishes after this card mounted (live streaming) won't
   // have triggered the initial-state default — expand it on transition.
   // Same for file_download cards and the edit_file diff (the card IS the
@@ -997,7 +986,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   }
 
   const hasSpecialRenderer =
-    isDateTime || isRAGSearch || isWebSearch || isAskUser || isMediaGeneration || isChart || isRunPython || isFileDownload || isAnyDDGSearch || isShowTodo || isManageTodo || isEditDiff || isMemorySave || isMemoryList || isMemorySearch || isImagePreview || isWebSessionResult || isBrowserResult || isWebFetch;
+    isDateTime || isRAGSearch || isWebSearch || isAskUser || isMediaGeneration || isChart || isRunPython || isFileDownload || isAnyDDGSearch || isShowTodo || isManageTodo || isEditDiff || isMemorySave || isMemoryList || isMemorySearch || isImagePreview || isWebSessionResult || isWebFetch;
   const friendlyName = isComposio
     ? // The REAL platform name once branding resolves (GitHub, Slack…);
       // fallback is the platform the call ran through.
@@ -1008,8 +997,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
           ? (toolCall.args.operation as string)
           : undefined,
       )
-    : isBrowserResult
-    ? "Browser"
     : isWebSessionResult
     ? "Web Session"
     : isDateTime
@@ -1084,8 +1071,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
 
   const ToolIcon = isMediaGeneration
     ? Sparkles
-    : isBrowserResult
-    ? Globe
     : isWebSessionResult
     ? Globe
     : isDateTime
@@ -1337,8 +1322,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             <RunningToolPanel toolCall={toolCall} turnId={turnId ?? undefined} />
           ) : toolCall.status === "completed" && isWebSessionResult && webSessionResultSpec ? (
             <WebSessionResult data={webSessionResultSpec} />
-          ) : toolCall.status === "completed" && isBrowserResult ? (
-            <BrowserResult toolCall={toolCall} />
           ) : toolCall.status === "completed" && isDateTime ? (
             <DateTimeResult result={resultText} />
           ) : toolCall.status === "completed" && isRAGSearch ? (

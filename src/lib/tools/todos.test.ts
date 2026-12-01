@@ -4,8 +4,8 @@
 // History: the operator-reported bug rendered in the chat as
 //   {"success":false,"output":null,"error":"Unknown action: "}
 // whenever the model called manage_todo with {"operation":"create",...}
-// (models mix "action" and "operation" — media_generation and use_browser
-// gate on "operation"). The handler now accepts BOTH keys, plus
+// (models mix "action" and "operation" — media_generation gated on
+// "operation"). The handler now accepts BOTH keys, plus
 // todoId/todoId/id aliases, and the schema declares them so strict
 // providers don't strip the arguments.
 import { describe, expect, it, beforeEach } from "vitest";

@@ -189,7 +189,7 @@ function registerMetaTools(): void {
             servers: [],
             tools: [],
             message:
-              "No MCP servers are connected (or none exposed tools this turn). How MCP works here: (1) a server becomes callable when it is REGISTERED in this app as a remote HTTP/SSE endpoint — create one with the manage_mcp tool (action 'create'), then search again; (2) MCP servers installed inside the E2B sandbox (npm/stdio packages) never appear in this catalog — use them by running an MCP client script or the server's CLI in the sandbox (run_terminal); (3) the needed capability may already exist as a built-in tool (web_search, web_fetch, use_browser, run_terminal …) — prefer it when it fits.",
+              "No MCP servers are connected (or none exposed tools this turn). How MCP works here: (1) a server becomes callable when it is REGISTERED in this app as a remote HTTP/SSE endpoint — create one with the manage_mcp tool (action 'create'), then search again; (2) MCP servers installed inside the E2B sandbox (npm/stdio packages) never appear in this catalog — use them by running an MCP client script or the server's CLI in the sandbox (run_terminal); (3) the needed capability may already exist as a built-in tool (web_search, web_fetch, run_python, run_terminal …) or a library skill (browser automation = cloak-browser in /home/user/skills) — prefer it when it fits.",
           },
         };
       }

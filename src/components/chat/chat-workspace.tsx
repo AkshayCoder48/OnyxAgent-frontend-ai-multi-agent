@@ -22,7 +22,6 @@ import { LogsViewer } from "@/components/dev/logs-viewer";
 import { ExecutionProofPanel } from "@/components/dev/execution-proof-panel";
 import { KnowledgeBasePanel } from "@/components/knowledge-base/kb-panel";
 import {
-  AppWindow,
   Blocks,
   Check,
   EllipsisVertical,
@@ -33,7 +32,6 @@ import {
   Menu,
   ScrollText,
 } from "lucide-react";
-import { BrowserLivePanel } from "@/components/chat/browser-live-panel";
 import { useActiveProject } from "@/lib/projects/store";
 import { ProjectChrome } from "@/components/projects/project-chrome";
 import { ProjectHistoryDrawer } from "@/components/projects/project-history-drawer";
@@ -44,7 +42,7 @@ import { prewarmSandbox } from "@/lib/e2b/sandbox-rotation";
 // Shift+F, drawer hits reuse its reveal helper).
 import { GlobalSearchDialog } from "@/components/search/global-search-dialog";
 
-type SidePanel = "platforms" | "files" | "timeline" | "logs" | "knowledge" | "browser" | null;
+type SidePanel = "platforms" | "files" | "timeline" | "logs" | "knowledge" | null;
 
 /* ------------------------------------------------------------------
  * SPLIT WORKSPACE GEOMETRY (PRD §7/§8/§20)
@@ -82,7 +80,6 @@ const PANEL_WIDTH_PREFS = {
   timeline: { storageKey: "timeline-sidebar-width", defaultWidth: 340 },
   logs: { storageKey: "logs-sidebar-width", defaultWidth: 420 },
   knowledge: { storageKey: "kb-sidebar-width", defaultWidth: 380 },
-  browser: { storageKey: "browser-live-width", defaultWidth: 460 },
 } as const;
 
 type DockedPanelId = keyof typeof PANEL_WIDTH_PREFS;
@@ -244,9 +241,7 @@ export function ChatWorkspace() {
   const filesOpen = sidePanel === "files";
   const timelineOpen = sidePanel === "timeline";
   const logsOpen = sidePanel === "logs";
-  const knowledgeOpen = sidePanel === "knowledge";
-  const browserOpen = sidePanel === "browser";
-  // The panel currently occupying the right-hand dock (drives the auto-rail
+  const knowledgeOpen = sidePanel === "knowledge";  // The panel currently occupying the right-hand dock (drives the auto-rail
   // math below) — a "platforms" choice with the key absent closes the dock.
   const activeDockedPanel: DockedPanelId | null =
     platformsOpen
@@ -324,9 +319,7 @@ export function ChatWorkspace() {
             ? timelineOpen
             : panel === "knowledge"
               ? knowledgeOpen
-              : panel === "browser"
-                ? browserOpen
-                : logsOpen;
+              : logsOpen;
     setSidePanel(wasVisible ? null : panel);
   };
 
@@ -376,9 +369,6 @@ export function ChatWorkspace() {
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
-            {/* Browser live view: NO dedicated header button (user directive
-                2026-11-28 — the header browser tab was removed); the panel
-                toggles from the ⋮ menu's "Browser live view" entry below. */}
 
             {/* THE ONE HEADER OPTION (user directive 2026-10-21): every other
                 chat-header button collapsed into a single ⋮ control that
@@ -410,16 +400,6 @@ export function ChatWorkspace() {
                     <span className="flex-1">Export conversation</span>
                   </DropdownMenuItem>
                 )}
-                {/* Browser live view — the docked sandbox-browser panel
-                    (moved here from the header, user directive 2026-11-28). */}
-                <DropdownMenuItem
-                  onClick={() => toggleSidePanel("browser")}
-                  className="gap-2.5"
-                >
-                  <AppWindow className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="flex-1">Browser live view</span>
-                  {browserOpen && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-                </DropdownMenuItem>
                 {/* Knowledge Base — the workspace's persistent knowledge. */}
                 <DropdownMenuItem
                   onClick={() => toggleSidePanel("knowledge")}
@@ -503,25 +483,6 @@ export function ChatWorkspace() {
         <KnowledgeBasePanel />
       </DockedPanel>
 
-      {/* BROWSER LIVE VIEW (user directive 2026-10-21) — the real sandbox
-          browser (stealth Chromium, headed under Xvfb) as a docked panel:
-          JPEG screencast of the active tab + live state, streamed from the
-          driver. The use_browser tool itself stays a plain tool call +
-          output in the chat flow — the watching happens here. */}
-      <DockedPanel
-        id="browser-live-panel"
-        label="Browser"
-        open={browserOpen}
-        onClose={() => setSidePanel(null)}
-        storageKey="browser-live-width"
-        defaultWidth={460}
-        minWidth={320}
-        maxWidth={900}
-        sheetCloseButton
-        sheetClassName="w-[92vw] sm:max-w-md"
-      >
-        <BrowserLivePanel />
-      </DockedPanel>
 
       <DockedPanel
         id="platforms-panel"

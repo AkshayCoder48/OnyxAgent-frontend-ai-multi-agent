@@ -5,7 +5,6 @@ import { ChevronRight, FileText } from "lucide-react";
 import type { ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
 import { CollapsePanel } from "@/components/assistant-ui/elements";
-import { mapBrowserRunStarts } from "@/lib/browser-run-group";
 import { stackSummaryLabel } from "@/lib/tool-stack-summaries";
 
 /**
@@ -35,7 +34,7 @@ interface ToolStackGroupProps {
    *  from (browser continuations included; each browser run counts as
    *  ONE unit so counts match the rows the user sees). */
   toolCalls: readonly ToolCall[];
-  /** The rendered row units (ToolCallCard rows + BrowserUseGroup frames). */
+  /** The rendered row units (ToolCallCard rows). */
   children: React.ReactNode;
 }
 
@@ -63,18 +62,9 @@ export function stackSummary(toolCalls: readonly ToolCall[]): string {
 }
 
 export function ToolStackGroup({ toolCalls, children }: ToolStackGroupProps) {
-  // Unit count — browser continuations fold into their run's frame, so
-  // only run-starts and non-browser calls count. Memoized on the array
-  // identity (the store swaps it immutably only when a tool changes).
-  const unitCount = useMemo(() => {
-    const runs = mapBrowserRunStarts(toolCalls);
-    let units = 0;
-    for (const tc of toolCalls) {
-      if (runs.isContinuation(tc.id)) continue;
-      units += 1;
-    }
-    return units;
-  }, [toolCalls]);
+  // Unit count. Memoized on the array identity (the store swaps it
+  // immutably only when a tool changes).
+  const unitCount = useMemo(() => toolCalls.length, [toolCalls]);
 
   const failedCount = useMemo(
     () => toolCalls.filter((tc) => tc.status === "error").length,

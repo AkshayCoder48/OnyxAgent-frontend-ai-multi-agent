@@ -49,7 +49,9 @@ describe("wire-surface parity — same inputs, same surface", () => {
   const registeredNames = new Set(registered.map((t) => t.name));
 
   it("the registry surface is non-empty and umbrella-shaped", () => {
-    expect(registered.length).toBeGreaterThanOrEqual(20);
+    // Task 65 retired use_browser (19 umbrellas + keepers now — the
+    // browser runs through the cloak-browser skill + code_exec).
+    expect(registered.length).toBeGreaterThanOrEqual(19);
   });
 
   it("EVERY tool the main agent sees is reachable by a subagent (full parity)", () => {

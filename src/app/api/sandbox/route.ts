@@ -51,19 +51,11 @@ import {
   SANDBOX_TODOS_PATH,
   RUNNER_PGREP_PATTERN,
 } from "@/lib/e2b/headless-agent";
-// BROWSER RUNTIME PREPARE (browser + E2B reimplementation, 2026-11-01):
-// the driver source + detached installer shipped to every fresh sandbox so
-// the browser runtime install + ~200 MB binary download run in the
-// background WHILE the user chats — the first use_browser call then finds
-// a ready browser instead of paying the whole install behind its own
-// timeout. browser-driver.ts is plain constants (no "use client") so it is
-// importable here.
-import {
-  BROWSER_DRIVER_PY_SOURCE,
-  BROWSER_BOOT_SH_SOURCE,
-  BROWSER_SANDBOX_PATHS,
-  buildDetachedSpawnCommand,
-} from "@/lib/e2b/browser-driver";
+// (The retired use_browser tool's driver/boot.sh deploy lived here — the
+// browser now runs through the cloak-browser skill via run_python /
+// run_terminal; only the detached-spawn launcher below remains, used by
+// the headless-agent runner's background launch.)
+import { buildDetachedSpawnCommand } from "@/lib/e2b/detached-spawn";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -212,10 +204,11 @@ interface CacheEntry {
  *  the master library (/home/user/skills, 55) BY DEFAULT + new actions
  *  catalog / search_marketplace / install_from_marketplace (live SkillsMP
  *  directory, hundreds of skills); analyze_workspace skill_marketplace.
- *  Version 11 = use_browser digest row updated for the browser
- *  reimplementation (PRD action surface: navigate/click/type/extract_text/
- *  inspect/snapshot/screenshot/wait/back/forward/close + compat aliases). */
-const AGENT_MD_VERSION = 11;
+ *  Version 12 = use_browser tool REMOVED (Task 65): browser automation is now
+ *  the cloak-browser SKILL in the master library, run through run_python/run_terminal
+ *  (self-healing recipes + the optional Pro key via Settings → API Keys); master library
+ *  grew to 56 skills (cloak-browser added). */
+const AGENT_MD_VERSION = 12;
 
 /** Where a sandbox records the Onyx.md version it carries (same stamping
  *  pattern as the master-skills version). Cold-start reconnects read this
@@ -1127,60 +1120,12 @@ async function readJsonFile(sandbox: Sandbox, path: string): Promise<unknown> {
 }
 
 // ============================================================================
-// BROWSER RUNTIME PREPARE — the zero-startup-delay kick (browser + E2B
-// reimplementation, 2026-11-01).
-//
-// "Make the browser download at the same time the sandbox starts": at
-// sandbox CREATION we deploy the browser driver + its detached installer and
-// launch boot.sh under nohup INSIDE the sandbox. The minutes-long runtime
-// install + ~200 MB stealth-Chromium binary download then run in the
-// background while the user chats — the first use_browser call typically
-// finds a READY browser and executes in seconds.
-//
-// The whole prepare is best-effort + hard-bounded (~20s of file writes plus
-// an instant nohup launch): a failure NEVER breaks sandbox creation, and
-// the client-side ensureBrowserDriver path re-deploys + re-launches the
-// same files on first use anyway (boot.sh's .boot-lock makes double-kicks
-// idempotent). Sandboxes created from the browser template
-// (E2B_TEMPLATE_ID) already have everything baked in — boot.sh then only
-// starts the driver with a browser preboot, which is even faster.
+// (BROWSER RUNTIME PREPARE — retired with the use_browser tool, Task 65.
+// The browser now runs through the cloak-browser skill: run_python /
+// run_terminal in the sandbox + the self-healing recipes in
+// /home/user/skills/cloak-browser/SKILL.md.)
 // ============================================================================
 
-async function prepareBrowserRuntime(sandbox: Sandbox): Promise<{ started: boolean; detail?: string }> {
-  const BR = BROWSER_SANDBOX_PATHS;
-  try {
-    await sandbox.files.makeDir(BR.dir);
-    await sandbox.files.write(BR.driver, BROWSER_DRIVER_PY_SOURCE);
-    await sandbox.files.write(BR.bootSh, BROWSER_BOOT_SH_SOURCE);
-    // DETACHED LAUNCH — the use_browser-runs-forever fix: boot.sh must be
-    // spawned via the Popen(start_new_session) launcher. A bare `nohup … &`
-    // kick does NOT survive E2B envd's post-command cleanup (live-probed
-    // 2026-11-01): the direct commands.run kick below waited the full 15s
-    // for its descendant and then THREW TimeoutError (which this catch
-    // swallowed as "skipped" — 15s wasted on EVERY sandbox creation,
-    // though the install survived by accident); through the client's
-    // exec_stream PTY the same kick returned instantly and KILLED boot.sh,
-    // leaving the boot poll to spin to its ceiling. The Popen launcher
-    // returns in ~1s AND the install survives — see
-    // buildDetachedSpawnCommand in browser-driver.ts for the probe table.
-    const res = await sandbox.commands.run(
-      buildDetachedSpawnCommand({
-        cwd: BR.dir,
-        argv: ["bash", "boot.sh"],
-        logPath: BR.bootLog,
-      }) + " && echo browser_boot_kicked",
-      { timeoutMs: 15_000 },
-    );
-    const started = (res.stdout ?? "").includes("browser_boot_kicked");
-    console.log(`[sandbox] browser runtime prepare ${started ? "kicked" : "launched without confirmation"} for ${sandbox.sandboxId}`);
-    return { started, detail: started ? undefined : (res.stderr || res.stdout || "").slice(-200) };
-  } catch (e) {
-    // Best-effort by design: the tool-side boot path handles everything.
-    const detail = e instanceof Error ? e.message : String(e);
-    console.warn(`[sandbox] browser runtime prepare skipped: ${detail.slice(0, 200)}`);
-    return { started: false, detail };
-  }
-}
 
 async function createAndCacheSandbox(
   apiKey: string,
@@ -1228,13 +1173,13 @@ async function createAndCacheSandbox(
     // always-fresh authoritative source — this create-time set is a
     // best-effort baseline for connected sandboxes.
     //
-    // CUSTOM TEMPLATE (browser PRD §2.1): when E2B_TEMPLATE_ID is set
-    // (the operator built e2b-template/Dockerfile — the runtime + the
+    // CUSTOM TEMPLATE (CloakBrowser): when E2B_TEMPLATE_ID is set
+    // (the operator built e2b-template/Dockerfile — cloakbrowser + the
     // stealth Chromium binary baked in), sandboxes start from it and the
-    // browser tool skips its ~280s runtime pip-install. Unset → the default
-    // code-interpreter template, and the browser runtime self-installs on
-    // first use (browser-session.ts). Never hardcode the name: a missing
-    // template on the E2B account would break ALL sandbox creation.
+    // browser skill skips its runtime install. Unset → the default
+    // code-interpreter template, and the cloak-browser skill self-installs
+    // on first use. Never hardcode the name: a missing template on the E2B
+    // account would break ALL sandbox creation.
     sandbox = await createSandbox(SANDBOX_TIMEOUT_MS);
   } catch (createErr) {
     // QUOTA RECOVERY: kill ALL sandboxes on the account and retry.
@@ -1327,13 +1272,6 @@ async function createAndCacheSandbox(
   // reconnect paths: the library lands while the user chats, and the
   // skill tools retry on next use if they beat it.
   ensureMasterSkillsInBackground(sandbox);
-
-  // BROWSER RUNTIME PREPARE — best-effort background kick (browser
-  // driver + boot.sh under the detached Popen launcher). The
-  // client-side ensureBrowserDriver path re-deploys on first use anyway.
-  void prepareBrowserRuntime(sandbox).catch(() => {
-    /* best-effort by design */
-  });
 
   return sandbox;
 }
@@ -1752,23 +1690,6 @@ export async function POST(req: NextRequest) {
       case "create": {
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         return NextResponse.json({ sandboxId: sandbox.sandboxId });
-      }
-
-      // BROWSER PREPARE (browser + E2B reimplementation): explicit
-      // client-triggered kick of the detached browser runtime install —
-      // the same prepare createAndCacheSandbox performs at creation, for
-      // the reconnect/rotation paths where no fresh create happens.
-      // Returns immediately (the install itself runs under nohup inside
-      // the sandbox VM); readiness is polled by the browser session
-      // manager on the next use_browser call.
-      case "browser_prepare": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const r = await prepareBrowserRuntime(sandbox);
-        return NextResponse.json({
-          sandboxId: sandbox.sandboxId,
-          started: r.started,
-          ...(r.detail ? { detail: r.detail } : {}),
-        });
       }
 
       case "exec": {
@@ -2488,159 +2409,6 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      case "browser_live_stream": {
-        // REALTIME BROWSER VIEW (PRD §2-§4) — an SSE stream of the sandbox
-        // browser driver's live cast: `state` events (cursor, action, url,
-        // title, tab, booted/closed flags — live.json, rewritten by the
-        // driver's publisher thread within ~100ms of any change) and `frame`
-        // events (base64 JPEG screencast frames — live.jpg, ~8fps max from
-        // the driver's CDP Page.startScreencast, re-read ONLY when the
-        // driver bumps frameSeq, so an idle page costs zero frame reads).
-        //
-        // One long-lived POST per active browser session — the client reads
-        // it with fetch + a stream reader (EventSource cannot POST the apiKey
-        // body). Ends on client abort, or after BROWSER_LIVE_MAX_MS with a
-        // `bye` (the client reconnects while its session is still running).
-        const encoder = new TextEncoder();
-        const startedAt = Date.now();
-        const BROWSER_LIVE_MAX_MS = 6 * 60_000;
-        const BROWSER_LIVE_POLL_MS = 300;
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            let closed = false;
-            const finish = () => {
-              if (closed) return;
-              closed = true;
-              try {
-                controller.close();
-              } catch {
-                /* already closed */
-              }
-            };
-            const send = (event: string, data: unknown) => {
-              if (closed) return;
-              try {
-                controller.enqueue(
-                  encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
-                );
-              } catch {
-                closed = true;
-              }
-            };
-            // Client abort → stop immediately (the tick loop checks `closed`).
-            req.signal.addEventListener("abort", finish);
-
-            void (async () => {
-              let sandbox: Sandbox;
-              try {
-                sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-              } catch (err) {
-                send("fatal", {
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                finish();
-                return;
-              }
-              send("hello", { sandboxId: sandbox.sandboxId });
-              const LIVE_JSON = "/home/user/.onyx/browser/live.json";
-              const LIVE_JPG = "/home/user/.onyx/browser/live.jpg";
-              let lastSig = "";
-              let lastFrameSeq = -1;
-              let missStreak = 0;
-              let lastBeat = Date.now();
-
-              const tick = async (): Promise<void> => {
-                if (closed) return;
-                if (Date.now() - startedAt > BROWSER_LIVE_MAX_MS) {
-                  send("bye", { reason: "timeout" });
-                  finish();
-                  return;
-                }
-                // Periodic heartbeat comment keeps proxies from idling out.
-                if (Date.now() - lastBeat > 15_000) {
-                  lastBeat = Date.now();
-                  if (!closed) {
-                    try {
-                      controller.enqueue(encoder.encode(`: keepalive\n\n`));
-                    } catch {
-                      closed = true;
-                    }
-                  }
-                }
-                try {
-                  const raw = await sandbox.files
-                    .read(LIVE_JSON, { format: "text" })
-                    .catch(() => null);
-                  if (raw && raw.trim()) {
-                    missStreak = 0;
-                    let state: Record<string, unknown> | null = null;
-                    try {
-                      state = JSON.parse(raw) as Record<string, unknown>;
-                    } catch {
-                      state = null;
-                    }
-                    if (state) {
-                      const c = (state.cursor ?? {}) as { x?: unknown; y?: unknown };
-                      const sig = [
-                        state.seq,
-                        state.frameSeq,
-                        state.url,
-                        state.title,
-                        state.action,
-                        state.closed,
-                        state.booted,
-                        c.x,
-                        c.y,
-                      ].join("|");
-                      if (sig !== lastSig) {
-                        lastSig = sig;
-                        send("state", state);
-                      }
-                      const frameSeq = typeof state.frameSeq === "number" ? state.frameSeq : -1;
-                      if (frameSeq >= 0 && frameSeq !== lastFrameSeq) {
-                        lastFrameSeq = frameSeq;
-                        const bytes = await sandbox.files
-                          .read(LIVE_JPG, { format: "bytes" })
-                          .catch(() => null);
-                        if (bytes && bytes.length > 0) {
-                          send("frame", {
-                            frameSeq,
-                            b64: Buffer.from(bytes).toString("base64"),
-                          });
-                        }
-                      }
-                    }
-                  } else {
-                    // No live.json yet — the driver is still booting (first
-                    // browser action installs + starts it). Tell the client
-                    // periodically so it can show the connecting phase.
-                    missStreak++;
-                    if (missStreak === 1 || missStreak % 33 === 0) {
-                      send("waiting", { ms: Date.now() - startedAt });
-                    }
-                  }
-                } catch {
-                  // transient read error — keep ticking
-                }
-                if (!closed) {
-                  setTimeout(() => void tick(), BROWSER_LIVE_POLL_MS);
-                }
-              };
-              void tick();
-            })();
-          },
-        });
-        return new Response(stream, {
-          headers: {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
-            "x-vercel-no-buffering": "1",
-            "x-accel-buffering": "no",
-          },
-        });
-      }
-
       case "batch_write_bytes": {
         // Binary-safe batch write: files as [{ path, base64 }]. Directories
         // are created implicitly by the E2B write. Used by cloud restore.
@@ -3117,7 +2885,7 @@ export async function POST(req: NextRequest) {
           // commands.run wait 15s for its descendant and then throw
           // TimeoutError — the runner survived only by accident, and the
           // same kick through a PTY KILLS the target outright. See
-          // buildDetachedSpawnCommand in browser-driver.ts.)
+          // buildDetachedSpawnCommand in detached-spawn.ts.)
           const result = await sandbox.commands.run(
             buildDetachedSpawnCommand({
               cwd: DEFAULT_CWD,

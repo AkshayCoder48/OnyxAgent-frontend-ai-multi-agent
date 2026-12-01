@@ -154,7 +154,7 @@ export function strictestPermission(
  *  - `manage_env_var` / the storage & kv umbrellas — their deletes are
  *    ACTION-level, and a tool-level entry would over-gate the reads; gate
  *    them in the PolicyEditor if wanted.
- *  - use_browser's download action — action-level, same reason. */
+ */
 export const APPROVAL_MODE_TOOLS = {
   destructive: ["delete_file", "delete_folder"],
   external: ["composio_execute_tool", "send_file", "send_folder"],

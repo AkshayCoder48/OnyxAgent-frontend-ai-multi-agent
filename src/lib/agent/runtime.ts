@@ -61,6 +61,7 @@ import { ONYX_MD_DIGEST, ONYX_MD_DIGEST_TOOLS } from "@/lib/agent/onyx-md-digest
 import { promptKb } from "@/lib/agent/tool-digest";
 import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wait";
 import { conversationService, settingsService } from "@/lib/services";
+import { mergeSandboxEnvVars } from "./sandbox-env";
 import { clearSkipWait, getSkipWaitRace } from "@/lib/agent/skip-wait";
 import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
 import { readChatTheme, genuiThemePromptBlock } from "@/lib/genui/theme";
@@ -1097,7 +1098,7 @@ async function streamRound(
   //
   // BEGIN-OF-TURN RESET: a noTools step learned on an earlier turn's generic
   // 400 (content-filter false positive) must NOT strip this turn's tools —
-  // use_browser et al. get a fresh chance every turn ("browser tool isn't
+  // previously-stripped tools get a fresh chance every turn ("tool isn't
   // available in this mode" fix).
   beginTurnWireCompat(provider.baseUrl, provider.model);
   const wireMode = getWireCompat(provider.baseUrl, provider.model);
@@ -1211,8 +1212,8 @@ async function streamRound(
         // never learned, never persisted (param-policy refuses them; see
         // isToolParam). A 400 naming tools is too often a content-filter
         // false positive; the next turn re-attempts with the full tool
-        // surface (use_browser included). This was the root cause of the
-        // "browser tool isn't available in this mode" regression.
+        // surface. This was the root cause of the
+        // "tool isn't available in this mode" regression.
         learnParamBan(provider.baseUrl, provider.model, badParam); // no-op for tool params
         delete body[badParam];
         if (badParam === "reasoning_effort") delete body.thinking; // paired
@@ -2100,18 +2101,18 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
   }
 
-  // OPTIONAL CLOAK KEY (Task 60): the user's CloakBrowser key (Settings →
-  // API keys) rides the sandbox env so boot.sh and the driver's cloak rung
-  // see CLOAKBROWSER_LICENSE_KEY — when set, the LATEST Pro binary is used;
-  // when unset, the KEYLESS free binary (the default). An explicit user-set
-  // env var of the same name always wins (checked first).
-  if (envVars && !envVars.CLOAKBROWSER_LICENSE_KEY && opts.userId) {
-    try {
-      const cloakKey = await settingsService.getDecryptedCloakBrowserApiKey(opts.userId);
-      if (cloakKey) envVars.CLOAKBROWSER_LICENSE_KEY = cloakKey;
-    } catch {
-      // non-fatal — the keyless free binary is the default
-    }
+  // CLOAKBROWSER PRO KEY (Task 65): the optional CloakBrowser key from
+  // Settings → API Keys flows into every code execution as
+  // CLOAKBROWSER_LICENSE_KEY — run_python AND run_terminal both inject
+  // ctx.envVars as the execution env, so the cloak-browser skill
+  // (/home/user/skills) picks it up and launches the newer Pro browser
+  // binary (v155). Without a key the keyless free stealth Chromium runs;
+  // an explicit user env var is NEVER overridden (see mergeSandboxEnvVars).
+  try {
+    const cloakKey = await settingsService.getDecryptedCloakBrowserApiKey(opts.userId);
+    envVars = mergeSandboxEnvVars(envVars, cloakKey);
+  } catch {
+    // Non-fatal — keyless default (the vault may be locked on cold start).
   }
 
   const toolCtx: ToolContext = opts.toolContext ?? {
@@ -2284,12 +2285,12 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         parameters: t.parameters as Record<string, unknown>,
       },
     }));
-  // SINGLE SOURCE OF TRUTH (the "I don't have access to use_browser this
+  // SINGLE SOURCE OF TRUTH (the "I don't have access to <tool> this
   // turn" fix): the tools array AND the prompt's tool list are built from
   // the SAME scoped snapshot. Previously the prompt listed the FULL
   // registry (including run_python / run_terminal / create_file … that are
   // NOT sent), so the model learned the list lies and generalized to "I
-  // don't have access to use_browser this turn" — a hallucination bred by
+  // don't have access to <tool> this turn" — a hallucination bred by
   // our own inconsistency. Now the two can never disagree.
   const initialScopedTools = buildScopedTools();
   let tools: ChatCompletionTool[] = toWireTools(initialScopedTools);
@@ -2335,7 +2336,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     return `${(sp > 60 ? cut.slice(0, sp) : cut).replace(/[,;:.]+$/, "")}…`;
   };
   const toolListText = initialScopedTools.length > 0
-    ? `\n\n## Available Tools (${initialScopedTools.length} total — LIVE registry for THIS turn)\nYou have access to these tools. Use them ONLY by calling them through the FUNCTION-CALLING API (the tool_calls mechanism) — NEVER as plain text ("Thought: ... Action: run_terminal Input: {...}" does nothing).\n\nBuilt-in tools (${documented.length}) — capabilities in the TOOL DIGEST below:\n${documented.map((t) => t.name).join(", ")}${undocumented.length > 0 ? `\n\nDynamic tools (${undocumented.length} — MCP servers / custom tools, active this turn):\n${undocumented.map((t) => `- **${t.name}** — ${firstSentence(t.description)}`).join("\n")}` : ""}\n\nThis list + your active tool definitions are the ONLY source of truth for what you can call this turn — not your memory, not Onyx.md alone. Every tool named here is real and callable, and this list is EXACTLY the set of tool definitions attached to this request.\n\nNEVER claim you lack a tool that is named above. If you suspect a tool might not work (missing key, not configured, site unreachable), CALL IT ANYWAY and report the real error it returns — e.g. never say "I don't have access to the use_browser tool this turn" when use_browser is in this list; call it, and if the browser is not configured the call itself returns a clear, actionable error you can relay. Choose the RIGHT tool for the job: web_fetch is the DEFAULT for reading a page's text (articles, docs, APIs) — use_browser is ONLY for pages that need real interaction (clicks, forms, login, JS, anti-bot walls); spinning up the browser for a plain read is a failure mode, and so is substituting an inferior workaround for the tool a task actually needs.`
+    ? `\n\n## Available Tools (${initialScopedTools.length} total — LIVE registry for THIS turn)\nYou have access to these tools. Use them ONLY by calling them through the FUNCTION-CALLING API (the tool_calls mechanism) — NEVER as plain text ("Thought: ... Action: run_terminal Input: {...}" does nothing).\n\nBuilt-in tools (${documented.length}) — capabilities in the TOOL DIGEST below:\n${documented.map((t) => t.name).join(", ")}${undocumented.length > 0 ? `\n\nDynamic tools (${undocumented.length} — MCP servers / custom tools, active this turn):\n${undocumented.map((t) => `- **${t.name}** — ${firstSentence(t.description)}`).join("\n")}` : ""}\n\nThis list + your active tool definitions are the ONLY source of truth for what you can call this turn — not your memory, not Onyx.md alone. Every tool named here is real and callable, and this list is EXACTLY the set of tool definitions attached to this request.\n\nNEVER claim you lack a tool that is named above. If you suspect a tool might not work (missing key, not configured, site unreachable), CALL IT ANYWAY and report the real error it returns — e.g. never say "I don't have access to <tool> this turn" when it is in this list; call it, and if it is not configured the call itself returns a clear, actionable error you can relay. Choose the RIGHT tool for the job: web_fetch is the DEFAULT for reading a page's text (articles, docs, APIs) — real browser interaction (clicks, forms, login, JS, anti-bot walls) is the cloak-browser SKILL's job, run through run_python/run_terminal (read /home/user/skills/cloak-browser/SKILL.md first); spinning up a browser for a plain read is a failure mode, and so is substituting an inferior workaround for the tool a task actually needs.`
     : "";
 
   const toolKnowledgeBase = `
@@ -2370,7 +2371,7 @@ Discovering and USING the right capability is YOUR job, not the user's. The user
 2. An external app, SaaS, or integration is involved (calendar, email, sheets, repos, tickets, messaging, …) → \`composio_search_tools\` with a plain-language description of the goal; if a matching action is connected, \`composio_execute_tool\` it; if not connected and the task needs it, hand over the \`composio_connect_platform\` link and say what you need authorized.
 3. The task might match a configured MCP server → \`mcp_search_tools\` with what you want to do; call matches with \`mcp_call_tool\`. Empty results are an answer — report that honestly, do not invent tools.
 4. A specialized workflow (documents, design, video, scraping, games, testing …) → \`manage_skill\` action \`list\`/\`catalog\` and pick by purpose; read the chosen SKILL.md, then FOLLOW it.
-5. Real browser interaction (login, click, JS apps, anti-bot) → \`use_browser\`; plain page reading → \`web_fetch\`.
+5. Real browser interaction (login, click, JS apps, anti-bot) → the \`cloak-browser\` skill via \`run_python\`/\`run_terminal\` (read /home/user/skills/cloak-browser/SKILL.md first); plain page reading → \`web_fetch\`.
 6. Custom tools in your tool list by name → call them directly with valid arguments.
 Failure to find a capability is only honest AFTER you searched. Saying "I don't have a tool for that" while \`composio_search_tools\`/\`mcp_search_tools\`/\`manage_skill\` were never called this turn is a BUG in your behavior. Execute — do not describe what you would do, and never claim a capability ran without its real result in hand.
 
@@ -2436,7 +2437,7 @@ MCP (Model Context Protocol) has exactly two halves: a SERVER (a process or HTTP
 2. MCP servers you install or start INSIDE the E2B sandbox (npm stdio servers like \`npx -y @modelcontextprotocol/server-*\`, \`claude mcp add …\`, local processes) are separate processes in that VM. They will NEVER appear in \`mcp_search_tools\` results, and installing them does NOT add tools to your tool list. Do not search the app's MCP catalog for something you installed in the sandbox, and NEVER say "the MCP servers aren't directly accessible as tools in this environment" — that statement is a hallucination about how MCP works.
 3. To USE a stdio/npm MCP server: act as the MCP CLIENT inside the sandbox — write a small Node script using \`@modelcontextprotocol/sdk\` that spawns the server over stdio, lists its tools and calls the one you need, then run it with \`run_terminal\` / \`run_python\`; or use the server's own CLI directly when it has one (often simpler than MCP at that point).
 4. To make a server FIRST-CLASS in your tool list (\`mcp_search_tools\` finds it, \`mcp_call_tool\` runs it): it must be a REMOTE HTTP/SSE endpoint. Add it with \`manage_mcp\` (action "create", transport \`sse\` or \`streamable_http\`) — after that it is callable every turn.
-5. Decision order when the user asks for an MCP tool/capability: (a) \`mcp_search_tools\` — it may already be configured; (b) the server has a hosted HTTP/SSE endpoint → \`manage_mcp\` create, then search + call; (c) it only ships as a stdio/npm package → drive it inside the sandbox via an MCP client script or its CLI; (d) the capability also exists as a built-in tool (web_search, web_fetch, use_browser, run_terminal …) → just use the built-in.
+5. Decision order when the user asks for an MCP tool/capability: (a) \`mcp_search_tools\` — it may already be configured; (b) the server has a hosted HTTP/SSE endpoint → \`manage_mcp\` create, then search + call; (c) it only ships as a stdio/npm package → drive it inside the sandbox via an MCP client script or its CLI; (d) the capability also exists as a built-in tool (web_search, web_fetch, run_python, run_terminal …) or a library skill (cloak-browser in /home/user/skills) → just use that.
 
 ### When to THINK (reasoning) vs ACT (tools)
 - **Think first** for ambiguous/multi-step/unclear-intent tasks; **act immediately** on clear direct commands.
@@ -2516,12 +2517,11 @@ The two custom types take \`html\` / \`css\` / \`js\` props (script runs after m
 ${genuiThemePromptBlock(readChatTheme())}`;
 
   // Live workspace context. CRITICAL (the "I don't have access to
-  // use_browser" fix): `workspaceAvailable` reports the E2B sandbox for
+  // <tool>" fix): `workspaceAvailable` reports the E2B sandbox for
   // FILES/CODE only — local file mode forces it false even when a key is
-  // configured, and use_browser resolves its OWN sandbox key at call time,
-  // so a false value here must NEVER be read as "the browser is
-  // unavailable". The line below says so explicitly.
-  const workspaceStatusText = `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.`;
+  // configured, so a false value here must NEVER be read as "the
+  // sandbox is unavailable" for a tool that is in the list this turn.
+  const workspaceStatusText = `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code — run_python, run_terminal, the cloak-browser skill and every library skill all run in it). Never assume a listed tool is unavailable — call it; an unconfigured tool returns a clear, actionable error.`;
 
   const enhancedSystemPrompt = `${opts.systemPrompt}${toolListText}${toolKnowledgeBase}${workspaceStatusText}`;
 
@@ -2706,7 +2706,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           // tool_calls (strict-gateway pair safety), which left the model
           // with ZERO visibility of its own past tool usage — weakening the
           // behavioral pattern to act at all. A compact one-line annotation
-          // (`[Used tools: web_search, use_browser]`) on assistant messages
+          // (`[Used tools: web_search, run_python]`) on assistant messages
           // that made tool calls restores that signal without any wire-
           // protocol risk.
           const toolAnnotation = priorToolUseAnnotation(m.tool_calls?.map((tc) => tc?.tool_name ?? tc?.name) ?? []);

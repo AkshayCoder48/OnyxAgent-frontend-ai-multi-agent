@@ -199,7 +199,7 @@ export function resetWireCompatForTests(): void {
  * noTools step used to stay learned for the whole session — one generic-400
  * false positive (a content filter, a transient gateway quirk) and every
  * later request for that provider silently shipped WITHOUT tools, so the
- * model truthfully claimed it lacked use_browser and fell back to plain
+ * model truthfully claimed it lacked tools and fell back to plain
  * search. toolText / system steps stay learned (they only change message
  * ENCODING — safe); noTools is the one step that removes CAPABILITY, so it
  * must never outlive the request that learned it. Call at the top of every

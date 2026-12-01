@@ -2,7 +2,7 @@
 
 // webcmd — LOCAL stealth agent-browser (agentrhq/webcmd) on the host side.
 //
-// OnyxAgent ships two browser engines with different homes:
+// OnyxAgent ships two browser paths with different homes:
 //
 //   use_browser  → the sandbox browser INSIDE the user's E2B sandbox (cloud, needs
 //                  an E2B API key) — the default interactive surface.

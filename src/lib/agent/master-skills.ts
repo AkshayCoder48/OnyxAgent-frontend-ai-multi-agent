@@ -11,9 +11,9 @@
  * sandbox at /home/user/skills/MASTER-INDEX.md.
  */
 
-export const MASTER_SKILLS_VERSION = "2026.10.18-0844";
-export const MASTER_SKILLS_COUNT = 55;
-export const MASTER_SKILLS_SHA256 = "64c481c70446ceccbf02bc1d09dd4f6a029d6f47ededfbcc7e38320ed264d8c6";
+export const MASTER_SKILLS_VERSION = "2026.12.01-1017";
+export const MASTER_SKILLS_COUNT = 56;
+export const MASTER_SKILLS_SHA256 = "de9c8b532b1e0cb9609b26b478e48182be2ec70384491d035f66fa82fd03137a";
 
 /** Where the library lives inside every E2B sandbox. */
 export const MASTER_LIBRARY_PATH = "/home/user/skills";
@@ -28,6 +28,7 @@ export interface MasterSkillMeta {
 export const MASTER_SKILLS: readonly MasterSkillMeta[] = [
   { name: "threejs-game-webdev", description: "Complete Three.js GAME + WEB development in one skill — game direction, gameplay systems, AAA graphics, in-game UI, debug/profiling, QA & release, procedural 3D/image/audio generation, PLUS interactive 3D websites: hero sections, product showcases & configurators, scroll-driven scenes, React/Next.js (R3F) integration, web performance and accessibility. The SKILL.md domain map routes to the 10 domain guides in domains/ and their deep references.", category: "3D, Games & Web" },
   { name: "agent-browser", description: "Headless browser automation CLI optimized for AI agents with accessibility tree snapshots and ref-based element selection", category: "Agent Toolbox" },
+  { name: "cloak-browser", description: "Real browser automation in the sandbox — navigate, click, type, log in, screenshot, evaluate JS, and get past anti-bot walls — with CloakBrowser launched directly through run_python (and run_terminal for installs). Self-healing: every known error has an exact fix recipe below. Use for ANY task that needs a real browser; plain page reading is web_fetch's job, never spin up a browser for it.", category: "Agent Toolbox" },
   { name: "elite-longterm-memory", description: "Ultimate AI agent memory system for Cursor, Claude, ChatGPT & Copilot. WAL protocol + vector search + git-notes + cloud backup. Never lose context again. Vibe-coding ready.", category: "Agent Toolbox" },
   { name: "excel-xlsx", description: "Create, inspect, and edit Microsoft Excel workbooks and XLSX files with reliable formulas, dates, types, formatting, recalculation, and template preservation. Use when (1) the task is about Excel, `.xlsx`, `.xlsm`, `.xls`, `.csv`, or `.tsv`; (2) formulas, formatting, workbook structure, or compatibility matter; (3) the file must stay reliable after edits.", category: "Agent Toolbox" },
   { name: "humanizer", description: "Remove signs of AI-generated writing from text. Use when editing or reviewing text to make it sound more natural and human-written. Based on Wikipedia's comprehensive \"Signs of AI writing\" guide. Detects and fixes patterns including: inflated symbolism, promotional language, superficial -ing analyses, vague attributions, em dash overuse, rule of three, AI vocabulary words, negative parallelisms, and excessive conjunctive phrases.", category: "Agent Toolbox" },

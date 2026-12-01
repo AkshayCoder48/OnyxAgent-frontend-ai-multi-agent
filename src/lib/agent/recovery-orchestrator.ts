@@ -215,10 +215,9 @@ export function classifyFailure(
     return { category: "external_blocker", label: "external blocker" };
   }
 
-  // Tool-specific defaults.
-  if (toolName === "use_browser" || toolName === "browser") {
-    return { category: "browser_failure", label: "browser failure" };
-  }
+  // (Task 65: the use_browser tool is gone — browser failures now surface
+  // through run_python and classify by their error PATTERNS above, not by
+  // tool name.)
   return { category: "unknown", label: "unclassified failure" };
 }
 

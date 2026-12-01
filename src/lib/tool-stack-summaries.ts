@@ -64,7 +64,6 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   image_search: rule("Ran", "Image Search", "Image Searches"),
   video_search: rule("Ran", "Video Search", "Video Searches"),
   web_fetch: rule("Fetched", "Page"),
-  use_browser: rule("Browsed", "Page"),
   inspect_elements: rule("Inspected", "Page"),
   bypass_cloudflare: rule("Bypassed", "Cloudflare Check"),
   solve_captcha: rule("Solved", "Captcha"),

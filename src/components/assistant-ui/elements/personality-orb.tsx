@@ -80,7 +80,6 @@ function projectLivePhase(
     for (const c of m.toolCalls ?? []) {
       if (c.status !== "running" && c.status !== "pending") continue;
       anyToolActive = true;
-      if (c.name === "use_browser") return "tool";
     }
     if (anyToolActive) return "tool";
     if (m.isStreaming) {

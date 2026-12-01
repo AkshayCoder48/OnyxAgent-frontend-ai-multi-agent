@@ -4,7 +4,7 @@ import { Camera, Globe } from "lucide-react";
 
 /** Web-session result payload (the RETIRED start_/manage_web_session tools —
  *  kept so OLD conversations in history keep rendering; new browser runs
- *  use use_browser + use-browser.tsx). */
+ *  go through the cloak-browser skill via run_python). */
 export interface WebSessionPayload {
   kind: "web_session";
   ok: boolean;

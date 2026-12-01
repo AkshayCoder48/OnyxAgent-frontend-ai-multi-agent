@@ -101,7 +101,7 @@ export const ESSENTIAL_TOOLS: ReadonlySet<string> = new Set([
   // Conversation & time
   "ask_user", "current_datetime",
   // Web / research (umbrella: web_search / image_search / video_search / web_fetch)
-  "web", "use_browser",
+  "web",
   // Code & execution (umbrella: run_python / run_terminal)
   "code_exec",
   // Files & uploads (umbrella: all file verbs + search_documents + ocr_document)

@@ -27,14 +27,14 @@ describe("classifyFailure — PRD §6 category matrix", () => {
   });
 
   it("classifies browser_startup_failed as browser_failure (Test 1)", () => {
-    const r = classifyFailure("use_browser", {
+    const r = classifyFailure("run_python", {
       error: { type: "browser_startup_failed", message: "profile in use" },
     });
     expect(r.category).toBe("browser_failure");
   });
 
   it("classifies the engine capability gate as environment_limitation", () => {
-    const r = classifyFailure("use_browser", {
+    const r = classifyFailure("run_python", {
       error: { type: "unsupported_capability", message: "no screenshots" },
     });
     expect(r.category).toBe("environment_limitation");
@@ -48,8 +48,8 @@ describe("classifyFailure — PRD §6 category matrix", () => {
   });
 
   it("classifies invalid-arguments refusals (the arg gate)", () => {
-    const r = classifyFailure("use_browser", {
-      error: { code: "MISSING_REQUIRED_FIELD", field: "action" },
+    const r = classifyFailure("run_python", {
+      error: { code: "MISSING_REQUIRED_FIELD", field: "code" },
     });
     expect(r.category).toBe("invalid_arguments");
   });
@@ -75,8 +75,11 @@ describe("classifyFailure — PRD §6 category matrix", () => {
     ).toBe("permission_failure");
   });
 
-  it("falls back to browser_failure for the browser tool, unknown otherwise", () => {
-    expect(classifyFailure("use_browser", { error: { message: "weird" } }).category).toBe("browser_failure");
+  it("browser errors classify by their PATTERNS from run_python; unknown stays unknown", () => {
+    // Task 65: the browser tool is gone — browser failures now surface
+    // through run_python and classify by their error patterns.
+    expect(classifyFailure("run_python", { error: { message: "browser_startup_failed: profile in use" } }).category).toBe("browser_failure");
+    expect(classifyFailure("run_python", { error: { message: "mystery" } }).category).toBe("unknown");
     expect(classifyFailure("run_terminal", { error: { message: "mystery" } }).category).toBe("unknown");
   });
 });
@@ -94,7 +97,7 @@ describe("investigationDirective — the loop under the failure", () => {
   });
 
   it("the browser directive demands genuine effort on the requested engine (Test 5)", () => {
-    const d = investigationDirective("browser_failure", "use_browser", 1, 1);
+    const d = investigationDirective("browser_failure", "run_python", 1, 1);
     expect(d!).toContain("investigate ITS install/boot requirements before substituting");
     expect(d!).toContain("DISCLOSING the switch as a fallback");
   });
@@ -173,65 +176,49 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(src).toContain("Forbidden passive exits");
   });
 
-  it("browser-driver.ts is the single cloakbrowser engine (Task 63: ladder removed)", async () => {
-    const src = await import("node:fs").then((fs) =>
-      fs.readFileSync("src/lib/e2b/browser-driver.ts", "utf8"),
-    );
-    // SINGLE ENGINE: cloakbrowser 0.6.5 is the only launch path.
-    expect(src).toContain("from cloakbrowser import launch_persistent_context as cb_launch");
-    // The removed rungs must not reappear (the lightpanda installer's
-    // 300s timeout was the 4-5 min browser-tool latency).
-    expect(src).not.toContain("LIGHTPANDA_CDP");
-    expect(src).not.toContain("def _lightpanda_serving");
-    expect(src).not.toContain("def _stop_lightpanda");
-    expect(src).not.toContain("curl -fsSL https://pkg.lightpanda.io/install.sh");
-    expect(src).not.toContain('if runtime == "lightpanda"');
-    expect(src).not.toContain("attempt 2: patchright");
-    expect(src).not.toContain("attempt 3: stock Playwright Chromium");
-    // A failed cloak launch raises BootFailure (no silent fallback).
-    expect(src).toContain("raise BootFailure(boot_error)");
-    // OPTIONAL-key invariant (Task 60): the key is read ONLY as an
-    // optional upgrade to the latest Pro binary; when it is unset the
-    // engine stays on the KEYLESS free binary (the default). The key must
-    // never be REQUIRED: strip() + empty-check + default-off kwargs.
-    expect(src).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY", "").strip()');
-    expect(src).toContain('_cb_kwargs = {}');
-    // The capability gate stays as a pass-through call site.
-    expect(src).toContain("def capability_gate");
-  });
-
-  it("use_browser.ts exposes wanted_capabilities in the schema", async () => {
-    const src = await import("node:fs").then((fs) =>
-      fs.readFileSync("src/lib/tools/use_browser.ts", "utf8"),
-    );
-    expect(src).toContain("wanted_capabilities");
-    expect(src).toContain('enum: ["visual"]');
-    // Task 63: the field is wire-compat only (accepted + ignored) — the
-    // single stealth engine renders pixels, so no engine selection text.
-    expect(src).not.toContain("Lightpanda");
-    expect(src).toContain("renders real pixels");
+  it("the browser is the cloak-browser SKILL in the master library (Task 65: tool removed)", async () => {
+    const fs = await import("node:fs");
+    // the skill ships in the library + is indexed
+    const skill = fs.readFileSync("skill-sources/cloak-browser/SKILL.md", "utf8");
+    expect(skill).toContain("name: cloak-browser");
+    expect(skill).toContain("humanize=True");
+    expect(skill).toContain("geoip=False"); // the honest geoip degradation
+    expect(skill).toContain('os.environ.get("CLOAKBROWSER_LICENSE_KEY"');
+    // the self-healing recipes cover the canonical launch failures
+    expect(skill).toContain("geoip2 is required");
+    expect(skill).toContain("playwright>=1.53,<1.65");
+    expect(skill).toContain("SingletonLock");
+    expect(skill).toContain("no running event loop");
+    const ms = fs.readFileSync("src/lib/agent/master-skills.ts", "utf8");
+    expect(ms).toContain('name: "cloak-browser"');
+    // the driver + the tool are REALLY gone
+    expect(() => fs.readFileSync("src/lib/e2b/browser-driver.ts", "utf8")).toThrow();
+    expect(() => fs.readFileSync("src/lib/tools/use_browser.ts", "utf8")).toThrow();
   });
 
   it("runtime.ts: the optional cloak key rides the sandbox env, user-set env wins (Task 60)", async () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync("src/lib/agent/runtime.ts", "utf8"),
     );
-    // injected only when the user has not set their own env var of the
-    // same name, and only when a key is actually saved
-    expect(src).toContain("!envVars.CLOAKBROWSER_LICENSE_KEY");
+    // Task 65: the injection goes through mergeSandboxEnvVars (agent/
+    // sandbox-env.ts — undefined-safe + never overrides an explicit user
+    // env var), so run_python AND run_terminal both carry the key.
+    expect(src).toContain("mergeSandboxEnvVars(envVars, cloakKey)");
     expect(src).toContain("getDecryptedCloakBrowserApiKey");
     // and it NEVER blocks the run on failure — the keyless binary is the default
-    expect(src).toContain("the keyless free binary is the default");
+    expect(src).toContain("Non-fatal — keyless default");
   });
 
   it("chat header has no browser button; the ⋮ menu keeps access", async () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync("src/components/chat/chat-workspace.tsx", "utf8"),
     );
-    // The header button block was removed…
+    // Task 65: the browser UI is ENTIRELY gone — no header button, no
+    // ⋮ menu entry, no docked panel. The browser runs through code
+    // execution now; there is nothing to watch.
     expect(src).not.toContain('title="Browser (live view)"');
-    // …and the menu entry exists.
-    expect(src).toContain("Browser live view");
-    expect(src).toContain("moved here from the header");
+    expect(src).not.toContain("Browser live view");
+    expect(src).not.toContain("browser-live-panel");
+    expect(src).not.toContain('toggleSidePanel("browser")');
   });
 });

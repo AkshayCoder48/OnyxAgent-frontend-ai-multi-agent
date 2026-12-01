@@ -5,10 +5,7 @@ import { cn } from "@/lib/utils";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
-import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
-import { BrowserUseGroup } from "./tool-results/use-browser";
-import { BranchPicker } from "./branch-picker";
-import { mapBrowserRunStarts } from "@/lib/browser-run-group";
+import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";import { BranchPicker } from "./branch-picker";
 import { deriveAgentPhase } from "@/lib/agent/timeline";
 import { useWordTypewriter } from "@/components/assistant-ui/elements/letter-stream";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
@@ -1029,10 +1026,7 @@ export const MessageItem = React.memo(function MessageItem({
   // derive once and streaming re-derivations are limited to real changes.
   const flow = React.useMemo(() => {
     const items = buildFlowItems(parts);
-    const browserRuns = mapBrowserRunStarts(
-      items.map((it) => (it.kind === "tool" ? it.toolCall : null)),
-    );
-    return { items, browserRuns };
+    return { items };
   }, [parts]);
 
   // Persist GenUI nodes when streaming completes. Once `isStreaming` flips
@@ -1158,7 +1152,6 @@ export const MessageItem = React.memo(function MessageItem({
           const streaming = Boolean(message.isStreaming);
           // (Derivation memoized above in `flow` — see PERF note there.)
           const items = flow.items;
-          const browserRuns = flow.browserRuns;
 
           // The text part currently streaming (the active tail), if any.
           const lastItem = items[items.length - 1];
@@ -1169,8 +1162,6 @@ export const MessageItem = React.memo(function MessageItem({
 
           // ── Shared row renderer (both paths). ─────────────────────────
           // Live reasoning streams with its own header; settled thinking
-          // folds into its "Thought for Ns" row; browser runs collapse
-          // into ONE BrowserUseGroup frame (continuations render nothing);
           // other tools keep their ToolCallCard; texts are full-ink
           // assistant bubbles.
           //
@@ -1182,9 +1173,7 @@ export const MessageItem = React.memo(function MessageItem({
           // contract, for free via identityKey).
           const renderItem = (
             it: FlowItem,
-            runs: { isContinuation(id: string): boolean; runStartedBy(id: string): unknown },
-          ) => {
-            if (it.kind === "thinking") {
+          ) => {            if (it.kind === "thinking") {
               const openNow = streaming && it.open;
               return openNow ? (
                 <ThinkingBlock key={it.partId} text={it.text} isStreaming />
@@ -1193,15 +1182,6 @@ export const MessageItem = React.memo(function MessageItem({
               );
             }
             if (it.kind === "tool") {
-              const run = runs.runStartedBy(it.toolCall.id);
-              if (run) {
-                return (
-                  <div key={it.partId} className="w-full">
-                    <BrowserUseGroup toolCalls={run as never} />
-                  </div>
-                );
-              }
-              if (runs.isContinuation(it.toolCall.id)) return null;
               return (
                 <div key={it.partId} className="w-full">
                   <ToolCallCard toolCall={it.toolCall} turnId={message.conversationId} />
@@ -1227,14 +1207,7 @@ export const MessageItem = React.memo(function MessageItem({
 
           /** Tool UNITS (browser continuations fold into their run) for
            *  the bar's "Used N tools" count. */
-          const countToolUnits = (
-            calls: readonly { id: string }[],
-            runs: { isContinuation(id: string): boolean },
-          ) => {
-            let units = 0;
-            for (const tc of calls) if (!runs.isContinuation(tc.id)) units++;
-            return units;
-          };
+          const countToolUnits = (calls: readonly { id: string }[]) => calls.length;
 
           const renderTodoPanel = (key: string) => (
             <div key={key} className="w-full">
@@ -1273,7 +1246,6 @@ export const MessageItem = React.memo(function MessageItem({
             for (const tc of legacyToolCalls) {
               legacyActivity.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
             }
-            const legacyRuns = mapBrowserRunStarts(legacyToolCalls);
             const showLegacyBar = legacyActivity.length > 0;
             return (
               <>
@@ -1281,11 +1253,11 @@ export const MessageItem = React.memo(function MessageItem({
                   <ActivityBar
                     message={message}
                     toolCalls={legacyToolCalls}
-                    toolUnitCount={countToolUnits(legacyToolCalls, legacyRuns)}
+                    toolUnitCount={countToolUnits(legacyToolCalls)}
                   >
                     {legacyActivity.map((it) => (
                       <React.Fragment key={it.partId}>
-                        {renderItem(it, legacyRuns)}
+                        {renderItem(it)}
                       </React.Fragment>
                     ))}
                   </ActivityBar>
@@ -1369,11 +1341,11 @@ export const MessageItem = React.memo(function MessageItem({
                 <ActivityBar
                   message={message}
                   toolCalls={toolCallsForBar}
-                  toolUnitCount={countToolUnits(toolCallsForBar, browserRuns)}
+                  toolUnitCount={countToolUnits(toolCallsForBar)}
                 >
                   {barChildrenItems.map((it) => (
                     <React.Fragment key={it.partId}>
-                      {renderItem(it, browserRuns)}
+                      {renderItem(it)}
                     </React.Fragment>
                   ))}
                 </ActivityBar>
@@ -1381,7 +1353,7 @@ export const MessageItem = React.memo(function MessageItem({
               {/* The answer texts, in order, after the bar. */}
               {answerItems.map((it) => (
                 <React.Fragment key={it.partId}>
-                  {renderItem(it, browserRuns)}
+                  {renderItem(it)}
                 </React.Fragment>
               ))}
               {/* No bar (a pure-text turn) — the status circle narrates. */}

@@ -15,8 +15,8 @@ import { cn } from "@/lib/utils";
  *   - the two steps before the active one render as fading trail dots
  *     (0.18 / 0.36 / 0.54 opacity) leading into the full-opacity cursor;
  *   - the footer narrates the ACTIVE step (`action` + `target`) with an
- *     `n/total` counter — the play-once animation lives in the consumer
- *     (BrowserUseGroup), which advances `activeIndex` on a timer.
+ *     `n/total` counter — the play-once animation lives in the consumer,
+ *     which advances `activeIndex` on a timer.
  *
  * Self-contained by design (lucide + cn + react only) — this file is part
  * of the elements showcase chain and never imports tool/runtime code.

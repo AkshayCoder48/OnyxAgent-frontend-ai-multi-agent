@@ -39,8 +39,8 @@ export type ChatParam =
  * live on gen.pollinations.ai community routes — generic 400s that name no
  * param, plus gateways that reject agent workloads while accepting the
  * exact same shape for benign prompts). Auto-banning tools PERSISTENTLY on
- * that evidence silently stripped the ENTIRE tool surface — use_browser,
- * web_search, everything — from every later request for that provider, and
+ * that evidence silently stripped the ENTIRE tool surface — every tool
+ * with the same parameter shape — from every later request for that provider, and
  * the model then TRUTHFULLY told users "the browser tool isn't available in
  * this mode" while falling back to plain search. Tool params therefore:
  *   - are NEVER persisted to localStorage (session-only at most),

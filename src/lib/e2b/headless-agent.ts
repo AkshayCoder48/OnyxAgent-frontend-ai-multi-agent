@@ -5,7 +5,7 @@
 // agent: the Python runner script (written to /home/user/headless_runner.py
 // and launched detached via `nohup python3 … &`), its protocol file paths,
 // and the deploy version stamp (the same version-stamp pattern the sandbox
-// browser driver uses — see src/lib/e2b/browser-session.ts).
+// detached-spawn launcher uses — see src/lib/e2b/detached-spawn.ts).
 //
 // WHY INSIDE THE SANDBOX: OnyxAgent's foreground loop lives in the browser
 // tab, so closing the app kills it. Moving the loop into the sandbox means
@@ -32,9 +32,8 @@
 /** Bump when the runner script below changes — the deploy path rewrites the
  *  file into the sandbox whenever the stamp mismatches. v2: FR-1.3 api_key_pool
  *  rotation (429/401 → advance to the next key in the pool, up to 3 rotations).
- *  v3: native use_browser — the background agent can drive the sandbox browser
- *  driver through its file protocol (PRD §10: browser tasks survive the
- *  frontend disconnecting).
+ *  v3: native use_browser bridge (RETIRED in Task 65 — browser automation
+ *  now runs through the cloak-browser skill via run_python/run_terminal).
  *  v7: EXECUTION-PROOF TELEMETRY (PRD §3/§7/§8) — every provider request
  *  emits observed lifecycle events (provider.request_started /
  *  stream_connected / first_token / response_received / request_failed /
@@ -203,47 +202,7 @@ TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "use_browser",
-            "description": "Browse and interact with websites in the sandbox's real browser (keyless stealth ladder) — persistent session (cookies kept), multiple tabs. Actions: navigate (url), get_url (), click (target), type (target, text, submit?), press (key), scroll (direction?, amount?), wait (ms? | selector? | text?), extract_text (), read (), inspect (filter?, limit?) — interactive elements with refs, snapshot () — page structure, screenshot (fullPage?), evaluate (code), select (target, value), upload (target, files), download (url? | target?), new_tab (url?), switch_tab (tab), close_tab (tab?), back / forward / reload, close. Targets: CSS selector, 'text=…', 'xpath=…', 'ref=eNN', or objects like {role, name} / {text} / {label} / {placeholder}. Only for pages needing real interaction; plain reading of static pages should use run_terminal with curl instead when possible.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "navigate", "screenshot", "snapshot", "click", "type", "scroll",
-                            "extract_text", "inspect", "wait", "back", "forward", "close",
-                            "read", "get_page", "get_elements", "press", "evaluate", "select",
-                            "upload", "download", "new_tab", "switch_tab", "close_tab",
-                            "go_back", "go_forward", "reload", "refresh",
-                        ],
-                    },
-                    "operation": {"type": "string", "description": "Ignored (screen_record is not available headless)."},
-                    "url": {"type": "string", "description": "URL to open (navigate / new_tab / download)."},
-                    "target": {"description": "Element to act on: a selector string or a semantic object ({role,name}/{text}/{label}/{placeholder}/{css}/{xpath}/{ref})."},
-                    "text": {"type": "string", "description": "Text to type."},
-                    "submit": {"type": "boolean", "description": "Press Enter after typing."},
-                    "clear": {"type": "boolean", "description": "Clear before typing (default true)."},
-                    "key": {"type": "string", "description": "Key to press."},
-                    "code": {"type": "string", "description": "JavaScript to evaluate in the page."},
-                    "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
-                    "amount": {"type": "number"},
-                    "ms": {"type": "number"},
-                    "selector": {"type": "string"},
-                    "fullPage": {"type": "boolean"},
-                    "filter": {"type": "string"},
-                    "limit": {"type": "number"},
-                    "value": {"type": "string"},
-                    "files": {"type": "array", "items": {"type": "string"}},
-                    "tab": {"description": "Tab index or tab id."},
-                },
-                "required": ["action"],
-            },
-        },
-    },
+
 ]
 
 # ---------------------------------------------------------------------------
@@ -665,121 +624,6 @@ def save_todos(todos):
 
 TODO_STATUSES = ("not_planned", "in_progress", "done", "not_done")
 
-# ---------------------------------------------------------------------------
-# use_browser — native bridge to the sandbox-resident browser driver
-# (PRD §10: browser tasks survive the frontend disconnecting). The driver
-# (deployed at sandbox creation by /api/sandbox prepareBrowserRuntime)
-# speaks the file protocol: write cmd.json → poll res-<id>.json. The
-# driver's own watchdog bounds every action server-side, so this poll
-# ALWAYS resolves with a structured result.
-# ---------------------------------------------------------------------------
-
-BROWSER_DIR = "/home/user/.onyx/browser"
-BROWSER_CMD_PATH = os.path.join(BROWSER_DIR, "cmd.json")
-BROWSER_READY_PATH = os.path.join(BROWSER_DIR, ".ready")
-BROWSER_BOOT_SH = os.path.join(BROWSER_DIR, "boot.sh")
-BROWSER_BOOT_FAILED_PATH = os.path.join(BROWSER_DIR, ".boot-failed")
-BROWSER_BOOT_CEILING_SECONDS = 600   # cold first install legitimately takes minutes
-BROWSER_ACTION_CEILING_SECONDS = 150 # generous; the driver watchdog answers first
-
-
-def _browser_driver_ready():
-    if not os.path.exists(BROWSER_READY_PATH):
-        return False
-    try:
-        out = subprocess.run(
-            ["pgrep", "-f", "[d]river.py"],
-            capture_output=True, timeout=10,
-        )
-        return out.returncode == 0
-    except Exception:
-        return False
-
-
-def _ensure_browser_driver():
-    """Kick boot.sh (already deployed at sandbox creation) and wait for
-    .ready. Returns (ok, error_message)."""
-    if _browser_driver_ready():
-        return True, None
-    if not os.path.exists(BROWSER_BOOT_SH):
-        return False, "the sandbox browser driver is not deployed (boot.sh missing in ~/.onyx/browser)"
-    try:
-        subprocess.Popen(
-            ["bash", "-c", "cd " + BROWSER_DIR + " && nohup bash boot.sh >> boot.log 2>&1 &"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    except Exception as exc:
-        return False, "could not launch the browser boot: " + str(exc)
-    deadline = time.time() + BROWSER_BOOT_CEILING_SECONDS
-    while time.time() < deadline:
-        if os.path.exists(BROWSER_BOOT_FAILED_PATH):
-            detail = ""
-            try:
-                with open(BROWSER_BOOT_FAILED_PATH, "r", encoding="utf-8", errors="replace") as f:
-                    detail = f.read()[-300:]
-            except Exception:
-                pass
-            return False, "browser runtime install failed: " + detail
-        if _browser_driver_ready():
-            return True, None
-        time.sleep(2)
-    return False, "browser driver did not become ready within %ds" % BROWSER_BOOT_CEILING_SECONDS
-
-
-def tool_use_browser(args):
-    action = str(args.get("action") or "")
-    if not action:
-        return "error: action is required for use_browser"
-    ok, err = _ensure_browser_driver()
-    if not ok:
-        return json.dumps({
-            "success": False,
-            "action": action,
-            "error": {"type": "browser_startup_failed", "message": err},
-            "output": "Browser failed to start: " + str(err),
-        }, ensure_ascii=False)
-    cmd = {"id": "h" + str(int(time.time() * 1000)), "action": action}
-    for k in ("operation", "url", "target", "text", "submit", "clear", "key",
-              "code", "direction", "amount", "ms", "selector", "fullPage",
-              "filter", "limit", "value", "files", "tab"):
-        if args.get(k) is not None:
-            cmd[k] = args.get(k)
-    try:
-        tmp = BROWSER_CMD_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(cmd, ensure_ascii=False))
-        os.replace(tmp, BROWSER_CMD_PATH)
-    except Exception as exc:
-        return json.dumps({
-            "success": False,
-            "action": action,
-            "error": {"type": "browser_error", "message": str(exc)},
-            "output": "Could not send the browser command: " + str(exc),
-        }, ensure_ascii=False)
-    res_path = os.path.join(BROWSER_DIR, "res-" + str(cmd["id"]) + ".json")
-    deadline = time.time() + BROWSER_ACTION_CEILING_SECONDS
-    while time.time() < deadline:
-        if os.path.exists(res_path):
-            try:
-                with open(res_path, "r", encoding="utf-8", errors="replace") as f:
-                    payload = json.load(f)
-                try:
-                    os.remove(res_path)
-                except Exception:
-                    pass
-                return truncate(json.dumps(payload, ensure_ascii=False), TOOL_RESULT_MAX_CHARS)
-            except Exception:
-                # torn read (atomic rename raced) — retry on the next tick
-                pass
-        time.sleep(0.5)
-    return json.dumps({
-        "success": False,
-        "action": action,
-        "error": {"type": "timeout", "message": "browser action timed out after %ds" % BROWSER_ACTION_CEILING_SECONDS},
-        "output": "Browser action timed out.",
-    }, ensure_ascii=False)
-
-
 def tool_manage_todo(args):
     # "operation" is accepted as an alias for "action" (models mix the two);
     # create/add and delete/remove are both valid; todo_id/todoId/id all work.
@@ -838,7 +682,6 @@ TOOL_HANDLERS = {
     "edit_file": tool_edit_file,
     "list_folder": tool_list_folder,
     "manage_todo": tool_manage_todo,
-    "use_browser": tool_use_browser,
 }
 
 # ---------------------------------------------------------------------------

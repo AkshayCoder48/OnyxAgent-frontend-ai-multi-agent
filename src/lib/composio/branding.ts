@@ -5,7 +5,7 @@
 // (PRD §18–§23, §25): the GitHub logo for GitHub tools, the Slack logo for
 // Slack, resolved DYNAMICALLY from Composio metadata. Never hardcoded, never
 // inferred from tool-name prefixes (PRD §23), never the OnyxAgent logo as a
-// substitute (PRD §20), never applied to use_browser (own 🌐 identity).
+// substitute (PRD §20).
 //
 // Two in-memory maps, persisted to localStorage ("composio-branding-v1"):
 //   toolkits       toolkit slug → { name, logo }   — from the toolkit catalog

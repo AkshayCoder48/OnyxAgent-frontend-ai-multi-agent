@@ -258,9 +258,9 @@ export function CreateProjectDialog({
         const perm = (toolName: string): ResourcePermission =>
           globalPolicy[toolName] ?? defaultPermissionFor(toolName);
 
-        // Built-in tools from the live registry (terminal + browser get their
-        // own capability rows below; ask_user is the core interaction channel).
-        const EXCLUDE = new Set(["run_terminal", "use_browser", "ask_user"]);
+        // Built-in tools from the live registry (terminal gets its own
+        // capability row below; ask_user is the core interaction channel).
+        const EXCLUDE = new Set(["run_terminal", "ask_user"]);
         const toolRows: ResourceRow[] = listTools()
           .filter((t) => !EXCLUDE.has(t.name))
           .map((t) => ({
@@ -344,14 +344,6 @@ export function CreateProjectDialog({
             label: "Execute Code (terminal)",
             defaultPermission: perm("run_terminal"),
             hint: "Command execution inside the sandbox.",
-          },
-          {
-            key: "browser:browser",
-            resource_type: "browser",
-            resource_id: "browser",
-            label: "Browser (use_browser)",
-            defaultPermission: perm("use_browser"),
-            hint: "Headless browser automation.",
           },
         ];
 
