@@ -1,0 +1,11 @@
+// OnyxAgent web-shell APK (Task 40) — the ONLY build module.
+//
+// This is a zero-dependency Android shell that loads the deployed web app
+// (see app/build.gradle). It deliberately has no external dependencies:
+// no AndroidX, no Kotlin — android.app.Activity + the framework WebView
+// are all it needs, which keeps the CI build fast and immune to
+// third-party resolution failures.
+
+plugins {
+    id 'com.android.application' version '8.7.3' apply false
+}
