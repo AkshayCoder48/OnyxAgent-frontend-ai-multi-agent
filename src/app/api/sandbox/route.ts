@@ -69,6 +69,7 @@ import {
   schedResume,
   schedDelete,
   schedRunNow,
+  schedQueue,
   schedInbox,
   schedHistory,
   schedTaskChat,
@@ -1527,6 +1528,73 @@ function resolveApiKey(clientKey: unknown): string {
 //      so an active run is never wiped mid-response).
 export async function GET(req: NextRequest): Promise<Response> {
   const url = new URL(req.url);
+
+  // ── EXTERNAL SCHEDULER HEARTBEAT (Task 41, PRD §5) ─────────────────────
+  // GET /api/sandbox?tick=1 — the always-on heartbeat for scheduled tasks
+  // while nobody has the app open: a Vercel/GitHub cron or any 1-minute
+  // external pinger drives it. Scope (honest, by design):
+  //   · It serves deployments with a SERVER E2B_API_KEY env var (the
+  //     server key's own sandboxes — including every sandbox created with
+  //     the USE_SERVER_ENV vault sentinel).
+  //   · Vault-key users' sandboxes are driven by the app-open heartbeat +
+  //     the daemon + cron watchdog inside the sandbox (the 24h window) —
+  //     the server has no key to reach them, and it never pretends to.
+  // The tick arms ONLY sandboxes that actually carry schedules (a registry
+  // with tasks) — an idle sandbox is never kept alive by it.
+  if (url.searchParams.get("tick") === "1") {
+    const secret = process.env.SCHED_TICK_SECRET?.trim();
+    if (secret) {
+      const provided = url.searchParams.get("secret") ?? req.headers.get("x-tick-secret");
+      if (provided !== secret) {
+        return NextResponse.json({ ok: false, error: "invalid tick secret" }, { status: 401 });
+      }
+    }
+    const envKey = process.env.E2B_API_KEY?.trim();
+    if (!envKey) {
+      return NextResponse.json({
+        ok: false,
+        reason: "no_env_key",
+        note: "Set E2B_API_KEY (and optionally SCHED_TICK_SECRET) on the server for external scheduler ticks; vault-key sandboxes tick on every app open.",
+      });
+    }
+    try {
+      const { schedTick, SCHED_REGISTRY_PATH } = await import("@/lib/e2b/exec-controller");
+      const readReg = async (sandboxId: string) => {
+        const sbx = await Sandbox.connect(sandboxId, { apiKey: envKey });
+        try {
+          const raw = await sbx.files.read(SCHED_REGISTRY_PATH, { format: "text" });
+          const reg = JSON.parse(raw) as { tasks?: unknown[] };
+          return Array.isArray(reg.tasks) ? (reg.tasks.length as number) : 0;
+        } catch {
+          return 0; // no registry (or unreadable) — nothing to schedule
+        }
+      };
+      const paginator = Sandbox.list({ apiKey: envKey, limit: 50 });
+      const page = await paginator.nextItems();
+      let ticked = 0;
+      let withSchedules = 0;
+      for (const info of page) {
+        const meta = (info as unknown as { metadata?: Record<string, string> }).metadata ?? {};
+        if (meta["onyx-app"] !== "onyx") continue;
+        const sandboxId = info.sandboxId;
+        try {
+          const taskCount = await readReg(sandboxId);
+          if (taskCount <= 0) continue;
+          withSchedules++;
+          const sbx = await Sandbox.connect(sandboxId, { apiKey: envKey });
+          const result = await schedTick(sbx, {});
+          ticked += result.ok === true ? 1 : 0;
+        } catch {
+          // best-effort per sandbox — a paused/expired sandbox skips this tick
+        }
+      }
+      return NextResponse.json({ ok: true, ticked, withSchedules, inspected: page.length });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return NextResponse.json({ ok: false, error: errMsg }, { status: 500 });
+    }
+  }
+
   if (url.searchParams.get("stream") !== "1") {
     return NextResponse.json({ hasEnvKey: !!process.env.E2B_API_KEY?.trim() });
   }
@@ -3411,7 +3479,10 @@ export async function POST(req: NextRequest) {
         if (!sandbox) {
           return NextResponse.json({ executionId: args.executionId, notFound: true, noSandbox: true });
         }
-        const result = await execGet(sandbox, args as { executionId: string });
+        const result = await execGet(
+          sandbox,
+          args as { executionId: string; includeHistory?: boolean },
+        );
         return NextResponse.json(result);
       }
 
@@ -3479,6 +3550,15 @@ export async function POST(req: NextRequest) {
       case "sched_delete": {
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         const result = await schedDelete(sandbox, args as { id: string });
+        return NextResponse.json(result);
+      }
+
+      case "sched_queue": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ rows: [], noSandbox: true });
+        }
+        const result = await schedQueue(sandbox, args as { state?: string });
         return NextResponse.json(result);
       }
 

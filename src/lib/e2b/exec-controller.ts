@@ -48,6 +48,8 @@ import {
 
 /** The per-execution root (mirrors the runner's EXEC_DIR layout). */
 export const EXEC_ROOT = "/home/user/.onyx/exec";
+/** Re-exported for the external-tick path (/api/sandbox?tick=1). */
+export { SCHED_REGISTRY_PATH };
 
 export type ExecutionState =
   | "queued" | "starting" | "running" | "thinking" | "executing_tools"
@@ -263,10 +265,12 @@ export async function execCreate(
   }
 }
 
-/** The execution's current state — meta + terminal result + liveness. */
+/** The execution's current state — meta + terminal result + liveness.
+ *  includeHistory also returns the execution's persisted chat history (the
+ *  landing path converts its seed-relative slice) + the sandbox todos. */
 export async function execGet(
   sandbox: Sandbox,
-  args: { executionId: string },
+  args: { executionId: string; includeHistory?: boolean },
 ): Promise<Record<string, unknown>> {
   const dir = execDir(args.executionId);
   const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
@@ -288,7 +292,7 @@ export async function execGet(
   }
   const heartbeatAgeMs =
     typeof meta?.heartbeat_at === "number" ? Date.now() - meta.heartbeat_at : null;
-  return {
+  const payload: Record<string, unknown> = {
     executionId: args.executionId,
     meta,
     result,
@@ -296,6 +300,17 @@ export async function execGet(
     heartbeatAgeMs,
     terminal: result !== null || (meta ? TERMINAL_STATES.has(String(meta.state)) : false),
   };
+  if (args.includeHistory === true) {
+    const history = await readJson(sandbox, `${dir}/history.json`);
+    payload.history = Array.isArray(history) ? history : [];
+    payload.sandboxTodos = await readJson(sandbox, "/home/user/todos.json");
+  }
+  // Legacy status projection: the runner ALSO writes a legacy-shaped
+  // status.json inside the exec dir (status/stage/round_no/current_tool)
+  // — the adoption adapter maps it 1:1 onto AgentStatusResponse so the
+  // existing bubble-status + onProgress consumers keep working unchanged.
+  payload.statusProjection = await readJson(sandbox, `${dir}/status.json`);
+  return payload;
 }
 
 /** Replay events strictly after `after` (one-shot; the SSE stream replays
@@ -529,6 +544,17 @@ export async function schedDelete(
   registry.tasks = registry.tasks.filter((t) => t.id !== args.id);
   await writeRegistry(sandbox, registry);
   return { ok: true, removed: before - registry.tasks.length };
+}
+
+/** The occurrence queue (pending + running rows — the running rows carry
+ *  exec_ids, the input of the Stop control). */
+export async function schedQueue(
+  sandbox: Sandbox,
+  args: { state?: string },
+): Promise<Record<string, unknown>> {
+  const rows = await readJournal(sandbox, SCHED_QUEUE_PATH);
+  const wanted = args.state ? [args.state] : ["pending", "running"];
+  return { rows: rows.filter((r) => wanted.includes(String(r.state))) };
 }
 
 /** Run NOW: enqueue an immediate occurrence + poke the daemon (it reacts

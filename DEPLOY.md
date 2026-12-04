@@ -21,6 +21,7 @@ Every key below is created by the deploy flow (the button's `env` list carries t
 | `E2B_API_KEY` | recommended | — | Server-side fallback sandbox key (users normally bring their own in Settings). **Also flips DuckDuckGo image/video search to genuine `provider: ddg`** — the handshake runs inside the acquired E2B sandbox, on the sandbox's IP |
 | `E2B_TEMPLATE_ID` | optional | — | Durable sandbox browser template id — build once with `bash scripts/build-browser-sandbox-template.sh` for ~seconds browser boots |
 | `DATABASE_URL` | optional | — | SQLite URL for the server-side sync store; defaults to `file:./db/custom.db` (ephemeral on serverless — fine for the default setup) |
+| `SCHED_TICK_SECRET` | optional | — | Shared secret for the external scheduler heartbeat (`GET /api/sandbox?tick=1[&secret=…]`). When set, ticks without the secret are rejected. Scheduled tasks run inside the E2B sandbox regardless; the tick re-arms the engine while nobody has the app open (needs `E2B_API_KEY` on the server; vault-key sandboxes re-arm on every app open instead) |
 | `APP_URL` | recommended | — | Public origin of **your** deployment; used by the schedule tick (`/api/tasks/schedules/tick`) and the Trigger.dev worker |
 | `NEXT_PUBLIC_APP_URL` | recommended | — | Canonical public origin for Pollinations OAuth redirect URIs |
 | `TAVILY_API_KEY` | optional | — | Server-side fallback for the `web_fetch` tool |

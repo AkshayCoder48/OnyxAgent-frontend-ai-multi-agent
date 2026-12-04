@@ -229,6 +229,15 @@ export function Providers({ children }: ProvidersProps) {
             the next open auto-resumes them via Sandbox.connect. Sandboxes
             hosting a live detached runner are skipped (detached-active). */}
         <SandboxLifecycleSync />
+        {/* Task 41 — scheduled tasks: the app-side scheduler heartbeat. On
+            open (+ every 60s while visible) it ticks the sandbox daemon
+            (re-arming the engine + watchdog + the 24h window), refreshes
+            the task mirrors from the registry (the authority), and syncs
+            the task chats (inbox push + idempotent occurrence landing) so
+            anything that fired while the app was closed appears in its
+            chat. The daemon itself keeps firing with the app closed —
+            this only re-arms + reconciles when someone is looking. */}
+        <ScheduledTaskSync />
         <TooltipProvider>{children}</TooltipProvider>
         <Toaster richColors position="bottom-right" />
         {/* Global error nets — every capture lands in the log store, shown
@@ -237,4 +246,54 @@ export function Providers({ children }: ProvidersProps) {
       </ThemeProvider>
     </QueryClientProvider>
   );
+}
+
+// ---------------------------------------------------------------------------
+// SCHEDULED TASK SYNC (Task 41 — unified scheduled engine) — the app-side
+// scheduler heartbeat. The daemon inside the sandbox owns the firing (it
+// keeps working while the app is closed); this reconciles on return:
+//   · tick — re-arm the daemon + watchdog + the 24h window (idempotent,
+//     duplicate-proof — see sched_daemon.py's flock + deterministic ids);
+//   · refreshFromServer — heal the Dexie mirrors from the registry (the
+//     authority), re-registering mirrored tasks a rebuilt sandbox lost;
+//   · syncTaskChats — push user messages queued into task chats + land
+//     finished occurrences as idempotent assistant messages.
+// Runs on auth resolution + every 60s while the tab is visible.
+// ---------------------------------------------------------------------------
+function ScheduledTaskSync() {
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const beat = async () => {
+      if (stopped || typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") return; // nothing to sync while hidden
+      const { user, authResolved } = useAuthStore.getState();
+      if (!authResolved || !user) return;
+      try {
+        const { scheduleService } = await import("@/lib/scheduler/schedule-service");
+        // Cheap first: a local-mirror scan decides whether any task exists
+        // (a single Dexie read) — no sandbox traffic for task-free accounts.
+        const tasks = await scheduleService.listTasks(user.id);
+        if (tasks.length === 0) return;
+        await scheduleService.tick(user.id);
+        await scheduleService.refreshFromServer(user.id);
+        await scheduleService.syncTaskChats(user.id);
+      } catch {
+        // best-effort — the next beat retries (E2B down, sandbox paused…)
+      }
+    };
+
+    const unsubAuth = useAuthStore.subscribe((s, prev) => {
+      if (s.authResolved && s.authResolved !== prev.authResolved) void beat();
+    });
+    void beat();
+    timer = setInterval(() => void beat(), 60_000);
+    return () => {
+      stopped = true;
+      unsubAuth();
+      if (timer) clearInterval(timer);
+    };
+  }, []);
+  return null;
 }

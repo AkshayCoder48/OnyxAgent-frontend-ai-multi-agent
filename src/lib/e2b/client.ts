@@ -846,8 +846,10 @@ export class E2BClient {
     return await this.call("exec_create", { executionId, config });
   }
 
-  /** Execution state: meta + terminal result + liveness evidence. */
-  async execGet(executionId: string): Promise<{
+  /** Execution state: meta + terminal result + liveness evidence.
+   *  includeHistory also returns the execution's chat history + the
+   *  sandbox todos (the landing path). */
+  async execGet(executionId: string, opts?: { includeHistory?: boolean }): Promise<{
     executionId: string;
     meta?: Record<string, unknown> | null;
     result?: Record<string, unknown> | null;
@@ -855,8 +857,18 @@ export class E2BClient {
     heartbeatAgeMs?: number | null;
     terminal?: boolean;
     notFound?: boolean;
+    noSandbox?: boolean;
+    history?: unknown[];
+    sandboxTodos?: unknown;
+    /** The exec dir's legacy-shaped status.json (status/stage/round_no/
+     *  current_tool) — the adoption adapter maps it onto
+     *  AgentStatusResponse.status so existing consumers keep working. */
+    statusProjection?: Record<string, unknown> | null;
   }> {
-    return await this.call("exec_get", { executionId });
+    return await this.call("exec_get", {
+      executionId,
+      include_history: opts?.includeHistory === true,
+    });
   }
 
   /** One-shot replay of events strictly after `after` (the same cursor
@@ -924,6 +936,14 @@ export class E2BClient {
   /** Run NOW: enqueues an immediate occurrence; the daemon reacts in ~1s. */
   async schedRunNow(id: string): Promise<{ ok: boolean; occurrenceId: string; execId: string }> {
     return await this.call("sched_run_now", { id });
+  }
+
+  /** The occurrence queue (pending + running rows carry exec_ids — the
+   *  Stop control cancels the running one cooperatively). */
+  async schedQueue(): Promise<{
+    rows: Array<Record<string, unknown>>;
+  }> {
+    return await this.call("sched_queue", {});
   }
 
   /** Queue user messages for the task's conversation (merged into the

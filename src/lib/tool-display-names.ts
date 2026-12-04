@@ -51,6 +51,7 @@ export const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   // ── Scheduling / workspace / background ───────────────────────────────
   schedule_agent_task: "Scheduled Task",
   list_scheduled_tasks: "Scheduled Tasks",
+  control_scheduled_task: "Scheduled Tasks",
   remove_scheduled_task: "Scheduled Tasks",
   analyze_workspace: "Workspace Scan",
   security_audit: "Security Audit",

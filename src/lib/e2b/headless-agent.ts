@@ -1166,7 +1166,7 @@ def llm_chat(cfg, messages, use_tools):
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = exc.read().decode("utf-8", "replace")[:500]
+            detail = exc.read().decode("utf-8", "replace")[:400]
         except Exception:
             pass
         PROOF["stream_state"] = "failed"
@@ -1174,15 +1174,11 @@ def llm_chat(cfg, messages, use_tools):
             "request_id": req_id,
             "http_status": exc.code,
         })
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace")[:400]
-        except Exception:
-            pass
         # v8: the classification (auth/rejected/rate-limited/unavailable) is
         # attached here — the terminal records + the UI name the stage.
         raise LlmError("HTTP %d from the model gateway: %s" % (exc.code, detail), exc.code)
+    except CancelledError:
+        raise  # cooperative cancel — never a provider failure
     except Exception as exc:
         PROOF["stream_state"] = "failed"
         emit_event("provider.request_failed", {
@@ -1381,7 +1377,7 @@ def main():
     STARTED_AT = now()
     # v8: per-execution isolation (no-op for legacy runs without exec_id).
     configure_paths(cfg)
-    set_meta_stage("starting", "starting")
+    set_meta_state("starting", "starting")
     write_meta("starting", stage="starting", prompt_preview=str(cfg.get("prompt") or "")[:160],
                exec_type=str(cfg.get("exec_type") or "background"),
                attempt=int(cfg.get("attempt") or 1))

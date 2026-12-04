@@ -48,6 +48,7 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - manage_skill [list / read / create / edit / delete / catalog / search_marketplace / install_from_marketplace] — Skills — list shows ALL (55-skill library + user's); search_marketplace/install_from_marketplace = live SkillsMP directory.
 - manage_mcp [list / create / edit / delete / market] — Remote MCP server configs (HTTP/SSE — via mcp_search_tools; sandbox stdio: run its CLI there). market = MCPMarket catalog.
 - workflow [create / list / get / edit / delete / run] — Multi-step pipelines where each step is an AI prompt or a tool call.
+- control_scheduled_task — action (pause / resume / run_now / delete) + task_id — the same controls the Scheduled panel in the task's chat shows.
 - ask_user — When the user says "ask me …", "quiz me" or wants ANY questions (MCQ, survey, checklist), ALWAYS call ask_user and GENERATE the questions yourself — never as plain text. Supply…
 - current_datetime — Current UTC date/time in ISO 8601 — whenever time matters.
 
@@ -60,4 +61,4 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 /** Every model-visible tool name: the 12 umbrellas + 8 keepers
  * (digest ⇄ registry parity is test-enforced against listTools() — hidden
  * granular tools are excluded by design). */
-export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","knowledge_base","manage_skill","manage_mcp","workflow","ask_user","current_datetime"];
+export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","knowledge_base","manage_skill","manage_mcp","workflow","control_scheduled_task","ask_user","current_datetime"];

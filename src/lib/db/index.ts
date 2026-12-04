@@ -266,6 +266,66 @@ export interface DetachedRunRow {
    *  toggle rather than a mid-turn adoption. Only affects the honest-failure
    *  copy shown when no result was produced. */
   handoff?: boolean;
+  /** Task 41 (unified execution engine): when set, the run executes inside
+   *  its OWN per-execution directory (.onyx/exec/<exec_id>/ — isolated
+   *  events/history/meta/result) through the unified controller instead of
+   *  the legacy single-run paths. Rows without it keep the legacy lane. */
+  exec_id?: string | null;
+}
+
+/** A scheduled task's CLIENT MIRROR (Task 41 — unified scheduled engine).
+ *  The authoritative definition lives in the sandbox registry
+ *  (.onyx/sched/registry.json — covered by the /home/user backup); this row
+ *  is the UI's instant local copy + the rebuild handle if the sandbox is
+ *  ever lost entirely. NEVER stores the provider api_key (secrets stay in
+ *  the sandbox). */
+export interface ScheduledTaskRow {
+  id: string;
+  user_id: string;
+  /** The task's dedicated persistent chat (a real conversation — the task's
+   *  occurrence results land into it, and user messages typed into it are
+   *  queued to the sandbox task chat). */
+  conversation_id: string;
+  name: string;
+  instructions: string;
+  /** JSON.stringify of the ScheduleSpec (once|interval|daily|weekly|monthly|cron). */
+  schedule: string;
+  timezone: string;
+  enabled: boolean;
+  misfire_policy: "run_missed" | "skip";
+  has_provider: boolean;
+  provider_model: string | null;
+  created_at: number;
+  updated_at: number;
+  /** Mirrored scheduler bookkeeping (refreshed from the daemon on sync). */
+  next_run_at?: number | null;
+  last_run_at?: number | null;
+  last_run_state?: string | null;
+  last_occurrence_id?: string | null;
+  /** created_at (epoch ms) of the last user message pushed to the sandbox inbox. */
+  last_inbox_at?: number;
+  /** Dexie message id of the task prompt (the instructions — id-excluded
+   *  from the inbox push; it already lives in the registry definition). */
+  prompt_message_id?: string;
+}
+
+/** Client mirror of a per-execution record (Task 41). The authoritative
+ *  meta/events/result live inside the sandbox; this row gives the UI instant
+ *  state on load + a history the user can inspect without the sandbox. */
+export interface ExecutionRow {
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  sandbox_id: string;
+  exec_type: string;
+  state: string;
+  prompt: string;
+  started_at: number;
+  updated_at: number;
+  finished_at?: number | null;
+  error?: string | null;
+  error_code?: string | null;
+  result_message_id?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +355,8 @@ export class AppDatabase extends Dexie {
   approval_requests!: Table<ApprovalRequest, string>;
   message_search_index!: Table<MessageSearchRow, string>;
   detached_runs!: Table<DetachedRunRow, string>;
+  executions!: Table<ExecutionRow, string>;
+  scheduled_tasks!: Table<ScheduledTaskRow, string>;
 
   constructor(name = "agent-chat-app") {
     super(name);
@@ -411,6 +473,15 @@ export class AppDatabase extends Dexie {
     // every client upgrades through the same chain.
     this.version(9).stores({
       background_tasks: null,
+    });
+
+    // Version 10 (Task 41 — unified execution + scheduled engine): client
+    // mirrors. The authoritative records live INSIDE the sandbox (per-exec
+    // dirs + the scheduler registry); these tables are the UI's instant
+    // local copy + the reattach/rebuild handles.
+    this.version(10).stores({
+      executions: "&id, user_id, conversation_id, state, updated_at",
+      scheduled_tasks: "&id, user_id, conversation_id, enabled, updated_at",
     });
   }
 }

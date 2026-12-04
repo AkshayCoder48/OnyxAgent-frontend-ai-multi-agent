@@ -84,10 +84,10 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
   },
   schedule: {
     category: "automation",
-    description: `Cron-schedule scripts in the sandbox. ONE tool, ONE \`action\` parameter:
-- "schedule_agent_task" (cron_expression, script_name) — schedule a workspace script (create it with files first). Output appends to /home/user/cron_output.log.
-- "list_scheduled_tasks" () — the crontab + cron_output.log tail.
-- "remove_scheduled_task" (script_name | all:true) — remove entries.`,
+    description: `Scheduled AGENT tasks — full agent runs (tools + workspace + reasoning) on a durable schedule that keeps firing while the app is closed. ONE tool, ONE \`action\` parameter:
+- "schedule_agent_task" (name, instructions, schedule_type, time/weekdays/day_of_month/interval_minutes/at/cron_expression, timezone, misfire_policy) — create a real scheduled agent task with its own dedicated chat; results land there with an execution-history record.
+- "list_scheduled_tasks" () — the tasks + schedule, timezone, next run, last state.
+- "control_scheduled_task" (action: pause|resume|run_now|delete, task_id) — pause/resume/run-now/delete.`,
   },
   integrations: {
     category: "integrations",

@@ -17,6 +17,7 @@ import {
 } from "@/lib/chat/branches";
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
+import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
 import { PollinationsConfirmDialog } from "./pollinations-confirm";
 import { QuestionPrompt } from "@/components/ui";
 import type { ChatMessage, AskUserQuestion, AskUserAnswer } from "@/types";
@@ -1165,6 +1166,13 @@ function ChatUI({
               adaptive glass (material tokens) — auto-expands while the
               plan runs, folds when it settles. */}
           <ComposerTodoPanel />
+          {/* SCHEDULED TASK PANEL (Task 41): when THIS conversation is a
+              scheduled task's dedicated chat, its control strip docks here
+              too — next run, schedule config, last run + errors, history,
+              Run Now / Pause / Resume / Stop / Edit, and the live
+              "Onyx is working…" state strip. Non-task chats render
+              nothing (the panel self-hides). */}
+          <ScheduledTaskPanel />
           {/* COMPOSER DOCK — ONE unified container (PRD §5.2): the dock owns
               the border + the acc focus glow; no nested borders, no bottom
               strip, no separator. The composer's own bottom control bar

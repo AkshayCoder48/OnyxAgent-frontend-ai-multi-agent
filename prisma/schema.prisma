@@ -30,3 +30,35 @@ model Post {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
+
+// Task 41 — restored from git history (the models were removed with the
+// Trigger.dev-era schema sweep, but /api/sync and /api/code/database still
+// call them — the routes 500'd on every hit). Fields exactly as the routes
+// use them (upsert/findMany/delete surfaces verified against the callers).
+
+/// Cloud conversation sync rows (the Terra code-mode surface, /api/sync).
+model CloudConversation {
+  id        String   @id
+  title     String
+  group     String   @default("")
+  separator String   @default("")
+  messages  String   @default("[]")
+  mode      String   @default("agent")
+  version   Int      @default(0)
+  deletedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Code-workspace KV records (/api/code/database).
+model CodeRecord {
+  id         String   @id @default(cuid())
+  workspaceId String
+  key        String
+  kind       String   @default("document")
+  data       String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([workspaceId, key])
+}

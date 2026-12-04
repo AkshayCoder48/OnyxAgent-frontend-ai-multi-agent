@@ -1,143 +1,96 @@
 "use client";
 
-import { registerTool } from "./registry";
-import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
-import { bumpWorkspaceVersion } from "./workspace-snapshot";
-
 /**
- * SCHEDULED TASKS (sandbox cron) — Part 2 of the persistent-sandbox
- * architecture. The E2B sandbox is a full Linux box that stays alive for
- * up to 24h, so the standard Linux cron daemon inside it can run the
- * agent-authored scripts on a schedule — even while the user's app is
- * closed.
+ * SCHEDULED AGENT TASKS (Task 41 — Unified Execution PRD §5) — the chat-tool
+ * surface of the unified scheduled-task engine.
  *
- * Flow the model follows:
- *   1. `create_file` the script (e.g. nightly_audit.py) into the workspace.
- *   2. `schedule_agent_task` with a cron expression + the script name.
- *   3. `list_scheduled_tasks` shows the crontab + the cron_output.log tail.
- *   4. `remove_scheduled_task` clears one script's entries (or everything).
+ * The OLD system (cron inside the sandbox running bare scripts) was removed:
+ * schedules lived only in the sandbox's crontab spool (not backed up, not in
+ * any DB, no timezone handling), results went to a log file nothing read,
+ * and every schedule silently vanished at the sandbox's 24h TTL.
  *
- * Scheduled scripts commonly append `sched-…`-prefixed todos to
- * /home/user/todos.json — the detached-run sync merges those into the
- * conversation's todo list so they render in the UI when the user returns.
- *
- * CRON AVAILABILITY: the code-interpreter image ships crontab but NOT a
- * running daemon. The ensure-script below installs cron (best-effort,
- * non-interactive) and starts the daemon; when neither is possible the
- * tools report it honestly instead of pretending the schedule exists.
+ * The NEW system (src/lib/e2b/sched-daemon.ts + src/lib/scheduler/):
+ *   · schedule_agent_task registers a REAL agent task — a dedicated
+ *     persistent chat + the schedule definition (IANA timezone, misfire
+ *     policy, provider snapshot) in the durable sandbox registry;
+ *   · the daemon inside the sandbox fires occurrences while the app is
+ *     closed — full agent turns through the SAME unified runner as
+ *     background chats (tools, workspace, reasoning), not bare scripts;
+ *   · results land back into the task's chat (idempotent per occurrence);
+ *   · list_scheduled_tasks shows schedule, timezone, next run + last state;
+ *   · control_scheduled_task pauses/resumes/runs-now/deletes;
+ *   · remove_scheduled_task is kept as a delete alias for compatibility.
  */
+
+import { registerTool } from "./registry";
+import { scheduleService } from "@/lib/scheduler/schedule-service";
+import type { ScheduleSpec } from "@/lib/scheduler/schedule-spec";
+import { validateSchedule, computeNextRun, describeSchedule } from "@/lib/scheduler/schedule-spec";
 
 const NO_KEY_ERROR =
-  "Scheduled tasks require an E2B Sandbox API key. Add one in Settings → Config → E2B Sandbox.";
+  "No E2B sandbox key configured. Add one in Settings → API Keys (or set E2B_API_KEY on the server) to use scheduled tasks.";
 
-const CRON_LOG = "/home/user/cron_output.log";
+/** Well-known IANA timezones for the tool schema (the engine accepts ANY
+ *  valid zone; these are the suggestions a model can pick from). */
+const TZ_HINT =
+  "IANA timezone, e.g. Asia/Kolkata, America/New_York, Europe/London, UTC. The schedule fires at the LOCAL time in this zone (DST handled).";
 
-// ---------------------------------------------------------------------------
-// Pure helpers (exported for tests)
-// ---------------------------------------------------------------------------
-
-/** POSIX single-quote escaping for shell snippets. */
-export function shellQuote(value: string): string {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * Validate a cron expression: five standard fields (minute hour day month
- * weekday — each allowing `*`, lists, ranges, steps) or one of the @
- * shorthands. NOT validated: month/day names + 6-field quarts syntax.
- */
-export function validateCronExpression(expr: string): { ok: true } | { ok: false; error: string } {
-  const trimmed = (expr ?? "").trim().replace(/\s+/g, " ");
-  if (!trimmed) return { ok: false, error: "The cron expression is empty." };
-  if (/^@(hourly|daily|midnight|weekly|monthly|reboot)$/.test(trimmed)) {
-    return { ok: true };
-  }
-  const fields = trimmed.split(" ");
-  if (fields.length !== 5) {
-    return {
-      ok: false,
-      error: `A cron expression needs exactly 5 fields (minute hour day-of-month month day-of-week) — got ${fields.length}: "${trimmed}".`,
-    };
-  }
-  const field = /^(?:\*|\d+|\d+-\d+|\d+\/\d+|\*\/\d+)(?:\s*(?:,)\s*(?:\*|\d+|\d+-\d+|\d+\/\d+|\*\/\d+))*$/;
-  for (const f of fields) {
-    if (!field.test(f)) {
-      return { ok: false, error: `"${f}" is not a valid cron field (allowed: *, numbers, ranges 1-5, steps */5, comma lists).` };
-    }
-  }
-  return { ok: true };
-}
-
-/** Validate a script name: workspace-relative, no escapes, must be an
- *  existing file the model already created. */
-export function validateScriptName(name: string): { ok: true; clean: string } | { ok: false; error: string } {
-  const trimmed = (name ?? "").trim().replace(/^\/+/, "");
-  if (!trimmed) return { ok: false, error: "The script name is empty." };
-  if (!/^[A-Za-z0-9._\-/]+$/.test(trimmed)) {
-    return { ok: false, error: `The script name may only contain letters, digits, dot, dash, slash: "${trimmed}".` };
-  }
-  if (trimmed.includes("..") || trimmed.startsWith("/")) {
-    return { ok: false, error: "The script name must stay inside the /home/user workspace." };
-  }
-  if (!/\.(py|sh)$/i.test(trimmed)) {
-    return { ok: false, error: 'Only .py and .sh scripts can be scheduled.' };
-  }
-  return { ok: true, clean: trimmed };
-}
-
-/** The crontab line for one scheduled script. */
-export function buildCronLine(cronExpression: string, scriptName: string): string {
-  return `${cronExpression.trim().replace(/\s+/g, " ")} cd /home/user && python3 ${scriptName} >> ${CRON_LOG} 2>&1`;
-}
-
-/** Ensure crontab exists (install when missing, best-effort + non-root
- *  safe) and the cron daemon is running. Echoes a status marker. */
-export const ENSURE_CRON_SCRIPT = [
-  "if ! command -v crontab >/dev/null 2>&1; then",
-  "  (apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq cron >/dev/null 2>&1)",
-  "  || (sudo -n apt-get update -qq >/dev/null 2>&1 && sudo -n apt-get install -y -qq cron >/dev/null 2>&1)",
-  "  || true",
-  "fi",
-  "if ! command -v crontab >/dev/null 2>&1; then echo CRON_MISSING; exit 0; fi",
-  "if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; then echo CRON_OK_RUNNING; exit 0; fi",
-  "(cron >/dev/null 2>&1 || sudo -n cron >/dev/null 2>&1 || service cron start >/dev/null 2>&1 || sudo -n service cron start >/dev/null 2>&1 || /usr/sbin/cron >/dev/null 2>&1 || true)",
-  "if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; then echo CRON_OK_STARTED; else echo CRON_WARN_NO_DAEMON; fi",
-].join("\n");
-
-/** Idempotent inject: drop any exact duplicate of the line, then append it. */
-export function buildCronInjectCommand(cronExpression: string, scriptName: string): string {
-  const line = shellQuote(buildCronLine(cronExpression, scriptName));
-  return [
-    `LINE=${line}`,
-    "(crontab -l 2>/dev/null | grep -vF -x \"$LINE\" || true; echo \"$LINE\") | crontab - && echo INJECTED",
-  ].join("\n");
-}
-
-/** Remove every crontab entry that mentions the given script. */
-export function buildCronRemoveCommand(scriptName: string): string {
-  return `(crontab -l 2>/dev/null | grep -vF ${shellQuote(scriptName)} || true) | crontab - && echo REMOVED`;
-}
-
-/** Parse the ensure-script's marker into a structured verdict. */
-export function parseCronEnsure(stdout: string): {
-  crontabAvailable: boolean;
-  daemon: "running" | "started" | "unavailable" | "unknown";
-  marker: string;
+/** Parse the tool args into a ScheduleSpec (validateSchedule-checked by
+ *  scheduleService.createTask; this gives the model a precise error). */
+function parseScheduleArgs(args: Record<string, unknown>): {
+  ok: boolean;
+  schedule?: ScheduleSpec;
+  error?: string;
 } {
-  const out = (stdout ?? "").trim();
-  if (out.includes("CRON_MISSING")) {
-    return { crontabAvailable: false, daemon: "unavailable", marker: "CRON_MISSING" };
+  const type = String(args.schedule_type ?? (args.cron_expression ? "cron" : "")).trim();
+  const time = String(args.time ?? "").trim();
+  switch (type) {
+    case "daily":
+      return { ok: true, schedule: { type: "daily", time } };
+    case "weekly": {
+      const weekdays = Array.isArray(args.weekdays)
+        ? (args.weekdays as unknown[]).map((d) => Number(d)).filter((d) => d >= 1 && d <= 7)
+        : [];
+      if (!weekdays.length) {
+        return { ok: false, error: "weekly schedules need weekdays (1=Mon … 7=Sun), e.g. [1, 3, 5]." };
+      }
+      return { ok: true, schedule: { type: "weekly", time, weekdays } };
+    }
+    case "monthly": {
+      const dom = Number(args.day_of_month);
+      if (!Number.isInteger(dom) || dom < 1 || dom > 31) {
+        return { ok: false, error: "monthly schedules need day_of_month (1-31)." };
+      }
+      return { ok: true, schedule: { type: "monthly", time, dayOfMonth: dom } };
+    }
+    case "interval": {
+      const minutes = Number(args.interval_minutes);
+      if (!Number.isFinite(minutes) || minutes < 1) {
+        return { ok: false, error: "interval schedules need interval_minutes (>= 1; minimum 1 minute)." };
+      }
+      return { ok: true, schedule: { type: "interval", intervalSec: Math.max(60, Math.round(minutes * 60)) } };
+    }
+    case "once": {
+      const at = String(args.at ?? "").trim();
+      if (!at) return { ok: false, error: "one-time schedules need at (ISO-8601 instant, e.g. 2026-12-25T09:00:00+05:30)." };
+      return { ok: true, schedule: { type: "once", at } };
+    }
+    case "cron": {
+      const expression = String(args.cron_expression ?? "").trim();
+      return { ok: true, schedule: { type: "cron", expression } };
+    }
+    default:
+      return {
+        ok: false,
+        error:
+          "Choose schedule_type: daily | weekly | monthly | interval | once | cron (with the matching fields: time HH:MM, weekdays, day_of_month, interval_minutes, at, or cron_expression).",
+      };
   }
-  if (out.includes("CRON_OK_RUNNING")) {
-    return { crontabAvailable: true, daemon: "running", marker: "CRON_OK_RUNNING" };
-  }
-  if (out.includes("CRON_OK_STARTED")) {
-    return { crontabAvailable: true, daemon: "started", marker: "CRON_OK_STARTED" };
-  }
-  if (out.includes("CRON_WARN_NO_DAEMON")) {
-    return { crontabAvailable: true, daemon: "unavailable", marker: "CRON_WARN_NO_DAEMON" };
-  }
-  return { crontabAvailable: false, daemon: "unknown", marker: out.slice(0, 120) };
+}
+
+function formatNextRun(ms: number | null | undefined): string {
+  if (typeof ms !== "number") return "never";
+  return new Date(ms).toLocaleString();
 }
 
 // ---------------------------------------------------------------------------
@@ -146,145 +99,114 @@ export function parseCronEnsure(stdout: string): {
 
 registerTool(
   "schedule_agent_task",
-  `Schedule a Python/shell script (already created in the workspace via create_file) to run inside the E2B sandbox on a cron schedule — e.g. "*/30 * * * *" (every 30 min), "0 8 * * *" (daily 8:00), "@hourly". The sandbox runs up to 24h, so scheduled jobs keep firing even while the app is closed; output appends to /home/user/cron_output.log (read it with list_scheduled_tasks). Scripts can update /home/user/todos.json (id prefix "sched-") to surface results in the chat UI.`,
+  `Schedule a REAL agent task — a dedicated persistent chat that runs as a full Onyx agent turn (with the sandbox tools, workspace and reasoning) on a schedule, even while the app is closed. Prefer the typed schedule forms over raw cron: daily (time), weekly (time + weekdays), monthly (time + day_of_month), interval (interval_minutes), once (at), or a 5-field cron_expression. All times fire in the task's IANA timezone (DST handled). Results land back in the task's chat with an execution-history record; the user can pause/resume/run-now/stop/edit it there.`,
   {
     type: "object",
     properties: {
-      cron_expression: {
+      name: {
         type: "string",
-        description: 'Standard 5-field cron or @hourly/@daily/@weekly/@monthly, e.g. "*/15 * * * *", "30 8 * * *".',
+        description: 'Short human name, e.g. "Nightly site audit".',
       },
-      script_name: {
+      instructions: {
         type: "string",
-        description: "Workspace-relative script path, e.g. nightly_audit.py (create it first with create_file).",
+        description:
+          "What the agent should DO each run — the task prompt. Be specific: what to check or produce, with which tools, and what the report should contain.",
       },
-      description: {
+      schedule_type: {
         type: "string",
-        description: "Optional human note about what this schedule does (recorded in the result).",
+        enum: ["daily", "weekly", "monthly", "interval", "once", "cron"],
+        description: "The schedule form. daily/weekly/monthly need time (HH:MM); weekly needs weekdays; monthly needs day_of_month; interval needs interval_minutes; once needs at; cron needs cron_expression.",
+      },
+      time: { type: "string", description: 'Local run time HH:MM, e.g. "09:00" (daily/weekly/monthly).' },
+      weekdays: {
+        type: "array",
+        items: { type: "integer", minimum: 1, maximum: 7 },
+        description: "ISO weekdays 1=Mon … 7=Sun, e.g. [1,3,5] (weekly).",
+      },
+      day_of_month: { type: "integer", minimum: 1, maximum: 31, description: "Day of month (monthly; 31 skips short months)." },
+      interval_minutes: { type: "integer", minimum: 1, description: "Repeat every N minutes (interval)." },
+      at: { type: "string", description: "ISO-8601 instant for a one-time run (once)." },
+      cron_expression: { type: "string", description: 'Standard 5-field cron (fallback), e.g. "*/15 * * * *".' },
+      timezone: { type: "string", description: TZ_HINT },
+      misfire_policy: {
+        type: "string",
+        enum: ["run_missed", "skip"],
+        description: "What happens to runs missed while the sandbox was rebuilding: run_missed (default) executes ONE catch-up run of the latest missed occurrence; skip records them as skipped.",
       },
     },
-    required: ["cron_expression", "script_name"],
+    required: ["name", "instructions", "schedule_type"],
     additionalProperties: false,
   },
   async (args, ctx) => {
-    const cronExpression = String(args.cron_expression ?? "");
-    const scriptNameRaw = String(args.script_name ?? "");
-    const note = args.description ? String(args.description) : undefined;
-
-    const exprCheck = validateCronExpression(cronExpression);
-    if (!exprCheck.ok) return { error: exprCheck.error };
-    const nameCheck = validateScriptName(scriptNameRaw);
-    if (!nameCheck.ok) return { error: nameCheck.error };
-    const scriptName = nameCheck.clean;
-
-    const sbx = await chatSandboxForCtx(ctx);
-    if (!sbx) return { error: NO_KEY_ERROR };
-    const client = sbx.client;
-
-    // 1) Ensure crontab + daemon (installs cron on first use — slow-ish).
-    const ensure = await client.exec(ENSURE_CRON_SCRIPT, { timeout: 120 });
-    const verdict = parseCronEnsure(ensure.stdout + "\n" + ensure.stderr);
-    if (!verdict.crontabAvailable) {
-      return {
-        error:
-          "The sandbox image has no cron support (crontab missing and the install failed). Scheduled tasks are unavailable in this sandbox.",
-        marker: verdict.marker,
-      };
+    if (!ctx.userId) return { error: "No user session for scheduled tasks." };
+    const name = String(args.name ?? "").trim();
+    const instructions = String(args.instructions ?? "").trim();
+    if (!name) return { error: "A task name is required." };
+    if (!instructions) return { error: "Task instructions are required — what should the agent do each run?" };
+    const parsed = parseScheduleArgs(args);
+    if (!parsed.ok || !parsed.schedule) return { error: parsed.error ?? "Invalid schedule." };
+    const scheduleCheck = validateSchedule(parsed.schedule);
+    if (!scheduleCheck.ok) {
+      return { error: `Invalid schedule (${scheduleCheck.problem}).` };
     }
+    const timezone = String(args.timezone ?? "UTC").trim() || "UTC";
+    const misfirePolicy = args.misfire_policy === "skip" ? "skip" : "run_missed";
 
-    // 2) The script must already exist — never schedule a phantom.
-    const exists = await client.exec(
-      `test -f ${shellQuote(`/home/user/${scriptName}`)} && echo EXISTS || echo MISSING`,
-      { timeout: 15 },
-    );
-    if (!(exists.stdout ?? "").includes("EXISTS")) {
-      return {
-        error: `Script not found: /home/user/${scriptName}. Create it first with create_file (e.g. write the python file), then schedule it.`,
-      };
-    }
+    const created = await scheduleService.createTask({
+      userId: ctx.userId,
+      name,
+      instructions,
+      schedule: parsed.schedule,
+      timezone,
+      misfirePolicy,
+    });
+    if (!created.ok) return { error: created.error };
 
-    // 3) Inject (idempotent — re-scheduling the same pair replaces the entry).
-    const inject = await client.exec(buildCronInjectCommand(cronExpression, scriptName), { timeout: 20 });
-    if ((inject.exit_code ?? -1) !== 0 || !(inject.stdout ?? "").includes("INJECTED")) {
-      return {
-        error: `Failed to write the crontab entry: ${(inject.stderr || inject.stdout || "unknown error").slice(0, 300)}`,
-      };
-    }
-
-    // 4) Extend the sandbox window to the full 24h NOW — scheduled tasks
-    //    must keep firing while the app is closed, and the pagehide
-    //    auto-pause is skipped for cron sandboxes (server-side cron guard).
-    //    The keepalive action resets the E2B timeout countdown explicitly.
-    void client.keepalive();
-
-    bumpWorkspaceVersion();
+    const next = formatNextRun(created.task.nextRunAt);
     return {
       ok: true,
-      message: `Scheduled ${scriptName} with pattern "${cronExpression.trim()}"${note ? ` — ${note}` : ""}.`,
-      cron_expression: cronExpression.trim(),
-      script_name: scriptName,
-      cron_line: buildCronLine(cronExpression, scriptName),
-      daemon: verdict.daemon,
-      log: CRON_LOG,
-      note: "Scheduled tasks run while the sandbox is alive (up to 24h; the sandbox is never auto-paused while schedules are installed — it pauses safely at the 24h limit and auto-resumes on your next visit). Check results with list_scheduled_tasks.",
+      task_id: created.task.id,
+      conversation_id: created.conversationId,
+      schedule: describeSchedule(parsed.schedule, timezone),
+      timezone,
+      misfire_policy: misfirePolicy,
+      next_run: next,
+      note:
+        "The scheduled task is live. Each run is a full agent turn that keeps working while the app is closed; results land in the task's chat with an execution-history record. The user can pause/resume/run-now/stop or edit it from the Scheduled panel in that chat.",
     };
   },
-  true, // requires_approval — modifies the sandbox's system scheduler
+  true,
   "automation",
 );
 
 registerTool(
   "list_scheduled_tasks",
-  "List the sandbox's scheduled cron tasks (created via schedule_agent_task) plus the tail of /home/user/cron_output.log — the run log the scheduled scripts append to. Use it to check what ran and what each job produced.",
+  "List the user's scheduled agent tasks with their schedule, timezone, next run, last run state, and pause status.",
   {
     type: "object",
-    properties: {
-      log_lines: {
-        type: "integer",
-        description: "How many trailing log lines to include (default 40).",
-      },
-    },
-    required: [],
+    properties: {},
     additionalProperties: false,
   },
-  async (args, ctx) => {
-    const sbx = await chatSandboxForCtx(ctx);
-    if (!sbx) return { error: NO_KEY_ERROR };
-    const logLines = Math.min(Math.max(Number(args.log_lines) || 40, 5), 200);
-    const res = await sbx.client.exec(
-      [
-        "echo __CRON_BEGIN__",
-        "crontab -l 2>/dev/null || echo __NO_CRONTAB__",
-        "echo __LOG_BEGIN__",
-        `tail -n ${logLines} ${CRON_LOG} 2>/dev/null || echo __NO_LOG__`,
-        "echo __END__",
-      ].join("\n"),
-      { timeout: 20 },
-    );
-    const out = res.stdout ?? "";
-    const crontab = out
-      .split("__CRON_BEGIN__")[1]?.split("__LOG_BEGIN__")[0]?.trim() ?? "";
-    const logTail = out.split("__LOG_BEGIN__")[1]?.split("__END__")[0]?.trim() ?? "";
-    const entries = crontab
-      ? crontab
-          .split("\n")
-          .filter((l) => l.trim() && !l.startsWith("#") && l.includes("/home/user"))
-          .map((line) => {
-            const parts = line.trim().split(/\s+/);
-            return {
-              cron_expression: parts.slice(0, 5).join(" "),
-              command: parts.slice(5).join(" "),
-              script_name: parts.slice(5).join(" ").match(/python3\s+(\S+)/)?.[1] ?? null,
-            };
-          })
-      : [];
+  async (_args, ctx) => {
+    if (!ctx.userId) return { error: "No user session." };
+    const tasks = await scheduleService.listTasks(ctx.userId);
+    if (tasks.length === 0) {
+      return { ok: true, tasks: [], note: "No scheduled tasks yet — create one with schedule_agent_task." };
+    }
     return {
       ok: true,
-      entries,
-      cron_available: !crontab.includes("__NO_CRONTAB__"),
-      log_tail: logTail && !logTail.includes("__NO_LOG__") ? logTail : null,
-      log_path: CRON_LOG,
-      hint: entries.length === 0 ? "No scheduled tasks yet — create a script with create_file, then schedule_agent_task." : undefined,
+      tasks: tasks.map((t) => ({
+        id: t.id,
+        name: t.name,
+        schedule: t.scheduleLabel,
+        timezone: t.timezone,
+        enabled: t.enabled,
+        next_run: formatNextRun(t.nextRunAt),
+        last_run: t.lastRunAt ? formatNextRun(t.lastRunAt) : null,
+        last_run_state: t.lastRunState,
+        chat_id: t.conversationId,
+        instructions_preview: t.instructions.slice(0, 200),
+      })),
     };
   },
   false,
@@ -292,53 +214,83 @@ registerTool(
 );
 
 registerTool(
-  "remove_scheduled_task",
-  "Remove scheduled cron tasks from the sandbox: every entry targeting one script (script_name), or ALL entries (all: true). Created by schedule_agent_task.",
+  "control_scheduled_task",
+  "Control a scheduled agent task: pause (no new occurrences; a running one finishes), resume, run_now (an immediate occurrence through the same engine), or delete (history preserved).",
   {
     type: "object",
     properties: {
-      script_name: {
+      action: {
         type: "string",
-        description: "Remove every cron entry that runs this script (workspace-relative path).",
+        enum: ["pause", "resume", "run_now", "delete"],
+        description: "The control action.",
       },
-      all: {
-        type: "boolean",
-        description: "Remove the ENTIRE crontab (every scheduled task).",
-      },
+      task_id: { type: "string", description: "The task id from schedule_agent_task / list_scheduled_tasks." },
     },
-    required: [],
+    required: ["action", "task_id"],
     additionalProperties: false,
   },
   async (args, ctx) => {
-    const sbx = await chatSandboxForCtx(ctx);
-    if (!sbx) return { error: NO_KEY_ERROR };
-    const all = args.all === true;
-    const scriptName = args.script_name ? String(args.script_name) : "";
-    if (!all && !scriptName) {
-      return { error: "Pass script_name (remove one script's entries) or all: true (clear everything)." };
+    if (!ctx.userId) return { error: "No user session." };
+    const action = String(args.action ?? "");
+    const taskId = String(args.task_id ?? "").trim();
+    if (!taskId) return { error: "task_id is required." };
+    switch (action) {
+      case "pause": {
+        const t = await scheduleService.pauseTask(ctx.userId, taskId);
+        return t
+          ? { ok: true, task_id: taskId, enabled: false, note: "Paused — no new occurrences will start; a running one finishes." }
+          : { error: "Task not found." };
+      }
+      case "resume": {
+        const t = await scheduleService.resumeTask(ctx.userId, taskId);
+        return t
+          ? { ok: true, task_id: taskId, enabled: true, next_run: formatNextRun(t?.nextRunAt) }
+          : { error: "Task not found." };
+      }
+      case "run_now": {
+        const r = await scheduleService.runNowTask(ctx.userId, taskId);
+        return r.ok
+          ? { ok: true, task_id: taskId, occurrence_id: r.occurrenceId, note: "Running now — the result lands in the task's chat." }
+          : { error: r.error ?? "Failed to start the run." };
+      }
+      case "delete": {
+        const ok = await scheduleService.deleteTask(ctx.userId, taskId);
+        return ok
+          ? { ok: true, task_id: taskId, note: "Deleted (execution history preserved)." }
+          : { error: "Task not found." };
+      }
+      default:
+        return { error: "action must be pause | resume | run_now | delete." };
     }
-    if (scriptName) {
-      const check = validateScriptName(scriptName);
-      if (!check.ok) return { error: check.error };
-    }
-    const command = all
-      ? "crontab -r 2>/dev/null; echo CLEARED"
-      : buildCronRemoveCommand(scriptName);
-    const res = await sbx.client.exec(command, { timeout: 20 });
-    const out = (res.stdout ?? "").trim();
-    if ((res.exit_code ?? -1) !== 0) {
-      return { error: `Failed to update the crontab: ${(res.stderr || "unknown error").slice(0, 300)}` };
-    }
-    bumpWorkspaceVersion();
-    return {
-      ok: true,
-      message: all
-        ? "Removed every scheduled task (crontab cleared)."
-        : `Removed the scheduled entries for ${scriptName}.`,
-      cleared_all: all,
-      marker: out.slice(0, 60),
-    };
   },
-  true, // requires_approval — clears system scheduler state
+  true,
   "automation",
 );
+
+// Compat alias: remove_scheduled_task = control(delete). The old cron-based
+// implementation is retired; the name stays so existing prompts + habits work.
+registerTool(
+  "remove_scheduled_task",
+  "Delete a scheduled agent task (the task's chat and execution history are preserved).",
+  {
+    type: "object",
+    properties: {
+      task_id: { type: "string", description: "The task id to delete." },
+    },
+    required: ["task_id"],
+    additionalProperties: false,
+  },
+  async (args, ctx) => {
+    if (!ctx.userId) return { error: "No user session." };
+    const taskId = String(args.task_id ?? "").trim();
+    if (!taskId) return { error: "task_id is required." };
+    const ok = await scheduleService.deleteTask(ctx.userId, taskId);
+    return ok ? { ok: true, task_id: taskId } : { error: "Task not found (list_scheduled_tasks shows the live ids)." };
+  },
+  true,
+  "automation",
+);
+
+// Kept for the old import surface (tests + any external references): the
+// schedule preview helper the UI panel shares with the engine.
+export { computeNextRun, describeSchedule, validateSchedule };

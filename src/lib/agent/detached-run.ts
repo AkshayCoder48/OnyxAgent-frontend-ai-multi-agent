@@ -53,6 +53,12 @@ import { notifyConversationsChanged } from "@/lib/chat-events";
 
 export interface DetachedRunConfig {
   run_id: string;
+  /** Task 41 (unified execution engine): per-execution isolation — when set,
+   *  the runner executes inside .onyx/exec/<exec_id>/ (its own events/
+   *  history/meta/result) through the unified controller. Concurrent runs
+   *  in different chats no longer collide on the shared single-run files. */
+  exec_id?: string;
+  exec_type?: string;
   conversation_id: string;
   prompt: string;
   /** Final chat-completions URL (baseUrl + /chat/completions — the caller
@@ -389,6 +395,11 @@ export async function startDetachedRun(
   input: StartDetachedRunInput,
 ): Promise<StartDetachedRunResult> {
   const runId = `run_${nanoid(10)}`;
+  // PER-EXECUTION ISOLATION (Task 41 — unified execution PRD): every run
+  // gets its own execution directory inside the sandbox. The legacy lane
+  // (rows without exec_id) keeps the old single-run paths — old rows still
+  // re-adopt after this upgrade.
+  const execId = `x_${nanoid(12)}`;
   const e2bKey = await getEffectiveE2BKey(input.userId);
   if (!e2bKey) {
     return {
@@ -403,6 +414,8 @@ export async function startDetachedRun(
   const seed = buildSeedMessages(input.systemPrompt, input.history, input.prompt);
   const config: DetachedRunConfig = {
     run_id: runId,
+    exec_id: execId,
+    exec_type: "background",
     conversation_id: input.conversationId,
     prompt: input.prompt,
     chat_url: input.chatUrl,
@@ -418,14 +431,17 @@ export async function startDetachedRun(
   // Same shared sandbox the chat's sandbox tools resolve to.
   const client = getE2BClient(e2bKey, input.conversationId, "shared");
   try {
-    await client.agentDeploy();
-    const started = await client.agentStart(config);
+    // UNIFIED CONTROLLER DISPATCH (Task 41): exec_create deploys the runner
+    // + launches it INSIDE its own per-execution dir — idempotent per
+    // execution id (a re-fired dispatch is a server-side no-op, never a
+    // duplicate runner) and isolated from every other execution's files.
+    const started = await client.execCreate(execId, config as unknown as Record<string, unknown>);
     if (!started.started) {
       return {
         ok: false,
         runId,
         sandboxId: started.sandboxId ?? null,
-        error: "The sandbox runner failed to launch (see Settings → Logs).",
+        error: `The sandbox runner failed to launch (${started.error ?? "see Settings → Logs"}).`,
       };
     }
     const sandboxId = started.sandboxId;
@@ -436,6 +452,7 @@ export async function startDetachedRun(
       user_id: input.userId,
       conversation_id: input.conversationId,
       sandbox_id: sandboxId,
+      exec_id: execId,
       status: "running",
       prompt: input.prompt.slice(0, 4000),
       seed_count: seed.length,
@@ -497,9 +514,21 @@ export async function stopDetachedRun(
   const store = useDetachedRunStore.getState();
   const view = store.runs[conversationId];
   if (!view) return false;
+  const currentRow = await getDetachedRunForConversation(userId, conversationId);
   try {
     const client = await chatE2BClient(userId, conversationId);
-    if (client) await client.agentStop();
+    if (client) {
+      // EXEC LANE (Task 41): COOPERATIVE cancellation — the runner notices
+      // the cancel flag before its next round/tool/stream-chunk and stops
+      // cleanly, preserving every completed round in its history (the PRD's
+      // "never blindly rerun / preserve completed operations" rule).
+      // Legacy rows keep the pkill stop.
+      if (currentRow?.exec_id) {
+        await client.execCancel(currentRow.exec_id);
+      } else {
+        await client.agentStop();
+      }
+    }
   } catch {
     // best-effort — the runner may already be gone
   }
@@ -781,6 +810,203 @@ export function openAgentEventStream(
   };
 }
 
+// ---------------------------------------------------------------------------
+// EXEC LANE (Task 41 — unified execution engine): per-execution adapter.
+// Rows with exec_id poll/stream through the unified controller (exec_get +
+// the exec-scoped SSE bridge) instead of the legacy single-run files —
+// everything downstream (the bubble status line, onProgress, landing)
+// consumes the SAME shapes via the adapter below, so the exec lane is a
+// drop-in for the existing, battle-tested adoption loop.
+// ---------------------------------------------------------------------------
+
+/** Map an exec_get result onto the legacy AgentStatusResponse shape the
+ *  adoption loop + bubble-status consumers already understand. The runner
+ *  writes a legacy-shaped status.json inside the exec dir, so the mapping
+ *  is a direct projection; meta.state is the fallback source of truth. */
+export function execGetToStatusResponse(
+  g: {
+    noSandbox?: boolean;
+    notFound?: boolean;
+    runnerAlive?: boolean;
+    statusProjection?: Record<string, unknown> | null;
+    meta?: Record<string, unknown> | null;
+  } | null | undefined,
+): AgentStatusResponse {
+  if (!g) {
+    return { sandboxId: "", noSandbox: true, status: null, history: null, logTail: null, sandboxTodos: null, runnerAlive: false };
+  }
+  const projection = g.statusProjection ?? null;
+  const metaState = typeof g.meta?.state === "string" ? (g.meta.state as string) : null;
+  // Terminal mapping: cancelled → the legacy "stopped" vocabulary the loop
+  // + landing already branch on (the runner writes both states honestly —
+  // cancelled is a CLEAN stop with completed work preserved, never failed).
+  const LEGACY_STATES = ["starting", "running", "completed", "failed", "stopped"];
+  let status: string | null = null;
+  const projected = typeof projection?.status === "string" ? projection.status : null;
+  if (projected && LEGACY_STATES.includes(projected)) status = projected;
+  if (!status && metaState) {
+    status = ["completed", "failed", "cancelled"].includes(metaState)
+      ? metaState === "cancelled"
+        ? "stopped"
+        : metaState
+      : "starting";
+  }
+  const round =
+    typeof projection?.round === "number" ? projection.round : undefined;
+  return {
+    sandboxId: "",
+    noSandbox: g.noSandbox === true,
+    status: status
+      ? {
+          status: status as "starting" | "running" | "completed" | "failed" | "stopped",
+          stage: typeof projection?.stage === "string" ? (projection.stage as string) : undefined,
+          round,
+          total_rounds: typeof projection?.total_rounds === "number" ? projection.total_rounds : undefined,
+          current_tool: typeof projection?.current_tool === "string" ? projection.current_tool : undefined,
+          finished_at: typeof projection?.finished_at === "number" ? projection.finished_at : null,
+          error: typeof projection?.error === "string" ? projection.error : null,
+          run_id: typeof g.meta?.run_id === "string" ? g.meta.run_id : undefined,
+        }
+      : null,
+    history: null,
+    logTail: null,
+    sandboxTodos: null,
+    runnerAlive: g.runnerAlive === true,
+  };
+}
+
+/** Open the EXEC-SCOPED LIVE EVENT BRIDGE (Task 41) — a fetch-based SSE
+ *  reader for /api/sandbox?stream=1&exec=<id>. Why fetch (not EventSource):
+ *  the E2B key travels in the x-e2b-key REQUEST HEADER — out of the URL,
+ *  where the legacy EventSource lane leaks it to server logs. Same recovery
+ *  semantics as openAgentEventStream: `after=<lastId>` cursor replay on
+ *  every reopen, exponential backoff (reset when events flow), noSandbox
+ *  retries while the adoption loop polls, terminal `done` never reopens,
+ *  and the closer stops everything. The status-poll watchdog (the adoption
+ *  loop) remains the source of truth regardless of the live view. */
+export function openExecEventStream(
+  input: { userId: string; conversationId: string; sandboxId?: string | null },
+  runId: string | null,
+  execId: string,
+  onEvent: (ev: SandboxStreamEvent) => void,
+): () => void {
+  if (typeof window === "undefined") {
+    return () => undefined;
+  }
+  let closed = false;
+  let lastId = -1;
+  let sawTerminalDone = false;
+  let retryDelayMs = 1500;
+  const backoff = () => {
+    const d = retryDelayMs;
+    retryDelayMs = Math.min(15_000, Math.floor(retryDelayMs * 1.5));
+    return d;
+  };
+
+  const open = async () => {
+    if (closed) return;
+    try {
+      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+      const key = await getEffectiveE2BKey(input.userId);
+      if (!key || closed) return;
+      const params = new URLSearchParams({
+        stream: "1",
+        exec: execId,
+        conversationId: input.conversationId,
+        mode: "shared",
+      });
+      if (input.sandboxId) params.set("sandboxId", input.sandboxId);
+      if (lastId >= 0) params.set("after", String(lastId));
+      const resp = await fetch(`/api/sandbox?${params.toString()}`, {
+        headers: { "x-e2b-key": key },
+        // The reader loop below is the cancellation handle.
+        signal: undefined,
+      });
+      if (!resp.ok || !resp.body) throw new Error(`bridge HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+
+      let sawDone = false; // a `done` block ends this CONNECTION — the
+      // server closes after done, so the end-of-stream reopen below must
+      // not fire on top of the done-triggered reopen (the double-reopen
+      // fix; EventSource semantics: done is one event, not two).
+      const handleBlock = (block: string) => {
+        let eventName = "";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("id:")) {
+            const id = Number.parseInt(line.slice(3).trim(), 10);
+            if (Number.isFinite(id)) lastId = Math.max(lastId, id);
+          } else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        const data = dataLines.join("\n");
+        if (eventName === "agent") {
+          retryDelayMs = 1500; // events are flowing — reset the backoff floor
+          try {
+            const ev = JSON.parse(data) as SandboxStreamEvent;
+            onEvent(ev);
+            if (typeof ev.i === "number" && ev.i > lastId) lastId = ev.i;
+            writeStreamRef(input.conversationId, {
+              runId,
+              sandboxId: input.sandboxId ?? null,
+              lastEventId: ev.i,
+            });
+          } catch {
+            // torn line — the next poll re-forwards it
+          }
+        } else if (eventName === "done") {
+          sawDone = true;
+          let payload: { noSandbox?: boolean } = {};
+          try {
+            payload = JSON.parse(data) as { noSandbox?: boolean };
+          } catch {
+            /* empty payload is fine */
+          }
+          if (payload.noSandbox) {
+            setTimeout(() => void open(), backoff());
+          } else {
+            sawTerminalDone = true; // terminal — never reopen
+          }
+        }
+        // heartbeats (`: heartbeat`) and anything else — ignored.
+      };
+
+      for (;;) {
+        if (closed) {
+          await reader.cancel().catch(() => undefined);
+          return;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          if (block.trim()) handleBlock(block);
+        }
+      }
+      // Stream ended (serverless lifetime cap / connection drop): reopen on
+      // the backoff ladder unless a `done` block already handled it (the
+      // terminal done never reopens; a noSandbox done scheduled its own
+      // reopen above — exactly one, not two).
+      if (!closed && !sawTerminalDone && !sawDone) {
+        setTimeout(() => void open(), backoff());
+      }
+    } catch {
+      if (!closed && !sawTerminalDone) {
+        setTimeout(() => void open(), backoff());
+      }
+    }
+  };
+  void open();
+  return () => {
+    closed = true;
+  };
+}
+
 /**
  * ADOPT A DETACHED RUN — the one loop both live paths ride on:
  *
@@ -867,17 +1093,28 @@ export async function adoptDetachedRun(
 
   // LIVE EVENT BRIDGE — every event forwards to the caller (which feeds the
   // processor for the real streaming UI + throttles a Dexie checkpoint).
-  const closeStream = openAgentEventStream(
-    { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
-    row.id,
-    (ev) => {
-      try {
-        input.onEvent?.(ev);
-      } catch {
-        // the live view must never break the adoption loop
-      }
-    },
-  );
+  // EXEC LANE (Task 41): rows with exec_id stream through the exec-scoped
+  // fetch-SSE bridge (its own event log, E2B key in the header — not the
+  // URL). Same recovery semantics; the closer is the same shape.
+  const onEventForward = (ev: SandboxStreamEvent) => {
+    try {
+      input.onEvent?.(ev);
+    } catch {
+      // the live view must never break the adoption loop
+    }
+  };
+  const closeStream = row.exec_id
+    ? openExecEventStream(
+        { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+        row.id,
+        row.exec_id,
+        onEventForward,
+      )
+    : openAgentEventStream(
+        { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+        row.id,
+        onEventForward,
+      );
 
   let noSandboxStreak = 0;
   let deadStreak = 0;
@@ -890,7 +1127,13 @@ export async function adoptDetachedRun(
 
       let res: AgentStatusResponse;
       try {
-        res = await client.agentStatus({ includeHistory: false });
+        // EXEC LANE: exec_get (non-creating, own event/state dir) projected
+        // onto the legacy status shape — the loop below is lane-agnostic.
+        res = row.exec_id
+          ? execGetToStatusResponse(
+              await client.execGet(row.exec_id, { includeHistory: false }),
+            )
+          : await client.agentStatus({ includeHistory: false });
       } catch {
         continue; // transient — the next poll retries
       }
@@ -961,9 +1204,19 @@ async function landDetachedRun(
   let sandboxTodos: unknown[] | null = null;
   if (client) {
     try {
-      const full = await client.agentStatus({ includeHistory: true });
-      history = full.history ?? [];
-      sandboxTodos = full.sandboxTodos;
+      if (row.exec_id) {
+        // EXEC LANE: the execution's OWN persisted history (its own dir —
+        // the completed rounds + tool results of exactly this run).
+        const full = await client.execGet(row.exec_id, { includeHistory: true });
+        history = Array.isArray(full.history)
+          ? (full.history as SandboxHistoryMessage[])
+          : [];
+        sandboxTodos = (full.sandboxTodos as unknown[] | null) ?? null;
+      } else {
+        const full = await client.agentStatus({ includeHistory: true });
+        history = full.history ?? [];
+        sandboxTodos = full.sandboxTodos;
+      }
     } catch {
       // best-effort — land what we have
     }

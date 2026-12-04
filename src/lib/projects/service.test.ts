@@ -259,7 +259,7 @@ describe("Dexie v3 → v4 upgrade", () => {
     // DROPS background_tasks (Trigger.dev removal) — all additive/destructive
     // migrations, so a legacy v3 database upgrades straight through to the
     // current version.
-    expect(app.verno).toBe(9);
+    expect(app.verno).toBe(10);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");
