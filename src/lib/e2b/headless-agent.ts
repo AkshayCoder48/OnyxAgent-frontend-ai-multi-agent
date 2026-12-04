@@ -29,6 +29,8 @@
 //   /home/user/cron_output.log             — scheduled-task output (cron)
 // ============================================================================
 
+import type { Sandbox } from "@e2b/code-interpreter";
+
 /** Bump when the runner script below changes — the deploy path rewrites the
  *  file into the sandbox whenever the stamp mismatches. v2: FR-1.3 api_key_pool
  *  rotation (429/401 → advance to the next key in the pool, up to 3 rotations).
@@ -45,8 +47,24 @@
  *  executing?" is answerable from OUTSIDE with observed facts, and the
  *  watchdog can distinguish a live long tool (fresh heartbeat) from a dead
  *  runner (stale status + pgrep miss). All event types/fields are ADDITIVE —
- *  byte-compatible with the v6 vocabulary the frontend already maps. */
-export const HEADLESS_RUNNER_VERSION = 7;
+ *  byte-compatible with the v6 vocabulary the frontend already maps.
+ *  v8 (Task 41 — Unified Execution PRD): PER-EXECUTION DIRECTORIES — a run
+ *  that carries an exec_id executes inside /home/user/.onyx/exec/<exec_id>/
+ *  (meta.json execution record + events.jsonl + history.json + result.json),
+ *  so MANY executions can share one sandbox without overwriting each other
+ *  (the shared-sandbox collision that destroyed chat A's run when chat B
+ *  started one). Adds: the PRD execution state machine (queued/starting/
+ *  running|thinking/executing_tools → completed/failed/cancelled, written to
+ *  meta.json with per-state timestamps), a COOPERATIVE CANCEL FLAG (checked
+ *  before every round, before every tool dispatch, on every heartbeat, and
+ *  between stream chunks — cancellation no longer requires pkill, completed
+ *  rounds are preserved), event `id`s (ev_<seq> alongside `i`), a terminal
+ *  result.json, and failure CLASSIFICATION (provider_timeout /
+ *  provider_auth / gateway_rejected / network_error / round_budget /
+ *  cancelled — the stage-tagged errors the PRD demands instead of generic
+ *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
+ *  byte-compatible with old clients and the existing landing paths. */
+export const HEADLESS_RUNNER_VERSION = 8;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -62,6 +80,33 @@ export const CRON_LOG_PATH = "/home/user/cron_output.log";
 /** pgrep pattern for the runner process (bracket trick: the pattern never
  *  matches the probing shell's own cmdline). */
 export const RUNNER_PGREP_PATTERN = "[h]eadless_runner.py";
+
+/**
+ * Deploy the headless-agent runner into a sandbox (version-stamped — a
+ * matching stamp skips the rewrite). Lives here (not in the route) since
+ * Task 41: the exec controller + the sched daemon deploy it too.
+ */
+export async function deployHeadlessRunner(sandbox: Pick<Sandbox, "files">): Promise<boolean> {
+  try {
+    let current: string | null = null;
+    try {
+      current = await sandbox.files.read(RUNNER_VERSION_PATH, { format: "text" });
+    } catch {
+      // not deployed yet
+    }
+    if (current && current.trim() === String(HEADLESS_RUNNER_VERSION)) {
+      return false;
+    }
+    await sandbox.files.makeDir(AGENT_DIR).catch(() => {});
+    await sandbox.files.write(RUNNER_PATH, HEADLESS_RUNNER_PY);
+    await sandbox.files.write(RUNNER_VERSION_PATH, String(HEADLESS_RUNNER_VERSION));
+    console.log(`[sandbox] deployed headless runner v${HEADLESS_RUNNER_VERSION} to ${RUNNER_PATH}`);
+    return true;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to deploy the headless agent runner: ${errMsg}`);
+  }
+}
 
 export const HEADLESS_RUNNER_PY = String.raw`#!/usr/bin/env python3
 # ============================================================================
@@ -90,8 +135,40 @@ HISTORY_PATH = HOME + "/chat_history.json"
 STATUS_PATH = HOME + "/agent_status.json"
 TODOS_PATH = HOME + "/todos.json"
 EVENTS_PATH = HOME + "/agent_events.jsonl"
+META_PATH = None        # per-execution record (v8; None = legacy run)
+RESULT_PATH = None      # per-execution terminal result (v8)
+CANCEL_PATH = None      # per-execution cooperative-cancel flag (v8)
+EXEC_ID = ""            # "" = legacy single-run mode (old paths)
+EXEC_DIR = ""           # /home/user/.onyx/exec/<exec_id> when set
 
-RUNNER_VERSION = 7
+
+def configure_paths(cfg):
+    """v8: route a run that carries exec_id into its OWN directory under
+    .onyx/exec/ — every state/event/history/result write lands inside it, so
+    concurrent executions in one sandbox are fully isolated. Runs without
+    exec_id keep the legacy shared paths (byte-compatible with the deployed
+    clients, tests and the landing code)."""
+    global EXEC_ID, EXEC_DIR, HISTORY_PATH, STATUS_PATH, EVENTS_PATH
+    global META_PATH, RESULT_PATH, CANCEL_PATH, CONFIG_PATH
+    exec_id = str(cfg.get("exec_id") or "").strip()
+    if not exec_id:
+        return False
+    EXEC_ID = exec_id
+    EXEC_DIR = HOME + "/.onyx/exec/" + exec_id
+    CONFIG_PATH = EXEC_DIR + "/run.json"  # concurrent runs never share a config
+    HISTORY_PATH = EXEC_DIR + "/history.json"
+    STATUS_PATH = EXEC_DIR + "/status.json"
+    EVENTS_PATH = EXEC_DIR + "/events.jsonl"
+    META_PATH = EXEC_DIR + "/meta.json"
+    RESULT_PATH = EXEC_DIR + "/result.json"
+    CANCEL_PATH = EXEC_DIR + "/cancel"
+    try:
+        os.makedirs(EXEC_DIR, exist_ok=True)
+    except Exception:
+        pass
+    return True
+
+RUNNER_VERSION = 8
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -387,7 +464,16 @@ EVENT_SEQ = 0
 def emit_event(etype, data=None):
     global EVENT_SEQ
     EVENT_SEQ += 1
-    entry = {"i": EVENT_SEQ, "type": etype, "ts": int(now() * 1000), "run_id": RUN_ID}
+    entry = {
+        "i": EVENT_SEQ,
+        "id": "ev_%d" % EVENT_SEQ,  # v8: stable event id alongside the seq
+        "type": etype,
+        "ts": int(now() * 1000),
+    }
+    if EXEC_ID:
+        entry["exec_id"] = EXEC_ID
+    else:
+        entry["run_id"] = RUN_ID
     if data is not None:
         entry["data"] = data
     try:
@@ -458,6 +544,15 @@ def _heartbeat_loop():
             payload["last_update"] = int(now() * 1000)
             payload.update(proof_status_fields())
             write_json(STATUS_PATH, payload)
+            # v8: the meta record heartbeats alongside the status file — an
+            # outside watcher reads ONE document with state + liveness +
+            # the cancel flag (checked here too, so even a long silent tool
+            # loop notices cancellation within one heartbeat period).
+            if cancel_requested():
+                write_meta("cancelled", stage="cancelling",
+                           note="cancel flag noticed by the heartbeat")
+            else:
+                write_meta(META_STATE, stage=META_STAGE)
         except Exception:
             pass  # the heartbeat is diagnostic — never fatal
 
@@ -467,6 +562,112 @@ def start_heartbeat():
 
 def stop_heartbeat():
     HEARTBEAT_STOP.set()
+
+# ---------------------------------------------------------------------------
+# v8 (Task 41 — Unified Execution PRD): the per-execution META record + the
+# COOPERATIVE CANCEL FLAG.
+#
+# meta.json is the EXECUTION RECORD the controller reads: PRD states
+# (queued → starting → running{thinking|executing_tools} →
+# completed|failed|cancelled, plus transient reconnecting/recovering set by
+# the controller), each with its own timestamp, attempt counts, tool counts,
+# and the failure CLASS (stage-tagged, never a generic "Execution failed").
+#
+# The cancel flag is cooperative: the controller writes <exec>/cancel, the
+# runner notices it before every round, before every tool dispatch, on every
+# heartbeat, and between stream chunks — then stops cleanly, PRESERVING all
+# completed rounds (the PRD's "never blindly rerun / preserve completed
+# operations" rule). pkill remains only as the controller's last-resort
+# fallback after the cooperative grace expires.
+# ---------------------------------------------------------------------------
+
+STATE_TS = {}
+CANCEL_NOTICED = False
+META_STATE = "running"   # the PRD state the heartbeat mirrors into meta.json
+META_STAGE = None
+
+
+def set_meta_state(state, stage=None):
+    """Record the current PRD execution state + stage (mirrored into meta.json
+    by the heartbeat and at every transition below)."""
+    global META_STATE, META_STAGE
+    META_STATE = state
+    META_STAGE = stage
+
+VALID_META_STATES = (
+    "queued", "starting", "running", "thinking", "executing_tools",
+    "waiting_tool", "reconnecting", "recovering",
+    "completed", "failed", "cancelled",
+)
+
+def write_meta(state, stage=None, **extra):
+    """Write the per-execution record (legacy runs: no-op — status.json keeps
+    serving them exactly as before)."""
+    if not META_PATH:
+        return
+    ts = int(now() * 1000)
+    if state not in STATE_TS:
+        STATE_TS[state] = ts
+    try:
+        meta = read_json(META_PATH, {}) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        meta.update({
+            "exec_id": EXEC_ID,
+            "run_id": RUN_ID,
+            "state": state,
+            "stage": stage,
+            "state_ts": dict(STATE_TS),
+            "updated_at": ts,
+            "heartbeat_at": ts,
+            "runner_pid": os.getpid(),
+            "runner_alive": True,
+            "cancel_requested": CANCEL_NOTICED,
+            "last_event_seq": EVENT_SEQ,
+        })
+        meta.update(extra)
+        write_json(META_PATH, meta)
+    except Exception:
+        pass  # the meta record is diagnostic — never fatal
+
+def cancel_requested():
+    """True once the controller's cancel flag exists (checked cooperatively;
+    a missing/unreadable flag never blocks execution)."""
+    global CANCEL_NOTICED
+    if not CANCEL_PATH:
+        return False
+    try:
+        if os.path.exists(CANCEL_PATH):
+            CANCEL_NOTICED = True
+            return True
+    except Exception:
+        pass
+    return False
+
+def write_result(state, final_text="", error=None, error_code=None, **extra):
+    """Terminal result record — the controller lands from this on reconnect
+    (never from 'the SSE stream ended' — the PRD's completed≠stream-ended
+    rule)."""
+    if not RESULT_PATH:
+        return
+    try:
+        payload = {
+            "exec_id": EXEC_ID,
+            "run_id": RUN_ID,
+            "state": state,
+            "final_text": final_text or "",
+            "error": error,
+            "error_code": error_code,
+            "completed_at": int(now() * 1000),
+        }
+        payload.update(extra)
+        write_json(RESULT_PATH, payload)
+    except Exception:
+        pass
+
+class CancelledError(Exception):
+    """Cooperative cancellation — completed rounds are already persisted in
+    history.json; the runner stops cleanly between operations."""
 
 class DeltaBatcher:
     """Batch token deltas before writing an event line — one JSONL entry per
@@ -689,9 +890,24 @@ TOOL_HANDLERS = {
 # ---------------------------------------------------------------------------
 
 class LlmError(Exception):
-    def __init__(self, message, http_status=None):
+    def __init__(self, message, http_status=None, code=None):
         super(LlmError, self).__init__(message)
         self.http_status = http_status
+        # v8 FAILURE CLASSIFICATION (PRD §11 — stage-tagged errors, never a
+        # generic "Execution failed"): the code names the failing stage so the
+        # controller, the result record and the UI can say WHAT failed.
+        if code is None:
+            if http_status in (401, 403):
+                code = "provider_auth"
+            elif http_status == 400:
+                code = "gateway_rejected"
+            elif http_status == 429:
+                code = "provider_rate_limited"
+            elif http_status is not None and http_status >= 500:
+                code = "provider_unavailable"
+            else:
+                code = "provider_error"
+        self.code = code
 
 # FR-1.3 rotational key pool: index of the key currently in use (module-global
 # so it survives across rounds within one run). Advanced by
@@ -767,6 +983,14 @@ def parse_sse_stream(resp, req_id):
             })
 
     for raw in resp:
+        # v8 COOPERATIVE CANCEL between stream chunks — a user pressing Stop
+        # mid-generation is honored within one chunk instead of running to
+        # the end of the response (completed rounds stay persisted).
+        if cancel_requested():
+            batcher.flush()
+            think_batcher.flush()
+            PROOF["stream_state"] = "idle"
+            raise CancelledError("cancelled by user during response streaming")
         line = raw.decode("utf-8", "replace").strip()
         if not line or not line.startswith("data:"):
             continue
@@ -950,6 +1174,14 @@ def llm_chat(cfg, messages, use_tools):
             "request_id": req_id,
             "http_status": exc.code,
         })
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+        except Exception:
+            pass
+        # v8: the classification (auth/rejected/rate-limited/unavailable) is
+        # attached here — the terminal records + the UI name the stage.
         raise LlmError("HTTP %d from the model gateway: %s" % (exc.code, detail), exc.code)
     except Exception as exc:
         PROOF["stream_state"] = "failed"
@@ -957,7 +1189,10 @@ def llm_chat(cfg, messages, use_tools):
             "request_id": req_id,
             "http_status": None,
         })
-        raise LlmError(str(exc))
+        text = str(exc)
+        if "timed out" in text or "timeout" in text.lower():
+            raise LlmError(text, None, "provider_timeout")
+        raise LlmError(text, None, "network_error")
 
     try:
         choice = payload["choices"][0]
@@ -1121,10 +1356,22 @@ def write_status(status, stage=None, round_no=None, total_rounds=None,
 # Main loop
 # ---------------------------------------------------------------------------
 
+def resolve_config_path():
+    """v8: a per-execution launch reads ITS OWN run.json — argv[1] or the
+    ONYX_RUN_CONFIG env (the scheduler daemon passes the exec dir's config;
+    concurrent runs never share .onyx/agent/run.json)."""
+    if len(sys.argv) > 1 and sys.argv[1]:
+        return sys.argv[1]
+    env_cfg = os.environ.get("ONYX_RUN_CONFIG")
+    if env_cfg:
+        return env_cfg
+    return CONFIG_PATH
+
+
 def main():
     global RUN_ID, STARTED_AT
 
-    cfg = read_json(CONFIG_PATH, None)
+    cfg = read_json(resolve_config_path(), None)
     if not isinstance(cfg, dict) or not cfg.get("prompt"):
         write_status("failed", stage="error", error="missing or invalid run config", finished=True)
         log("missing or invalid run config at " + CONFIG_PATH)
@@ -1132,6 +1379,12 @@ def main():
 
     RUN_ID = str(cfg.get("run_id") or "")
     STARTED_AT = now()
+    # v8: per-execution isolation (no-op for legacy runs without exec_id).
+    configure_paths(cfg)
+    set_meta_stage("starting", "starting")
+    write_meta("starting", stage="starting", prompt_preview=str(cfg.get("prompt") or "")[:160],
+               exec_type=str(cfg.get("exec_type") or "background"),
+               attempt=int(cfg.get("attempt") or 1))
     prompt_preview = str(cfg.get("prompt") or "")[:160]
     total_rounds = int(cfg.get("max_rounds") or MAX_ROUNDS_DEFAULT)
 
@@ -1177,6 +1430,9 @@ def main():
 
     write_status("running", stage="thinking", round_no=0, total_rounds=total_rounds,
                  prompt_preview=prompt_preview)
+    set_meta_state("running", "thinking")
+    write_meta("running", stage="thinking", total_rounds=total_rounds,
+               seed_count=len(messages))
     log("run %s starting — %d seed messages, model=%s" % (RUN_ID, len(messages), cfg.get("model")))
     write_json(HISTORY_PATH, messages)
 
@@ -1199,10 +1455,17 @@ def main():
     use_tools = True
     final_text = ""
     failure = None
+    failure_code = None
+    cancelled = False
     # Tool-Execution PRD (2026-11-28): the run-scoped retry budget.
     retry_budget = RetryBudget()
 
     for round_no in range(1, total_rounds + 1):
+        # v8 COOPERATIVE CANCEL before each round — completed rounds are
+        # already persisted; stopping here preserves them exactly (PRD §7:
+        # never blindly rerun a whole response after a cancellation).
+        if cancel_requested():
+            raise CancelledError("cancelled by user before round %d" % round_no)
         PROOF["round"] = round_no
         emit_event("round.started", {"round": round_no, "total_rounds": total_rounds})
         if round_no > 1:
@@ -1216,11 +1479,16 @@ def main():
             })
         try:
             reply = llm_chat_with_retries(cfg, messages, use_tools)
+        except CancelledError:
+            cancelled = True  # cooperative stop — land the cancelled result below
+            break
         except LlmError as exc:
             failure = str(exc)
+            failure_code = getattr(exc, "code", None) or "provider_error"
             break
         except Exception as exc:  # never let one bad round kill the status file
             failure = str(exc)
+            failure_code = "runner_error"
             break
 
         entry = {"role": "assistant", "content": reply.get("content") or ""}
@@ -1246,9 +1514,19 @@ def main():
             first_name = first_name or str(fn.get("name") or "")
         write_status("running", stage="tool", round_no=round_no, total_rounds=total_rounds,
                      current_tool=first_name or None, prompt_preview=prompt_preview)
+        set_meta_state("executing_tools", first_name or None)
+        write_meta("executing_tools", stage=first_name or None, round_no=round_no,
+                   tool_batch=len(tool_calls))
         log("round %d/%d — %d tool call(s), first: %s" % (round_no, total_rounds, len(tool_calls), first_name))
 
         for spec in tool_calls:
+            # v8 COOPERATIVE CANCEL before each tool dispatch — completed
+            # tool results (and their history entries) are preserved; the
+            # PRD's "4th operation fails after 3 completed" rule generalizes:
+            # cancellation never re-executes the completed three.
+            if cancel_requested():
+                cancelled = True
+                break
             call_id = str((spec or {}).get("id") or ("call_%d" % int(now() * 1000)))
             fn = (spec or {}).get("function") or {}
             name = str(fn.get("name") or "")
@@ -1377,22 +1655,55 @@ def main():
         write_json(HISTORY_PATH, messages)
         write_status("running", stage="thinking", round_no=round_no, total_rounds=total_rounds,
                      prompt_preview=prompt_preview)
+        if cancelled:
+            break
+        set_meta_state("thinking", "thinking")
+
+    if cancelled:
+        # v8 COOPERATIVE CANCELLATION — the user stopped the run: all
+        # completed rounds + tool results are already persisted in
+        # history.json; the terminal record says "cancelled", never "failed"
+        # (the PRD's disconnect≠cancel rule cuts both ways).
+        stop_heartbeat()
+        emit_event("run.cancelled", {"round": round_no,
+                                     "completed_rounds": round_no - 1})
+        write_status("stopped", stage="cancelled", round_no=round_no,
+                     total_rounds=total_rounds, prompt_preview=prompt_preview,
+                     finished=True)
+        set_meta_state("cancelled", "cancelled")
+        write_meta("cancelled", stage="cancelled", round_no=round_no)
+        write_result("cancelled", final_text=final_text,
+                     error_code="cancelled",
+                     error="cancelled by user (completed rounds preserved)",
+                     rounds=round_no - 1,
+                     tool_count=sum(1 for m in messages if m.get("role") == "tool"))
+        log("run %s cancelled by user after round %d" % (RUN_ID, round_no - 1))
+        return 130
 
     if failure is not None:
         stop_heartbeat()
-        emit_event("run.failed", {"error": failure, "round": round_no})
-        write_status("failed", stage="error", round_no=total_rounds, total_rounds=total_rounds,
+        emit_event("run.failed", {"error": failure, "code": failure_code,
+                                   "round": round_no})
+        write_status("failed", stage="error", round_no=round_no, total_rounds=total_rounds,
                      error=failure, prompt_preview=prompt_preview, finished=True)
-        log("run %s FAILED: %s" % (RUN_ID, failure))
+        set_meta_state("failed", "error")
+        write_meta("failed", stage="error", round_no=round_no,
+                   error=failure, error_code=failure_code)
+        write_result("failed", final_text=final_text, error=failure,
+                     error_code=failure_code, rounds=round_no,
+                     tool_count=sum(1 for m in messages if m.get("role") == "tool"))
+        log("run %s FAILED (%s): %s" % (RUN_ID, failure_code, failure))
         return 1
 
     if not final_text:
         # Round budget exhausted with tool calls still coming — close out
         # honestly instead of hanging forever.
+        failure_code = "round_budget"
         messages.append({
             "role": "assistant",
             "content": "I reached the background run's round budget (%d rounds) while still working. Here is everything I completed so far — re-run me to continue." % total_rounds,
         })
+        final_text = messages[-1]["content"]
         write_json(HISTORY_PATH, messages)
 
     if DEGRADED and final_text and messages and messages[-1].get("role") == "assistant":
@@ -1417,6 +1728,15 @@ def main():
     })
     write_status("completed", stage="done", round_no=total_rounds, total_rounds=total_rounds,
                  prompt_preview=prompt_preview, finished=True)
+    set_meta_state("completed", "done")
+    write_meta("completed", stage="done", rounds=round_no,
+               degraded=DEGRADED, model=str(cfg.get("model") or ""),
+               tool_count=sum(1 for m in messages if m.get("role") == "tool"))
+    write_result("completed", final_text=final_text,
+                 degraded=DEGRADED, model=str(cfg.get("model") or ""),
+                 rounds=round_no, error_code=None, error=None,
+                 tool_count=sum(1 for m in messages if m.get("role") == "tool"),
+                 message_count=len(messages))
     log("run %s completed after %d messages" % (RUN_ID, len(messages)))
     return 0
 

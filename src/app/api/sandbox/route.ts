@@ -50,7 +50,31 @@ import {
   BACKGROUND_LOG_PATH,
   SANDBOX_TODOS_PATH,
   RUNNER_PGREP_PATTERN,
+  deployHeadlessRunner,
 } from "@/lib/e2b/headless-agent";
+// EXECUTION CONTROLLER (Task 41 — Unified Execution PRD): the unified
+// lifecycle owner for background turns + scheduled occurrences. The durable
+// state lives INSIDE the sandbox (per-exec dirs + the sched registry); this
+// controller is the stateless server-side logic driving it.
+import {
+  execCreate,
+  execGet,
+  execEvents,
+  execCancel,
+  execList,
+  schedRegister,
+  schedList,
+  schedUpdate,
+  schedPause,
+  schedResume,
+  schedDelete,
+  schedRunNow,
+  schedInbox,
+  schedHistory,
+  schedTaskChat,
+  schedTick,
+  EXEC_ROOT,
+} from "@/lib/e2b/exec-controller";
 // (The retired use_browser tool's driver/boot.sh deploy lived here — the
 // browser now runs through the cloak-browser skill via run_python /
 // run_terminal; only the detached-spawn launcher below remains, used by
@@ -1083,33 +1107,10 @@ function sanitizeEnvs(raw: unknown): Record<string, string> | undefined {
 }
 
 /**
- * Deploy the headless-agent runner into a sandbox (version-stamped — a
- * matching stamp skips the rewrite, same pattern as the Onyx.md stamp and
- * the browser driver). Returns true when the script was (re)written.
+ * Read + JSON-parse a small protocol file (null when absent/invalid).
+ * (deployHeadlessRunner moved to src/lib/e2b/headless-agent.ts in Task 41 —
+ * the exec controller + sched daemon deploy the runner too.)
  */
-async function deployHeadlessRunner(sandbox: Sandbox): Promise<boolean> {
-  try {
-    let current: string | null = null;
-    try {
-      current = await sandbox.files.read(RUNNER_VERSION_PATH, { format: "text" });
-    } catch {
-      // not deployed yet
-    }
-    if (current && current.trim() === String(HEADLESS_RUNNER_VERSION)) {
-      return false;
-    }
-    await sandbox.files.makeDir(AGENT_DIR).catch(() => {});
-    await sandbox.files.write(RUNNER_PATH, HEADLESS_RUNNER_PY);
-    await sandbox.files.write(RUNNER_VERSION_PATH, String(HEADLESS_RUNNER_VERSION));
-    console.log(`[sandbox] deployed headless runner v${HEADLESS_RUNNER_VERSION} to ${RUNNER_PATH}`);
-    return true;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Failed to deploy the headless agent runner: ${errMsg}`);
-  }
-}
-
-/** Read + JSON-parse a small protocol file (null when absent/invalid). */
 async function readJsonFile(sandbox: Sandbox, path: string): Promise<unknown> {
   try {
     const text = await sandbox.files.read(path, { format: "text" });
@@ -1530,13 +1531,23 @@ export async function GET(req: NextRequest): Promise<Response> {
     return NextResponse.json({ hasEnvKey: !!process.env.E2B_API_KEY?.trim() });
   }
 
-  const apiKey = resolveApiKey(url.searchParams.get("key"));
+  // Key via header (the Task 41 fetch-based SSE reader) OR the legacy URL
+  // param (old cached bundles). The header keeps the E2B key out of server
+  // access logs entirely.
+  const apiKey = resolveApiKey(url.searchParams.get("key") ?? req.headers.get("x-e2b-key"));
   if (!apiKey) {
     return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
   }
   const conversationId = url.searchParams.get("conversationId");
   const mode = url.searchParams.get("mode") === "separate" ? "separate" : "shared";
   const clientSandboxId = url.searchParams.get("sandboxId");
+  // EXEC-SCOPED STREAM (Task 41): ?stream=1&exec=<id> tails THAT execution's
+  // own event log (per-execution isolation — concurrent executions never
+  // interleave), with the same Last-Event-ID/?after= replay semantics.
+  const execParam = url.searchParams.get("exec") ?? "";
+  const execScoped = /^[A-Za-z0-9_-]{4,80}$/.test(execParam) ? execParam : "";
+  const streamEventsPath = execScoped ? `${EXEC_ROOT}/${execScoped}/events.jsonl` : AGENT_EVENTS_PATH;
+  const streamMetaPath = execScoped ? `${EXEC_ROOT}/${execScoped}/meta.json` : AGENT_STATUS_PATH;
   const afterRaw = Number(url.searchParams.get("after") ?? req.headers.get("last-event-id") ?? -1);
   let after = Number.isFinite(afterRaw) ? Math.trunc(afterRaw) : -1;
   if (after < -1) after = -1;
@@ -1580,10 +1591,12 @@ export async function GET(req: NextRequest): Promise<Response> {
 
       while (!closed && !req.signal.aborted && Date.now() - startedAt < STREAM_MAX_LIFETIME_MS) {
         try {
-          // Tail the event log (append-only JSONL; `i` is 1-based).
+          // Tail the event log (append-only JSONL; `i` is 1-based) — the
+          // execution's OWN log when exec-scoped, the legacy shared log
+          // otherwise.
           let text = "";
           try {
-            text = await sandbox.files.read(AGENT_EVENTS_PATH, { format: "text" });
+            text = await sandbox.files.read(streamEventsPath, { format: "text" });
           } catch {
             // No events file yet (pre-start) — nothing to forward.
           }
@@ -1603,14 +1616,35 @@ export async function GET(req: NextRequest): Promise<Response> {
             after = ev.id;
           }
 
-          // Status snapshot + terminal detection.
-          const status = (await readJsonFile(sandbox, AGENT_STATUS_PATH)) as
-            | { status?: string }
-            | null;
-          const terminal =
-            status?.status === "completed" || status?.status === "failed" || status?.status === "stopped";
+          // Status snapshot + terminal detection. Exec-scoped streams read
+          // the per-execution meta record (state: completed/failed/
+          // cancelled); legacy streams read agent_status.json. The stream
+          // NEVER decides completion on its own — only the execution's own
+          // terminal record does (PRD: "Never report an execution as
+          // completed when only the frontend stream has ended").
+          let terminal = false;
+          let terminalState: string | null = null;
+          if (execScoped) {
+            const meta = (await readJsonFile(sandbox, streamMetaPath)) as
+              | { state?: string }
+              | null;
+            terminalState = meta?.state ?? null;
+            terminal =
+              terminalState === "completed" ||
+              terminalState === "failed" ||
+              terminalState === "cancelled";
+          } else {
+            const status = (await readJsonFile(sandbox, streamMetaPath)) as
+              | { status?: string }
+              | null;
+            terminalState = status?.status ?? null;
+            terminal =
+              terminalState === "completed" ||
+              terminalState === "failed" ||
+              terminalState === "stopped";
+          }
           if (terminal) {
-            send(`event: done\ndata: ${JSON.stringify({ status: status?.status ?? null })}\n\n`);
+            send(`event: done\ndata: ${JSON.stringify({ status: terminalState })}\n\n`);
             break;
           }
 
@@ -3356,6 +3390,137 @@ export async function POST(req: NextRequest) {
           }
         }
         return NextResponse.json({ ok: true, killed });
+      }
+
+      // ═══════════════════════════════════════════════════════════════════
+      // EXECUTION CONTROLLER (Task 41 — Unified Execution PRD). The unified
+      // lifecycle surface: background turns + scheduled occurrences run
+      // through the same runner with per-execution state. See
+      // src/lib/e2b/exec-controller.ts for the architecture notes.
+      // ═══════════════════════════════════════════════════════════════════
+
+      case "exec_create": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await execCreate(sandbox, args as { executionId?: string; config: Record<string, unknown> });
+        return NextResponse.json(result);
+      }
+
+      case "exec_get": {
+        // NON-CREATING: an execution query must never mint a sandbox.
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ executionId: args.executionId, notFound: true, noSandbox: true });
+        }
+        const result = await execGet(sandbox, args as { executionId: string });
+        return NextResponse.json(result);
+      }
+
+      case "exec_events": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ executionId: args.executionId, events: [], cursor: -1, noSandbox: true, terminal: false });
+        }
+        const result = await execEvents(sandbox, args as { executionId: string; after?: number });
+        return NextResponse.json(result);
+      }
+
+      case "exec_cancel": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ executionId: args.executionId, cancelled: false, noSandbox: true });
+        }
+        const result = await execCancel(sandbox, args as { executionId: string; force?: boolean });
+        return NextResponse.json(result);
+      }
+
+      case "exec_list": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ executions: [], noSandbox: true });
+        }
+        const result = await execList(sandbox, args as { conversationId?: string; limit?: number });
+        return NextResponse.json(result);
+      }
+
+      // ═══════════════════════════════════════════════════════════════════
+      // SCHEDULER (Task 41): registry-driven durable scheduling inside the
+      // sandbox; the daemon fires while the app is closed. See
+      // src/lib/e2b/sched-daemon.ts.
+      // ═══════════════════════════════════════════════════════════════════
+
+      case "sched_register": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await schedRegister(sandbox, args as { task: Record<string, unknown> });
+        return NextResponse.json(result);
+      }
+
+      case "sched_list": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ ok: false, tasks: [], noSandbox: true });
+        }
+        const result = await schedList(sandbox, args as { includeQueue?: boolean });
+        return NextResponse.json(result);
+      }
+
+      case "sched_update":
+      case "sched_pause":
+      case "sched_resume": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result =
+          action === "sched_pause"
+            ? await schedPause(sandbox, args as { id: string })
+            : action === "sched_resume"
+              ? await schedResume(sandbox, args as { id: string })
+              : await schedUpdate(sandbox, args as { id: string; fields: Record<string, unknown> });
+        return NextResponse.json(result);
+      }
+
+      case "sched_delete": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await schedDelete(sandbox, args as { id: string });
+        return NextResponse.json(result);
+      }
+
+      case "sched_run_now": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await schedRunNow(sandbox, args as { id: string });
+        return NextResponse.json(result);
+      }
+
+      case "sched_inbox": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await schedInbox(
+          sandbox,
+          args as { taskId: string; messages: { client_id?: string; content: string; ts?: number }[] },
+        );
+        return NextResponse.json(result);
+      }
+
+      case "sched_history": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ ok: false, runs: [], noSandbox: true });
+        }
+        const result = await schedHistory(sandbox, args as { taskId?: string; limit?: number });
+        return NextResponse.json(result);
+      }
+
+      case "sched_task_chat": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ ok: false, messages: [], noSandbox: true });
+        }
+        const result = await schedTaskChat(sandbox, args as { taskId: string });
+        return NextResponse.json(result);
+      }
+
+      case "sched_tick": {
+        // THE EXTERNAL HEARTBEAT: the app while open, a Vercel/GitHub cron,
+        // or any 1-minute external pinger. Idempotent + duplicate-proof.
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await schedTick(sandbox, args as { action?: string });
+        return NextResponse.json(result);
       }
 
       default:

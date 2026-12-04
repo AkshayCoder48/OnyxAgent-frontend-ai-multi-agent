@@ -829,6 +829,132 @@ export class E2BClient {
     return await this.call<{ sandboxId: string; ok: boolean }>("agent_stop");
   }
 
+  // ---------------------------------------------------------------
+  // EXECUTION CONTROLLER (Task 41 — Unified Execution PRD) — the
+  // unified lifecycle surface for background turns + scheduled
+  // occurrences. The durable state lives in per-execution dirs inside
+  // the sandbox; these calls observe + control it. The browser is a
+  // viewer — never the owner.
+  // ---------------------------------------------------------------
+
+  /** Create (idempotently) + launch an execution. Duplicate launches of a
+   *  live execution are server-side no-ops. */
+  async execCreate(
+    executionId: string,
+    config: Record<string, unknown>,
+  ): Promise<{ executionId: string; sandboxId: string; started: boolean; already?: string; error?: string }> {
+    return await this.call("exec_create", { executionId, config });
+  }
+
+  /** Execution state: meta + terminal result + liveness evidence. */
+  async execGet(executionId: string): Promise<{
+    executionId: string;
+    meta?: Record<string, unknown> | null;
+    result?: Record<string, unknown> | null;
+    runnerAlive?: boolean;
+    heartbeatAgeMs?: number | null;
+    terminal?: boolean;
+    notFound?: boolean;
+  }> {
+    return await this.call("exec_get", { executionId });
+  }
+
+  /** One-shot replay of events strictly after `after` (the same cursor
+   *  semantics as the SSE stream's Last-Event-ID). */
+  async execEvents(
+    executionId: string,
+    after = -1,
+  ): Promise<{ events: Record<string, unknown>[]; cursor: number; state?: string | null; terminal?: boolean }> {
+    return await this.call("exec_events", { executionId, after });
+  }
+
+  /** COOPERATIVE cancellation: the runner notices the cancel flag before
+   *  its next round/tool and stops cleanly — completed work is preserved. */
+  async execCancel(executionId: string): Promise<{ executionId: string; cancelled: boolean }> {
+    return await this.call("exec_cancel", { executionId });
+  }
+
+  /** List executions (optionally filtered by conversation). */
+  async execList(
+    conversationId?: string,
+    limit = 20,
+  ): Promise<{ executions: Record<string, unknown>[] }> {
+    return await this.call("exec_list", { conversationId, limit });
+  }
+
+  // ---------------------------------------------------------------
+  // SCHEDULER (Task 41) — the registry-driven scheduled-task surface.
+  // The daemon inside the sandbox fires while the app is closed.
+  // ---------------------------------------------------------------
+
+  /** Register (create/update) a scheduled task. `task` carries the
+   *  PROVIDER SNAPSHOT the occurrences run with (the same trust model as
+   *  a background run config — the key lives inside the user's sandbox). */
+  async schedRegister(task: Record<string, unknown>): Promise<{ ok: boolean; task: Record<string, unknown> }> {
+    return await this.call("sched_register", { task });
+  }
+
+  /** List tasks (secrets stripped server-side) + daemon status. */
+  async schedList(): Promise<{
+    ok: boolean;
+    tasks: Record<string, unknown>[];
+    daemon?: Record<string, unknown>;
+    queueDepth?: number;
+  }> {
+    return await this.call("sched_list", {});
+  }
+
+  /** Update editable fields (name/instructions/schedule/timezone/policy). */
+  async schedUpdate(id: string, fields: Record<string, unknown>): Promise<{ ok: boolean; task: Record<string, unknown> }> {
+    return await this.call("sched_update", { id, fields });
+  }
+
+  async schedPause(id: string): Promise<{ ok: boolean; task: Record<string, unknown> }> {
+    return await this.call("sched_pause", { id });
+  }
+
+  async schedResume(id: string): Promise<{ ok: boolean; task: Record<string, unknown> }> {
+    return await this.call("sched_resume", { id });
+  }
+
+  async schedDelete(id: string): Promise<{ ok: boolean; removed: number }> {
+    return await this.call("sched_delete", { id });
+  }
+
+  /** Run NOW: enqueues an immediate occurrence; the daemon reacts in ~1s. */
+  async schedRunNow(id: string): Promise<{ ok: boolean; occurrenceId: string; execId: string }> {
+    return await this.call("sched_run_now", { id });
+  }
+
+  /** Queue user messages for the task's conversation (merged into the
+   *  task's persistent chat before the next occurrence). */
+  async schedInbox(
+    taskId: string,
+    messages: { client_id?: string; content: string; ts?: number }[],
+  ): Promise<{ ok: boolean; queued: number }> {
+    return await this.call("sched_inbox", { taskId, messages });
+  }
+
+  /** Occurrence history (newest first). */
+  async schedHistory(
+    taskId?: string,
+    limit = 25,
+  ): Promise<{ ok: boolean; runs: Record<string, unknown>[] }> {
+    return await this.call("sched_history", { taskId, limit });
+  }
+
+  /** The task's persistent conversation inside the sandbox. */
+  async schedTaskChat(taskId: string): Promise<{ ok: boolean; messages: Record<string, unknown>[] }> {
+    return await this.call("sched_task_chat", { taskId });
+  }
+
+  /** THE TICK — re-arm the scheduler (idempotent + duplicate-proof). The
+   *  app calls this on open + periodically while open; external crons can
+   *  drive it too. */
+  async schedTick(): Promise<Record<string, unknown>> {
+    return await this.call("sched_tick", {});
+  }
+
   /** RECOVERY: ensure a handed-off run (by run_id) actually has a live
    *  runner — relaunching it from the sandbox's persisted run.json when the
    *  pagehide beacon died before the launch (serverless timeout). Never

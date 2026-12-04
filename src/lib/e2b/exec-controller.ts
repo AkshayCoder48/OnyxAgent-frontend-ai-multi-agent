@@ -1,0 +1,665 @@
+// ============================================================================
+// EXECUTION CONTROLLER (Task 41 — Unified Execution PRD §2A + §5).
+//
+// The unified lifecycle owner for EVERY server-side execution type
+// (background chat turns, scheduled occurrences, project-agent runs). The
+// controller is STATELESS serverless code — the durable execution state
+// lives INSIDE the user's E2B sandbox (per-execution directories under
+// /home/user/.onyx/exec/<id>/ + the scheduler's registry/queue/history under
+// /home/user/.onyx/sched/), which is what makes serverless ownership real:
+// the browser is only ever a viewer/control surface; it never owns a run.
+//
+// PRD §2 separation of responsibilities, implemented:
+//   A. THIS MODULE — the Execution Controller: creates + tracks execution
+//      ids, drives lifecycle states, idempotent launches, cooperative
+//      cancellation, ownership validation (the E2B key authorizes the
+//      sandbox; the exec id addresses the run within it).
+//   B. E2B RUNTIME — the sandbox itself: headless_runner.py v8 (the unified
+//      agent runtime — LLM rounds, tools, workspace) + sched_daemon.py
+//      (the scheduler engine). The controller only ever talks to files +
+//      processes inside the sandbox.
+//   C. DURABLE PERSISTENCE — the per-exec dirs (meta/events/history/result,
+//      checkpointed every round) + the sched registry/queue/history + the
+//      client Dexie mirrors + (self-hosted) the Prisma records. E2B is the
+//      execution environment, NOT the only persistence: a lost E2B
+//      connection leaves every record intact (the PRD's core rule).
+//
+// Every action here is called from /api/sandbox's switch with an already-
+// resolved Sandbox, and returns a JSON-able result. All list/get surfaces
+// STRIP the provider api_key — secrets never round-trip to the client.
+// ============================================================================
+
+import { Sandbox } from "@e2b/code-interpreter";
+import { buildDetachedSpawnCommand } from "@/lib/e2b/detached-spawn";
+import {
+  HEADLESS_RUNNER_VERSION,
+  RUNNER_PATH,
+  deployHeadlessRunner,
+} from "@/lib/e2b/headless-agent";
+import {
+  SCHED_REGISTRY_PATH,
+  SCHED_QUEUE_PATH,
+  SCHED_HISTORY_PATH,
+  SCHED_HEARTBEAT_PATH,
+  SCHED_TASKS_DIR,
+  SCHED_INBOX_DIR,
+  ensureSchedDaemon,
+} from "@/lib/e2b/sched-daemon";
+
+/** The per-execution root (mirrors the runner's EXEC_DIR layout). */
+export const EXEC_ROOT = "/home/user/.onyx/exec";
+
+export type ExecutionState =
+  | "queued" | "starting" | "running" | "thinking" | "executing_tools"
+  | "waiting_tool" | "reconnecting" | "recovering"
+  | "completed" | "failed" | "cancelled";
+
+export interface ExecutionMeta {
+  exec_id: string;
+  run_id?: string;
+  exec_type?: string;
+  conversation_id?: string;
+  task_id?: string;
+  occurrence_id?: string;
+  state: ExecutionState | string;
+  stage?: string | null;
+  state_ts?: Record<string, number>;
+  updated_at?: number;
+  heartbeat_at?: number;
+  runner_pid?: number;
+  runner_alive?: boolean;
+  cancel_requested?: boolean;
+  last_event_seq?: number;
+  [key: string]: unknown;
+}
+
+export interface ExecutionResult {
+  exec_id: string;
+  state: string;
+  final_text: string;
+  error?: string | null;
+  error_code?: string | null;
+  completed_at?: number;
+  tool_count?: number;
+  rounds?: number;
+  model?: string;
+  degraded?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ScheduledTaskDef {
+  id: string;
+  name: string;
+  instructions: string;
+  schedule: Record<string, unknown>;
+  timezone: string;
+  enabled: boolean;
+  misfire_policy: string;
+  conversation_id?: string;
+  provider?: {
+    chat_url?: string;
+    api_key?: string;
+    model?: string;
+    fallback_models?: string[];
+  };
+  max_attempts?: number;
+  created_at?: number;
+  updated_at?: number;
+  last_due_at?: number;
+  next_run_at?: number | null;
+  last_run_at?: number | null;
+  last_run_state?: string | null;
+  last_occurrence_id?: string;
+  schedule_problem?: string | null;
+  [key: string]: unknown;
+}
+
+const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+
+/** Read + JSON-parse a sandbox file (null when absent/invalid). */
+async function readJson(sandbox: Sandbox, path: string): Promise<unknown> {
+  try {
+    const text = await sandbox.files.read(path, { format: "text" });
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** Read a JSONL journal (torn trailing line tolerated). */
+async function readJournal(sandbox: Sandbox, path: string): Promise<Record<string, unknown>[]> {
+  try {
+    const text = await sandbox.files.read(path, { format: "text" });
+    const rows: Record<string, unknown>[] = [];
+    for (const line of text.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        rows.push(JSON.parse(t) as Record<string, unknown>);
+      } catch {
+        // torn trailing line — the completed line re-reads next poll
+      }
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+/** NEVER return the provider api_key to the client. */
+export function stripSchedSecrets(task: ScheduledTaskDef): Record<string, unknown> {
+  const { provider, ...rest } = task;
+  return {
+    ...rest,
+    has_provider: !!(provider?.chat_url && provider?.api_key),
+    provider_model: provider?.model ?? null,
+  };
+}
+
+function execDir(execId: string): string {
+  // exec ids are server/client-generated [a-z0-9_-]+ — validated so a path
+  // can never escape EXEC_ROOT.
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(execId)) {
+    throw new Error(`invalid execution id: ${execId}`);
+  }
+  return `${EXEC_ROOT}/${execId}`;
+}
+
+// ============================================================================
+// exec_* — the unified execution surface
+// ============================================================================
+
+/**
+ * Create (idempotently) + launch an execution. THE dispatch path for
+ * background turns and manual run-now flows. Duplicate launches of the same
+ * execution are no-ops (PRD §7): the exec dir + a live runner + non-terminal
+ * meta → already:running, byte-identical config or not.
+ */
+export async function execCreate(
+  sandbox: Sandbox,
+  args: { executionId?: string; config: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  const executionId =
+    (typeof args.executionId === "string" && /^[A-Za-z0-9_-]{4,80}$/.test(args.executionId)
+      ? args.executionId
+      : `x_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+  const dir = execDir(executionId);
+  const config = { ...(args.config ?? {}), exec_id: executionId };
+
+  // 24H WINDOW FROM EXECUTION START (same rule as agent_start).
+  try {
+    await sandbox.setTimeout(24 * 60 * 60 * 1000);
+  } catch {
+    await sandbox.setTimeout(60 * 60 * 1000).catch(() => {});
+  }
+
+  // Idempotent launch: non-terminal meta + live runner process → no-op.
+  const existingMeta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  if (existingMeta && !TERMINAL_STATES.has(String(existingMeta.state))) {
+    let alive = false;
+    try {
+      const probe = await sandbox.commands.run(
+        `pgrep -f "[h]eadless_runner.py ${dir}/run.json" >/dev/null 2>&1 && echo 1 || echo 0`,
+        { timeoutMs: 15_000 },
+      );
+      alive = (probe.stdout ?? "").trim() === "1";
+    } catch {
+      // best-effort — fall through to the launch
+    }
+    if (alive) {
+      return { executionId, sandboxId: sandbox.sandboxId, started: true, already: "running" };
+    }
+    // A stale non-terminal exec (crashed runner) → this create is a RESUME
+    // of the same exec id, not a duplicate: the runner re-reads its own
+    // persisted state. Record the recovery state (PRD: recovering).
+    try {
+      await sandbox.files.write(
+        `${dir}/meta.json`,
+        JSON.stringify({ ...existingMeta, state: "recovering", stage: "relaunch", updated_at: Date.now() }),
+      );
+    } catch {
+      // best-effort
+    }
+  }
+
+  // Early durable writes BEFORE the slower deploy (the refresh-race fix
+  // from agent_start, generalized to per-exec dirs).
+  await sandbox.files.makeDir(dir).catch(() => {});
+  await sandbox.files.write(
+    `${dir}/meta.json`,
+    JSON.stringify({
+      exec_id: executionId,
+      state: "starting",
+      stage: "starting",
+      state_ts: { starting: Date.now() },
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      heartbeat_at: Date.now(),
+      exec_type: (config as Record<string, unknown>).exec_type ?? "background",
+      conversation_id: (config as Record<string, unknown>).conversation_id ?? "",
+    }),
+  );
+  const configRaw = JSON.stringify(config);
+  await sandbox.files.write(`${dir}/run.json`, configRaw);
+  await sandbox.commands.run(`chmod 600 ${dir}/run.json`).catch(() => {});
+
+  // Deploy the runner (version-stamped, cheap when current) BEFORE launch.
+  await deployHeadlessRunner(sandbox);
+  try {
+    const result = await sandbox.commands.run(
+      buildDetachedSpawnCommand({
+        cwd: "/home/user",
+        argv: ["python3", RUNNER_PATH, `${dir}/run.json`],
+        logPath: `${dir}/runner.log`,
+      }) + " && echo started",
+      { cwd: "/home/user", timeoutMs: 15_000 },
+    );
+    const started = (result.stdout ?? "").includes("started") && (result.exitCode ?? 0) === 0;
+    console.log(`[sandbox] exec ${executionId} launched (sandbox=${sandbox.sandboxId}, started=${started})`);
+    return { executionId, sandboxId: sandbox.sandboxId, started };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return { executionId, sandboxId: sandbox.sandboxId, started: false, error: `launch_failed: ${errMsg}` };
+  }
+}
+
+/** The execution's current state — meta + terminal result + liveness. */
+export async function execGet(
+  sandbox: Sandbox,
+  args: { executionId: string },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  const result = (await readJson(sandbox, `${dir}/result.json`)) as ExecutionResult | null;
+  if (!meta && !result) {
+    return { executionId: args.executionId, notFound: true };
+  }
+  // Liveness evidence: heartbeat freshness (the runner rewrites meta every
+  // 10s) + the process probe.
+  let runnerAlive = false;
+  try {
+    const probe = await sandbox.commands.run(
+      `pgrep -f "[h]eadless_runner.py ${dir}/run.json" >/dev/null 2>&1 && echo 1 || echo 0`,
+      { timeoutMs: 15_000 },
+    );
+    runnerAlive = (probe.stdout ?? "").trim() === "1";
+  } catch {
+    // best-effort
+  }
+  const heartbeatAgeMs =
+    typeof meta?.heartbeat_at === "number" ? Date.now() - meta.heartbeat_at : null;
+  return {
+    executionId: args.executionId,
+    meta,
+    result,
+    runnerAlive,
+    heartbeatAgeMs,
+    terminal: result !== null || (meta ? TERMINAL_STATES.has(String(meta.state)) : false),
+  };
+}
+
+/** Replay events strictly after `after` (one-shot; the SSE stream replays
+ *  live). Returns the status snapshot too, so a reconnecting client learns
+ *  the current state without a second call. */
+export async function execEvents(
+  sandbox: Sandbox,
+  args: { executionId: string; after?: number },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  const after = Number.isFinite(Number(args.after)) ? Math.trunc(Number(args.after)) : -1;
+  const text = await sandbox.files
+    .read(`${dir}/events.jsonl`, { format: "text" })
+    .catch(() => "");
+  const lines = text ? text.split("\n").filter((l) => l.trim()) : [];
+  const events: Record<string, unknown>[] = [];
+  let cursor = after;
+  for (const line of lines) {
+    let parsed: { i?: number } & Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as { i?: number };
+    } catch {
+      break; // torn trailing line — do not advance past it
+    }
+    const id = typeof parsed.i === "number" ? parsed.i : 0;
+    if (id <= cursor) continue;
+    events.push(parsed);
+    cursor = id;
+  }
+  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  return {
+    executionId: args.executionId,
+    events,
+    cursor,
+    state: meta?.state ?? null,
+    terminal: meta ? TERMINAL_STATES.has(String(meta.state)) : false,
+  };
+}
+
+/**
+ * Cancel an execution COOPERATIVELY: write the cancel flag; the runner (v8)
+ * notices it before the next round / before the next tool dispatch / between
+ * stream chunks — completed rounds + tool results are preserved (PRD §7/§8).
+ * `force` (or a dead process) escalates to pkill of THAT exec's runner only.
+ */
+export async function execCancel(
+  sandbox: Sandbox,
+  args: { executionId: string; force?: boolean },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  try {
+    await sandbox.files.write(`${dir}/cancel`, String(Date.now()));
+  } catch {
+    // best-effort — the force path below still stops the process
+  }
+  try {
+    await sandbox.files.write(
+      `${dir}/meta.json`,
+      JSON.stringify({
+        ...((await readJson(sandbox, `${dir}/meta.json`)) as Record<string, unknown> | null ?? {}),
+        cancel_requested: true,
+        state: "cancelled",
+        stage: "cancelling",
+        updated_at: Date.now(),
+      }),
+    );
+  } catch {
+    // best-effort
+  }
+  if (args.force === true) {
+    await sandbox.commands
+      .run(`pkill -f "headless_runner.py ${dir}/run.json" 2>/dev/null; true`, { timeoutMs: 15_000 })
+      .catch(() => {});
+  }
+  return { executionId: args.executionId, cancelled: true, cooperative: true };
+}
+
+/** List executions (optionally filtered by conversation) — newest first. */
+export async function execList(
+  sandbox: Sandbox,
+  args: { conversationId?: string; limit?: number },
+): Promise<Record<string, unknown>> {
+  let listing = "";
+  try {
+    const res = await sandbox.commands.run(`ls -1 ${EXEC_ROOT} 2>/dev/null | tail -60`, {
+      timeoutMs: 15_000,
+    });
+    listing = res.stdout ?? "";
+  } catch {
+    listing = "";
+  }
+  const ids = listing.split("\n").map((s) => s.trim()).filter(Boolean).reverse();
+  const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 60);
+  const out: Record<string, unknown>[] = [];
+  for (const id of ids.slice(0, limit)) {
+    try {
+      const meta = (await readJson(sandbox, `${EXEC_ROOT}/${id}/meta.json`)) as ExecutionMeta | null;
+      if (!meta) continue;
+      if (args.conversationId && meta.conversation_id !== args.conversationId) continue;
+      const { provider, ...safe } = meta as unknown as Record<string, unknown> & { provider?: unknown };
+      void provider;
+      out.push(safe);
+    } catch {
+      // skip unreadable dirs
+    }
+  }
+  return { executions: out };
+}
+
+// ============================================================================
+// sched_* — the scheduled-task surface (registry + daemon + queue + history)
+// ============================================================================
+
+async function readRegistry(sandbox: Sandbox): Promise<{ tasks: ScheduledTaskDef[] }> {
+  const reg = (await readJson(sandbox, SCHED_REGISTRY_PATH)) as { tasks?: ScheduledTaskDef[] } | null;
+  return { tasks: Array.isArray(reg?.tasks) ? reg!.tasks : [] };
+}
+
+async function writeRegistry(sandbox: Sandbox, registry: { tasks: ScheduledTaskDef[] }): Promise<void> {
+  await sandbox.files.makeDir(SCHED_REGISTRY_PATH.slice(0, SCHED_REGISTRY_PATH.lastIndexOf("/"))).catch(() => {});
+  await sandbox.files.write(SCHED_REGISTRY_PATH, JSON.stringify(registry, null, 1));
+}
+
+/** Register (create or update-by-id) a task; ensures the daemon is armed.
+ *  The task carries the PROVIDER SNAPSHOT the occurrences run with (the
+ *  same trust model as background run.json — the key lives inside the
+ *  user's own sandbox, chmod'd private by the daemon). */
+export async function schedRegister(
+  sandbox: Sandbox,
+  args: { task: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  const incoming = args.task ?? {};
+  const id = typeof incoming.id === "string" && /^[A-Za-z0-9_-]{4,80}$/.test(incoming.id)
+    ? incoming.id
+    : `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const registry = await readRegistry(sandbox);
+  const existingIdx = registry.tasks.findIndex((t) => t.id === id);
+  const task: ScheduledTaskDef = {
+    ...(existingIdx >= 0 ? registry.tasks[existingIdx] : {}),
+    ...incoming,
+    id,
+    created_at: existingIdx >= 0 ? registry.tasks[existingIdx]!.created_at : Date.now(),
+    updated_at: Date.now(),
+  } as ScheduledTaskDef;
+  // Reset the due cursor when the schedule definition changed.
+  const scheduleChanged =
+    existingIdx >= 0 &&
+    JSON.stringify(registry.tasks[existingIdx]!.schedule) !== JSON.stringify(task.schedule);
+  if (scheduleChanged) {
+    task.last_due_at = 0;
+    task.next_run_at = null;
+  }
+  if (existingIdx >= 0) registry.tasks[existingIdx] = task;
+  else registry.tasks.push(task);
+  await writeRegistry(sandbox, registry);
+  // Arm the engine + watchdog (a scheduling sandbox gets the 24h window +
+  // the cron revive line; the pause guard keeps it un-paused).
+  const daemon = await ensureSchedDaemon(sandbox);
+  await sandbox.commands.run(`chmod 600 ${SCHED_REGISTRY_PATH}`).catch(() => {});
+  // Seed the task's persistent chat so the first occurrence has context.
+  await sandbox.files.makeDir(`${SCHED_TASKS_DIR}/${id}`).catch(() => {});
+  return { ok: true, task: stripSchedSecrets(task), daemon };
+}
+
+/** List tasks (secrets stripped) + daemon status + queue depth. */
+export async function schedList(
+  sandbox: Sandbox,
+  args: { includeQueue?: boolean },
+): Promise<Record<string, unknown>> {
+  const registry = await readRegistry(sandbox);
+  const daemon = await ensureSchedDaemon(sandbox);
+  const queue = args.includeQueue === true ? await readJournal(sandbox, SCHED_QUEUE_PATH) : [];
+  return {
+    ok: true,
+    tasks: registry.tasks.map(stripSchedSecrets),
+    daemon,
+    queueDepth: queue.filter((r) => r.state === "pending" || r.state === "running").length,
+  };
+}
+
+/** Update task fields (name/instructions/schedule/timezone/misfire/enabled). */
+export async function schedUpdate(
+  sandbox: Sandbox,
+  args: { id: string; fields: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  const registry = await readRegistry(sandbox);
+  const idx = registry.tasks.findIndex((t) => t.id === args.id);
+  if (idx < 0) return { ok: false, error: "task_not_found" };
+  const current = registry.tasks[idx]!;
+  const fields = args.fields ?? {};
+  const allowed = ["name", "instructions", "schedule", "timezone", "misfire_policy", "enabled", "conversation_id", "provider", "max_attempts"];
+  const patch: Record<string, unknown> = {};
+  for (const key of allowed) {
+    if (key in fields) patch[key] = fields[key];
+  }
+  if ("schedule" in patch && JSON.stringify(current.schedule) !== JSON.stringify(patch.schedule)) {
+    patch.last_due_at = 0;
+    patch.next_run_at = null;
+  }
+  const updated = { ...current, ...patch, id: current.id, updated_at: Date.now() } as ScheduledTaskDef;
+  registry.tasks[idx] = updated;
+  await writeRegistry(sandbox, registry);
+  const daemon = await ensureSchedDaemon(sandbox);
+  return { ok: true, task: stripSchedSecrets(updated), daemon };
+}
+
+/** Pause (no new occurrences; running ones finish — pause ≠ stop). */
+export async function schedPause(
+  sandbox: Sandbox,
+  args: { id: string },
+): Promise<Record<string, unknown>> {
+  return schedUpdate(sandbox, { id: args.id, fields: { enabled: false } });
+}
+
+/** Resume (the next tick re-computes due occurrences; misfire policy
+ *  decides what happens to anything that came due while paused). */
+export async function schedResume(
+  sandbox: Sandbox,
+  args: { id: string },
+): Promise<Record<string, unknown>> {
+  return schedUpdate(sandbox, { id: args.id, fields: { enabled: true } });
+}
+
+/** Delete a task (history is preserved — it is the audit trail). */
+export async function schedDelete(
+  sandbox: Sandbox,
+  args: { id: string },
+): Promise<Record<string, unknown>> {
+  const registry = await readRegistry(sandbox);
+  const before = registry.tasks.length;
+  registry.tasks = registry.tasks.filter((t) => t.id !== args.id);
+  await writeRegistry(sandbox, registry);
+  return { ok: true, removed: before - registry.tasks.length };
+}
+
+/** Run NOW: enqueue an immediate occurrence + poke the daemon (it reacts
+ *  within ~1s instead of the 15s tick). The occurrence runs through the
+ *  SAME unified runtime as every other execution. */
+export async function schedRunNow(
+  sandbox: Sandbox,
+  args: { id: string },
+): Promise<Record<string, unknown>> {
+  const registry = await readRegistry(sandbox);
+  const task = registry.tasks.find((t) => t.id === args.id);
+  if (!task) return { ok: false, error: "task_not_found" };
+  const occId = `occ_${args.id}_now_${Date.now()}`;
+  const execId = `sx_${args.id}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  await readJournal(sandbox, SCHED_QUEUE_PATH); // warm the journal read path
+  // Append the queue row via shell (atomic append, no read-modify-write of
+  // the whole journal from the server side — the daemon owns rewrites).
+  const row = {
+    occurrence_id: occId,
+    task_id: args.id,
+    trigger: "run_now",
+    scheduled_for: Date.now(),
+    state: "pending",
+    attempts: 0,
+    created_at: Date.now(),
+    exec_id: execId,
+  };
+  await sandbox.files.makeDir(SCHED_QUEUE_PATH.slice(0, SCHED_QUEUE_PATH.lastIndexOf("/"))).catch(() => {});
+  await sandbox.commands.run(
+    `printf '%s\\n' '${JSON.stringify(row).replace(/'/g, "'\\''")}' >> ${SCHED_QUEUE_PATH}`,
+    { timeoutMs: 15_000 },
+  );
+  await ensureSchedDaemon(sandbox);
+  // POKE: the daemon's sleep loop wakes within ~1s on this file.
+  await sandbox.files.write(`${SCHED_QUEUE_PATH}.poke`, String(Date.now())).catch(() => {});
+  return { ok: true, occurrenceId: occId, execId };
+}
+
+/** Queue user messages for the task's conversation (merged into the task
+ *  chat by the daemon before the next occurrence — the PRD's "scheduled
+ *  task = a normal persistent chat"). */
+export async function schedInbox(
+  sandbox: Sandbox,
+  args: { taskId: string; messages: { client_id?: string; content: string; ts?: number }[] },
+): Promise<Record<string, unknown>> {
+  const messages = Array.isArray(args.messages) ? args.messages : [];
+  if (!messages.length) return { ok: true, queued: 0 };
+  await sandbox.files.makeDir(SCHED_INBOX_DIR).catch(() => {});
+  const lines = messages
+    .filter((m) => typeof m?.content === "string" && m.content.trim())
+    .map((m) =>
+      JSON.stringify({
+        client_id: typeof m.client_id === "string" && m.client_id ? m.client_id : `cm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        content: m.content,
+        ts: typeof m.ts === "number" ? m.ts : Date.now(),
+      }),
+    )
+    .join("\n");
+  await sandbox.commands.run(
+    `printf '%s\\n' '${lines.replace(/'/g, "'\\''")}' >> ${SCHED_INBOX_DIR}/${args.taskId}.jsonl`,
+    { timeoutMs: 15_000 },
+  );
+  return { ok: true, queued: messages.length };
+}
+
+/** Occurrence history for a task (newest first). */
+export async function schedHistory(
+  sandbox: Sandbox,
+  args: { taskId?: string; limit?: number },
+): Promise<Record<string, unknown>> {
+  const rows = await readJournal(sandbox, SCHED_HISTORY_PATH);
+  const limit = Math.min(Math.max(Number(args.limit) || 25, 1), 100);
+  const filtered = args.taskId ? rows.filter((r) => r.task_id === args.taskId) : rows;
+  return { ok: true, runs: filtered.slice(-limit).reverse() };
+}
+
+/** The task's persistent chat (the client syncs this into its Dexie
+ *  conversation). */
+export async function schedTaskChat(
+  sandbox: Sandbox,
+  args: { taskId: string },
+): Promise<Record<string, unknown>> {
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(args.taskId)) {
+    return { ok: false, error: "invalid_task_id" };
+  }
+  const chat = (await readJson(sandbox, `${SCHED_TASKS_DIR}/${args.taskId}/chat.json`)) as
+    | { messages?: unknown[] }
+    | null;
+  return { ok: true, messages: Array.isArray(chat?.messages) ? chat!.messages : [] };
+}
+
+/**
+ * THE TICK — the external scheduler heartbeat. Anyone can drive it: the
+ * app while open (heartbeat), a Vercel cron, a GitHub Actions cron, or any
+ * 1-minute external pinger. The tick is IDEMPOTENT and safe to duplicate:
+ * the daemon (and every action it takes) is duplicate-proof by
+ * construction. It re-arms the daemon + watchdog, re-arms the 24h window,
+ * and reports the engine status. This is what makes scheduled tasks fire
+ * while nobody has the app open (PRD §5).
+ */
+export async function schedTick(
+  sandbox: Sandbox,
+  args: { action?: string },
+): Promise<Record<string, unknown>> {
+  const registry = await readRegistry(sandbox);
+  const daemon = await ensureSchedDaemon(sandbox);
+  let heartbeatAgeMs: number | null = null;
+  try {
+    const hb = await sandbox.files.read(SCHED_HEARTBEAT_PATH, { format: "text" });
+    const hbMs = Number.parseInt(String(hb).trim(), 10);
+    if (Number.isFinite(hbMs)) heartbeatAgeMs = Date.now() - hbMs;
+  } catch {
+    // no heartbeat yet
+  }
+  const queue = await readJournal(sandbox, SCHED_QUEUE_PATH);
+  const running = queue.filter((r) => r.state === "running");
+  const pending = queue.filter((r) => r.state === "pending");
+  const nextDueAt = registry.tasks
+    .map((t) => t.next_run_at ?? null)
+    .filter((v): v is number => typeof v === "number")
+    .sort((a, b) => a - b)[0] ?? null;
+  return {
+    ok: true,
+    ticked: true,
+    tasks: registry.tasks.length,
+    enabledTasks: registry.tasks.filter((t) => t.enabled).length,
+    running: running.length,
+    pending: pending.length,
+    nextDueAt,
+    heartbeatAgeMs,
+    daemon,
+    registryLost: registry.tasks.length === 0,
+  };
+}
