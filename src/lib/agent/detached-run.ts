@@ -436,7 +436,11 @@ export async function startDetachedRun(
     // execution id (a re-fired dispatch is a server-side no-op, never a
     // duplicate runner) and isolated from every other execution's files.
     const started = await client.execCreate(execId, config as unknown as Record<string, unknown>);
-    if (!started.started) {
+    // QUEUED ≠ FAILED (the refresh-auto-stop fix): at the concurrency cap
+    // the execution is durably persisted + the sandbox daemon spawns it
+    // when a slot frees. Failing the turn here made every over-cap send
+    // die instantly while its zombie execution later ran with no viewer.
+    if (!started.started && started.queued !== true) {
       return {
         ok: false,
         runId,
@@ -608,6 +612,9 @@ const ADOPT_DEAD_GRACE = 5;
  *  (resume + redeploy) legitimately takes tens of seconds, and a false
  *  "failed" on a live run is far worse than a 32s-late honest landing. */
 const ADOPT_DEAD_WHILE_RUNNING_GRACE = 8;
+// A queued (cap-limited) execution waits at most ~15 min before an honest
+// stalled-queue landing (225 × the 4s poll).
+const ADOPT_QUEUED_GRACE = 225;
 /** KEY-RESOLUTION GRACE: how long adoptDetachedRun retries the E2B key
  *  resolution (vault decrypt still warming on a cold reload) before giving
  *  up. 30s comfortably covers the Dexie read + vault session restore. */
@@ -864,7 +871,15 @@ export function execGetToStatusResponse(
     status: status
       ? {
           status: status as "starting" | "running" | "completed" | "failed" | "stopped",
-          stage: typeof projection?.stage === "string" ? (projection.stage as string) : undefined,
+          // Stage: the runner's own stage record (surfaces "queued" — the
+          // adoption loop must distinguish a QUEUED job (the daemon owns
+          // it) from a dead process (honest evidence of a lost runner)).
+          stage:
+            typeof projection?.stage === "string"
+              ? (projection.stage as string)
+              : typeof g.meta?.stage === "string"
+                ? (g.meta.stage as string)
+                : undefined,
           round,
           total_rounds: typeof projection?.total_rounds === "number" ? projection.total_rounds : undefined,
           current_tool: typeof projection?.current_tool === "string" ? projection.current_tool : undefined,
@@ -1126,6 +1141,7 @@ export async function adoptDetachedRun(
   let noSandboxStreak = 0;
   let deadStreak = 0;
   let deadWhileRunningStreak = 0;
+  let queuedStreak = 0;
   try {
     for (;;) {
       if (input.isCancelled()) return { status: "completed", cancelled: true };
@@ -1170,11 +1186,31 @@ export async function adoptDetachedRun(
 
       const st = res.status?.status ?? null;
       if (st === "running" || st === "starting") {
+        // QUEUED (the refresh-auto-stop fix): a cap-queued job has NO
+        // process yet by design — the daemon owns it. It must never
+        // accumulate dead-streak evidence ("runner stopped mid-run" was a
+        // fabricated landing for a healthy queued job), but it must also
+        // never wait FOREVER (a stalled queue lands honestly at 15 min).
+        if (res.status?.stage === "queued") {
+          deadWhileRunningStreak = 0;
+          deadStreak = 0;
+          if (++queuedStreak >= ADOPT_QUEUED_GRACE) {
+            return {
+              status: "failed",
+              error:
+                "The execution stayed queued past the concurrency limit for 15 minutes — try again or let the running tasks finish first.",
+              cancelled: false,
+            };
+          }
+          input.onProgress?.(res.status!);
+          continue;
+        }
         // DEAD-WHILE-RUNNING (PRD §7 / Test F): the status FILE still says
         // "running" but pgrep says the process is gone. The old loop polled
         // FOREVER here — a killed/OOM'd runner left a fabricated running
         // state (spinner forever, never landing). Land an honest failure
         // with the partial work after the grace period.
+        queuedStreak = 0;
         if (res.runnerAlive) {
           deadWhileRunningStreak = 0;
         } else if (++deadWhileRunningStreak >= ADOPT_DEAD_WHILE_RUNNING_GRACE) {

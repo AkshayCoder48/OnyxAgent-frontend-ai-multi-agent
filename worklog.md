@@ -1304,3 +1304,25 @@ VERIFICATION (all green at the end):
 - scripts/verify-runner-v8.py — ALL PASSED (isolation, cooperative cancel, provider_auth, zero-client).
 - scripts/verify-sched-engine.py — ALL PASSED.
 - next build exit 0; tsc — zero errors in every changed file (project baseline 196 unchanged, all pre-existing).
+
+## Task 43b — the refresh auto-stop: traced to FIVE real kill paths, fixed + E2E-proven
+
+Date: 2026-12-05
+Agent: main (Z.ai Code)
+
+User report: "It still fucked up and auto stopping after refresh or whatever" (sandbox e2b_e9b99d524a51769a12aed30cb1795c1d626129df — no E2B key in this build env, so no live forensics; the trace went through the code instead, then empirical).
+
+Work Log:
+- TRACED the full refresh path with fresh eyes: reattach effect (sound), poll loop graces (generous: noSandbox 60s, dead-while-running 32s), pagehide pause (triple-guarded: localStorage flag survives refresh + store + server-side pgrep RUNNER guard + starting-run guard), exec_get non-creating + robust by-id reconnect. The runner itself was never the problem — the client manufactured failures AROUND a healthy sandbox.
+- ROOT CAUSE 1 (cap poisoning): countLiveExecs counted meta state "running" — crashed runners' stale metas say running forever (no daemon to dead-letter them) → after 3, EVERY send hit the cap. FIXED: count the runner PROCESSES pgrep sees (exec dir in the argv), read each dir's meta only for the user_id.
+- ROOT CAUSE 2 (queued misread as failure): startDetachedRun treated {started:false, queued:true} as a launch failure → instant failTurn + a zombie execution with no viewer. FIXED: queued is not a failure — the turn proceeds (row + mirror + adoption).
+- ROOT CAUSE 3 (fabricated "runner vanished"): the status mapper collapsed queued/young states to starting + runnerAlive:false → dead-streak (20s) → failed landing for a healthy queued job. FIXED: mapper surfaces the runner's real meta stage; the poll loop treats stage=queued as daemon-owned (streaks reset, honest 15-min stalled-queue landing via queuedStreak grace).
+- ROOT CAUSE 4 (retried runners invisible): liveness probes matched .../run.json exactly; the daemon's crash-retry respawns with .../run.retry.json → invisible → "runner stopped mid-run" mis-landing after a crash recovery. FIXED: prefix-match .../run (both probe sites).
+- ROOT CAUSE 5 (daemon-less queue): queued jobs waited for a daemon that only exists where scheduled tasks do. FIXED: execCreate ensures the daemon (deploy + watchdog) before returning the queued ack.
+- E2E HARNESS (new, src/lib/agent/detached-refresh.e2e.test.ts): the REAL chain — real execCreate → the real detached runner spawned as a live local process (HOME-patched temp dir) → real pgrep liveness probes → real adoptDetachedRun poll + landing into real (fake-indexeddb) Dexie, against a local mock LLM gateway. 4 tests: (1) dispatch → page closes instantly → reopened page adopts the SAME exec (exec_create NOT called again) → lands exactly once (one assistant row, placeholder rewritten in place, exec_summary attached, the sandbox's result.json completed, the tool file actually created); (2) two concurrent adopts (stale tab + new tab) → single landing, never double-landed; (3) three stale "running" metas never block the 4th spawn (the reported auto-stop root); (4) a checkpoint-retried runner (run.retry.json argv) stays visible to the probe.
+
+VERIFICATION (all green):
+- vitest 1201/1201 (91 files; +4 E2E).
+- scripts/stress-exec-engine.py — ALL 19 PASSED (re-run after the countLiveExecs change).
+- scripts/verify-runner-v8.py + verify-sched-engine.py — ALL PASSED.
+- next build exit 0; tsc at the 196-error pre-existing baseline (zero in changed files).

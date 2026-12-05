@@ -97,3 +97,39 @@ mock gateway, not a live E2B round-trip (impossible from this build
 environment); the E2B-side seam (pause/resume semantics, 24h window
 behavior) is covered by the SDK's documented persistency model + the
 guarded action layer.
+
+## The refresh auto-stop fix (post-report hardening)
+
+The reported "auto stopping after refresh" traced to FIVE real kill paths in
+the cap/queue machinery (none in the runner itself — the execution was fine
+in the sandbox; the client manufactured failures around it):
+
+1. **Cap poisoning (the root):** the cap check counted meta *state*
+   ("running") instead of live *processes*. A crashed runner's meta says
+   "running" forever when no daemon dead-letters it — three of those and
+   every subsequent send hit the cap: `exec_create` returned
+   `started:false, queued:true`, and…
+2. **Queued misread as failure:** `startDetachedRun` treated
+   `started:false` as a launch failure and failed the turn instantly —
+   while the queued zombie execution later ran with no viewer.
+   Queued ≠ failed now: the turn proceeds (row + mirror + adoption).
+3. **Fabricated "runner vanished" landings:** the status mapper collapsed
+   a queued job (no process *by design*, no status file yet) onto
+   `starting` + `runnerAlive:false` → the poll's dead-streak counted it →
+   20 s to a failed landing for a healthy queued job. The mapper surfaces
+   the runner's real stage now, and the poll loop treats `stage:queued`
+   as daemon-owned (no dead-streak evidence, honest 15-min stall landing).
+4. **Retried runners invisible to the probe:** the liveness pgrep matched
+   `…/run.json` exactly, but a checkpoint-retried runner runs
+   `…/run.retry.json` — invisible → "runner stopped mid-run" mis-landing
+   after a crash recovery. Probes prefix-match `…/run` now.
+5. **Daemon-less queue:** queueing assumed the sandbox daemon was running
+   — true only where scheduled tasks exist. Over-cap dispatch now ensures
+   the daemon (deploy + watchdog arm) before returning the ack.
+
+Proven by `src/lib/agent/detached-refresh.e2e.test.ts` — the REAL chain
+(real controller → real detached runner as a live process → real pgrep
+probes → real adoption/landing into fake-indexeddb Dexie against a local
+mock gateway): dispatch→close→reopen lands exactly once; two concurrent
+adopts never double-land; three stale "running" metas never block a spawn;
+a retried runner stays visible. Plus the stress suite (19/19, re-run).

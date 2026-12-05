@@ -180,16 +180,28 @@ const MAX_CONCURRENT_GLOBAL = 6;
 async function countLiveExecs(
   sandbox: Sandbox,
 ): Promise<{ byUser: Record<string, number>; global: number }> {
+  // LIVE-PROCESS EVIDENCE (the refresh-auto-stop fix): count the runner
+  // PROCESSES pgrep can see (their exec dir is in the argv), not meta state
+  // — a crashed runner's meta can say "running" forever (no daemon to
+  // dead-letter it), and those stale metas PERMANENTLY poisoned the caps:
+  // every later send hit the cap, execCreate queued, and the client failed
+  // the turn instantly ("auto stopping"). Only real processes count now.
   const py = [
-    "import json,glob",
-    "rows=[]",
-    "for p in glob.glob('/home/user/.onyx/exec/*/meta.json'):",
-    "    try: rows.append(json.load(open(p)))",
-    "    except: pass",
-    "live=[m for m in rows if m.get('exec_type')=='background' and m.get('state') in ('starting','running')]",
-    "u={}",
-    "for m in live: u[m.get('user_id') or '?']=u.get(m.get('user_id') or '?',0)+1",
-    "print(json.dumps({'byUser':u,'global':len(live)}))",
+    "import json,os,re,subprocess",
+    "out=subprocess.run(['pgrep','-af','[h]eadless_runner.py'],capture_output=True,text=True).stdout",
+    "dirs=set()",
+    "for line in out.splitlines():",
+    "    m=re.search(r'/home/user/.onyx/exec/([A-Za-z0-9_-]+)/', line)",
+    "    if m: dirs.add(m.group(1))",
+    "u={}; total=0",
+    "for d in dirs:",
+    "    try: meta=json.load(open('/home/user/.onyx/exec/%s/meta.json'%d))",
+    "    except: continue",
+    "    if meta.get('exec_type')=='background':",
+    "        total+=1",
+    "        uid=str(meta.get('user_id') or '?')",
+    "        u[uid]=u.get(uid,0)+1",
+    "print(json.dumps({'byUser':u,'global':total}))",
   ].join("\n");
   const probe = await sandbox.commands.run(`python3 -c "${py}"`, { timeoutMs: 20_000 });
   const parsed = JSON.parse((probe.stdout ?? "").trim() || "{}") as {
@@ -233,7 +245,7 @@ export async function execCreate(
     let alive = false;
     try {
       const probe = await sandbox.commands.run(
-        `pgrep -f "[h]eadless_runner.py ${dir}/run.json" >/dev/null 2>&1 && echo 1 || echo 0`,
+        `pgrep -f "[h]eadless_runner.py ${dir}/run" >/dev/null 2>&1 && echo 1 || echo 0`,
         { timeoutMs: 15_000 },
       );
       alive = (probe.stdout ?? "").trim() === "1";
@@ -298,6 +310,16 @@ export async function execCreate(
     }),
   );
   if (!spawnNow) {
+    // The queued job needs a WORKER: ensure the sandbox daemon (the same
+    // one that drives scheduled tasks) is deployed + armed — it spawns the
+    // job the moment a slot frees. Without this, a queued job on a sandbox
+    // with no scheduled tasks never ran at all.
+    try {
+      const { ensureSchedDaemon } = await import("./sched-daemon");
+      await ensureSchedDaemon(sandbox);
+    } catch (err) {
+      console.warn(`[sandbox] exec ${executionId} queued but the daemon could not be ensured:`, err);
+    }
     console.log(
       `[sandbox] exec ${executionId} QUEUED (concurrency cap) — the daemon spawns it when a slot frees`,
     );
@@ -345,7 +367,7 @@ export async function execGet(
   let runnerAlive = false;
   try {
     const probe = await sandbox.commands.run(
-      `pgrep -f "[h]eadless_runner.py ${dir}/run.json" >/dev/null 2>&1 && echo 1 || echo 0`,
+      `pgrep -f "[h]eadless_runner.py ${dir}/run" >/dev/null 2>&1 && echo 1 || echo 0`,
       { timeoutMs: 15_000 },
     );
     runnerAlive = (probe.stdout ?? "").trim() === "1";

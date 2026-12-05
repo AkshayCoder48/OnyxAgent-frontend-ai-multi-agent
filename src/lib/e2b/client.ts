@@ -842,7 +842,7 @@ export class E2BClient {
   async execCreate(
     executionId: string,
     config: Record<string, unknown>,
-  ): Promise<{ executionId: string; sandboxId: string; started: boolean; already?: string; error?: string }> {
+  ): Promise<{ executionId: string; sandboxId: string; started: boolean; already?: string; error?: string; queued?: boolean }> {
     return await this.call("exec_create", { executionId, config });
   }
 
