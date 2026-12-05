@@ -1137,12 +1137,18 @@ def llm_chat(cfg, messages, use_tools):
     PROOF["stream_state"] = "connecting"
     PROOF["first_token_at"] = None
     PROOF["last_token_at"] = None
+    t_req_started = now()
     emit_event("provider.request_started", {
         "request_id": req_id,
         "model": model,
         "stream": body.get("stream") is True,
         "tools": use_tools,
         "wire_mode": TOOLS_WIRE_MODE,
+        # See-Raw operation facts (recorded, never fabricated): the endpoint
+        # + the payload SHAPE — no keys, no message content.
+        "endpoint": url,
+        "method": "POST",
+        "messages_count": len(send_messages),
     })
     try:
         with urllib.request.urlopen(req, timeout=LLM_TIMEOUT_SECONDS) as resp:
@@ -1162,7 +1168,11 @@ def llm_chat(cfg, messages, use_tools):
             })
             PROOF["stream_state"] = "non_stream"
             payload = json.loads(resp.read().decode("utf-8", "replace"))
-            emit_event("provider.response_received", {"request_id": req_id})
+            emit_event("provider.response_received", {
+        "request_id": req_id,
+        "http_status": 200,
+        "duration_ms": int((now() - t_req_started) * 1000),
+    })
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -1173,6 +1183,7 @@ def llm_chat(cfg, messages, use_tools):
         emit_event("provider.request_failed", {
             "request_id": req_id,
             "http_status": exc.code,
+            "duration_ms": int((now() - t_req_started) * 1000),
         })
         # v8: the classification (auth/rejected/rate-limited/unavailable) is
         # attached here — the terminal records + the UI name the stage.
@@ -1184,6 +1195,7 @@ def llm_chat(cfg, messages, use_tools):
         emit_event("provider.request_failed", {
             "request_id": req_id,
             "http_status": None,
+            "duration_ms": int((now() - t_req_started) * 1000),
         })
         text = str(exc)
         if "timed out" in text or "timeout" in text.lower():

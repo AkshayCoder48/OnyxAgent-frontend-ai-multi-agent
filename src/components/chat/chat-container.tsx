@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useChat } from "@/hooks";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { ChatEmptyState } from "./chat-empty-state";
@@ -18,7 +19,6 @@ import {
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
 import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
-import { DetachedViewerControls } from "@/components/chat/detached-viewer-controls";
 import { PollinationsConfirmDialog } from "./pollinations-confirm";
 import { QuestionPrompt } from "@/components/ui";
 import type { ChatMessage, AskUserQuestion, AskUserAnswer } from "@/types";
@@ -406,6 +406,8 @@ export function ChatContainer(
     regenerate,
     editUserMessage,
     stopGeneration,
+    pauseExecution,
+    resumeExecution,
     clearMessages,
     queuedMessages,
     cancelQueued,
@@ -874,6 +876,19 @@ export function ChatContainer(
     },
   }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router]);
 
+  // BACKGROUND EXECUTION PHASE (the pause PRD): with a live detached run the
+  // composer's primary button becomes Pause; when paused, Resume. The Stop
+  // square stays beside it — Cancel remains the explicit destructive action.
+  const bgRun = useDetachedRunStore((st) =>
+    currentConversationId ? st.runs[currentConversationId] : undefined,
+  );
+  const bgPhase =
+    bgRun?.status === "paused"
+      ? ("paused" as const)
+      : bgRun && (bgRun.status === "running" || bgRun.status === "starting")
+        ? ("running" as const)
+        : undefined;
+
   return (
     <ChatUI
       messages={messages}
@@ -900,6 +915,9 @@ export function ChatContainer(
       onAnswerQuestions={sendAskUserResponses}
       onTodoAction={sendTodoAction}
       onStop={stopGeneration}
+      bgExecutionPhase={bgPhase}
+      onPauseExecution={pauseExecution}
+      onResumeExecution={resumeExecution}
       onRegenerate={handleRegenerate}
       onEditUserMessage={handleEditUserMessage}
       branchInfo={branchInfo}
@@ -944,6 +962,9 @@ interface ChatUIProps {
   onAnswerQuestions?: (answers: AskUserAnswer[]) => void;
   onTodoAction?: (action: "dismiss" | "reset" | "snapshot") => void;
   onStop?: () => void;
+  bgExecutionPhase?: "running" | "paused";
+  onPauseExecution?: () => void;
+  onResumeExecution?: () => void;
   /** Message-action row (assistant-ui "Message actions"): re-run the turn
    *  that produced an assistant message. */
   onRegenerate?: (assistantMessageId: string) => void;
@@ -983,6 +1004,9 @@ function ChatUI({
   onAnswerQuestions,
   onTodoAction,
   onStop,
+  bgExecutionPhase,
+  onPauseExecution,
+  onResumeExecution,
   onRegenerate,
   onEditUserMessage,
   branchInfo,
@@ -1174,10 +1198,6 @@ function ChatUI({
               "Onyx is working…" state strip. Non-task chats render
               nothing (the panel self-hides). */}
           <ScheduledTaskPanel />
-          {/* DETACHED VIEWER CONTROLS: the Disconnect/Reconnect distinction —
-              viewer-only (the run keeps executing in the sandbox); the
-              composer's Stop button remains the explicit Cancel Execution. */}
-          <DetachedViewerControls />
           {/* COMPOSER DOCK — ONE unified container (PRD §5.2): the dock owns
               the border + the acc focus glow; no nested borders, no bottom
               strip, no separator. The composer's own bottom control bar
@@ -1200,6 +1220,9 @@ function ChatUI({
                 }
                 isProcessing={isProcessing}
                 onStop={onStop}
+                bgExecutionPhase={bgExecutionPhase}
+                onPauseExecution={onPauseExecution}
+                onResumeExecution={onResumeExecution}
                 slashContext={slashContext}
                 commands={slashCommands}
                 isConnected={isConnected}

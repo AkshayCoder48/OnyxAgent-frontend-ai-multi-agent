@@ -31,7 +31,6 @@ import {
 } from "@/lib/agent/execution-hub";
 import { chatCompletionsUrl, listUsableProviders, resolveProviderForModel } from "@/lib/agent/provider-resolution";
 import { kiloAnonProvider } from "@/lib/agent/kilo-anon";
-import { sandboxEventFeeder } from "@/lib/agent/sandbox-stream-events";
 import {
   recordProofEvent,
   recordProofStatus,
@@ -169,65 +168,6 @@ async function writeBubbleStatus(
  *  below) so the live send path and the reattach-on-return path feed the
  *  processor identically. */
 
-/** Throttled REAL-TIME CACHE (PRD persistence layer 2): persist the
- *  in-progress assistant message (content + parts + streaming flag) into the
- *  bubble Dexie row every ~2.5s while events stream, so a page refresh
- *  mid-run — or a sandbox wipe before landing — never loses the work that
- *  already streamed. The final landing rewrites the row authoritatively. */
-function makeStreamCheckpointer(
-  getStoreMessages: () => Array<{
-    id: string;
-    role: string;
-    content?: string;
-    parts?: unknown[] | null;
-    thinking?: string | null;
-  }>,
-  bubbleId: string | null,
-): { schedule: () => void; flushNow: () => Promise<void> } {
-  let lastAt = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let writing = false;
-  const flush = async () => {
-    if (!bubbleId || writing) return;
-    writing = true;
-    try {
-      const msgs = getStoreMessages();
-      const mine = [...msgs].reverse().find((m) => m.role === "assistant");
-      if (mine && (mine.parts?.length || (mine.content ?? "").trim())) {
-        await conversationService.updateMessage(bubbleId, {
-          content: mine.content ?? "",
-          // Keep the row's thinking column in sync with the streamed
-          // thinking parts so the thinking panel survives a refresh too.
-          thinking: mine.thinking ?? "",
-          is_streaming: true,
-          parts: (mine.parts ?? []) as never,
-        } as never);
-      }
-    } catch {
-      // best-effort — the landing rewrite is authoritative
-    } finally {
-      writing = false;
-    }
-  };
-  return {
-    schedule: () => {
-      const now = Date.now();
-      if (now - lastAt < 2500) {
-        if (!timer) {
-          timer = setTimeout(() => {
-            timer = null;
-            lastAt = Date.now();
-            void flush();
-          }, 2500 - (now - lastAt));
-        }
-        return;
-      }
-      lastAt = now;
-      void flush();
-    },
-    flushNow: flush,
-  };
-}
 
 /**
  * Backendless chat hook — now a thin adapter over the ExecutionHub.
@@ -259,9 +199,6 @@ export function useChat(options: UseChatOptions = {}) {
   // The execution this hook STARTED (new-chat turns run before the
   // conversation exists — the registry can't key them yet).
   const activeExecIdRef = useRef<string | null>(null);
-  // VIEWER-ONLY DISCONNECT: conversations whose live view the user muted.
-  // Reactive so the reattach effect re-runs (and re-adopts) on Reconnect.
-  const viewerMutedMap = useDetachedRunStore((s) => s.viewerMuted);
   const [activeExecId, setActiveExecId] = useState<string | null>(null);
 
   // ── EXECUTION SUBSCRIPTION ─────────────────────────────────────────────
@@ -779,90 +716,36 @@ export function useChat(options: UseChatOptions = {}) {
           "You can close the app — the sandbox keeps working and the finished result lands in this chat.",
       });
 
-      // LIVE STREAMING — the SSE bridge forwards sandbox events; the feeder
-      // maps them onto the processor's AgentEvent vocabulary (the same
-      // shapes the foreground runtime emits) so the existing streaming UI
-      // renders tokens + tool cards in real time; the checkpointer caches.
-      const feeder = sandboxEventFeeder(execution.processor, generationId);
-      const checkpointer = makeStreamCheckpointer(
-        () => execution.store.getState().messages as never,
-        bubbleId,
-      );
-
-      // ADOPT LIVE: poll the sandbox to terminal (the watchdog + the
-      // authoritative landing) while the SSE bridge streams. Stop flows
-      // through stopGeneration → stopDetachedRun → the runner's stopped
-      // marker → this loop lands it.
+      // NON-STREAMING BACKGROUND LANE (the execution-rebuild PRD): NO live
+      // response streaming — no SSE bridge, no token deltas, no partial
+      // responses. The execution runs inside the E2B sandbox as a detached
+      // process; this loop only POLLS its durable record (exec_get) and
+      // shows the stable "Onyx is working…" indicator (+ the current
+      // tool/round status). The final response appears when the result is
+      // durably persisted and the authoritative landing rewrites the
+      // bubble. Refresh/close/navigate at any time — the poll is an
+      // observer, never the mechanism.
       const result = await adoptDetachedRun({
         userId,
         conversationId: convId,
         messageId: bubbleId,
         sandboxId: started.sandboxId,
-        // VIEWER DISCONNECT (the "Disconnect" control) breaks ONLY this
-        // viewer loop — the execution inside the sandbox is untouched;
-        // Reconnect (or any reload) re-adopts it.
-        isCancelled: () =>
-          useDetachedRunStore.getState().viewerMuted[convId] === true,
+        isCancelled: () => false,
+        isPaused: () => isRunPaused(convId),
         onProgress: async (st) => {
           recordProofStatus(st);
           if (!bubbleId) return;
-          // LIVENESS LINE — only while the bubble is still EMPTY (nothing
-          // streamed yet). The old unconditional rewrite REPLACED the row's
-          // parts every 4s, racing the 2.5s checkpointer and wiping the
-          // checkpointed partial whenever the status write won last — a
-          // refresh then showed a gutted bubble ("not even saving a single
-          // thing"). Once any content exists, the checkpoint is the only
-          // row writer.
-          const liveMsgs = execution.store.getState().messages as Array<{
-            role: string;
-            content?: string;
-            parts?: unknown[] | null;
-          }>;
-          const liveMine = [...liveMsgs].reverse().find((m) => m.role === "assistant");
-          const hasContent =
-            (liveMine?.parts?.length ?? 0) > 0 || !!(liveMine?.content ?? "").trim();
-          if (!hasContent) {
-            const line = st.current_tool
-              ? `⏳ Working in the sandbox — running ${st.current_tool}… (round ${st.round ?? "?"}${
-                  st.total_rounds ? `/${st.total_rounds}` : ""
-                })`
-              : "Onyx is working — the response will stream here in real time.";
-            await writeBubbleStatus(bubbleId, line, true);
-          }
+          // STATUS LINE — a stable execution indicator (tool + round),
+          // never streamed response content.
+          const line = st.current_tool
+            ? `⏳ Onyx is working — running ${st.current_tool}… (round ${st.round ?? "?"}${
+                st.total_rounds ? `/${st.total_rounds}` : ""
+              })`
+            : "Onyx is working — the finished response will appear here.";
+          await writeBubbleStatus(bubbleId, line, true);
           await refreshConversationRows(convId, userId);
         },
-        onEvent: (ev) => {
-          recordProofEvent(ev);
-          feeder(ev);
-          checkpointer.schedule();
-        },
       });
-      // LANDED — never flush the checkpointer AFTER the landing. The landing
-      // is authoritative (full history from the sandbox); the STORE can be
-      // minutes behind it when the SSE bridge died mid-run (serverless
-      // hiccup), and the old unconditional flushNow() REVERTED the landed
-      // final answer into the stale partial + is_streaming:true — the
-      // reported "refreshed, it stopped, didn't continue from what it
-      // processed in bg". Only a CANCELLED adopt (page dying mid-run)
-      // checkpoints its partial for the next reattach.
-      if (result.cancelled) await checkpointer.flushNow();
-
-      if (result.cancelled) {
-        // VIEWER DISCONNECT (not page death — page death kills the tab, so
-        // this branch only runs on an explicit Disconnect): settle the
-        // VIEWER session honestly. The run keeps executing in the sandbox;
-        // the bubble says so, and the reattach path re-adopts on Reconnect.
-        const muted = useDetachedRunStore.getState().viewerMuted[convId] === true;
-        if (muted && bubbleId) {
-          await writeBubbleStatus(
-            bubbleId,
-            "⏸ Detached — still running in your E2B sandbox. Reconnect to watch it live.",
-            true,
-          );
-        }
-        executionHub.finishExecution(execution.id, "stopped");
-        return;
-      }
       executionHub.finishExecution(
         execution.id,
         result.status === "completed" ? "completed" : "failed",
@@ -1124,10 +1007,6 @@ export function useChat(options: UseChatOptions = {}) {
       }
 
       if (detachedMode) {
-        // A new send while the conversation's viewer was muted is an
-        // implicit Reconnect: clear the stale mute or the new run's
-        // adoption loop would insta-break (muted = viewer-disconnected).
-        useDetachedRunStore.getState().unmuteViewer(convId!);
         await runDetachedTurn(userId, convId!, execution, opts, fileIds);
         return;
       }
@@ -1330,6 +1209,60 @@ export function useChat(options: UseChatOptions = {}) {
   }, []);
 
   // ── STOP (explicit user action ONLY) ───────────────────────────────────
+  // ── PAUSE / RESUME (the explicit user actions, distinct from cancel) ────
+  // Pause freezes the WHOLE sandbox VM mid-flight (full state preserved
+  // indefinitely; nothing is lost, the run is NOT cancelled); Resume
+  // reconnects (connect auto-resumes) + re-arms the window. Both patch the
+  // store mirror; the adoption poll notices via isPaused and stops probing
+  // while paused (any connect would auto-resume the sandbox).
+  const pauseExecution = useCallback(async () => {
+    const convId =
+      conversationId ?? useConversationStore.getState().currentConversationId;
+    const userId = useAuthStore.getState().user?.id;
+    if (!convId || !userId) return;
+    const run = useDetachedRunStore.getState().runs[convId];
+    if (!run || (run.status !== "running" && run.status !== "starting")) return;
+    try {
+      const { chatE2BClient } = await import("@/lib/agent/detached-run");
+      const client = await chatE2BClient(userId, convId);
+      if (!client) return;
+      const res = await client.execPause(run.runId);
+      if (res.ok !== false) {
+        useDetachedRunStore.getState().patchRun(convId, { status: "paused", stage: "paused" });
+      }
+    } catch {
+      // best-effort — the mirror stays running; the next poll continues
+    }
+  }, [conversationId]);
+
+  const resumeExecution = useCallback(async () => {
+    const convId =
+      conversationId ?? useConversationStore.getState().currentConversationId;
+    const userId = useAuthStore.getState().user?.id;
+    if (!convId || !userId) return;
+    const run = useDetachedRunStore.getState().runs[convId];
+    if (!run || run.status !== "paused") return;
+    try {
+      const { chatE2BClient } = await import("@/lib/agent/detached-run");
+      const client = await chatE2BClient(userId, convId);
+      if (!client) return;
+      const res = await client.execResume(run.runId);
+      if (res.ok !== false) {
+        useDetachedRunStore.getState().patchRun(convId, { status: "running", stage: "resumed" });
+      }
+    } catch {
+      // best-effort — the next poll picks the run back up either way
+    }
+  }, [conversationId]);
+
+  // The paused probe for the adoption loops (both lanes): while paused the
+  // poll must not touch the sandbox at all.
+  const isRunPaused = useCallback(
+    (convId: string | null | undefined) =>
+      !!convId && useDetachedRunStore.getState().runs[convId]?.status === "paused",
+    [],
+  );
+
   const stopGeneration = useCallback(() => {
     const convId = currentConversationIdFromStore ?? conversationId ?? null;
     // DETACHED (E2B sandbox) RUN FIRST: Stop must kill the sandbox runner
@@ -1429,12 +1362,6 @@ export function useChat(options: UseChatOptions = {}) {
           }
         }
         if (liveRow || fallbackRef) {
-          // VIEWER DISCONNECT: the user explicitly muted this conversation's
-          // live view — do NOT re-adopt (no stream, no poll, no duplicate
-          // execution) and do NOT settle the bubble (the run is LIVE in the
-          // sandbox). Reconnect (or any reload) re-adopts + replays from the
-          // event cursor.
-          if (useDetachedRunStore.getState().viewerMuted[turnId]) return;
           const rows = await conversationService.getMessages(turnId, userId);
           const streamingRows = rows.filter(
             (r) =>
@@ -1518,20 +1445,6 @@ export function useChat(options: UseChatOptions = {}) {
           // checkpointed one: the post-refresh view showed the frozen
           // checkpoint bubble AND a duplicate live bubble replaying the
           // same rounds below it.
-          if (bubble) {
-            execution.processor.adoptStreamingMessage(
-              bubble.id,
-              liveRow?.id ?? fallbackRef?.runId ?? null,
-            );
-          }
-          const feeder = sandboxEventFeeder(
-            execution.processor,
-            liveRow?.id ?? fallbackRef?.runId ?? `resume_${turnId}`,
-          );
-          const checkpointer = makeStreamCheckpointer(
-            () => execution.store.getState().messages as never,
-            bubble?.id ?? null,
-          );
           const result = await adoptDetachedRun({
             userId,
             conversationId: turnId,
@@ -1552,45 +1465,22 @@ export function useChat(options: UseChatOptions = {}) {
             // via the hub instead.
             isCancelled: () =>
               executionHub.getSummary(execution.id)?.status === "stopped",
+            isPaused: () => isRunPaused(turnId),
             fallbackRef,
             onProgress: async (st) => {
               recordProofStatus(st);
               if (!bubble) return;
-              // LIVENESS LINE — only while the replayed bubble is still EMPTY
-              // (same guard as the live path; the old unconditional rewrite
-              // raced the checkpointer and could wipe the checkpointed
-              // partial to a bare status line every 4s).
-              const liveMsgs = execution.store.getState().messages as Array<{
-                role: string;
-                content?: string;
-                parts?: unknown[] | null;
-              }>;
-              const liveMine = [...liveMsgs].reverse().find((m) => m.role === "assistant");
-              const hasContent =
-                (liveMine?.parts?.length ?? 0) > 0 || !!(liveMine?.content ?? "").trim();
-              if (!hasContent) {
-                const line = st.current_tool
-                  ? `⏳ Working in the sandbox — running ${st.current_tool}… (round ${st.round ?? "?"}${
-                      st.total_rounds ? `/${st.total_rounds}` : ""
-                    })`
-                  : "Onyx is still working — the live stream is reconnecting…";
-                await writeBubbleStatus(bubble.id, line, true);
-              }
+              // STATUS LINE — the stable working indicator (never streamed
+              // response content); the poll is an observer.
+              const line = st.current_tool
+                ? `⏳ Onyx is working — running ${st.current_tool}… (round ${st.round ?? "?"}${
+                    st.total_rounds ? `/${st.total_rounds}` : ""
+                  })`
+                : "Onyx is still working — the finished response will appear here.";
+              await writeBubbleStatus(bubble.id, line, true);
               await refreshConversationRows(turnId, userId);
             },
-            onEvent: (ev) => {
-              recordProofEvent(ev);
-              feeder(ev);
-              checkpointer.schedule();
-            },
           });
-          // LANDED — never flush the checkpointer AFTER the landing (same
-          // guard as the live path): the landing wrote the authoritative
-          // full history; a store left stale by a dead SSE bridge would
-          // revert it to the checkpointed partial ("stopped after refresh,
-          // didn't continue from what it processed in bg"). Only a cancelled
-          // adopt (page dying mid-run) checkpoints its partial.
-          if (result.cancelled) await checkpointer.flushNow();
           if (!result.cancelled) {
             executionHub.finishExecution(
               execution.id,
@@ -1629,9 +1519,8 @@ export function useChat(options: UseChatOptions = {}) {
     return () => {
       cancelled = true;
     };
-    // viewerMutedMap re-triggers re-adoption on Reconnect (unmute)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentConversationIdFromStore, conversationId, viewerMutedMap]);
+  }, [currentConversationIdFromStore, conversationId]);
 
   /**
    * Local-only todo action controls (unchanged).
@@ -1698,6 +1587,8 @@ export function useChat(options: UseChatOptions = {}) {
     /** Edit a sent user message + re-run the turn from the edited prompt. */
     editUserMessage,
     stopGeneration,
+    pauseExecution,
+    resumeExecution,
     clearMessages,
     queuedMessages,
     cancelQueued,

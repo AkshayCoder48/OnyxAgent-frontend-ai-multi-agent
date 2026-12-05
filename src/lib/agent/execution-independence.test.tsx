@@ -23,7 +23,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { useDetachedRunStore } from "@/stores/detached-run-store";
 import {
   markSchedActive,
   clearSchedActive,
@@ -41,31 +40,11 @@ const DETACHED_RUN = read("src/lib/agent/detached-run.ts");
 
 beforeEach(() => {
   window.localStorage.clear();
-  useDetachedRunStore.getState().unmuteViewer("c1");
-  useDetachedRunStore.getState().unmuteViewer("c2");
 });
 
-// ── UNIT: the viewer-mute lane is store-only ───────────────────────────────
+// ── UNIT: the pagehide no-touch set ────────────────────────────────────────
 
-describe("§9 unit — Stop Viewing is viewer-only by construction", () => {
-  it("muteViewer/unmuteViewer touch ONLY the mute flag — no run state, no client calls", () => {
-    useDetachedRunStore.getState().setRun("c1", {
-      runId: "run_1",
-      sandboxId: "sbx_1",
-      status: "running",
-      startedAt: Date.now(),
-    });
-    useDetachedRunStore.getState().muteViewer("c1");
-    const s = useDetachedRunStore.getState();
-    expect(s.viewerMuted.c1).toBe(true);
-    // The run view is untouched — the execution's mirror still says running.
-    expect(s.runs.c1?.status).toBe("running");
-    expect(s.runs.c1?.runId).toBe("run_1");
-    useDetachedRunStore.getState().unmuteViewer("c1");
-    expect(useDetachedRunStore.getState().viewerMuted.c1).toBeUndefined();
-    expect(useDetachedRunStore.getState().runs.c1?.status).toBe("running");
-  });
-
+describe("§9 unit — no-touch flags", () => {
   it("the pagehide no-touch set unions live runners AND armed schedulers", () => {
     expect(frontendProtectedSandboxIds().size).toBe(0);
     markDetachedActive("sbx_runner");
@@ -107,12 +86,12 @@ describe("§9 matrix — every interruption row, pinned", () => {
     expect(USE_CHAT).toContain("if (executionHub.getFor(turnId)) return;");
   });
 
-  it("Unmount / re-render chat component → execution continues: the adoption loop only stops on explicit stop (hub) or viewer mute — never on a React cleanup flag", () => {
-    // The live send path: the viewer loop has NO isCancelled dependency at all
-    // (mute-aware only — an explicit viewer action).
-    expect(USE_CHAT).toMatch(
-      /isCancelled: \(\) =>\s*\n\s*useDetachedRunStore\.getState\(\)\.viewerMuted\[convId\] === true,/,
-    );
+  it("Unmount / re-render chat component → execution continues: nothing in the chat hooks can break the poll loop — no mute flag, no closure flag, only the hub's explicit stop on the reattach path", () => {
+    // The live send path: the poll loop has NO cancellation at all —
+    // the execution is owned by the sandbox, the viewer only observes.
+    expect(USE_CHAT).toMatch(/isCancelled: \(\) => false,/);
+    // No viewer-mute lane exists anywhere (retired with the streaming lane).
+    expect(USE_CHAT).not.toContain("viewerMuted");
     // The reattach path: hub-owned cancellation (explicit Stop), not the
     // effect closure's `cancelled` flag.
     expect(USE_CHAT).toMatch(
@@ -121,6 +100,22 @@ describe("§9 matrix — every interruption row, pinned", () => {
     // Hub records live OUTSIDE React (module scope) — unmounting the
     // component cannot dispose them.
     expect(EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(EXECUTION_HUB)).toBe(true);
+  });
+
+  it("NON-STREAMING background lane: the stream opens ONLY for consumers that ask for events — the chat lane never does, and the call sites pass no onEvent at all", () => {
+    // The engine: no onEvent consumer → no SSE bridge, pure poll + land.
+    const DETACHED = DETACHED_RUN;
+    expect(DETACHED).toContain("const closeStream = input.onEvent");
+    expect(DETACHED).toMatch(/closeStream\?\.\(\)/);
+    // The live path: no onEvent passed (poll-only).
+    const liveStart = DETACHED === DETACHED_RUN ? USE_CHAT.indexOf("NON-STREAMING BACKGROUND LANE") : -1;
+    expect(liveStart).toBeGreaterThan(-1);
+    const liveLane = USE_CHAT.slice(liveStart, USE_CHAT.indexOf("executionHub.finishExecution", liveStart));
+    expect(liveLane).not.toMatch(/onEvent:/);
+    expect(lane_no_on_event(USE_CHAT, "NON-STREAMING BACKGROUND LANE")).toBe(true);
+    // NO live token/reasoning/tool streaming into bubbles: the feeder is gone.
+    expect(USE_CHAT).not.toContain("sandboxEventFeeder");
+    expect(USE_CHAT).not.toContain("makeStreamCheckpointer");
   });
 
   it("Close browser / close mobile app / lose internet → execution continues: the execution is a detached OS process in the sandbox; the runner needs no viewer (zero-client harness row) and the pagehide pause skips protected sandboxes", () => {
@@ -169,6 +164,16 @@ describe("§9 matrix — every interruption row, pinned", () => {
     expect(USE_CHAT).not.toMatch(/onEvent[\s\S]{0,200}stopDetachedRun/);
   });
 });
+
+/** A named lane region of use-chat (between its marker comment and the
+ *  finishExecution that ends it) must not pass onEvent anywhere. */
+function lane_no_on_event(src: string, marker: string): boolean {
+  const start = src.indexOf(marker);
+  if (start < 0) return false;
+  const end = src.indexOf("executionHub.finishExecution", start);
+  const lane = src.slice(start, end);
+  return !/onEvent:/.test(lane);
+}
 
 /** The hub's records map is module-level (survives every unmount/remount). */
 function EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(src: string): boolean {

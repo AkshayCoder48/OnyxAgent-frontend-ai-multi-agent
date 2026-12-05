@@ -97,6 +97,9 @@ export interface ChatMessage {
     /** True when the user stopped the generation mid-flight. */
     stopped?: boolean;
   };
+  /** Background-execution summary (See Raw / task preview) — present on
+   *  messages landed from an E2B execution. */
+  execSummary?: ExecSummary | null;
 }
 
 export interface ToolCall {
@@ -150,6 +153,24 @@ export interface MessagePart {
    *  "Thinking…" to "Thought for Ns" and auto-collapses IMMEDIATELY at this
    *  point — it does NOT wait for the whole round/turn to finish. */
   reasoningEndedAt?: number;
+}
+
+/** TASK PREVIEW — what a background execution actually did (See Raw PRD §5):
+ *  derived at landing from the execution's OWN recorded state (events +
+ *  result + meta — never fabricated). Rendered as the compact card under
+ *  the landed assistant message; "See Raw" opens the operation inspector. */
+export interface ExecSummary {
+  execId: string;
+  sandboxId: string;
+  state: string;
+  startedAt: number;
+  durationMs: number;
+  rounds: number;
+  toolCount: number;
+  /** Workspace-relative paths the execution created/edited (from recorded
+   *  tool calls). Empty for purely conversational turns. */
+  files: string[];
+  error?: string | null;
 }
 
 export interface MapMarker {

@@ -378,7 +378,7 @@ export interface StartDetachedRunResult {
 
 /** Resolve the chat's E2B client for a conversation (same shared sandbox
  *  the chat's sandbox tools use — matching runtime.ts's "shared" mode). */
-async function chatE2BClient(userId: string, conversationId: string) {
+export async function chatE2BClient(userId: string, conversationId: string) {
   const e2bKey = await getEffectiveE2BKey(userId);
   if (!e2bKey) return null;
   return getE2BClient(e2bKey, conversationId, "shared");
@@ -573,6 +573,11 @@ export interface AdoptDetachedRunInput {
    *  with no other adoption handle. The first status poll gates everything:
    *  a dead ref burns the noSandbox/dead grace and settles honestly. */
   fallbackRef?: BgStreamRef | null;
+  /** True while the execution is USER-PAUSED: the poll sleeps WITHOUT
+   *  probing — a paused sandbox must not be auto-resumed by any connect
+   *  (exec_get/Sandbox.connect resumes it), and must never accumulate
+   *  dead-streak evidence (a frozen runner is not a dead runner). */
+  isPaused?: () => boolean;
 }
 
 /** One structured event from the runner's replay log (agent_events.jsonl),
@@ -1091,11 +1096,11 @@ export async function adoptDetachedRun(
     };
   }
 
-  // LIVE EVENT BRIDGE — every event forwards to the caller (which feeds the
-  // processor for the real streaming UI + throttles a Dexie checkpoint).
-  // EXEC LANE (Task 41): rows with exec_id stream through the exec-scoped
-  // fetch-SSE bridge (its own event log, E2B key in the header — not the
-  // URL). Same recovery semantics; the closer is the same shape.
+  // LIVE EVENT BRIDGE — OPTIONAL by design (the non-streaming PRD): with
+  // NO onEvent consumer this is a pure POLL + LAND engine — the execution
+  // runs server-side with zero streaming dependency; the caller just polls
+  // exec_get to terminal and lands the durably-persisted result. The
+  // legacy/scheduled lanes that DO want events open the bridge here.
   const onEventForward = (ev: SandboxStreamEvent) => {
     try {
       input.onEvent?.(ev);
@@ -1103,18 +1108,20 @@ export async function adoptDetachedRun(
       // the live view must never break the adoption loop
     }
   };
-  const closeStream = row.exec_id
-    ? openExecEventStream(
-        { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
-        row.id,
-        row.exec_id,
-        onEventForward,
-      )
-    : openAgentEventStream(
-        { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
-        row.id,
-        onEventForward,
-      );
+  const closeStream = input.onEvent
+    ? row.exec_id
+      ? openExecEventStream(
+          { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+          row.id,
+          row.exec_id,
+          onEventForward,
+        )
+      : openAgentEventStream(
+          { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+          row.id,
+          onEventForward,
+        )
+    : null;
 
   let noSandboxStreak = 0;
   let deadStreak = 0;
@@ -1122,6 +1129,16 @@ export async function adoptDetachedRun(
   try {
     for (;;) {
       if (input.isCancelled()) return { status: "completed", cancelled: true };
+      // USER-PAUSED: sleep quietly — no exec_get (any connect auto-resumes
+      // the sandbox, which would defeat the pause), no liveness probing
+      // (a frozen runner is not a dead runner — streaks stay reset).
+      if (input.isPaused?.()) {
+        noSandboxStreak = 0;
+        deadStreak = 0;
+        deadWhileRunningStreak = 0;
+        await new Promise((r) => setTimeout(r, 5000));
+        continue;
+      }
       await new Promise((r) => setTimeout(r, ADOPT_POLL_MS));
       if (input.isCancelled()) return { status: "completed", cancelled: true };
 
@@ -1186,7 +1203,7 @@ export async function adoptDetachedRun(
       }
     }
   } finally {
-    closeStream();
+    closeStream?.();
   }
 }
 
@@ -1219,6 +1236,45 @@ async function landDetachedRun(
       }
     } catch {
       // best-effort — land what we have
+    }
+  }
+
+  // TASK PREVIEW (the See-Raw PRD): derive the execution summary from the
+  // execution's OWN recorded state — result + events (rounds + file
+  // artifacts from recorded tool calls) + the row's association. Exec lane
+  // only; legacy rows land without a summary (nothing fabricated).
+  let execSummary: import("@/types/chat").ExecSummary | null = null;
+  if (row.exec_id && client) {
+    try {
+      const evs = await client.execEvents(row.exec_id, -1);
+      const events = Array.isArray(evs.events) ? evs.events : [];
+      const rounds = events.filter((e) => e.type === "round.started").length;
+      const files = events
+        .filter(
+          (e) =>
+            e.type === "tool.started" &&
+            (e.data as { name?: string } | undefined)?.name === "create_file",
+        )
+        .map(
+          (e) =>
+            ((e.data as { args?: { path?: string } } | undefined)?.args ?? {}).path ?? "",
+        )
+        .filter(Boolean)
+        .slice(0, 20);
+      const toolCount = events.filter((e) => e.type === "tool.result").length;
+      execSummary = {
+        execId: row.exec_id,
+        sandboxId: row.sandbox_id,
+        state: finalStatus,
+        startedAt: row.started_at,
+        durationMs: Date.now() - row.started_at,
+        rounds,
+        toolCount,
+        files,
+        error: finalStatus === "failed" ? runnerError : null,
+      };
+    } catch {
+      // best-effort — the summary is a convenience, never a landing gate
     }
   }
 
@@ -1264,6 +1320,7 @@ async function landDetachedRun(
           durationMs: now - row.started_at,
           failed: finalStatus === "failed",
         },
+        exec_summary: execSummary ?? undefined,
       } as never);
       // Tool-call rows (Dexie tool_calls table) — same shape addMessage
       // writes, so the FILES footer / tool history keep working.
@@ -1305,6 +1362,7 @@ async function landDetachedRun(
           durationMs: now - row.started_at,
           failed: finalStatus === "failed",
         },
+        exec_summary: execSummary ?? undefined,
       });
       resultMessageId = saved.id;
     }

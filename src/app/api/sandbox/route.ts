@@ -62,6 +62,9 @@ import {
   execGet,
   execEvents,
   execCancel,
+  execPause,
+  execResume,
+  execOperations,
   execList,
   schedRegister,
   schedList,
@@ -3515,6 +3518,35 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ executionId: args.executionId, cancelled: false, noSandbox: true });
         }
         const result = await execCancel(sandbox, args as { executionId: string; force?: boolean });
+        return NextResponse.json(result);
+      }
+
+      case "exec_pause": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await execPause(sandbox, args as { executionId: string });
+        if (result.ok && result.paused) {
+          // Release this instance's SDK handle WITHOUT killing — the paused
+          // sandbox keeps its full state and resumes on any later connect.
+          dropCacheEntriesForSandbox(sandbox.sandboxId);
+        }
+        return NextResponse.json(result);
+      }
+
+      case "exec_resume": {
+        // ANY connect auto-resumes a paused sandbox — resolving it here IS
+        // the resume; execResume then re-arms the window + flips the meta.
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const result = await execResume(sandbox, args as { executionId: string });
+        return NextResponse.json(result);
+      }
+
+      case "exec_operations": {
+        // NON-CREATING (like exec_get): the inspector must never mint a sandbox.
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({ executionId: args.executionId, operations: [], count: 0, notFound: true, noSandbox: true });
+        }
+        const result = await execOperations(sandbox, args as { executionId: string });
         return NextResponse.json(result);
       }
 

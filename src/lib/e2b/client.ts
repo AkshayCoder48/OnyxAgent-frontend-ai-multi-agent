@@ -886,6 +886,31 @@ export class E2BClient {
     return await this.call("exec_cancel", { executionId });
   }
 
+  /** PAUSE (user action): freeze the whole sandbox VM mid-flight — full
+   *  state preserved indefinitely; the run is NOT cancelled. (The route
+   *  releases the SDK handle after this — a paused sandbox needs none.) */
+  async execPause(executionId: string): Promise<{ executionId: string; ok?: boolean; paused?: boolean; reason?: string }> {
+    return await this.call("exec_pause", { executionId });
+  }
+
+  /** RESUME (user action): any connect auto-resumes a paused sandbox; this
+   *  re-arms the 24h window + flips the meta back to running. */
+  async execResume(executionId: string): Promise<{ executionId: string; ok?: boolean; resumed?: boolean; reason?: string }> {
+    return await this.call("exec_resume", { executionId });
+  }
+
+  /** SEE RAW: the execution's actually-recorded API operations (provider
+   *  requests + tool executions; secrets masked at the boundary). */
+  async execOperations(executionId: string): Promise<{
+    executionId: string;
+    operations?: Record<string, unknown>[];
+    count?: number;
+    meta?: Record<string, unknown> | null;
+    notFound?: boolean;
+  }> {
+    return await this.call("exec_operations", { executionId });
+  }
+
   /** List executions (optionally filtered by conversation). */
   async execList(
     conversationId?: string,

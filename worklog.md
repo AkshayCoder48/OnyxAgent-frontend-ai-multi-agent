@@ -1283,3 +1283,24 @@ VERIFICATION (all green at the end):
 - scripts/verify-runner-v8.py — ALL PASSED (isolation, cooperative cancel, provider_auth classification, ZERO-CLIENT row).
 - scripts/verify-sched-engine.py — ALL PASSED (tz/DST, dedupe, claiming, misfire, pause, chat, inbox).
 - next build exit 0; tsc — zero errors in every changed file (the project baseline count is unchanged at 196, all pre-existing from older commits).
+
+## Task 43 — Background Execution Rebuild: non-streaming, isolated, collision-proof
+
+Date: 2026-12-05
+Agent: main (Z.ai Code)
+
+Work Log:
+- §15 INSPECT FIRST (the PRD's own mandate): runtime starts via exec_create (durable meta BEFORE detached spawn, idempotent duplicate guard); NO HTTP/stream/AbortController coupling (Task 42's trace); config is an immutable snapshot; per-exec dirs isolate state; the scheduled lane already had the full queue machinery. REAL GAPS: the background lane still streamed via the SSE adoption; no pause/resume; no operations query; no chat-exec monitor (crash/timeout/stuck/caps); association tuple incomplete; no REST facade; no stress suite.
+- NON-STREAMING LANE: adoptDetachedRun opens the event stream ONLY when a caller passes onEvent; the chat lane (both the live send path + the reattach effect) is now pure POLL + LAND — no SSE bridge, no feeder, no checkpointer, no partial responses; the bubble shows the stable "Onyx is working…" indicator + tool/round status; the result appears only after durable persistence (the authoritative landing). Task 42's viewer-mute lane retired (superseded by Pause); unused streaming helpers removed.
+- QUEUE SEMANTICS: execCreate now enforces per-user (3) + global (6) concurrency caps — over-cap dispatches persist as state=queued and the daemon spawns them as slots free (dispatch still returns instantly). The sched daemon's tick gained monitor_chat_execs: crash recovery via CHECKPOINT retry (respawn seeded from the execution's own history.json — completed rounds + tool results preserved, verified end-to-end), dead-letter past max attempts, execution timeout (ONYX_EXEC_TIMEOUT_MS, 6h default), stuck/deadlock detection (no event progress while alive → cooperative cancel → forced dead-letter). Every exec meta now carries the FULL association tuple (user_id+conversation_id+message_id+exec_id+sandbox_id).
+- PAUSE/RESUME: exec_pause (freeze the whole sandbox VM mid-flight; meta marked paused first; handle released without kill) + exec_resume (connect auto-resumes + re-arm the 24h window + flip the meta). The adoption poll sleeps WITHOUT probing while paused (any connect would auto-resume the sandbox — the pause-defeating trap; a frozen runner is not a dead runner, streaks stay reset). The composer's primary button morphs Send → Pause (running) → Resume (paused) with the Stop (cancel) square beside it; pauseExecution/resumeExecution patch the store mirror.
+- SEE RAW + TASK PREVIEW: provider events enriched with endpoint/status/duration; exec_operations groups the append-only event log into per-operation records (AI provider requests + tool executions) with boundary redaction (anything secret-shaped masked — the runner never records keys, defense in depth). The landed message carries exec_summary (duration, rounds, tools, file artifacts from recorded tool calls) rendered as a compact card with a "See Raw" button that opens the developer-style inspector (request/response sections, per-op copy raw JSON). Conversational turns render no card.
+- REST FACADE: /api/executions (POST create + GET list) + :id (status/result/operations) + :id/cancel|pause|resume — thin delegations to the same controller functions as /api/sandbox (one source of truth, no duplication of the quota/recovery machinery).
+- STRESS + RELIABILITY SUITE (scripts/stress-exec-engine.py, 19/19): the REAL extracted runner + daemon monitor against a mock gateway — 50 simultaneous executions across 10 users (all complete, zero cross-conversation leakage over 50×49 checks, caps never exceeded), duplicate dispatch never double-spawns, a killed worker recovers FROM ITS CHECKPOINT and completes, dead-letter with accurate reasons, stuck + timeout + provider-timeout paths, 2MB artifacts. Plus exec-operations.test.ts (5: grouping, redaction, no-probe-while-paused, pause-≠-cancel, button morph) and the interruption matrix re-pinned to the non-streaming lane.
+
+VERIFICATION (all green at the end):
+- vitest 1197/1197 (90 files; +5 new).
+- scripts/stress-exec-engine.py — ALL 19 PASSED.
+- scripts/verify-runner-v8.py — ALL PASSED (isolation, cooperative cancel, provider_auth, zero-client).
+- scripts/verify-sched-engine.py — ALL PASSED.
+- next build exit 0; tsc — zero errors in every changed file (project baseline 196 unchanged, all pre-existing).

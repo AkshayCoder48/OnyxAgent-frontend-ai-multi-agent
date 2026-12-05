@@ -163,9 +163,40 @@ function execDir(execId: string): string {
   // exec ids are server/client-generated [a-z0-9_-]+ — validated so a path
   // can never escape EXEC_ROOT.
   if (!/^[A-Za-z0-9_-]{4,80}$/.test(execId)) {
+
+
     throw new Error(`invalid execution id: ${execId}`);
   }
   return `${EXEC_ROOT}/${execId}`;
+}
+
+/** Concurrency caps (PRD 9): per-user + global live-execution limits. */
+const MAX_CONCURRENT_PER_USER = 3;
+const MAX_CONCURRENT_GLOBAL = 6;
+
+/** Count live (starting/running) chat executions in this sandbox, per user
+ *  + globally - the cap check in execCreate. One command; a parse failure
+ *  never blocks dispatch (best-effort caps). */
+async function countLiveExecs(
+  sandbox: Sandbox,
+): Promise<{ byUser: Record<string, number>; global: number }> {
+  const py = [
+    "import json,glob",
+    "rows=[]",
+    "for p in glob.glob('/home/user/.onyx/exec/*/meta.json'):",
+    "    try: rows.append(json.load(open(p)))",
+    "    except: pass",
+    "live=[m for m in rows if m.get('exec_type')=='background' and m.get('state') in ('starting','running')]",
+    "u={}",
+    "for m in live: u[m.get('user_id') or '?']=u.get(m.get('user_id') or '?',0)+1",
+    "print(json.dumps({'byUser':u,'global':len(live)}))",
+  ].join("\n");
+  const probe = await sandbox.commands.run(`python3 -c "${py}"`, { timeoutMs: 20_000 });
+  const parsed = JSON.parse((probe.stdout ?? "").trim() || "{}") as {
+    byUser?: Record<string, number>;
+    global?: number;
+  };
+  return { byUser: parsed.byUser ?? {}, global: parsed.global ?? 0 };
 }
 
 // ============================================================================
@@ -225,23 +256,53 @@ export async function execCreate(
     }
   }
 
+  // CONCURRENCY CAPS (the execution-queue PRD §9): count live chat execs
+  // per user + globally. Over a cap the execution is persisted as QUEUED
+  // (run.json + association already durable BEFORE this point) and the
+  // sandbox daemon's monitor spawns it the moment a slot frees — the
+  // dispatch still returns immediately (fire-and-forget is preserved).
+  const cfg = config as Record<string, unknown>;
+  const userId = String(cfg.user_id ?? "");
+  let spawnNow = true;
+  try {
+    const counts = await countLiveExecs(sandbox);
+    const perUser = userId ? (counts.byUser[userId] ?? 0) : 0;
+    if (perUser >= MAX_CONCURRENT_PER_USER || counts.global >= MAX_CONCURRENT_GLOBAL) {
+      spawnNow = false;
+    }
+  } catch {
+    // best-effort — an uncountable queue never blocks dispatch
+  }
+
   // Early durable writes BEFORE the slower deploy (the refresh-race fix
-  // from agent_start, generalized to per-exec dirs).
+  // from agent_start, generalized to per-exec dirs). The FULL association
+  // tuple (PRD §7): userId + conversationId + messageId + executionId +
+  // sandboxId — every later read can validate ownership.
   await sandbox.files.makeDir(dir).catch(() => {});
   await sandbox.files.write(
     `${dir}/meta.json`,
     JSON.stringify({
       exec_id: executionId,
-      state: "starting",
-      stage: "starting",
-      state_ts: { starting: Date.now() },
+      state: spawnNow ? "starting" : "queued",
+      stage: spawnNow ? "starting" : "queued",
+      state_ts: spawnNow ? { starting: Date.now() } : { queued: Date.now() },
       created_at: Date.now(),
       updated_at: Date.now(),
       heartbeat_at: Date.now(),
-      exec_type: (config as Record<string, unknown>).exec_type ?? "background",
-      conversation_id: (config as Record<string, unknown>).conversation_id ?? "",
+      exec_type: cfg.exec_type ?? "background",
+      user_id: cfg.user_id ?? "",
+      conversation_id: cfg.conversation_id ?? "",
+      message_id: cfg.message_id ?? "",
+      sandbox_id: sandbox.sandboxId,
+      attempts: 0,
     }),
   );
+  if (!spawnNow) {
+    console.log(
+      `[sandbox] exec ${executionId} QUEUED (concurrency cap) — the daemon spawns it when a slot frees`,
+    );
+    return { executionId, sandboxId: sandbox.sandboxId, started: false, queued: true };
+  }
   const configRaw = JSON.stringify(config);
   await sandbox.files.write(`${dir}/run.json`, configRaw);
   await sandbox.commands.run(`chmod 600 ${dir}/run.json`).catch(() => {});
@@ -348,6 +409,190 @@ export async function execEvents(
     cursor,
     state: meta?.state ?? null,
     terminal: meta ? TERMINAL_STATES.has(String(meta.state)) : false,
+  };
+}
+
+/**
+ * PAUSE an execution (the PRD's explicit user action, distinct from
+ * cancellation): freeze the WHOLE sandbox VM with the runner mid-flight —
+ * E2B pause preserves full state indefinitely and any later connect
+ * auto-resumes in place, so the runner continues exactly where it froze.
+ * meta is marked paused FIRST (the frozen runner cannot object); the
+ * runner's next write_status flips it back to running after a resume.
+ */
+export async function execPause(
+  sandbox: Sandbox,
+  args: { executionId: string },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  if (!meta) return { executionId: args.executionId, ok: false, reason: "not_found" };
+  if (TERMINAL_STATES.has(String(meta.state))) {
+    return { executionId: args.executionId, ok: false, reason: "terminal" };
+  }
+  await sandbox.files.write(
+    `${dir}/meta.json`,
+    JSON.stringify({
+      ...meta,
+      state: "paused",
+      stage: "paused",
+      paused_at: Date.now(),
+      updated_at: Date.now(),
+    }),
+  );
+  await sandbox.pause();
+  return { executionId: args.executionId, ok: true, paused: true, sandboxId: sandbox.sandboxId };
+}
+
+/**
+ * RESUME a paused execution: the caller passes an ALREADY-CONNECTED sandbox
+ * (connect auto-resumes a paused one), we re-arm the 24h window + flip meta
+ * back to running (the frozen runner picks up mid-instruction; its next
+ * heartbeat re-stamps liveness).
+ */
+export async function execResume(
+  sandbox: Sandbox,
+  args: { executionId: string },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  if (!meta) return { executionId: args.executionId, ok: false, reason: "not_found" };
+  try {
+    await sandbox.setTimeout(24 * 60 * 60 * 1000);
+  } catch {
+    await sandbox.setTimeout(60 * 60 * 1000).catch(() => {});
+  }
+  await sandbox.files.write(
+    `${dir}/meta.json`,
+    JSON.stringify({
+      ...meta,
+      state: "running",
+      stage: "resumed",
+      resumed_at: Date.now(),
+      updated_at: Date.now(),
+    }),
+  );
+  return { executionId: args.executionId, ok: true, resumed: true, sandboxId: sandbox.sandboxId };
+}
+
+/** Keys whose VALUES are masked at the operations boundary — defense in
+ *  depth: the runner never records secrets, but any key that LOOKS like a
+ *  credential is masked anyway before anything leaves the sandbox. */
+const SENSITIVE_KEY_RE = /authorization|api[-_]?key|token|password|secret|credential/i;
+const REDACTED = "[redacted]";
+
+function redactDeep(value: unknown, depth = 0): unknown {
+  if (depth > 6) return "[depth-limit]";
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? REDACTED : redactDeep(v, depth + 1);
+    }
+    return out;
+  }
+  if (typeof value === "string" && value.length > 8000) {
+    return value.slice(0, 8000) + `… (+${value.length - 8000} chars)`;
+  }
+  return value;
+}
+
+/**
+ * SEE RAW (PRD 6) — the execution's ACTUAL recorded API operations, derived
+ * from events.jsonl (the runner's append-only operation log): AI provider
+ * requests (endpoint, model, wire mode, HTTP status, duration, retries)
+ * and tool executions (name, args, result, duration, success). Nothing is
+ * fabricated — operations without HTTP-level detail surface their real
+ * recorded metadata, and anything secret-shaped is masked at this boundary.
+ */
+export async function execOperations(
+  sandbox: Sandbox,
+  args: { executionId: string },
+): Promise<Record<string, unknown>> {
+  const dir = execDir(args.executionId);
+  const text = await sandbox.files.read(`${dir}/events.jsonl`, { format: "text" }).catch(() => "");
+  const lines = text ? text.split("\n").filter((l) => l.trim()) : [];
+  type Ev = { i?: number; ts?: number; type?: string; data?: Record<string, unknown> };
+  const events: Ev[] = [];
+  for (const line of lines) {
+    try {
+      events.push(JSON.parse(line) as Ev);
+    } catch {
+      break; // torn trailing line
+    }
+  }
+  type Op = Record<string, unknown> & { op_id: string; started_at: number };
+  const byRequest = new Map<string, Op>();
+  const byTool = new Map<string, Op>();
+  const operations: Op[] = [];
+  for (const ev of events) {
+    const d = ev.data ?? {};
+    const ts = typeof ev.ts === "number" ? ev.ts : 0;
+    if (ev.type === "provider.request_started") {
+      const reqId = String(d.request_id ?? `r${ev.i}`);
+      const op: Op = {
+        op_id: `op_${reqId}`,
+        kind: "ai_provider",
+        method: typeof d.method === "string" ? d.method : "POST",
+        endpoint: typeof d.endpoint === "string" ? d.endpoint : null,
+        model: d.model ?? null,
+        stream: d.stream ?? null,
+        tools: d.tools ?? null,
+        wire_mode: d.wire_mode ?? null,
+        messages_count: d.messages_count ?? null,
+        request_id: reqId,
+        status: "in_flight",
+        started_at: ts,
+      };
+      byRequest.set(reqId, op);
+      operations.push(op);
+    } else if (ev.type === "provider.response_received" || ev.type === "provider.request_failed") {
+      const reqId = String(d.request_id ?? "");
+      const op = byRequest.get(reqId);
+      if (op) {
+        op.status = ev.type === "provider.response_received" ? "succeeded" : "failed";
+        op.http_status = d.http_status ?? null;
+        op.duration_ms = d.duration_ms ?? null;
+        op.completed_at = ts;
+      }
+    } else if (ev.type === "provider.request_retry") {
+      const reqId = String(d.request_id ?? "");
+      const op = byRequest.get(reqId);
+      if (op) op.retried = true;
+    } else if (ev.type === "tool.started") {
+      const callId = String(d.call_id ?? `t${ev.i}`);
+      const op: Op = {
+        op_id: `op_tool_${callId}`,
+        kind: "tool",
+        tool_name: d.name ?? null,
+        tool_call_id: callId,
+        tool_execution_id: d.tool_execution_id ?? null,
+        args: d.args ?? null,
+        status: "in_flight",
+        started_at: ts,
+      };
+      byTool.set(callId, op);
+      operations.push(op);
+    } else if (ev.type === "tool.result") {
+      const callId = String(d.call_id ?? "");
+      const op = byTool.get(callId);
+      if (op) {
+        op.status = d.ok === true ? "succeeded" : "failed";
+        op.duration_ms = d.duration_ms ?? null;
+        op.result = d.result ?? null;
+        op.dispatched = d.dispatched ?? null;
+        op.completed_at = ts;
+      }
+    }
+  }
+  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
+  return {
+    executionId: args.executionId,
+    meta: meta
+      ? (redactDeep(meta) as Record<string, unknown>)
+      : null,
+    operations: operations.map((op) => redactDeep(op) as Record<string, unknown>),
+    count: operations.length,
   };
 }
 

@@ -95,6 +95,7 @@ export const SCHED_DAEMON_PY = String.raw`#!/usr/bin/env python3
 # ============================================================================
 
 import fcntl
+import glob
 import json
 import os
 import subprocess
@@ -122,6 +123,18 @@ EXEC_ROOT = HOME + "/.onyx/exec"
 
 TICK_SECONDS = 15
 LEASE_GRACE_MS = 5 * 60 * 1000        # stale heartbeat + dead pid → reclaim
+
+# ── CHAT-EXECUTION MONITOR (the execution-queue PRD): the same daemon that
+# drives scheduled occurrences also watches CHAT executions (exec_type ==
+# background): crash recovery with round-checkpoint retry, execution
+# timeouts, stuck detection, dead-lettering and the queued-job spawn under
+# the concurrency caps. All evidence-based (heartbeat + /proc), never
+# assumption-based. ──────────────────────────────────────────────────────
+EXEC_TIMEOUT_MS = int(os.environ.get("ONYX_EXEC_TIMEOUT_MS", 6 * 3600 * 1000))
+EXEC_STUCK_MS = int(os.environ.get("ONYX_EXEC_STUCK_MS", 45 * 60 * 1000))
+EXEC_MAX_ATTEMPTS = int(os.environ.get("ONYX_EXEC_MAX_ATTEMPTS", 2))
+CHAT_CAP_PER_USER = int(os.environ.get("ONYX_CHAT_CAP_PER_USER", 3))
+CHAT_CAP_GLOBAL = int(os.environ.get("ONYX_CHAT_CAP_GLOBAL", 6))
 RETRY_BACKOFF_S = 60                   # attempts × 60s before a retry re-arms
 MAX_ATTEMPTS_DEFAULT = 2
 MISFIRE_SKIP = "skip"
@@ -850,6 +863,201 @@ def interruptible_sleep(seconds):
             pass
 
 
+def chat_exec_entries():
+    """(dir, meta) for every CHAT execution on this sandbox."""
+    out = []
+    for path in glob.glob(EXEC_ROOT + "/*/meta.json"):
+        m = read_json(path, None)
+        if isinstance(m, dict) and m.get("exec_type") == "background":
+            out.append((os.path.dirname(path), m))
+    return out
+
+
+def chat_live_counts():
+    """Live chat executions per user + globally (starting/running only)."""
+    per_user = {}
+    total = 0
+    for _, m in chat_exec_entries():
+        if m.get("state") in ("starting", "running"):
+            total += 1
+            uid = str(m.get("user_id") or "?")
+            per_user[uid] = per_user.get(uid, 0) + 1
+    return per_user, total
+
+
+def write_exec_meta(exec_dir, **fields):
+    """Merge fields into an execution's meta (read-modify-write)."""
+    meta = read_json(exec_dir + "/meta.json", {}) or {}
+    meta.update(fields)
+    meta["updated_at"] = now_ms()
+    write_json_atomic(exec_dir + "/meta.json", meta)
+
+
+def spawn_chat_exec(exec_dir, meta, checkpoint):
+    """(Re)launch a chat execution's runner, detached, under its own exec
+    dir. checkpoint=True → CHECKPOINT RECOVERY: the respawn seeds the
+    COMPLETED rounds from the execution's own history.json (nothing
+    user-visible re-runs). Returns the pid."""
+    cfg = read_json(exec_dir + "/run.json", None) or {}
+    argv_path = exec_dir + "/run.json"
+    if checkpoint:
+        hist = read_json(exec_dir + "/history.json", None)
+        if isinstance(hist, list) and hist:
+            cfg = dict(cfg)
+            cfg["seed_messages"] = hist
+            argv_path = exec_dir + "/run.retry.json"
+            with open(argv_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(cfg, ensure_ascii=False))
+            os.chmod(argv_path, 0o600)
+    proc = subprocess.Popen(
+        ["python3", RUNNER_PATH, argv_path],
+        cwd=HOME,
+        stdin=subprocess.DEVNULL,
+        stdout=open(exec_dir + "/runner.log", "a"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    return proc.pid
+
+
+def dead_letter(exec_dir, meta, error, code):
+    """Terminal failure with an accurate reason — never a silent stall."""
+    write_json_atomic(exec_dir + "/result.json", {
+        "exec_id": meta.get("exec_id"),
+        "run_id": meta.get("run_id"),
+        "state": "failed",
+        "final_text": "",
+        "error": error,
+        "error_code": code,
+        "completed_at": now_ms(),
+        "duration_ms": now_ms() - int(meta.get("created_at") or now_ms()),
+        "tool_count": int(meta.get("last_event_seq") or 0),
+    })
+    write_exec_meta(exec_dir, state="failed", stage=code, error=error,
+                    error_code=code, runner_alive=False)
+
+
+def monitor_chat_execs():
+    """The CHAT-execution monitor — one daemon pass:
+    1. QUEUED (capped at dispatch) → spawn when a slot frees.
+    2. RUNNING + crash evidence (stale heartbeat + dead pid, no result) →
+       bounded CHECKPOINT retry (seed from history.json), then dead-letter.
+    3. RUNNING + wall-clock over EXEC_TIMEOUT_MS → cooperative cancel, then
+       dead-letter if the runner never notices.
+    4. RUNNING + alive but WEDGED (no event progress for EXEC_STUCK_MS) →
+       cooperative cancel, escalate to force after another grace window."""
+    entries = chat_exec_entries()
+    if not entries:
+        return
+    per_user, total = chat_live_counts()
+
+    for exec_dir, meta in entries:
+        state = str(meta.get("state") or "")
+        exec_id = str(meta.get("exec_id") or os.path.basename(exec_dir))
+
+        # 1. QUEUED → spawn under the caps (never above them).
+        if state == "queued":
+            uid = str(meta.get("user_id") or "?")
+            if (per_user.get(uid, 0) >= CHAT_CAP_PER_USER
+                    or total >= CHAT_CAP_GLOBAL):
+                continue
+            try:
+                pid = spawn_chat_exec(exec_dir, meta, checkpoint=False)
+                per_user[uid] = per_user.get(uid, 0) + 1
+                total += 1
+                write_exec_meta(exec_dir, state="starting", stage="queued_spawn",
+                                runner_pid=pid, runner_alive=True, spawned_at=now_ms())
+                log("monitor: spawned queued exec %s (pid=%s)" % (exec_id, pid))
+            except Exception as exc:
+                log("monitor: queued spawn failed for %s: %s" % (exec_id, exc))
+            continue
+
+        if state not in ("running", "starting"):
+            continue
+
+        # 2. CRASH RECOVERY — evidence first (stale heartbeat + dead pid +
+        # no result), then bounded retry from the round checkpoint.
+        alive, evidence_doc, evidence = runner_alive(exec_dir)
+        if evidence == "stale_heartbeat_dead_pid":
+            age = now_ms() - int(meta.get("created_at") or now_ms())
+            if age < LEASE_GRACE_MS:
+                continue  # too young to judge — let it start
+            attempts = int(meta.get("attempts") or 0) + 1
+            if attempts > EXEC_MAX_ATTEMPTS:
+                dead_letter(exec_dir, meta,
+                            "runner crashed after %d attempt(s) (stale heartbeat, dead pid)"
+                            % attempts, "runner_crash")
+                log("monitor: exec %s DEAD-LETTERED (crash, %d attempts)" % (exec_id, attempts))
+                continue
+            try:
+                pid = spawn_chat_exec(exec_dir, meta, checkpoint=True)
+                write_exec_meta(exec_dir, state="running", stage="crash_retry",
+                                attempts=attempts, runner_pid=pid, runner_alive=True,
+                                retried_at=now_ms())
+                log("monitor: exec %s CRASHED — checkpoint retry %d/%d (pid=%s)"
+                    % (exec_id, attempts, EXEC_MAX_ATTEMPTS, pid))
+            except Exception as exc:
+                dead_letter(exec_dir, meta, "recovery spawn failed: %s" % exc,
+                            "recovery_failed")
+            continue
+
+        # 3. EXECUTION TIMEOUT — running far too long for one turn.
+        started = int((meta.get("state_ts") or {}).get("running")
+                      or meta.get("created_at") or now_ms())
+        if now_ms() - started > EXEC_TIMEOUT_MS:
+            cancel_path = exec_dir + "/cancel.flag"
+            if not os.path.exists(cancel_path):
+                try:
+                    open(cancel_path, "w").close()
+                    log("monitor: exec %s over execution timeout — cooperative cancel"
+                        % exec_id)
+                except Exception:
+                    pass
+            elif now_ms() - int(meta.get("updated_at") or 0) > 10 * 60 * 1000:
+                # The cancel flag has been ignored for 10 minutes — force.
+                pid = meta.get("runner_pid")
+                if pid:
+                    try:
+                        os.kill(int(pid), 9)
+                    except Exception:
+                        pass
+                dead_letter(exec_dir, meta,
+                            "execution exceeded the timeout and ignored cancellation",
+                            "execution_timeout")
+            continue
+
+        # 4. STUCK / DEADLOCK — alive but making no progress for EXEC_STUCK_MS
+        #    (same event seq + same round): cooperative cancel, then force.
+        if alive and evidence == "heartbeat_fresh":
+            last_move = int(meta.get("updated_at") or meta.get("heartbeat_at") or 0)
+            seq_now = int(meta.get("last_event_seq") or 0)
+            seq_seen = int(meta.get("stuck_event_seq") or -1)
+            if seq_now == seq_seen:
+                if now_ms() - last_move > EXEC_STUCK_MS:
+                    cancel_path = exec_dir + "/cancel.flag"
+                    if not os.path.exists(cancel_path):
+                        try:
+                            open(cancel_path, "w").close()
+                            write_exec_meta(exec_dir, stage="stuck_cancel",
+                                            stuck_event_seq=seq_now)
+                            log("monitor: exec %s appears STUCK (no progress %.0f min) — cancel"
+                                % (exec_id, EXEC_STUCK_MS / 60000.0))
+                        except Exception:
+                            pass
+                    elif now_ms() - int(meta.get("updated_at") or 0) > 10 * 60 * 1000:
+                        pid = meta.get("runner_pid")
+                        if pid:
+                            try:
+                                os.kill(int(pid), 9)
+                            except Exception:
+                                pass
+                        dead_letter(exec_dir, meta,
+                                     "execution stopped making progress and ignored cancellation",
+                                     "stuck")
+            else:
+                write_exec_meta(exec_dir, stuck_event_seq=seq_now)
+
+
 def tick_loop():
     log("daemon %s starting (pid=%s)" % (DAEMON_ID, os.getpid()))
     while True:
@@ -861,6 +1069,10 @@ def tick_loop():
                 enqueue_due(registry)
                 process_pending(registry)
                 process_running(registry)
+            # CHAT-EXECUTION MONITOR: the same daemon pass also recovers,
+            # times out, un-sticks and de-queues chat executions (the
+            # execution-queue PRD) — one durable worker for both lanes.
+            monitor_chat_execs()
         except Exception as exc:
             log("tick error: %s\n%s" % (exc, traceback.format_exc()))
         interruptible_sleep(TICK_SECONDS)

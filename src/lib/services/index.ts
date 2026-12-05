@@ -252,6 +252,8 @@ export interface AddMessageInput {
   /** Generation summary ("Worked {time}" panel) — persisted on the message
    *  row so a reload restores the same collapse-panel timing. */
   generation?: import("@/types/chat").ChatMessage["generation"];
+  /** Background-execution summary (See Raw / task preview). */
+  exec_summary?: import("@/types/chat").ExecSummary | null;
   toolCalls?: Array<{
     id: string;
     name: string;

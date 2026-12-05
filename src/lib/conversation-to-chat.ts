@@ -32,6 +32,7 @@ export interface RawMessage {
   /** Execution summary stamped at settle (duration/failed/stopped) — the
    *  Activity Bar's "Worked 2m 34s" header. */
   generation?: ChatMessage["generation"];
+  exec_summary?: import("@/types/chat").ExecSummary | null;
 }
 
 /**
@@ -158,6 +159,7 @@ export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
     files,
     fileIds: files?.map((f) => f.id),
     generation: msg.generation ?? undefined,
+    execSummary: msg.exec_summary ?? null,
   };
 }
 
