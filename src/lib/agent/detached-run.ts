@@ -59,6 +59,10 @@ export interface DetachedRunConfig {
    *  in different chats no longer collide on the shared single-run files. */
   exec_id?: string;
   exec_type?: string;
+  /** The owning user — the runner's meta carries it and the per-user
+   *  concurrency cap counts by it (live-found: it was missing, making the
+   *  per-user cap inert for the chat dispatch lane). */
+  user_id?: string;
   conversation_id: string;
   prompt: string;
   /** Final chat-completions URL (baseUrl + /chat/completions — the caller
@@ -416,6 +420,10 @@ export async function startDetachedRun(
     run_id: runId,
     exec_id: execId,
     exec_type: "background",
+    // USER ID (live-found): without it the runner's meta carries
+    // user_id:"" and the per-user concurrency cap never counts chat-lane
+    // runs (they only ever hit the global cap).
+    user_id: input.userId,
     conversation_id: input.conversationId,
     prompt: input.prompt,
     chat_url: input.chatUrl,

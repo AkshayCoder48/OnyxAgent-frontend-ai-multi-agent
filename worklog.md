@@ -1310,7 +1310,7 @@ VERIFICATION (all green at the end):
 Date: 2026-12-05
 Agent: main (Z.ai Code)
 
-User report: "It still fucked up and auto stopping after refresh or whatever" (sandbox e2b_e9b99d524a51769a12aed30cb1795c1d626129df — no E2B key in this build env, so no live forensics; the trace went through the code instead, then empirical).
+User report: "It still fucked up and auto stopping after refresh or whatever" (the id the user pasted — redacted from the log; no E2B key in this build env, so no live forensics; the trace went through the code instead, then empirical).
 
 Work Log:
 - TRACED the full refresh path with fresh eyes: reattach effect (sound), poll loop graces (generous: noSandbox 60s, dead-while-running 32s), pagehide pause (triple-guarded: localStorage flag survives refresh + store + server-side pgrep RUNNER guard + starting-run guard), exec_get non-creating + robust by-id reconnect. The runner itself was never the problem — the client manufactured failures AROUND a healthy sandbox.
@@ -1326,3 +1326,26 @@ VERIFICATION (all green):
 - scripts/stress-exec-engine.py — ALL 19 PASSED (re-run after the countLiveExecs change).
 - scripts/verify-runner-v8.py + verify-sched-engine.py — ALL PASSED.
 - next build exit 0; tsc at the 196-error pre-existing baseline (zero in changed files).
+
+## Task 43c — live E2B validation with the user's key: the definitive proof + the user_id bug
+
+Date: 2026-12-05
+Agent: main (Z.ai Code)
+
+User provided their E2B API key (the string previously taken for a sandbox id) + repeated the auto-stop report. The API accepted the key; their old sandboxes had all expired (empty list — no autopsy possible).
+
+Work Log:
+- Built the LIVE E2E harness (src/lib/agent/detached-refresh.live.e2e.test.ts, env-gated on E2B_LIVE + E2B_API_KEY, skipped by default): a REAL E2B sandbox (the app's exact lifecycle: onTimeout pause + autoResume), the real execCreate dispatch + real detached runner spawn inside it, an in-sandbox mock LLM gateway (stdlib http.server on 127.0.0.1:8931), the real adoptDetachedRun/landing into fake-indexeddb Dexie, and a mocked client that mirrors the route's resolveExistingSandbox reconnect-by-id.
+- LIVE FINDING 1 (test-infra): under @vitest-environment jsdom the E2B SDK's files.write uploads serialize to 0 bytes (meta.json/run.json/runner.log all EMPTY in the real sandbox — the exact forensic signature of a stillborn run). Verified with scripts/e2b-write-probe.mjs against a real sandbox in plain Node: string, Uint8Array, and opts forms ALL persist fine. Conclusion: jsdom artifact, NOT a product bug (the product runs on the Next.js Node server). The live test now runs under the node environment.
+- LIVE FINDING 2 (test-infra): a plain `nohup ... &` boot for the in-sandbox gateway DEADLOCKS E2B envd (the background process inherits stdin → deadline_exceeded). Booted via the app's own buildDetachedSpawnCommand (stdin=DEVNULL, setsid) instead — the same reason the runner's own spawn is shaped that way.
+- LIVE FINDING 3 (REAL PRODUCT BUG): startDetachedRun's config never carried user_id → the runner's meta had user_id:"" → the per-user concurrency cap was INERT for the chat dispatch lane (chat runs only ever hit the global cap). Fixed: DetachedRunConfig.user_id + the config carries input.userId; live-verified (mid-run meta shows the real user_id).
+- LIVE RESULT — the definitive end-to-end proof against REAL E2B: dispatch → mid-run probe (state running, user_id correct, pgrep sees the runner) → REAL E2B pause of the sandbox MID-LLM-REQUEST → 6s frozen → Sandbox.connect auto-resume → the frozen request completes → the run completes → the adoption from a "reopened page" lands the finished result EXACTLY ONCE (one assistant row, placeholder rewritten in place, result.json completed in the sandbox, the tool file actually created).
+
+VERIFICATION (all green):
+- LIVE: detached-refresh.live.e2e.test.ts ✓ against real E2B (23.5s).
+- vitest 1201 passed + 1 skipped (live file, env-gated) across 92 files.
+- scripts/stress-exec-engine.py ALL 19 PASSED; verify-runner-v8.py + verify-sched-engine.py ALL PASSED.
+- next build exit 0; tsc at the 196-error pre-existing baseline (0 in changed files).
+- Key hygiene: the key exists ONLY in /tmp/e2b_key.txt + Bash env; redacted the one worklog occurrence; git-tracked files grepped clean.
+
+Note for the user: the refresh-lane fixes from the previous push (30b44c4) + this user_id fix are all in main. The live test can be re-run any time with: E2B_LIVE=1 E2B_API_KEY=<key> bun run vitest run src/lib/agent/detached-refresh.live.e2e.test.ts

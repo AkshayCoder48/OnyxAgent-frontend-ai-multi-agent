@@ -133,3 +133,31 @@ probes → real adoption/landing into fake-indexeddb Dexie against a local
 mock gateway): dispatch→close→reopen lands exactly once; two concurrent
 adopts never double-land; three stale "running" metas never block a spawn;
 a retried runner stays visible. Plus the stress suite (19/19, re-run).
+
+## The live E2B proof + the user_id fix
+
+Armed with the user's E2B key, the whole lane was validated against REAL
+cloud sandboxes (`E2B_LIVE=1` + `detached-refresh.live.e2e.test.ts`,
+env-gated and skipped by default): a real sandbox with the app's exact
+lifecycle (`onTimeout:"pause"`, `autoResume:true`), the real controller
+dispatch (deploy + detached spawn inside E2B), an in-sandbox mock LLM
+gateway (booted with the SAME `buildDetachedSpawnCommand` machinery,
+`stdin=DEVNULL` — a plain `nohup &` inherits stdin and deadlocks E2B's
+envd), a REAL mid-run pause (the sandbox frozen mid-LLM-request),
+`Sandbox.connect` auto-resume, and the adoption from a "reopened page"
+landing the finished result exactly once.
+
+Live findings:
+- **user_id never flowed** from `startDetachedRun` into the runner config
+  → the runner's meta carried `user_id:""` → the per-user concurrency cap
+  was INERT for the chat dispatch lane (chat runs only ever counted
+  globally). Fixed: the config (and type) carry `user_id`; live-verified in
+  the mid-run meta.
+- **jsdom artifact (test-only, not a product bug):** under
+  `@vitest-environment jsdom`, the E2B SDK's `files.write` uploads serialize
+  to ZERO bytes (files created empty). Verified against a real sandbox in
+  plain Node: all write forms persist correctly. The live test therefore
+  runs under the node environment — the product's actual runtime.
+- The mock gateway's first LLM reply must carry the tool call AND the
+  run must be paused mid-request (a no-tool-call reply legitimately
+  completes the run — localhost HTTP answers in ~16ms).
