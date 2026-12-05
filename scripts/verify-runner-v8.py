@@ -282,6 +282,34 @@ with tempfile.TemporaryDirectory() as home:
     check("result.json carries provider_auth too",
           result and result.get("error_code") == "provider_auth", result)
 
+# ═════════════════════════════════════════════════════════════════════════
+# 4. CLIENT INDEPENDENCE — the runner completes with ZERO client interaction
+#    (the PRD matrix's "close browser / close mobile app / lose internet"
+#    rows): nothing about the execution depends on any viewer. The client
+#    NEVER polls, NEVER reads a status file, NEVER opens a stream — the
+#    process exit itself is the completion evidence.
+# ═════════════════════════════════════════════════════════════════════════
+with tempfile.TemporaryDirectory() as home:
+    patched = "/tmp/headless_runner_v8.patched"
+    open(patched, "w").write(
+        open("/tmp/headless_runner_v8.py").read().replace('HOME = "/home/user"', f"HOME = {home!r}"))
+    globals()["RUNNER_PATH"] = patched
+    GW.script("mock-E", [
+        (200, {"content": None, "tool_calls": [tool_call("create_file", {"path": "solo.txt", "content": "solo"})]}),
+        (200, {"content": "finished alone"}),
+    ])
+    p = run_exec(home, "x_solo", {"model": "mock-E"})
+    rc = p.wait(timeout=60)  # the ONLY interaction: waiting for process exit
+    meta = read_json(f"{home}/.onyx/exec/x_solo/meta.json")
+    result = read_json(f"{home}/.onyx/exec/x_solo/result.json")
+    hist = read_json(f"{home}/.onyx/exec/x_solo/history.json") or []
+    check("zero-client run completed (no viewer ever connected)", rc == 0 and meta and meta.get("state") == "completed", f"rc={rc} state={meta and meta.get('state')}")
+    check("zero-client run landed its work (tool + final text)",
+          result and result.get("final_text") == "finished alone" and result.get("tool_count") == 1,
+          result)
+    check("zero-client history complete",
+          any(m.get("role") == "tool" and "solo.txt" in str(m.get("content", "")) for m in hist), str(hist)[:120])
+
 print()
 if failures:
     print("FAILURES:", failures)

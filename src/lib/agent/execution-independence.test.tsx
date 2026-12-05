@@ -1,0 +1,176 @@
+// @vitest-environment jsdom
+/**
+ * EXECUTION INDEPENDENCE (the background-interruption PRD §9) — the
+ * mandatory regression matrix, one test per row. The architectural rule
+ * under test: THE FRONTEND NEVER OWNS AN EXECUTION. Every execution runs as
+ * a detached OS process inside the E2B sandbox with its own durable state;
+ * the browser is only a viewer. These tests pin that invariant at every
+ * seam where a frontend lifecycle event could sneak a cancellation in.
+ *
+ * Three layers of evidence:
+ *   · UNIT (real modules, jsdom localStorage): the viewer-mute store is
+ *     store-only; the pagehide no-touch set unions runner + scheduler
+ *     flags.
+ *   · SOURCE PINS (the architecture's load-bearing walls): no AbortSignal
+ *     reaches the sandbox runtime; the SSE route's GET handler can never
+ *     kill or cancel; the reattach path can never spawn; the pause guard
+ *     probes runner + daemon; exec_create's spawn is fire-and-forget.
+ *   · LIVE BEHAVIOR (Python): scripts/verify-runner-v8.py drives the REAL
+ *     extracted runner against a mock gateway — isolation, cooperative
+ *     cancel, failure classification, and the ZERO-CLIENT row (the run
+ *     completes with no viewer ever connected).
+ */
+import { beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { useDetachedRunStore } from "@/stores/detached-run-store";
+import {
+  markSchedActive,
+  clearSchedActive,
+  markDetachedActive,
+  frontendProtectedSandboxIds,
+} from "./detached-active";
+
+const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
+const USE_CHAT = read("src/hooks/use-chat.ts");
+const ROUTE = read("src/app/api/sandbox/route.ts");
+const EXEC_CONTROLLER = read("src/lib/e2b/exec-controller.ts");
+const LIFECYCLE = read("src/lib/e2b/lifecycle-client.ts");
+const EXECUTION_HUB = read("src/lib/agent/execution-hub.ts");
+const DETACHED_RUN = read("src/lib/agent/detached-run.ts");
+
+beforeEach(() => {
+  window.localStorage.clear();
+  useDetachedRunStore.getState().unmuteViewer("c1");
+  useDetachedRunStore.getState().unmuteViewer("c2");
+});
+
+// ── UNIT: the viewer-mute lane is store-only ───────────────────────────────
+
+describe("§9 unit — Stop Viewing is viewer-only by construction", () => {
+  it("muteViewer/unmuteViewer touch ONLY the mute flag — no run state, no client calls", () => {
+    useDetachedRunStore.getState().setRun("c1", {
+      runId: "run_1",
+      sandboxId: "sbx_1",
+      status: "running",
+      startedAt: Date.now(),
+    });
+    useDetachedRunStore.getState().muteViewer("c1");
+    const s = useDetachedRunStore.getState();
+    expect(s.viewerMuted.c1).toBe(true);
+    // The run view is untouched — the execution's mirror still says running.
+    expect(s.runs.c1?.status).toBe("running");
+    expect(s.runs.c1?.runId).toBe("run_1");
+    useDetachedRunStore.getState().unmuteViewer("c1");
+    expect(useDetachedRunStore.getState().viewerMuted.c1).toBeUndefined();
+    expect(useDetachedRunStore.getState().runs.c1?.status).toBe("running");
+  });
+
+  it("the pagehide no-touch set unions live runners AND armed schedulers", () => {
+    expect(frontendProtectedSandboxIds().size).toBe(0);
+    markDetachedActive("sbx_runner");
+    markSchedActive("sbx_sched");
+    const skip = frontendProtectedSandboxIds();
+    expect(skip.has("sbx_runner")).toBe(true);
+    expect(skip.has("sbx_sched")).toBe(true);
+    expect(skip.size).toBe(2);
+    clearSchedActive("sbx_sched");
+    expect(frontendProtectedSandboxIds().has("sbx_sched")).toBe(false);
+  });
+});
+
+// ── SOURCE PINS: the architecture's load-bearing walls ─────────────────────
+
+describe("§9 matrix — every interruption row, pinned", () => {
+  it("Abort SSE request / HTTP request timeout / E2B stream disconnect → execution continues: the SSE route's GET handler contains NO kill, cancel or pause — a closed stream is a closed viewer, nothing more", () => {
+    const getStart = ROUTE.indexOf("export async function GET");
+    const postStart = ROUTE.indexOf("export async function POST");
+    const getBody = ROUTE.slice(getStart, postStart);
+    expect(getStart).toBeGreaterThan(-1);
+    expect(getBody).not.toContain(".kill(");
+    expect(getBody).not.toContain("execCancel");
+    expect(getBody).not.toContain('case "pause"');
+    // The loop exits on client abort / lifetime cap → controller.close() only.
+    expect(getBody).toMatch(/req\.signal\.aborted/);
+    expect(getBody).toContain("controller.close()");
+  });
+
+  it("Refresh page (repeatedly) → execution continues + NO duplicate execution: the reattach path can only ADOPT — it imports no spawn, and the hub guard re-subscribes", () => {
+    // The reattach effect's detached imports: read/adopt only.
+    expect(USE_CHAT).toMatch(
+      /const \{ getDetachedRunForConversation, adoptDetachedRun, readStreamRef \}/,
+    );
+    const reattach = USE_CHAT.slice(USE_CHAT.indexOf("DETACHED-RUN REATTACH"));
+    expect(reattach).not.toContain("startDetachedRun");
+    expect(reattach).not.toContain("execCreate");
+    // The one-execution guard: a re-render re-subscribes, never re-spawns.
+    expect(USE_CHAT).toContain("if (executionHub.getFor(turnId)) return;");
+  });
+
+  it("Unmount / re-render chat component → execution continues: the adoption loop only stops on explicit stop (hub) or viewer mute — never on a React cleanup flag", () => {
+    // The live send path: the viewer loop has NO isCancelled dependency at all
+    // (mute-aware only — an explicit viewer action).
+    expect(USE_CHAT).toMatch(
+      /isCancelled: \(\) =>\s*\n\s*useDetachedRunStore\.getState\(\)\.viewerMuted\[convId\] === true,/,
+    );
+    // The reattach path: hub-owned cancellation (explicit Stop), not the
+    // effect closure's `cancelled` flag.
+    expect(USE_CHAT).toMatch(
+      /isCancelled: \(\) =>\s*\n\s*executionHub\.getSummary\(execution\.id\)\?\.status === "stopped",/,
+    );
+    // Hub records live OUTSIDE React (module scope) — unmounting the
+    // component cannot dispose them.
+    expect(EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(EXECUTION_HUB)).toBe(true);
+  });
+
+  it("Close browser / close mobile app / lose internet → execution continues: the execution is a detached OS process in the sandbox; the runner needs no viewer (zero-client harness row) and the pagehide pause skips protected sandboxes", () => {
+    // The pagehide auto-pause consults the union of runner + scheduler flags.
+    expect(LIFECYCLE).toContain("frontendProtectedSandboxIds()");
+    // The server-side pause guard double-checks BOTH processes.
+    expect(ROUTE).toContain('pgrep -f "${SCHED_PGREP_PATTERN}"');
+    expect(ROUTE).toContain('reason: "scheduler-armed"');
+    // Rotation can never kill a sandbox with ANY live process.
+    expect(ROUTE).toMatch(/rotation SKIPPED — \$\{blocking\.length\} live process/);
+  });
+
+  it("the E2B lifecycle is owned by execution state, not connection state: rotation skips live processes (fail-safe) and cache eviction only kills >20h-stale sandboxes", () => {
+    expect(ROUTE).toContain("STALE_SANDBOX_KILL_AGE_MS");
+    expect(ROUTE).toMatch(/rotation SKIPPED — live-process guard unavailable/);
+  });
+
+  it("Worker restart / server restart → execution recovers: the durable state lives INSIDE the sandbox (per-exec dirs + heartbeats), the serverless layer is stateless, and queries are non-creating", () => {
+    // exec_get never mints a sandbox; any instance reconnects by sandbox id.
+    expect(ROUTE).toContain("// NON-CREATING: an execution query must never mint a sandbox.");
+    // The runner heartbeats meta (liveness evidence for any new instance).
+    expect(EXEC_CONTROLLER).toContain("heartbeat");
+    // Spawn is fire-and-forget: the HTTP request never owns the process.
+    expect(EXEC_CONTROLLER).toContain("buildDetachedSpawnCommand");
+  });
+
+  it("Explicit Cancel Execution → execution stops (the ONLY thing that stops it): Stop routes to the cooperative controller cancel — completed rounds preserved", () => {
+    expect(DETACHED_RUN).toMatch(/await client\.execCancel\(currentRow\.exec_id\)/);
+    expect(DETACHED_RUN).toContain("await client.agentStop();"); // legacy rows
+  });
+
+  it("no AbortSignal ever reaches the sandbox runtime: the only signal wired into an agent turn is the foreground hub's explicit-stop controller (no-key fallback lane)", () => {
+    // The hub is the ONLY place a signal is built, and it is abort-on-stop
+    // only (the explicit Stop button) — never a fetch/stream/unmount abort.
+    expect(EXECUTION_HUB).toContain("signal: r.abortController.signal,");
+    expect(EXECUTION_HUB).toContain("stopExecution(executionId: string)"); // explicit
+    // The detached lane passes NO signal into any sandbox call.
+    expect(DETACHED_RUN).not.toMatch(/execCreate\([^)]*signal/);
+  });
+
+  it("long-running tools + subagents: tool dispatch is guarded by the cooperative-cancel check and completed rounds are preserved (harness-verified behavior)", () => {
+    // The runner's tool dispatch + round-start checks + preservation are
+    // behaviorally verified in scripts/verify-runner-v8.py (the cooperative
+    // cancel row: round 1's tool result preserved, round 2 never ran).
+    // Pin the client side never cancels on stream death mid-tool.
+    expect(USE_CHAT).not.toMatch(/onEvent[\s\S]{0,200}stopDetachedRun/);
+  });
+});
+
+/** The hub's records map is module-level (survives every unmount/remount). */
+function EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(src: string): boolean {
+  return /^const records = new Map/m.test(src) || /const records = new Map</.test(src.split("\n").slice(0, 120).join("\n"));
+}

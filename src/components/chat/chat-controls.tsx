@@ -678,8 +678,6 @@ function SettingsPanel({
     <div className="space-y-6">
       <ToolDisplayToggle />
 
-      <DetachedRunToggle />
-
       <ExperimentalSection />
 
       <div className="space-y-2.5">
@@ -875,53 +873,3 @@ function ToolDisplayToggle() {
   );
 }
 
-/** BACKGROUND RUNS ("close and resume") — when ON, the next send hands
- * the whole turn to the headless agent runner INSIDE the E2B sandbox (a
- * detached nohup process) instead of the in-browser loop: press send, close
- * the app, come back later to the finished result. The sandbox keeps
- * working server-side (24h window; on timeout it auto-pauses and resumes on
- * the next connect), and the finished result lands directly in this chat's
- * bubbles (no status strips — USER DIRECTIVE). Persisted per browser,
- * default OFF — the in-browser loop stays the default experience. */
-function DetachedRunToggle() {
-  const enabled = useDetachedRunStore((s) => s.detachedMode);
-  const setEnabled = useDetachedRunStore((s) => s.setDetachedMode);
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={enabled}
-      aria-label="Background runs (close and resume)"
-      onClick={() => setEnabled(!enabled)}
-      className={cn(
-        "flex w-full items-center gap-3 rounded-lg border p-2.5 text-left transition-colors",
-        enabled
-          ? "border-primary/40 bg-primary/[0.06]"
-          : "border-foreground/12 hover:border-foreground/25",
-      )}
-    >
-      <span
-        className={cn(
-          "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors",
-          enabled ? "bg-primary" : "bg-foreground/20",
-        )}
-      >
-        <span
-          className={cn(
-            "absolute h-4 w-4 rounded-full bg-background shadow transition-transform",
-            enabled ? "translate-x-4" : "translate-x-0.5",
-          )}
-        />
-      </span>
-      <span className="min-w-0">
-        <span className="text-foreground/80 inline-flex items-center gap-1.5 text-[12px] leading-tight">
-          <Server className="h-3 w-3" aria-hidden />
-          Background runs
-        </span>
-        <span className="text-foreground/50 block text-[11px] leading-tight">
-          Whole turns run inside your E2B sandbox — close the app and the work continues; the finished result lands right in this chat.
-        </span>
-      </span>
-    </button>
-  );
-}

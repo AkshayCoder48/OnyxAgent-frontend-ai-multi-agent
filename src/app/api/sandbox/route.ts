@@ -57,6 +57,7 @@ import {
 // state lives INSIDE the sandbox (per-exec dirs + the sched registry); this
 // controller is the stateless server-side logic driving it.
 import {
+  SCHED_PGREP_PATTERN,
   execCreate,
   execGet,
   execEvents,
@@ -2632,22 +2633,35 @@ export async function POST(req: NextRequest) {
           const errMsg = e instanceof Error ? e.message : String(e);
           return NextResponse.json({ error: `Cannot reach sandbox: ${errMsg}` }, { status: 500 });
         }
-        // DETACHED-AGENT GUARD: never pause a sandbox with a live headless
-        // agent — the whole point of the detached run is that it keeps
-        // working while the user's app is closed. (Second line of defense;
-        // the client's pagehide handler already skips flagged sandboxes.)
+        // DETACHED-AGENT + SCHEDULER GUARD: never pause a sandbox with a live
+        // headless agent OR an armed scheduler daemon — the whole point of
+        // both is that they keep working while the user's app is closed.
+        // (Second line of defense; the client's pagehide handler already
+        // skips flagged sandboxes.)
         try {
           const probe = await sandbox.commands.run(
-            `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER || echo IDLE`,
+            `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; ` +
+              `pgrep -f "${SCHED_PGREP_PATTERN}" >/dev/null 2>&1 && echo DAEMON; ` +
+              `true`,
             { timeoutMs: 10_000 },
           );
-          if ((probe.stdout ?? "").includes("RUNNER")) {
+          const out = probe.stdout ?? "";
+          if (out.includes("RUNNER")) {
             return NextResponse.json({
               ok: false,
               paused: false,
               reason: "agent-running",
               detail:
                 "A detached background agent run is executing in this sandbox — pause skipped so it keeps working while the app is closed.",
+            });
+          }
+          if (out.includes("DAEMON")) {
+            return NextResponse.json({
+              ok: false,
+              paused: false,
+              reason: "scheduler-armed",
+              detail:
+                "Armed scheduled tasks live in this sandbox — pause skipped so they keep firing while the app is closed.",
             });
           }
         } catch {

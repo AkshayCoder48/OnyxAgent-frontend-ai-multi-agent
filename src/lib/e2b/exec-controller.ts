@@ -38,6 +38,7 @@ import {
 } from "@/lib/e2b/headless-agent";
 import {
   SCHED_REGISTRY_PATH,
+  SCHED_PGREP_PATTERN,
   SCHED_QUEUE_PATH,
   SCHED_HISTORY_PATH,
   SCHED_HEARTBEAT_PATH,
@@ -48,8 +49,8 @@ import {
 
 /** The per-execution root (mirrors the runner's EXEC_DIR layout). */
 export const EXEC_ROOT = "/home/user/.onyx/exec";
-/** Re-exported for the external-tick path (/api/sandbox?tick=1). */
-export { SCHED_REGISTRY_PATH };
+/** Re-exported for the route (pause guard + external tick). */
+export { SCHED_REGISTRY_PATH, SCHED_PGREP_PATTERN };
 
 export type ExecutionState =
   | "queued" | "starting" | "running" | "thinking" | "executing_tools"

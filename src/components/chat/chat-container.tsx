@@ -18,6 +18,7 @@ import {
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
 import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
+import { DetachedViewerControls } from "@/components/chat/detached-viewer-controls";
 import { PollinationsConfirmDialog } from "./pollinations-confirm";
 import { QuestionPrompt } from "@/components/ui";
 import type { ChatMessage, AskUserQuestion, AskUserAnswer } from "@/types";
@@ -1173,6 +1174,10 @@ function ChatUI({
               "Onyx is working…" state strip. Non-task chats render
               nothing (the panel self-hides). */}
           <ScheduledTaskPanel />
+          {/* DETACHED VIEWER CONTROLS: the Disconnect/Reconnect distinction —
+              viewer-only (the run keeps executing in the sandbox); the
+              composer's Stop button remains the explicit Cancel Execution. */}
+          <DetachedViewerControls />
           {/* COMPOSER DOCK — ONE unified container (PRD §5.2): the dock owns
               the border + the acc focus glow; no nested borders, no bottom
               strip, no separator. The composer's own bottom control bar

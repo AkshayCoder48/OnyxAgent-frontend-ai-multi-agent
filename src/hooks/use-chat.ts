@@ -259,6 +259,9 @@ export function useChat(options: UseChatOptions = {}) {
   // The execution this hook STARTED (new-chat turns run before the
   // conversation exists — the registry can't key them yet).
   const activeExecIdRef = useRef<string | null>(null);
+  // VIEWER-ONLY DISCONNECT: conversations whose live view the user muted.
+  // Reactive so the reattach effect re-runs (and re-adopts) on Reconnect.
+  const viewerMutedMap = useDetachedRunStore((s) => s.viewerMuted);
   const [activeExecId, setActiveExecId] = useState<string | null>(null);
 
   // ── EXECUTION SUBSCRIPTION ─────────────────────────────────────────────
@@ -795,7 +798,11 @@ export function useChat(options: UseChatOptions = {}) {
         conversationId: convId,
         messageId: bubbleId,
         sandboxId: started.sandboxId,
-        isCancelled: () => false,
+        // VIEWER DISCONNECT (the "Disconnect" control) breaks ONLY this
+        // viewer loop — the execution inside the sandbox is untouched;
+        // Reconnect (or any reload) re-adopts it.
+        isCancelled: () =>
+          useDetachedRunStore.getState().viewerMuted[convId] === true,
         onProgress: async (st) => {
           recordProofStatus(st);
           if (!bubbleId) return;
@@ -840,7 +847,22 @@ export function useChat(options: UseChatOptions = {}) {
       // checkpoints its partial for the next reattach.
       if (result.cancelled) await checkpointer.flushNow();
 
-      if (result.cancelled) return;
+      if (result.cancelled) {
+        // VIEWER DISCONNECT (not page death — page death kills the tab, so
+        // this branch only runs on an explicit Disconnect): settle the
+        // VIEWER session honestly. The run keeps executing in the sandbox;
+        // the bubble says so, and the reattach path re-adopts on Reconnect.
+        const muted = useDetachedRunStore.getState().viewerMuted[convId] === true;
+        if (muted && bubbleId) {
+          await writeBubbleStatus(
+            bubbleId,
+            "⏸ Detached — still running in your E2B sandbox. Reconnect to watch it live.",
+            true,
+          );
+        }
+        executionHub.finishExecution(execution.id, "stopped");
+        return;
+      }
       executionHub.finishExecution(
         execution.id,
         result.status === "completed" ? "completed" : "failed",
@@ -1042,17 +1064,23 @@ export function useChat(options: UseChatOptions = {}) {
       // successful dispatch (inside runDetachedTurn), and the live adoption
       // loop streams progress + the finished result into that bubble.
       let detachedMode = useDetachedRunStore.getState().detachedMode;
-      // ZERO-CONFIG FORCING: an anonymous-default turn (no user AI provider)
-      // can ONLY execute in the sandbox — the Kilo gateway is not
-      // browser-CORS-callable — so the detached lane is forced whenever a
-      // sandbox key exists (personal or managed env). Without any key the
-      // turn cannot run at all: fail honestly instead of a CORS 500 in the
-      // foreground loop.
-      if (!detachedMode && opts.providerIsAnonymous) {
+      // FRONTEND MUST NEVER OWN EXECUTION (the background-interruption PRD):
+      // with an E2B key, EVERY turn executes inside the sandbox as a detached
+      // runner process — refresh, navigation, closing the app or losing
+      // connectivity can only interrupt the VIEWER, never the execution. The
+      // old default (in-browser loop unless the user opted in) made a page
+      // refresh kill the run; the in-browser loop now exists ONLY as the
+      // no-sandbox-key fallback.
+      if (!detachedMode) {
         const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
-        if (await getEffectiveE2BKey(userId)) {
+        const e2bKey = await getEffectiveE2BKey(userId);
+        if (e2bKey) {
           detachedMode = true;
-        } else {
+        } else if (opts.providerIsAnonymous) {
+          // An anonymous-default turn (no user AI provider) can ONLY execute
+          // in the sandbox — the Kilo gateway is not browser-CORS-callable —
+          // and without a key the turn cannot run at all: fail honestly
+          // instead of a CORS 500 in the foreground loop.
           execution.processor.handle({
             type: "error",
             data: {
@@ -1096,14 +1124,19 @@ export function useChat(options: UseChatOptions = {}) {
       }
 
       if (detachedMode) {
+        // A new send while the conversation's viewer was muted is an
+        // implicit Reconnect: clear the stale mute or the new run's
+        // adoption loop would insta-break (muted = viewer-disconnected).
+        useDetachedRunStore.getState().unmuteViewer(convId!);
         await runDetachedTurn(userId, convId!, execution, opts, fileIds);
         return;
       }
 
-      // Foreground: the fetch lives in the browser page, owned by the hub.
-      // It survives route changes/chat switches (nothing aborts it); it ends
-      // on completion or explicit Stop. (Browser refresh closes fg turns —
-      // use the Background runs toggle when the work must survive closing.)
+      // Foreground — the NO-KEY fallback ONLY (with an E2B key every turn
+      // is detached above): the fetch lives in the browser page, owned by
+      // the hub. It survives route changes/chat switches (nothing aborts
+      // it) and ends on completion or explicit Stop. A browser refresh
+      // closes fg turns — there is no sandbox to survive in without a key.
       executionHub.runForeground(execution.id, opts);
     },
     [buildTurnOptions, conversationId, onConversationCreated, runDetachedTurn],
@@ -1396,6 +1429,12 @@ export function useChat(options: UseChatOptions = {}) {
           }
         }
         if (liveRow || fallbackRef) {
+          // VIEWER DISCONNECT: the user explicitly muted this conversation's
+          // live view — do NOT re-adopt (no stream, no poll, no duplicate
+          // execution) and do NOT settle the bubble (the run is LIVE in the
+          // sandbox). Reconnect (or any reload) re-adopts + replays from the
+          // event cursor.
+          if (useDetachedRunStore.getState().viewerMuted[turnId]) return;
           const rows = await conversationService.getMessages(turnId, userId);
           const streamingRows = rows.filter(
             (r) =>
@@ -1590,7 +1629,9 @@ export function useChat(options: UseChatOptions = {}) {
     return () => {
       cancelled = true;
     };
-  }, [currentConversationIdFromStore, conversationId]);
+    // viewerMutedMap re-triggers re-adoption on Reconnect (unmute)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentConversationIdFromStore, conversationId, viewerMutedMap]);
 
   /**
    * Local-only todo action controls (unchanged).

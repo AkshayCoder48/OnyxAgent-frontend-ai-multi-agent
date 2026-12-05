@@ -31,6 +31,16 @@ interface DetachedRunState {
   setRun: (conversationId: string, run: DetachedRunView) => void;
   patchRun: (conversationId: string, patch: Partial<DetachedRunView>) => void;
   clearRun: (conversationId: string) => void;
+  /** VIEWER-ONLY DISCONNECT (the background-interruption PRD's "Stop
+   *  Viewing"): conversations whose LIVE VIEW the user explicitly muted.
+   *  NEVER touches the execution — the run keeps working inside the E2B
+   *  sandbox; the reattach effect skips re-adoption while muted, and
+   *  Reconnect (unmute) re-adopts + replays from the event cursor.
+   *  Session-scoped by design (deliberately NOT persisted — a reload
+   *  restores viewing, per the PRD's reconnect-restores-the-execution rule). */
+  viewerMuted: Record<string, true>;
+  muteViewer: (conversationId: string) => void;
+  unmuteViewer: (conversationId: string) => void;
 }
 
 /**
@@ -70,6 +80,16 @@ function createDetachedRunStore() {
             const runs = { ...s.runs };
             delete runs[conversationId];
             return { runs };
+          }),
+        viewerMuted: {},
+        muteViewer: (conversationId) =>
+          set((s) => ({ viewerMuted: { ...s.viewerMuted, [conversationId]: true } })),
+        unmuteViewer: (conversationId) =>
+          set((s) => {
+            if (!s.viewerMuted[conversationId]) return s;
+            const viewerMuted = { ...s.viewerMuted };
+            delete viewerMuted[conversationId];
+            return { viewerMuted };
           }),
       }),
       {

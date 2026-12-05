@@ -21,7 +21,7 @@
  */
 
 import { useEffect } from "react";
-import { detachedActiveIds } from "@/lib/agent/detached-active";
+import { frontendProtectedSandboxIds } from "@/lib/agent/detached-active";
 
 /** Module cache for the pagehide beacon: (decrypted key, known sandbox ids).
  *  Refreshed on mount + on visibility regain (the key decrypt is async and
@@ -153,7 +153,7 @@ export function installSandboxAutoPause(): () => void {
   const onPageHide = () => {
     try {
       if (!cachedKey) return; // key not pre-warmed — skip (timeout pause still applies)
-      const skip = detachedActiveIds();
+      const skip = frontendProtectedSandboxIds();
       for (const sandboxId of knownSandboxIds()) {
         if (skip.has(sandboxId)) continue; // live detached run — leave it running
         const body = JSON.stringify({

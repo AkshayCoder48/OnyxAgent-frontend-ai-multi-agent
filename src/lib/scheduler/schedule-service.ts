@@ -29,6 +29,7 @@
 
 import { nanoid } from "nanoid";
 import { getDB, type ScheduledTaskRow } from "@/lib/db";
+import { markSchedActive, clearSchedActive, schedActiveIds } from "@/lib/agent/detached-active";
 import { getE2BClient } from "@/lib/e2b/client";
 import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
 import { listUsableProviders, chatCompletionsUrl } from "@/lib/agent/provider-resolution";
@@ -432,14 +433,39 @@ export const scheduleService = {
   /** THE TICK — the app-side scheduler heartbeat: re-arms the daemon (+
    *  watchdog + 24h window) and reports engine status. Called on app open
    *  and periodically while open; external crons drive the same endpoint
-   *  when the app is closed. Idempotent + duplicate-proof by construction. */
+   *  when the app is closed. Idempotent + duplicate-proof by construction.
+   *  Also refreshes the frontend no-touch flag: while the daemon has
+   *  tasks, the pagehide auto-pause must NEVER freeze this sandbox (PRD:
+   *  scheduled executions never depend on the frontend). */
   async tick(userId: string): Promise<Record<string, unknown> | null> {
     const client = await schedulerClient(userId);
     if (!client) return null;
     try {
-      return await client.schedTick();
+      const result = await client.schedTick();
+      await this.syncSchedActiveFlag(userId);
+      return result;
     } catch {
       return null;
+    }
+  },
+
+  /** Keep the unload-safe "scheduler armed" flag in step with reality: set
+   *  while tasks exist (the pagehide pause skips the sandbox), cleared
+   *  when none remain (idle sandboxes pause normally — state preserved). */
+  async syncSchedActiveFlag(userId: string): Promise<void> {
+    try {
+      const tasks = await this.listTasks(userId);
+      if (tasks.length > 0) {
+        const client = await schedulerClient(userId);
+        if (client) {
+          const sandboxId = await client.getSandboxId();
+          if (sandboxId) markSchedActive(sandboxId);
+        }
+      } else {
+        for (const id of schedActiveIds()) clearSchedActive(id);
+      }
+    } catch {
+      // best-effort — the server-side pause guard still protects
     }
   },
 

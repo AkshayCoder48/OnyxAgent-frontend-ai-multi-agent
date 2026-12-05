@@ -53,6 +53,11 @@ export const SCHED_DIR = "/home/user/.onyx/sched";
 export const SCHED_DAEMON_PATH = `${SCHED_DIR}/sched_daemon.py`;
 export const SCHED_DAEMON_VERSION_PATH = `${SCHED_DIR}/daemon-version`;
 export const SCHED_REGISTRY_PATH = `${SCHED_DIR}/registry.json`;
+/** pgrep pattern for the daemon process (bracket trick). The server-side
+ *  pause guard probes this alongside the runner pattern: a sandbox hosting
+ *  armed schedules must keep firing while the app is closed. */
+export const SCHED_PGREP_PATTERN = "[s]ched_daemon.py";
+
 export const SCHED_QUEUE_PATH = `${SCHED_DIR}/queue.jsonl`;
 export const SCHED_HISTORY_PATH = `${SCHED_DIR}/history.jsonl`;
 export const SCHED_HEARTBEAT_PATH = `${SCHED_DIR}/daemon.heartbeat`;
