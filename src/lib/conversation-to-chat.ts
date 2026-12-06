@@ -148,6 +148,12 @@ export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
     content: msg.content,
     timestamp: new Date(msg.created_at),
     conversationId: msg.conversation_id,
+    // INTERRUPTED-WORKING FLAG (background-execution PRD §3): the detached
+    // working bubble is persisted with is_streaming=true and reloaded on
+    // every poll; without this map every refreshed row looked SETTLED, so
+    // the Like/Dislike/Copy action row rendered under "Onyx is working…"
+    // while the turn was still running.
+    isStreaming: (msg as { is_streaming?: boolean }).is_streaming === true,
     // CHAT BRANCHES fork linkage (absent on legacy rows).
     parent_id: (msg as { parent_id?: string | null }).parent_id ?? undefined,
     toolCalls,

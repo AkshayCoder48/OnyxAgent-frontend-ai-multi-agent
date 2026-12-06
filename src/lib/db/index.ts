@@ -312,6 +312,40 @@ export interface ScheduledTaskRow {
 /** Client mirror of a per-execution record (Task 41). The authoritative
  *  meta/events/result live inside the sandbox; this row gives the UI instant
  *  state on load + a history the user can inspect without the sandbox. */
+/**
+ * INTERRUPTED-FOREGROUND-TURN HANDOFF (background-execution PRD §5): one
+ * pending foreground turn per (user, conversation) — recorded at fg
+ * dispatch, consumed exactly once by the reattach effect's sandbox
+ * handoff. Never carries a decrypted provider key (rowId only).
+ */
+export interface InterruptedTurnProvider {
+  rowId: string | null;
+  baseUrl: string;
+  model: string;
+  modelType?: "chat" | "responses";
+  toolsEnabled?: boolean;
+  noPrefix?: boolean;
+  thinkingEnabled?: boolean;
+  disabledParams?: string[];
+}
+
+export interface InterruptedTurnRow {
+  /** Deterministic: `${userId}:${conversationId}` — one pending per chat. */
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  status: "pending" | "handed_off" | "failed";
+  user_message: string;
+  system_prompt: string;
+  temperature: number | null;
+  thinking_effort: "low" | "medium" | "high" | null;
+  file_ids: string[];
+  provider: InterruptedTurnProvider | null;
+  provider_is_anonymous: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ExecutionRow {
   id: string;
   user_id: string;
@@ -357,6 +391,7 @@ export class AppDatabase extends Dexie {
   detached_runs!: Table<DetachedRunRow, string>;
   executions!: Table<ExecutionRow, string>;
   scheduled_tasks!: Table<ScheduledTaskRow, string>;
+  interrupted_turns!: Table<InterruptedTurnRow, string>;
 
   constructor(name = "agent-chat-app") {
     super(name);
@@ -482,6 +517,12 @@ export class AppDatabase extends Dexie {
     this.version(10).stores({
       executions: "&id, user_id, conversation_id, state, updated_at",
       scheduled_tasks: "&id, user_id, conversation_id, enabled, updated_at",
+    });
+    // INTERRUPTED-TURN HANDOFF (background-execution PRD §5): one pending
+    // foreground turn per (user, conversation) — the reattach effect's
+    // sandbox handoff consumes it exactly once.
+    this.version(11).stores({
+      interrupted_turns: "&id, user_id, conversation_id, status, updated_at",
     });
   }
 }

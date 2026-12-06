@@ -110,6 +110,10 @@ export interface AgentTurnOptions {
   userMessage: string;
   /** File IDs already uploaded to the workspace — included as `file_ids`. */
   fileIds?: string[];
+  /** The ai_providers row the provider config was resolved from (null for
+   * the built-in anonymous default) — lets callers re-resolve the key
+   * later (the interrupted-turn handoff) without persisting secrets. */
+  providerRowId?: string | null;
   /** AI provider config: base URL, decrypted API key, model name, tools flag. */
   provider: {
     baseUrl: string;

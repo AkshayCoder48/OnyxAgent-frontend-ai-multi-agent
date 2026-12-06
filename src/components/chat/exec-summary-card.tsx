@@ -15,7 +15,7 @@
 import * as React from "react";
 import { Check, Clock, Copy, FileCode2, Layers, Loader2, ShieldCheck, Terminal, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { ChatMessage, ExecSummary } from "@/types/chat";
+import type { ChatMessage } from "@/types/chat";
 
 const SENSITIVE_KEY_RE = /authorization|api[-_]?key|token|password|secret|credential/i;
 function maskDeep(value: unknown, depth = 0): unknown {
@@ -58,10 +58,52 @@ type ExecOperation = {
   wire_mode?: string | null;
 };
 
+/**
+ * JSON syntax highlighting (PRD §4 "appropriate syntax highlighting" —
+ * JSON / plain text / structured output): a zero-dependency tokenizer —
+ * property keys, strings, numbers, booleans + null each get a tinted
+ * token. Non-JSON text (terminal output) falls through untouched.
+ */
+function JsonHighlighted({ code }: { code: string }) {
+  const tokens: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  // A fresh literal per call — never a shared, mutable lastIndex.
+  const re =
+    /("(?:\\.|[^"\\])*")(\s*:)|(?:")((?:\\.|[^"\\])*)(?:")|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  let key = 0;
+  while ((m = re.exec(code)) !== null) {
+    if (m.index > last) tokens.push(code.slice(last, m.index));
+    if (m[1] !== undefined && m[2] !== undefined) {
+      // property key + its colon
+      tokens.push(
+        <span key={key++} className="text-sky-600 dark:text-sky-400">{m[1]}</span>,
+        <span key={key++}>{m[2]}</span>,
+      );
+    } else if (m[3] !== undefined) {
+      tokens.push(
+        <span key={key++} className="text-emerald-700 dark:text-emerald-400">
+          {`"${m[3]}"`}
+        </span>,
+      );
+    } else if (m[4] !== undefined) {
+      tokens.push(
+        <span key={key++} className="text-amber-600 dark:text-amber-400">{m[4]}</span>,
+      );
+    } else if (m[5] !== undefined) {
+      tokens.push(
+        <span key={key++} className="text-violet-600 dark:text-violet-400">{m[5]}</span>,
+      );
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < code.length) tokens.push(code.slice(last));
+  return <>{tokens}</>;
+}
+
 /** The raw-operation inspector — a clean developer-style list. */
 function OperationsList({ operations }: { operations: ExecOperation[] }) {
   const [expanded, setExpanded] = React.useState<string | null>(null);
-  const { copy, copied } = { copy: (t: string) => void navigator.clipboard?.writeText(t), copied: false };
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
   if (operations.length === 0) {
     return (
@@ -111,9 +153,9 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                     Request
                   </p>
                   <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
-                    {JSON.stringify(maskDeep(op.kind === "ai_provider"
+                    <JsonHighlighted code={JSON.stringify(maskDeep(op.kind === "ai_provider"
                       ? { method: op.method, endpoint: op.endpoint, model: op.model, wire_mode: op.wire_mode, messages_count: op.messages_count }
-                      : { tool: op.tool_name, args: op.args }), null, 2)}
+                      : { tool: op.tool_name, args: op.args }), null, 2)} />
                   </pre>
                 </div>
                 <div>
@@ -121,13 +163,13 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                     Response
                   </p>
                   <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
-                    {JSON.stringify(
+                    <JsonHighlighted code={JSON.stringify(
                       maskDeep(op.kind === "ai_provider"
                         ? { status: op.status, http_status: op.http_status }
                         : { status: op.status, result: op.result }),
                       null,
                       2,
-                    )}
+                    )} />
                   </pre>
                 </div>
                 <Button
@@ -160,6 +202,7 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
 /** The card + inspector entry point, rendered under a landed message. */
 export function ExecSummaryCard({ message }: { message: ChatMessage }) {
   const summary = message.execSummary;
+  const [copiedAll, setCopiedAll] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [ops, setOps] = React.useState<ExecOperation[] | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -199,9 +242,10 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
         <span className="text-muted-foreground inline-flex items-center gap-1">
           <Clock className="h-3 w-3" aria-hidden /> {fmtDuration(summary.durationMs)}
         </span>
+        {/* PRD §2 (rounds removal): agent-loop iteration counts stay
+            internal — only tool-call count is user-facing here. */}
         <span className="text-muted-foreground">
-          {summary.rounds} round{summary.rounds === 1 ? "" : "s"} · {summary.toolCount} tool call
-          {summary.toolCount === 1 ? "" : "s"}
+          {summary.toolCount} tool call{summary.toolCount === 1 ? "" : "s"}
         </span>
         {summary.files.length > 0 ? (
           <span className="text-muted-foreground inline-flex items-center gap-1">
@@ -233,6 +277,29 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
                   Recorded operations (AI provider + tools) · sandbox {summary.sandboxId}
                 </p>
               </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-1 px-2 text-[11px]"
+                onClick={() => {
+                  const all = JSON.stringify(
+                    (ops ?? []).map((o) => maskDeep(o)),
+                    null,
+                    2,
+                  );
+                  void navigator.clipboard?.writeText(all);
+                  setCopiedAll(true);
+                  setTimeout(() => setCopiedAll(false), 1200);
+                }}
+              >
+                {copiedAll ? (
+                  <Check className="h-3 w-3" aria-hidden />
+                ) : (
+                  <Copy className="h-3 w-3" aria-hidden />
+                )}
+                Copy all
+              </Button>
               <Button type="button" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setOpen(false)}>
                 <X className="h-4 w-4" aria-hidden />
               </Button>

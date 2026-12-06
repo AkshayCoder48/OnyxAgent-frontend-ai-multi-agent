@@ -258,8 +258,9 @@ describe("Dexie v3 → v4 upgrade", () => {
     // stores; v8 DROPS the business tables (Business Mode removal); v9
     // DROPS background_tasks (Trigger.dev removal) — all additive/destructive
     // migrations, so a legacy v3 database upgrades straight through to the
-    // current version.
-    expect(app.verno).toBe(10);
+    // current version. v11 adds interrupted_turns (background-execution
+    // PRD — the interrupted-turn handoff store).
+    expect(app.verno).toBe(11);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");
