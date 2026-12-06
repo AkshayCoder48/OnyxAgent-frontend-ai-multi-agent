@@ -163,108 +163,6 @@ async function writeBubbleStatus(
   }
 }
 
-/**
- * INTERRUPTED-FOREGROUND-TURN HANDOFF (background-execution PRD §5/§6).
- *
- * Called by the reattach effect when a conversation has an interrupted
- * streaming row but NO live sandbox run: the turn ran in the foreground
- * (normal chat — the default) and was cut off by a refresh, a navigation
- * or the tab closing. If its send context was recorded
- * (interrupted-turns store) and an E2B key + provider key can be resolved,
- * the remaining turn is handed to the sandbox headless runner — exactly
- * ONCE (the record is consumed before the dispatch; a reload finds no
- * pending record and the detached reattach adoption takes over).
- *
- * The interrupted bubble row is intentionally left untouched here: the
- * detached-run adoption that follows claims it (empty → its own liveness
- * line; checkpointed partial → preserved and rebuilt on top of).
- *
- * Returns true when a sandbox run was dispatched for this handoff.
- */
-async function handoffInterruptedTurn(userId: string, turnId: string): Promise<boolean> {
-  try {
-    // 1) An interrupted streaming row must exist — a turn that landed (or
-    //    was stopped) has settled rows and is never re-dispatched.
-    const rows = await conversationService.getMessages(turnId, userId);
-    const streaming = rows.filter(
-      (r) => r.role === "assistant" && (r as { is_streaming?: boolean }).is_streaming === true,
-    );
-    if (streaming.length === 0) return false;
-
-    // 2) The recorded dispatch context of the interrupted turn.
-    const { getPendingTurn, consumePendingTurn } = await import(
-      "@/lib/agent/interrupted-turns"
-    );
-    const rec = await getPendingTurn(userId, turnId);
-    if (!rec || !rec.provider) return false;
-
-    // 3) A sandbox to continue in. No key → not applicable: settle below.
-    const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
-    if (!(await getEffectiveE2BKey(userId))) {
-      await consumePendingTurn(userId, turnId, "failed");
-      return false;
-    }
-
-    // 4) The provider key is re-resolved at handoff time (the record only
-    //    carries the provider row id — no decrypted keys at rest).
-    const apiKey = rec.provider.rowId
-      ? await aiProviderService.getDecryptedApiKey(rec.provider.rowId).catch(() => null)
-      : null;
-    if (!apiKey) {
-      await consumePendingTurn(userId, turnId, "failed");
-      return false;
-    }
-
-    // 5) Seed history = everything BEFORE this turn's user message; the
-    //    runner re-seeds system + history + the SAME prompt. Trailing
-    //    interrupted assistant rows are never part of the seed.
-    let cut = rows.length;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const r = rows[i];
-      if (r?.role === "user" && r.content === rec.user_message) {
-        cut = i;
-        break;
-      }
-    }
-    if (cut === rows.length) {
-      // Edge: the user row was not found (edited content / legacy row) —
-      // still drop trailing streaming assistant rows from the seed.
-      while (
-        cut > 0 &&
-        rows[cut - 1]?.role === "assistant" &&
-        (rows[cut - 1] as { is_streaming?: boolean }).is_streaming === true
-      ) {
-        cut--;
-      }
-    }
-    const history = rows.slice(0, cut).map((r) => ({ role: r.role, content: r.content }));
-
-    // 6) Consume BEFORE dispatch — the handoff fires exactly once per
-    //    interrupted turn, even if this load races another one.
-    await consumePendingTurn(userId, turnId, "handed_off");
-
-    // 7) Dispatch. The sandbox execution id is unique per dispatch; the
-    //    server's exec_create is itself idempotent per execution id.
-    const { startDetachedRun } = await import("@/lib/agent/detached-run");
-    const started = await startDetachedRun({
-      userId,
-      conversationId: turnId,
-      prompt: rec.user_message,
-      systemPrompt: rec.system_prompt,
-      chatUrl: chatCompletionsUrl(rec.provider.baseUrl, rec.provider.noPrefix),
-      apiKey,
-      model: rec.provider.model,
-      temperature: rec.temperature,
-      history,
-      maxRounds: 400,
-    });
-    return started.ok;
-  } catch {
-    // best-effort — a failed handoff falls through to the silent settle.
-    return false;
-  }
-}
-
 /** Map sandbox runner stream events → the processor vocabulary: the shared,
  *  unit-tested mapper lives in lib/agent/sandbox-stream-events.ts (imported
  *  below) so the live send path and the reattach-on-return path feed the
@@ -726,31 +624,6 @@ export function useChat(options: UseChatOptions = {}) {
           type: "model_request_start",
           data: { round: 1, generation_id: opts.generationId ?? nanoid() },
         });
-        try {
-          const { recordPendingTurn } = await import("@/lib/agent/interrupted-turns");
-          await recordPendingTurn(userId, convId, {
-            user_message: opts.userMessage,
-            system_prompt: opts.systemPrompt ?? "",
-            temperature: opts.temperature ?? null,
-            thinking_effort: opts.thinkingEffort ?? null,
-            file_ids: opts.fileIds ?? [],
-            provider_is_anonymous: opts.providerIsAnonymous === true,
-            provider: opts.provider
-              ? {
-                  rowId: opts.providerRowId ?? null,
-                  baseUrl: opts.provider.baseUrl,
-                  model: opts.provider.model,
-                  modelType: opts.provider.modelType,
-                  toolsEnabled: opts.provider.toolsEnabled,
-                  noPrefix: opts.provider.noPrefix,
-                  thinkingEnabled: opts.provider.thinkingEnabled,
-                  disabledParams: opts.provider.disabledParams,
-                }
-              : null,
-          });
-        } catch {
-          // best-effort
-        }
         executionHub.runForeground(execution.id, opts);
         return;
       }
@@ -807,15 +680,6 @@ export function useChat(options: UseChatOptions = {}) {
         failTurn(`Sandbox run failed to start: ${started.error ?? "unknown error"}`);
         return;
       }
-      // A detached turn owns its own survival machinery (durable row +
-      // reattach adoption) — any leftover foreground pending-turn record is
-      // now stale and must never hand off on a later return.
-      try {
-        const { clearPendingTurn } = await import("@/lib/agent/interrupted-turns");
-        await clearPendingTurn(userId, convId);
-      } catch {
-        // best-effort
-      }
 
       // Placeholder bubble — a REAL Dexie row created up front (deterministic
       // id, no scanning): the SSE stream renders into it live, the throttled
@@ -850,20 +714,21 @@ export function useChat(options: UseChatOptions = {}) {
         data: { round: 1, generation_id: generationId, model: runModel },
       });
 
-      toast.success("Running in your E2B sandbox", {
-        description:
-          "You can close the app — the sandbox keeps working and the finished result lands in this chat.",
-      });
+      // REAL-TIME EVENT BRIDGE (V2 PRD §4/§5): the SSE stream forwards the
+      // runner's events (reasoning.delta, response.delta, tool.started,
+      // tool.result, round markers) into the processor THROUGH THE SAME
+      // MAPPER the reattach path uses — the detached turn renders exactly
+      // like a foreground one (reasoning blocks, tool cards, streamed
+      // text). No background-card framing on an ordinary send: the
+      // execution just feels like normal streaming.
+      const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
+      const feed = sandboxEventFeeder(execution.processor, generationId);
 
-      // NON-STREAMING BACKGROUND LANE (the execution-rebuild PRD): NO live
-      // response streaming — no SSE bridge, no token deltas, no partial
-      // responses. The execution runs inside the E2B sandbox as a detached
-      // process; this loop only POLLS its durable record (exec_get) and
-      // shows the stable "Onyx is working…" indicator (+ the current
-      // tool/round status). The final response appears when the result is
-      // durably persisted and the authoritative landing rewrites the
-      // bubble. Refresh/close/navigate at any time — the poll is an
-      // observer, never the mechanism.
+      // VIEWER-ONLY POLL LOOP (V2 PRD §3/§10): the execution runs inside
+      // the E2B sandbox as a detached process — this loop only POLLS its
+      // durable record (exec_get) as a watchdog for the terminal landing
+      // (the run survives refresh, close, offline by itself). The live
+      // view comes from onEvent; the poll never writes streamed content.
       const result = await adoptDetachedRun({
         userId,
         conversationId: convId,
@@ -871,16 +736,14 @@ export function useChat(options: UseChatOptions = {}) {
         sandboxId: started.sandboxId,
         isCancelled: () => false,
         isPaused: () => isRunPaused(convId),
+        onEvent: feed,
         onProgress: async (st) => {
           recordProofStatus(st);
-          if (!bubbleId) return;
-          // STATUS LINE — a stable, minimal execution indicator (PRD §2/§8:
-          // NO round counter, NO internal agent-loop metadata — just the
-          // current activity, never streamed response content).
-          const line = st.current_tool
-            ? `Onyx is working — running ${st.current_tool}…`
-            : "Onyx is working — the finished response will appear here.";
-          await writeBubbleStatus(bubbleId, line, true);
+          // The placeholder row keeps its "response will stream here" line
+          // until the first live event lands — this poll NEVER rewrites
+          // the row's parts (that would clobber the streamed timeline the
+          // processor owns). It only repaints the row view (the landing
+          // rewrites it authoritatively at terminal).
           await refreshConversationRows(convId, userId);
         },
       });
@@ -1078,28 +941,24 @@ export function useChat(options: UseChatOptions = {}) {
         opts.parentMessageId = turnOpts.parentMessageId;
       }
 
-      // ── DETACHED SANDBOX RUN MODE ("close and resume") ────────────────
-      // NORMAL CHAT FIRST (background-execution PRD §5): the ONLY paths into
-      // the sandbox lane are (1) the user's explicit "close and resume"
-      // toggle and (2) zero-config anonymous turns (the Kilo gateway is not
-      // browser-CORS-callable — there IS no foreground lane for them). A
-      // configured provider runs the normal in-browser agent loop with live
-      // streaming; no sandbox session, job or execution record is created
-      // for an ordinary message. An interrupted foreground turn continues
-      // via the reattach handoff (interrupted-turns store), not by forcing
-      // every message into the sandbox (the old "never own execution" force
-      // routed EVERY turn into E2B — the reported leakage).
+      // ── DETACHED SANDBOX RUN MODE (V2 persistent execution PRD §2) ──────
+      // With an E2B key, EVERY turn executes inside the sandbox as a
+      // detached runner: all model API calls + tool operations run in E2B
+      // and the frontend is only a real-time viewer — the SSE bridge feeds
+      // the runner's events into the SAME processor/UI the fg loop uses
+      // (reasoning blocks, tool cards, streamed text), and refresh, close,
+      // offline or navigation only detach the viewer, never the execution
+      // (the reattach effect replays the full event log and resumes the
+      // live stream). The in-browser loop survives ONLY as the no-key
+      // fallback. The anonymous zero-config turn without a key fails
+      // honestly (the gateway has no browser-CORS lane).
       let detachedMode = useDetachedRunStore.getState().detachedMode;
-      if (!detachedMode && opts.providerIsAnonymous) {
+      if (!detachedMode) {
         const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
         const e2bKey = await getEffectiveE2BKey(userId);
         if (e2bKey) {
           detachedMode = true;
-        } else {
-          // An anonymous-default turn (no user AI provider) can ONLY execute
-          // in the sandbox — the Kilo gateway is not browser-CORS-callable —
-          // and without a key the turn cannot run at all: fail honestly
-          // instead of a CORS 500 in the foreground loop.
+        } else if (opts.providerIsAnonymous) {
           execution.processor.handle({
             type: "error",
             data: {
@@ -1147,40 +1006,12 @@ export function useChat(options: UseChatOptions = {}) {
         return;
       }
 
-      // Foreground — the NORMAL lane for configured providers (+ the
-      // toggle-on-but-no-key fallback): the fetch lives in the browser
-      // page, owned by the hub. It survives route changes/chat switches
-      // (nothing aborts it) and ends on completion or explicit Stop. A
-      // browser refresh closes fg turns — but the reattach effect's
-      // interrupted-turn handoff continues the remaining turn in the E2B
-      // sandbox on return (when a key exists), landing it in the same
-      // bubble with the full background lifecycle + See Raw.
-      try {
-        const { recordPendingTurn } = await import("@/lib/agent/interrupted-turns");
-        await recordPendingTurn(userId, convId!, {
-          user_message: opts.userMessage,
-          system_prompt: opts.systemPrompt ?? "",
-          temperature: opts.temperature ?? null,
-          thinking_effort: opts.thinkingEffort ?? null,
-          file_ids: opts.fileIds ?? [],
-          provider_is_anonymous: opts.providerIsAnonymous === true,
-          provider: opts.provider
-            ? {
-                rowId: opts.providerRowId ?? null,
-                baseUrl: opts.provider.baseUrl,
-                model: opts.provider.model,
-                modelType: opts.provider.modelType,
-                toolsEnabled: opts.provider.toolsEnabled,
-                noPrefix: opts.provider.noPrefix,
-                thinkingEnabled: opts.provider.thinkingEnabled,
-                disabledParams: opts.provider.disabledParams,
-              }
-            : null,
-        });
-      } catch {
-        // best-effort — an unrecorded interrupted turn simply settles
-        // silently on return (the pre-handoff behavior).
-      }
+      // Foreground — the NO-KEY fallback ONLY (with an E2B key every turn
+      // is detached above): the fetch lives in the browser page, owned by
+      // the hub. It survives route changes/chat switches (nothing aborts
+      // it) and ends on completion or explicit Stop. A browser refresh
+      // closes fg turns — without a sandbox key there is nothing to
+      // continue in, so the row settles silently on the next load.
       executionHub.runForeground(execution.id, opts);
     },
     [buildTurnOptions, conversationId, onConversationCreated, runDetachedTurn],
@@ -1457,19 +1288,6 @@ export function useChat(options: UseChatOptions = {}) {
     } else {
       executionHub.stopFor(convId);
     }
-    // EXPLICIT STOP = USER CANCELLATION: the interrupted-turn handoff must
-    // never re-dispatch a turn the user deliberately stopped — consume the
-    // pending record alongside the kill.
-    try {
-      const stopUserId = useAuthStore.getState().user?.id;
-      if (convId && stopUserId) {
-        void import("@/lib/agent/interrupted-turns").then((m) =>
-          m.clearPendingTurn(stopUserId, convId),
-        );
-      }
-    } catch {
-      // best-effort
-    }
   }, [conversationId, currentConversationIdFromStore]);
 
   // ── ORPHANED-TURN SETTLE / DETACHED-RUN REATTACH (reload / re-entry) ────
@@ -1514,7 +1332,7 @@ export function useChat(options: UseChatOptions = {}) {
         const { getDetachedRunForConversation, adoptDetachedRun, readStreamRef } =
           await import("@/lib/agent/detached-run");
         const row = await getDetachedRunForConversation(userId, turnId);
-        let liveRow =
+        const liveRow =
           row &&
           (row.status === "running" || row.status === "starting") &&
           !row.result_message_id
@@ -1537,21 +1355,6 @@ export function useChat(options: UseChatOptions = {}) {
             Date.now() - ref.updatedAt < 30 * 60_000 // BG_STREAM_REF_MAX_AGE_MS
           ) {
             fallbackRef = ref;
-          }
-        }
-        // INTERRUPTED-FOREGROUND-TURN HANDOFF (PRD §5/§6): no live sandbox
-        // run and no lost-row ref — but a recorded FOREGROUND turn was cut
-        // off mid-flight by the reload. Continue its remaining work in the
-        // sandbox (exactly once), then re-read: the fresh run row below
-        // takes over through the normal adoption path ("Onyx is working…",
-        // landing, See Raw).
-        if (!liveRow && !fallbackRef) {
-          if (await handoffInterruptedTurn(userId, turnId)) {
-            const rerun = await getDetachedRunForConversation(userId, turnId);
-            liveRow =
-              rerun && (rerun.status === "running" || rerun.status === "starting") && !rerun.result_message_id
-                ? rerun
-                : null;
           }
         }
         if (liveRow || fallbackRef) {
@@ -1583,10 +1386,7 @@ export function useChat(options: UseChatOptions = {}) {
 
           // RESUME EXECUTION — register a background execution for the
           // live run so the reattach renders the SAME real-time stream a
-          // live send does: the SSE bridge replays every event from the
-          // start (agent_events.jsonl is the replay log — Last-Event-ID 0),
-          // the feeder maps them onto the processor, and the throttled
-          // checkpointer keeps caching partial work into the bubble row.
+          // live send does.
           const execution = executionHub.createExecution({
             conversationId: turnId,
             mode: "background",
@@ -1630,14 +1430,29 @@ export function useChat(options: UseChatOptions = {}) {
             // best-effort — an unseeded store still renders via the
             // global-store fallback until the first replayed event lands
           }
-          // ADOPT THE BUBBLE (PRD §6 "one continuous response"): the
-          // processor claims the CHECKPOINTED bubble row as its streaming
-          // message and resets it — the SSE replay then rebuilds the full
-          // timeline INTO that row. Without adoption the processor
-          // createNewMessage()s a SECOND assistant bubble next to the
-          // checkpointed one: the post-refresh view showed the frozen
-          // checkpoint bubble AND a duplicate live bubble replaying the
-          // same rounds below it.
+          // ADOPT THE BUBBLE (V2 PRD §6/§7 "one continuous response"): the
+          // processor CLAIMS the checkpointed bubble row as its streaming
+          // message — the run's generation id keys the adoption so every
+          // replayed event appends into the SAME message (no second bubble
+          // next to the frozen checkpoint). The SSE bridge below opens
+          // with NO cursor (after=-1) and the server replays the FULL
+          // event log from event 1 — reasoning deltas, tool calls,
+          // results and text rebuild the timeline exactly as it happened
+          // (duplicates are impossible: the adoption resets the message
+          // to an empty slate first, and within the connection the
+          // server's Last-Event-ID semantics never resend a delivered
+          // id), then the live tail continues where the run actually is.
+          // ONE generation identity for the adoption AND the feeder — if
+          // they ever diverge the processor treats the first replayed
+          // model_request_start as a new generation and abandons the
+          // claimed bubble (the double-bubble bug).
+          const resumeGenerationId =
+            liveRow?.exec_id ?? liveRow?.id ?? fallbackRef?.runId ?? `resume_${turnId}`;
+          if (bubble) {
+            execution.processor.adoptStreamingMessage(bubble.id, resumeGenerationId);
+          }
+          const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
+          const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);
           const result = await adoptDetachedRun({
             userId,
             conversationId: turnId,
@@ -1660,16 +1475,15 @@ export function useChat(options: UseChatOptions = {}) {
               executionHub.getSummary(execution.id)?.status === "stopped",
             isPaused: () => isRunPaused(turnId),
             fallbackRef,
+            // THE LIVE/REPLAY BRIDGE: mapped events land in the processor
+            // (which owns the claimed bubble) — full-history replay first,
+            // then the live tail.
+            onEvent: feed,
             onProgress: async (st) => {
               recordProofStatus(st);
-              if (!bubble) return;
-              // STATUS LINE — the stable working indicator (PRD §2/§8: no
-              // round counter); the poll is an observer, never streamed
-              // response content.
-              const line = st.current_tool
-                ? `Onyx is working — running ${st.current_tool}…`
-                : "Onyx is working — the finished response will appear here.";
-              await writeBubbleStatus(bubble.id, line, true);
+              // The poll NEVER rewrites the claimed bubble's parts (the
+              // replay owns the timeline; the empty-bubble liveness line
+              // above already covers the pre-replay window).
               await refreshConversationRows(turnId, userId);
             },
           });
@@ -1694,15 +1508,6 @@ export function useChat(options: UseChatOptions = {}) {
         const settledIds = await conversationService.settleInterruptedMessages(turnId);
         if (settledIds.length > 0) {
           await refreshConversationRows(turnId, userId);
-        }
-        // Rows settled with no handoff → the pending fg record (if any) is
-        // stale forever — consume it so a future interrupted turn's record
-        // is the only one that can ever hand off.
-        try {
-          const { clearPendingTurn } = await import("@/lib/agent/interrupted-turns");
-          await clearPendingTurn(userId, turnId);
-        } catch {
-          // best-effort
         }
         // No live row and no fresh ref reached this point — the localStorage
         // recovery pointer (if any residue) is stale; drop it so it can never

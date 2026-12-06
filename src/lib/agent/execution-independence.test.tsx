@@ -102,20 +102,33 @@ describe("§9 matrix — every interruption row, pinned", () => {
     expect(EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(EXECUTION_HUB)).toBe(true);
   });
 
-  it("NON-STREAMING background lane: the stream opens ONLY for consumers that ask for events — the chat lane never does, and the call sites pass no onEvent at all", () => {
-    // The engine: no onEvent consumer → no SSE bridge, pure poll + land.
+  it("V2 REAL-TIME background lane: every detached turn streams through the SAME processor the fg loop uses (live + reattach both feed onEvent), while the poll+land watchdog stays the source of truth", () => {
+    // The engine: an onEvent consumer opens the SSE bridge (the chat lane
+    // always asks now); without one it stays a pure poll + land engine
+    // (legacy/scheduled lanes) — the execution never depends on the view.
     const DETACHED = DETACHED_RUN;
     expect(DETACHED).toContain("const closeStream = input.onEvent");
     expect(DETACHED).toMatch(/closeStream\?\.\(\)/);
-    // The live path: no onEvent passed (poll-only).
-    const liveStart = DETACHED === DETACHED_RUN ? USE_CHAT.indexOf("NON-STREAMING BACKGROUND LANE") : -1;
+    // The LIVE path: the runner's events feed the processor through the
+    // shared mapper — reasoning blocks, tool cards and text render in the
+    // normal streaming UI (never a status-line bubble).
+    expect(USE_CHAT).toContain("sandboxEventFeeder");
+    const liveStart = USE_CHAT.indexOf("REAL-TIME EVENT BRIDGE");
     expect(liveStart).toBeGreaterThan(-1);
-    const liveLane = USE_CHAT.slice(liveStart, USE_CHAT.indexOf("executionHub.finishExecution", liveStart));
-    expect(liveLane).not.toMatch(/onEvent:/);
-    expect(lane_no_on_event(USE_CHAT, "NON-STREAMING BACKGROUND LANE")).toBe(true);
-    // NO live token/reasoning/tool streaming into bubbles: the feeder is gone.
-    expect(USE_CHAT).not.toContain("sandboxEventFeeder");
-    expect(USE_CHAT).not.toContain("makeStreamCheckpointer");
+    const liveCall = USE_CHAT.slice(liveStart, USE_CHAT.indexOf("executionHub.finishExecution", liveStart));
+    expect(liveCall).toMatch(/const feed = sandboxEventFeeder/);
+    expect(liveCall).toMatch(/onEvent: feed/);
+    // The live poll NEVER writes streamed content into the bubble — the
+    // processor owns the timeline; the poll is only the terminal watchdog.
+    expect(liveCall).not.toContain("writeBubbleStatus");
+    // The REATTACH path: the checkpointed bubble is CLAIMED for the replay
+    // and the same feeder rebuilds the full timeline into it, then continues
+    // live — the frontend never visually distinguishes the two paths.
+    const adoptStart = USE_CHAT.indexOf("ADOPT THE BUBBLE (V2 PRD");
+    expect(adoptStart).toBeGreaterThan(-1);
+    const adoptLane = USE_CHAT.slice(adoptStart, USE_CHAT.indexOf("if (!result.cancelled)", adoptStart));
+    expect(adoptLane).toMatch(/adoptStreamingMessage/);
+    expect(adoptLane).toMatch(/onEvent: feed/);
   });
 
   it("Close browser / close mobile app / lose internet → execution continues: the execution is a detached OS process in the sandbox; the runner needs no viewer (zero-client harness row) and the pagehide pause skips protected sandboxes", () => {
@@ -167,13 +180,6 @@ describe("§9 matrix — every interruption row, pinned", () => {
 
 /** A named lane region of use-chat (between its marker comment and the
  *  finishExecution that ends it) must not pass onEvent anywhere. */
-function lane_no_on_event(src: string, marker: string): boolean {
-  const start = src.indexOf(marker);
-  if (start < 0) return false;
-  const end = src.indexOf("executionHub.finishExecution", start);
-  const lane = src.slice(start, end);
-  return !/onEvent:/.test(lane);
-}
 
 /** The hub's records map is module-level (survives every unmount/remount). */
 function EXECUTION_HUBE_RECORDS_ARE_MODULE_SCOPE(src: string): boolean {
