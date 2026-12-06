@@ -1,10 +1,13 @@
 {
   "buildCommand": "next build",
   "framework": "nextjs",
-  "regions": ["sin1"],
+  "regions": [
+    "sin1"
+  ],
   "crons": [
     {
-      "path": "/api/sandbox?tick=1"
+      "path": "/api/sandbox?tick=1",
+      "schedule": "23 3 * * *"
     }
   ],
   "functions": {
