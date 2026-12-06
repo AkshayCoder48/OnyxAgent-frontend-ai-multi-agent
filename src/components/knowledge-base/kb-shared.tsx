@@ -1,6 +1,15 @@
 "use client";
 
-import { Sparkles } from "lucide-react";
+import {
+  BookOpen,
+  Brain,
+  FileText,
+  FlaskConical,
+  Scale,
+  Sparkles,
+  StickyNote,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 import { cn } from "@/lib/utils";
 import {
@@ -45,6 +54,63 @@ export const KB_TYPE_BADGE_CLASS: Record<KBItemType, string> = {
   research: "bg-foreground/5 text-foreground",
   note: "bg-muted text-muted-foreground",
 };
+
+/** Per-type icon — the new visual identity of each KB type. */
+export const KB_TYPE_ICON: Record<KBItemType, LucideIcon> = {
+  memory: Brain,
+  knowledge: BookOpen,
+  decision: Scale,
+  document: FileText,
+  research: FlaskConical,
+  note: StickyNote,
+};
+
+/** Per-type tile tint (soft background + icon color), theme-aware. */
+export const KB_TYPE_TILE_CLASS: Record<KBItemType, string> = {
+  memory: "bg-primary/10 text-primary",
+  knowledge: "bg-foreground/[0.05] text-foreground/80",
+  decision: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+  document: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+  research: "bg-violet-500/10 text-violet-600 dark:text-violet-400",
+  note: "bg-muted text-muted-foreground",
+};
+
+/** Per-type dot color for filter chips (small, decorative). */
+export const KB_TYPE_DOT_CLASS: Record<KBItemType, string> = {
+  memory: "bg-primary",
+  knowledge: "bg-foreground/50",
+  decision: "bg-emerald-500",
+  document: "bg-amber-500",
+  research: "bg-violet-500",
+  note: "bg-muted-foreground/60",
+};
+
+/**
+ * The leading glyph tile on every knowledge row — one soft-tinted rounded
+ * square with the type icon. This replaces the old chip badges as the
+ * primary type signal (badges still exist inside the detail dialog).
+ */
+export function KBTypeGlyph({
+  type,
+  className,
+}: {
+  type: KBItemType;
+  className?: string;
+}) {
+  const Icon = KB_TYPE_ICON[type];
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
+        KB_TYPE_TILE_CLASS[type],
+        className,
+      )}
+    >
+      <Icon className="h-[18px] w-[18px]" />
+    </span>
+  );
+}
 
 export function TypeBadge({ type, className }: { type: KBItemType; className?: string }) {
   return (

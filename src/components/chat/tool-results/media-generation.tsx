@@ -1,6 +1,5 @@
 "use client";
 
-import { ShineBorder } from "@/components/ui/shine-border";
 
 import { useMemo, type ReactNode } from "react";
 import {
@@ -376,8 +375,7 @@ function ImageResult({ data }: { data: Rec }) {
       ) : (
         // SHINE BORDER — generated media preview (Magic UI PRD §7/§11).
         <div className="relative w-full max-w-sm">
-          <ShineBorder />
-          {/* eslint-disable-next-line @next/next/no-img-element -- provider/stored media URL, not a static asset */}
+              {/* eslint-disable-next-line @next/next/no-img-element -- provider/stored media URL, not a static asset */}
           <img
             src={urls[0]!}
             alt={prompt ?? "Generated image"}
@@ -413,8 +411,7 @@ function VideoResult({ data }: { data: Rec }) {
       {urls.map((u, i) => (
         // SHINE BORDER — generated media preview (Magic UI PRD §7/§11).
         <div key={u.slice(0, 64) + i} className="relative w-full">
-          <ShineBorder />
-          {/* eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated video streams ship no caption tracks; the prompt is exposed as the aria-label */}
+              {/* eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated video streams ship no caption tracks; the prompt is exposed as the aria-label */}
           <video
             src={u}
             controls

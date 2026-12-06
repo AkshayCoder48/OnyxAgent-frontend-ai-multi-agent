@@ -17,7 +17,9 @@ import {
   RefreshCw,
   Search,
   SearchX,
+  Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 
 import { PageHeader } from "@/components/dashboard/page-header";
@@ -58,11 +60,11 @@ import { KBAddDialog } from "./kb-add-dialog";
 import { KBItemDialog } from "./kb-item-dialog";
 import { KBFilesView } from "./kb-files-view";
 import {
-  AISavedBadge,
+  KB_TYPE_DOT_CLASS,
   KB_TYPE_FILTERS,
   KB_TYPE_META,
+  KBTypeGlyph,
   TagChips,
-  TypeBadge,
   kbErrorMessage,
   timeAgo,
 } from "./kb-shared";
@@ -304,16 +306,24 @@ export function KnowledgeBasePage() {
             <StorageStrip itemCount={allItems.length} usage={usage} account={account} />
 
             <Tabs value={view} onValueChange={(v) => setView(v as typeof view)}>
-              <TabsList>
-                <TabsTrigger value="knowledge" className="gap-1.5">
+              <TabsList className="h-10 inline-flex w-auto gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
+                <TabsTrigger
+                  value="knowledge"
+                  className="gap-1.5 rounded-full px-4 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                >
                   <LibraryBig aria-hidden className="h-4 w-4" />
                   Knowledge
-                  <span className="tabular-nums text-muted-foreground">{allItems.length}</span>
+                  <span className="bg-foreground/[0.07] tabular-nums rounded-full px-1.5 py-px text-[10px] font-semibold">
+                    {allItems.length}
+                  </span>
                 </TabsTrigger>
-                <TabsTrigger value="files" className="gap-1.5">
+                <TabsTrigger
+                  value="files"
+                  className="gap-1.5 rounded-full px-4 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                >
                   <Paperclip aria-hidden className="h-4 w-4" />
                   Files
-                  <span className="tabular-nums text-muted-foreground">
+                  <span className="bg-foreground/[0.07] tabular-nums rounded-full px-1.5 py-px text-[10px] font-semibold">
                     {usage?.files ?? "—"}
                   </span>
                 </TabsTrigger>
@@ -330,22 +340,37 @@ export function KnowledgeBasePage() {
                   <div className="relative">
                     <Search
                       aria-hidden
-                      className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                      className="pointer-events-none absolute top-1/2 left-4 h-4 w-4 -translate-y-1/2 text-muted-foreground"
                     />
                     <Input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       placeholder="Search titles, tags, categories and content…"
                       aria-label="Search knowledge"
-                      className="pr-9 pl-9"
+                      className="h-10 rounded-full border-transparent bg-foreground/[0.05] pr-10 pl-10 focus-visible:border-transparent focus-visible:bg-foreground/[0.07]"
                     />
-                    {searchLoading && (
+                    {searchLoading ? (
                       <Loader2
                         aria-hidden
-                        className="absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 animate-spin text-muted-foreground"
+                        className="absolute top-1/2 right-3.5 h-4 w-4 -translate-y-1/2 animate-spin text-muted-foreground"
                       />
-                    )}
+                    ) : query ? (
+                      <button
+                        type="button"
+                        onClick={() => setQuery("")}
+                        aria-label="Clear search"
+                        className="hover:bg-foreground/10 absolute top-1/2 right-2.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground"
+                      >
+                        <X aria-hidden className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
                   </div>
+                  {searching && searchResults !== null ? (
+                    <p className="text-muted-foreground text-xs">
+                      {searchResults.length}{" "}
+                      {searchResults.length === 1 ? "match" : "matches"}
+                    </p>
+                  ) : null}
                   <div
                     className="flex flex-wrap items-center gap-1.5"
                     role="group"
@@ -360,12 +385,21 @@ export function KnowledgeBasePage() {
                           aria-pressed={active}
                           onClick={() => setTypeFilter(f.value)}
                           className={cn(
-                            "inline-flex h-8 items-center rounded-full border px-3 text-xs font-medium transition-colors",
+                            "inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors",
                             active
-                              ? "border-primary/30 bg-primary/10 text-primary"
-                              : "border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                              ? "bg-primary/15 text-primary"
+                              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
                           )}
                         >
+                          {f.value !== "all" ? (
+                            <span
+                              aria-hidden
+                              className={cn(
+                                "h-1.5 w-1.5 shrink-0 rounded-full",
+                                KB_TYPE_DOT_CLASS[f.value as keyof typeof KB_TYPE_DOT_CLASS],
+                              )}
+                            />
+                          ) : null}
                           {f.label}
                         </button>
                       );
@@ -402,7 +436,7 @@ export function KnowledgeBasePage() {
                     onAdd={() => setAddOpen(true)}
                   />
                 ) : (
-                  <div className="scrollbar-thin max-h-[65dvh] space-y-3 overflow-y-auto pr-1">
+                  <div className="scrollbar-thin max-h-[65dvh] divide-y divide-border/60 overflow-y-auto pr-1">
                     {displayed.map((item) => {
                       const result = searching ? searchMap.get(item.id) : undefined;
                       return (
@@ -490,104 +524,112 @@ function KnowledgeItemCard({
   onDelete,
 }: KnowledgeItemCardProps) {
   return (
-    <article className="group rounded-xl border border-border bg-card p-4 transition-colors hover:border-foreground/20 sm:p-5">
-      <div className="flex items-start justify-between gap-2">
+    // New row design: flat editorial row at page scale — glyph tile carries
+    // the type, hover surface replaces the card border.
+    <article className="group -mx-2 flex items-start gap-3.5 rounded-2xl px-2 py-3.5 transition-colors hover:bg-foreground/[0.03]">
+      <KBTypeGlyph type={item.type} className="h-10 w-10" />
+      <div className="min-w-0 flex-1">
         {/* The whole title block opens the detail dialog (large touch target). */}
         <button
           type="button"
           onClick={() => onOpen(item)}
           aria-label={`Open “${item.title}”`}
-          className="min-w-0 flex-1 cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="min-w-0 flex w-full cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
-          <div className="flex flex-wrap items-center gap-2">
-            <TypeBadge type={item.type} />
-            {item.source === "ai" ? <AISavedBadge /> : null}
-            {item.category ? (
-              <span className="max-w-48 truncate text-xs text-muted-foreground">
-                {item.category}
-              </span>
+          <h3 className="flex items-center gap-1.5 truncate text-[15px] font-semibold text-foreground">
+            <span className="truncate">{item.title}</span>
+            {item.source === "ai" ? (
+              <Sparkles
+                aria-label="Saved by the AI"
+                className="text-primary h-3.5 w-3.5 shrink-0"
+              />
             ) : null}
-          </div>
-          <h3 className="mt-2 truncate text-[15px] font-medium text-foreground">{item.title}</h3>
+          </h3>
+          {item.category ? (
+            <p className="text-muted-foreground mt-0.5 truncate text-xs">{item.category}</p>
+          ) : null}
         </button>
-        {/* min-h/w-11 = 44px touch targets (spec); visually calm ghost buttons. */}
-        <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-          <IconButton
-            size="icon"
-            className="min-h-11 min-w-11"
-            aria-label={`Open “${item.title}”`}
-            onClick={() => onOpen(item)}
-          >
-            <Eye aria-hidden />
-          </IconButton>
-          <IconButton
-            size="icon"
-            className="min-h-11 min-w-11"
-            aria-label={`Edit “${item.title}”`}
-            onClick={() => onEdit(item)}
-          >
-            <Pencil aria-hidden />
-          </IconButton>
-          <IconButton
-            size="icon"
-            className="min-h-11 min-w-11"
-            aria-label={`Copy content of “${item.title}”`}
-            disabled={copying}
-            onClick={() => void onCopy(item)}
-          >
-            {copying ? (
-              <Loader2 aria-hidden className="animate-spin" />
-            ) : (
-              <Copy aria-hidden />
-            )}
-          </IconButton>
-          <AlertDialog>
-            <AlertDialogTrigger asChild>
-              <IconButton
-                size="icon"
-                className="min-h-11 min-w-11 text-muted-foreground hover:text-destructive"
-                aria-label={`Delete “${item.title}”`}
-              >
-                <Trash2 aria-hidden />
-              </IconButton>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Delete this knowledge?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  “{item.title}” will be permanently removed from the workspace Knowledge Base.
-                  This cannot be undone.
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                  onClick={() => void onDelete(item)}
-                >
-                  <Trash2 aria-hidden />
-                  Delete
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-        </div>
+        {excerpt ? (
+          <p className="text-muted-foreground mt-1 line-clamp-2 text-[13px] leading-relaxed">
+            {excerpt}
+          </p>
+        ) : null}
+        {item.tags.length > 0 ? (
+          <div className="mt-1.5">
+            <TagChips tags={item.tags} max={4} />
+          </div>
+        ) : null}
+        <p className="text-muted-foreground/80 mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px]">
+          <span>{KB_TYPE_META[item.type]}</span>
+          {matchedOn && matchedOn.length > 0 ? (
+            <span className="text-primary/80">matched in {matchedOn.join(" · ")}</span>
+          ) : null}
+          <span>updated {timeAgo(item.updatedAt)}</span>
+        </p>
       </div>
 
-      {excerpt ? (
-        <p className="mt-2 line-clamp-2 text-sm leading-relaxed text-muted-foreground">
-          {excerpt}
-        </p>
-      ) : null}
-
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <TagChips tags={item.tags} />
-        <p className="text-xs text-muted-foreground">
-          {matchedOn && matchedOn.length > 0 ? (
-            <span className="mr-2 text-primary/80">matched in {matchedOn.join(" · ")}</span>
-          ) : null}
-          Updated {timeAgo(item.updatedAt)}
-        </p>
+      {/* min-h/w-11 = 44px touch targets (spec); quiet hover-revealed
+          actions that melt into the flat row. */}
+      <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+        <IconButton
+          size="icon"
+          className="text-muted-foreground hover:text-foreground hover:bg-foreground/8 min-h-11 min-w-11 rounded-lg"
+          aria-label={`Open “${item.title}”`}
+          onClick={() => onOpen(item)}
+        >
+          <Eye aria-hidden className="h-4 w-4" />
+        </IconButton>
+        <IconButton
+          size="icon"
+          className="text-muted-foreground hover:text-foreground hover:bg-foreground/8 min-h-11 min-w-11 rounded-lg"
+          aria-label={`Edit “${item.title}”`}
+          onClick={() => onEdit(item)}
+        >
+          <Pencil aria-hidden className="h-4 w-4" />
+        </IconButton>
+        <IconButton
+          size="icon"
+          className="text-muted-foreground hover:text-foreground hover:bg-foreground/8 min-h-11 min-w-11 rounded-lg"
+          aria-label={`Copy content of “${item.title}”`}
+          disabled={copying}
+          onClick={() => void onCopy(item)}
+        >
+          {copying ? (
+            <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+          ) : (
+            <Copy aria-hidden className="h-4 w-4" />
+          )}
+        </IconButton>
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <IconButton
+              size="icon"
+              className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 min-h-11 min-w-11 rounded-lg"
+              aria-label={`Delete “${item.title}”`}
+            >
+              <Trash2 aria-hidden className="h-4 w-4" />
+            </IconButton>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete this knowledge?</AlertDialogTitle>
+              <AlertDialogDescription>
+                “{item.title}” will be permanently removed from the workspace Knowledge Base.
+                This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                onClick={() => void onDelete(item)}
+              >
+                <Trash2 aria-hidden />
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     </article>
   );
@@ -606,34 +648,43 @@ function StorageStrip({
   usage: OnyxBaseUsage | null;
   account: string | null;
 }) {
+  const tiles: { icon: typeof LibraryBig; value: string; label: string }[] = [
+    {
+      icon: LibraryBig,
+      value: String(itemCount),
+      label: itemCount === 1 ? "knowledge item" : "knowledge items",
+    },
+    { icon: Paperclip, value: String(usage?.files ?? "—"), label: "hosted files" },
+    { icon: Database, value: formatBytes(usage?.fileBytes) || "—", label: "file storage" },
+  ];
   return (
     <section
       aria-label="Knowledge Base storage"
-      className="flex flex-wrap items-center gap-x-6 gap-y-2.5 rounded-xl border border-border bg-card px-4 py-3"
+      className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
     >
-      <div className="flex items-center gap-2 text-sm">
-        <LibraryBig aria-hidden className="h-4 w-4 text-primary" />
-        <span className="font-semibold tabular-nums text-foreground">{itemCount}</span>
-        <span className="text-muted-foreground">
-          {itemCount === 1 ? "knowledge item" : "knowledge items"}
+      {tiles.map((t) => (
+        <div
+          key={t.label}
+          className="flex items-center gap-3 rounded-2xl border border-border/70 bg-card px-4 py-3"
+        >
+          <span className="bg-primary/10 text-primary inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
+            <t.icon aria-hidden className="h-[18px] w-[18px]" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-foreground tabular-nums truncate text-lg font-semibold leading-tight">
+              {t.value}
+            </p>
+            <p className="text-muted-foreground truncate text-[11.5px]">{t.label}</p>
+          </div>
+        </div>
+      ))}
+      <div className="flex items-center justify-between gap-2 sm:col-span-3">
+        <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
+          <Cloud aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          Persisted in OnyxBase
+          {account ? <span className="text-foreground/70 font-medium">{account}</span> : null}
         </span>
       </div>
-      <div className="flex items-center gap-2 text-sm">
-        <Paperclip aria-hidden className="h-4 w-4 text-muted-foreground" />
-        <span className="font-semibold tabular-nums text-foreground">{usage?.files ?? "—"}</span>
-        <span className="text-muted-foreground">hosted files</span>
-      </div>
-      <div className="flex items-center gap-2 text-sm">
-        <Database aria-hidden className="h-4 w-4 text-muted-foreground" />
-        <span className="font-semibold tabular-nums text-foreground">
-          {formatBytes(usage?.fileBytes)}
-        </span>
-        <span className="text-muted-foreground">file storage</span>
-      </div>
-      <span className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground">
-        <Cloud aria-hidden className="h-3 w-3 shrink-0" />
-        OnyxBase{account ? ` · ${account}` : ""}
-      </span>
     </section>
   );
 }
@@ -712,13 +763,15 @@ function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-14 text-center">
-      <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-foreground/[0.04]">
+    // New empty state: borderless — a soft gradient icon circle floats the
+    // message (no dashed box-in-a-box).
+    <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+      <div className="from-foreground/[0.06] to-foreground/[0.02] mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br">
         {icon}
       </div>
       <h3 className="mt-4 font-display text-base font-semibold text-foreground">{title}</h3>
       {hint ? (
-        <p className="mt-1.5 max-w-md text-sm leading-relaxed text-muted-foreground">{hint}</p>
+        <p className="text-muted-foreground mt-1.5 max-w-md text-sm leading-relaxed">{hint}</p>
       ) : null}
       {action ? <div className="mt-5">{action}</div> : null}
     </div>
@@ -760,11 +813,22 @@ function KBSkeleton() {
         <Skeleton className="h-8 w-72 max-w-full" />
         <Skeleton className="h-4 w-96 max-w-full" />
       </div>
-      <Skeleton className="h-14 w-full rounded-xl" />
-      <Skeleton className="h-9 w-72 rounded-lg" />
-      <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        {[0, 1, 2].map((i) => (
+          <Skeleton key={i} className="h-[66px] w-full rounded-2xl" />
+        ))}
+      </div>
+      <Skeleton className="h-10 w-64 rounded-full" />
+      <Skeleton className="h-10 w-full max-w-md rounded-full" />
+      <div className="divide-y divide-border/60">
         {[0, 1, 2, 3].map((i) => (
-          <Skeleton key={i} className="h-28 w-full rounded-xl" />
+          <div key={i} className="flex items-start gap-3.5 px-2 py-3.5">
+            <Skeleton className="h-10 w-10 shrink-0 rounded-xl" />
+            <div className="flex-1 space-y-2 py-0.5">
+              <Skeleton className="h-4 w-2/5 rounded-md" />
+              <Skeleton className="h-3 w-4/5 rounded-md" />
+            </div>
+          </div>
         ))}
       </div>
     </div>

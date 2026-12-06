@@ -16,7 +16,9 @@ import {
   RefreshCw,
   Search,
   SearchX,
+  Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 
 import {
@@ -58,11 +60,11 @@ import {
 import { KBAddDialog } from "./kb-add-dialog";
 import { KBItemDialog } from "./kb-item-dialog";
 import {
-  AISavedBadge,
+  KB_TYPE_DOT_CLASS,
   KB_TYPE_FILTERS,
   KB_TYPE_META,
+  KBTypeGlyph,
   TagChips,
-  TypeBadge,
   kbErrorMessage,
   timeAgo,
 } from "./kb-shared";
@@ -232,20 +234,34 @@ export function KnowledgeBasePanel() {
 
   return (
     <div className="bg-card flex h-full min-h-0 flex-col">
-      {/* Header — fixed (never scrolls away), matching the sibling panels. */}
-      <div className="fluid-bar border-border flex h-12 shrink-0 items-center justify-between gap-1.5 border-b px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <LibraryBig aria-hidden className="text-muted-foreground h-4 w-4 shrink-0" />
-          <h3 className="truncate text-sm font-semibold leading-tight text-foreground">
-            Knowledge Base
-          </h3>
+      {/* Header — fixed (never scrolls away). New design: a tinted brand
+          tile, a live count subtitle, and the primary action promoted to a
+          compact pill button instead of a bare icon. */}
+      <div className="fluid-bar flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-border/70 px-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span
+            aria-hidden
+            className="from-primary/15 to-primary/5 text-primary inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br"
+          >
+            <LibraryBig className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="truncate text-[13px] font-semibold leading-tight text-foreground">
+              Knowledge Base
+            </h3>
+            <p className="text-muted-foreground truncate text-[10.5px] leading-tight">
+              {configured
+                ? `${allItems.length} ${allItems.length === 1 ? "item" : "items"} · saved across chats`
+                : "Persistent workspace memory"}
+            </p>
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             asChild
             variant="ghost"
-            size="sm"
-            className="animate-press fluid-chip text-muted-foreground hover:text-foreground h-8 w-8 p-0"
+            size="icon"
+            className="text-muted-foreground hover:text-foreground hover:bg-foreground/5 h-8 w-8 rounded-lg"
           >
             <Link
               href={ROUTES.KNOWLEDGE_BASE}
@@ -259,24 +275,24 @@ export function KnowledgeBasePanel() {
             <>
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon"
                 onClick={refresh}
                 disabled={busy}
-                className="animate-press fluid-chip text-muted-foreground hover:text-foreground h-8 w-8 p-0"
+                className="text-muted-foreground hover:text-foreground hover:bg-foreground/5 h-8 w-8 rounded-lg"
                 title="Refresh"
                 aria-label="Refresh the Knowledge Base"
               >
                 <RefreshCw aria-hidden className={cn("h-4 w-4", busy && "animate-spin")} />
               </Button>
               <Button
-                variant="ghost"
+                variant="default"
                 size="sm"
                 onClick={() => setAddOpen(true)}
-                className="animate-press fluid-chip text-muted-foreground hover:text-foreground h-8 w-8 p-0"
+                className="h-8 gap-1 rounded-lg px-2.5 text-[11.5px] font-semibold"
                 title="Add knowledge"
-                aria-label="Add knowledge"
               >
-                <Plus aria-hidden className="h-4 w-4" />
+                <Plus aria-hidden className="h-3.5 w-3.5" />
+                Add
               </Button>
             </>
           )}
@@ -286,18 +302,28 @@ export function KnowledgeBasePanel() {
       {/* Controls — segmented Knowledge/Files switcher (+ search + type pills
           on the Knowledge view), fixed above the scrolling list. */}
       {configured && (
-        <div className="space-y-2.5 border-border border-b px-3 py-2.5">
+        <div className="space-y-2.5 border-b border-border/70 bg-muted/25 px-3 py-2.5">
           <Tabs value={view} onValueChange={(v) => setView(v as KBView)}>
-            <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="knowledge" className="gap-1.5 text-xs">
+            <TabsList className="h-9 grid w-full grid-cols-2 gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
+              <TabsTrigger
+                value="knowledge"
+                className="gap-1.5 rounded-full text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+              >
                 <LibraryBig aria-hidden className="h-3.5 w-3.5" />
                 Knowledge
-                <span className="tabular-nums text-muted-foreground">{allItems.length}</span>
+                <span className="bg-foreground/[0.07] tabular-nums rounded-full px-1.5 py-px text-[10px] font-semibold">
+                  {allItems.length}
+                </span>
               </TabsTrigger>
-              <TabsTrigger value="files" className="gap-1.5 text-xs">
+              <TabsTrigger
+                value="files"
+                className="gap-1.5 rounded-full text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+              >
                 <Paperclip aria-hidden className="h-3.5 w-3.5" />
                 Files
-                <span className="tabular-nums text-muted-foreground">{fileCount ?? "—"}</span>
+                <span className="bg-foreground/[0.07] tabular-nums rounded-full px-1.5 py-px text-[10px] font-semibold">
+                  {fileCount ?? "—"}
+                </span>
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -307,24 +333,38 @@ export function KnowledgeBasePanel() {
               <div className="relative">
                 <Search
                   aria-hidden
-                  className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-muted-foreground"
                 />
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search knowledge…"
+                  placeholder="Search titles, tags, content…"
                   aria-label="Search knowledge"
-                  className="pr-9 pl-9"
+                  className="h-9 rounded-full border-transparent bg-foreground/[0.05] pr-9 pl-9.5 text-[12.5px] focus-visible:border-transparent focus-visible:bg-foreground/[0.07]"
                 />
-                {searchLoading && (
+                {searchLoading ? (
                   <Loader2
                     aria-hidden
                     className="absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 animate-spin text-muted-foreground"
                   />
-                )}
+                ) : query ? (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    aria-label="Clear search"
+                    className="hover:bg-foreground/10 absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground"
+                  >
+                    <X aria-hidden className="h-3.5 w-3.5" />
+                  </button>
+                ) : null}
               </div>
+              {searching && searchResults !== null ? (
+                <p className="text-muted-foreground px-1 text-[10.5px]">
+                  {searchResults.length} {searchResults.length === 1 ? "match" : "matches"}
+                </p>
+              ) : null}
               <div
-                className="flex flex-wrap items-center gap-1.5"
+                className="scrollbar-thin -mx-3 flex items-center gap-1.5 overflow-x-auto px-3 pb-0.5"
                 role="group"
                 aria-label="Filter knowledge by type"
               >
@@ -337,12 +377,21 @@ export function KnowledgeBasePanel() {
                       aria-pressed={active}
                       onClick={() => setTypeFilter(f.value)}
                       className={cn(
-                        "inline-flex h-7 items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors",
+                        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors",
                         active
-                          ? "border-primary/30 bg-primary/10 text-primary"
-                          : "border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                          ? "bg-primary/15 text-primary"
+                          : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
                       )}
                     >
+                      {f.value !== "all" ? (
+                        <span
+                          aria-hidden
+                          className={cn(
+                            "h-1.5 w-1.5 shrink-0 rounded-full",
+                            KB_TYPE_DOT_CLASS[f.value as keyof typeof KB_TYPE_DOT_CLASS],
+                          )}
+                        />
+                      ) : null}
                       {f.label}
                     </button>
                   );
@@ -387,7 +436,7 @@ export function KnowledgeBasePanel() {
                   onAdd={() => setAddOpen(true)}
                 />
               ) : (
-                <div className="space-y-2.5">
+                <div className="divide-y divide-border/60">
                   {displayed.map((item) => {
                     const result = searching
                       ? searchResults?.find((r) => r.id === item.id)
@@ -466,39 +515,69 @@ interface KnowledgeRowProps {
 
 function KnowledgeRow({ item, excerpt, matchedOn, onOpen, onEdit, onDelete }: KnowledgeRowProps) {
   return (
-    <article className="group rounded-lg border border-border bg-card p-2.5 transition-colors hover:border-foreground/20">
-      <div className="flex items-start justify-between gap-1">
+    // New row design: flat editorial row — no card border; a soft hover
+    // surface + the type glyph tile carry the visual weight instead.
+    <article className="group -mx-1.5 flex items-start gap-2.5 rounded-xl px-1.5 py-2.5 transition-colors hover:bg-foreground/[0.035]">
+      <KBTypeGlyph type={item.type} />
+      <div className="min-w-0 flex-1">
         {/* The whole text block opens the detail dialog (large touch target). */}
         <button
           type="button"
           onClick={() => onOpen(item)}
           aria-label={`Open “${item.title}”`}
-          className="min-w-0 flex-1 cursor-pointer rounded-md py-1 text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="min-w-0 flex w-full cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
-          <div className="flex flex-wrap items-center gap-1.5">
-            <TypeBadge type={item.type} />
-            {item.source === "ai" ? <AISavedBadge /> : null}
-          </div>
-          <h4 className="mt-1.5 truncate text-sm font-medium text-foreground">{item.title}</h4>
+          <h4 className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-foreground">
+            <span className="truncate">{item.title}</span>
+            {item.source === "ai" ? (
+              <Sparkles
+                aria-label="Saved by the AI"
+                className="text-primary h-3 w-3 shrink-0"
+              />
+            ) : null}
+          </h4>
+          {excerpt ? (
+            <p className="mt-0.5 line-clamp-1 text-[11.5px] leading-relaxed text-muted-foreground">
+              {excerpt}
+            </p>
+          ) : null}
+          <p className="text-muted-foreground/80 mt-0.5 flex items-center gap-1.5 truncate text-[10.5px]">
+            {matchedOn && matchedOn.length > 0 ? (
+              <span className="text-primary/80 truncate">matched in {matchedOn.join(" · ")}</span>
+            ) : (
+              <>
+                <span>{KB_TYPE_META[item.type]}</span>
+                <span aria-hidden>·</span>
+              </>
+            )}
+            <span>updated {timeAgo(item.updatedAt)}</span>
+          </p>
         </button>
-        {/* min-h/w-11 = 44px touch targets (spec); visually calm ghost buttons. */}
-        <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+        {item.tags.length > 0 ? (
+          <div className="mt-1">
+            <TagChips tags={item.tags} max={2} />
+          </div>
+        ) : null}
+      </div>
+        {/* min-h/w-11 = 44px touch targets (spec); quiet hover-revealed
+            actions that melt into the flat row. */}
+        <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
           <IconButton
             size="icon"
-            className="min-h-11 min-w-11"
+            className="text-muted-foreground hover:text-foreground hover:bg-foreground/8 min-h-11 min-w-11 rounded-lg"
             aria-label={`Edit “${item.title}”`}
             onClick={() => onEdit(item)}
           >
-            <Pencil aria-hidden />
+            <Pencil aria-hidden className="h-4 w-4" />
           </IconButton>
           <AlertDialog>
             <AlertDialogTrigger asChild>
               <IconButton
                 size="icon"
-                className="min-h-11 min-w-11 text-muted-foreground hover:text-destructive"
+                className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 min-h-11 min-w-11 rounded-lg"
                 aria-label={`Delete “${item.title}”`}
               >
-                <Trash2 aria-hidden />
+                <Trash2 aria-hidden className="h-4 w-4" />
               </IconButton>
             </AlertDialogTrigger>
             <AlertDialogContent>
@@ -522,23 +601,6 @@ function KnowledgeRow({ item, excerpt, matchedOn, onOpen, onEdit, onDelete }: Kn
             </AlertDialogContent>
           </AlertDialog>
         </div>
-      </div>
-
-      {excerpt ? (
-        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-          {excerpt}
-        </p>
-      ) : null}
-
-      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
-        <TagChips tags={item.tags} max={3} />
-        <p className="text-[11px] text-muted-foreground">
-          {matchedOn && matchedOn.length > 0 ? (
-            <span className="mr-1.5 text-primary/80">matched in {matchedOn.join(" · ")}</span>
-          ) : null}
-          Updated {timeAgo(item.updatedAt)}
-        </p>
-      </div>
     </article>
   );
 }
@@ -655,50 +717,51 @@ function KBFilesCompact({ clients, refreshKey, onChanged, onCount }: KBFilesComp
   }
 
   return (
-    <div className="space-y-2.5">
+    <div className="divide-y divide-border/60">
       {files.map((f) => (
         <div
           key={f.id}
-          className="rounded-lg border border-border bg-card p-2.5 transition-colors hover:border-foreground/20"
+          className="group -mx-1.5 flex items-start gap-2.5 rounded-xl px-1.5 py-2.5 transition-colors hover:bg-foreground/[0.035]"
         >
-          <div className="flex min-w-0 items-start gap-2">
-            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.04]">
-              <FileText aria-hidden className="text-muted-foreground h-4 w-4" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium text-foreground">{fileLabel(f)}</p>
-              <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                {formatBytes(f.size)}
-                {" · "}
-                uploaded {timeAgo(f.uploadedAt ?? f.createdAt)}
-              </p>
+          <span
+            aria-hidden
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-foreground/[0.05] text-foreground/70"
+          >
+            <FileText aria-hidden className="h-[18px] w-[18px]" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13px] font-semibold text-foreground">{fileLabel(f)}</p>
+            <p className="text-muted-foreground/80 mt-0.5 truncate text-[10.5px]">
+              {formatBytes(f.size)}
+              {" · "}
+              uploaded {timeAgo(f.uploadedAt ?? f.createdAt)}
+            </p>
+            {/* 44px touch targets (spec): "Get link" as a compact pill, delete
+                a quiet ghost — actions live inside the row, not below it. */}
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 rounded-full border-border/70 px-3 text-[11.5px] font-medium"
+                disabled={mintingFor === f.id}
+                onClick={() => void copyLink(f)}
+              >
+                {mintingFor === f.id ? (
+                  <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Link2 aria-hidden className="h-3.5 w-3.5" />
+                )}
+                Get link
+              </Button>
+              <IconButton
+                size="icon"
+                className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 min-h-11 min-w-11 rounded-lg"
+                aria-label={`Delete ${fileLabel(f)}`}
+                onClick={() => setDeleteFile(f)}
+              >
+                <Trash2 aria-hidden className="h-4 w-4" />
+              </IconButton>
             </div>
-          </div>
-          {/* 44px touch targets (spec): the primary "Get link" action is a
-              full-width outline button, delete a square icon button. */}
-          <div className="mt-2 flex items-center gap-1.5">
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-11 min-w-11 flex-1"
-              disabled={mintingFor === f.id}
-              onClick={() => void copyLink(f)}
-            >
-              {mintingFor === f.id ? (
-                <Loader2 aria-hidden className="animate-spin" />
-              ) : (
-                <Link2 aria-hidden />
-              )}
-              Get link
-            </Button>
-            <IconButton
-              size="icon"
-              className="min-h-11 min-w-11 text-muted-foreground hover:text-destructive"
-              aria-label={`Delete ${fileLabel(f)}`}
-              onClick={() => setDeleteFile(f)}
-            >
-              <Trash2 aria-hidden />
-            </IconButton>
           </div>
         </div>
       ))}
@@ -806,13 +869,15 @@ function PanelEmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-10 text-center">
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-foreground/[0.04]">
+    // New empty state: borderless and calm — a soft gradient icon circle
+    // floats the message; no dashed box-in-a-box.
+    <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
+      <div className="from-foreground/[0.06] to-foreground/[0.02] mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br">
         {icon}
       </div>
-      <h4 className="mt-3 font-display text-sm font-semibold text-foreground">{title}</h4>
+      <h4 className="mt-3.5 font-display text-[13px] font-semibold text-foreground">{title}</h4>
       {hint ? (
-        <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">{hint}</p>
+        <p className="text-muted-foreground mt-1.5 max-w-xs text-xs leading-relaxed">{hint}</p>
       ) : null}
       {action ? <div className="mt-4">{action}</div> : null}
     </div>
@@ -842,11 +907,19 @@ function NotConfiguredCard() {
   );
 }
 
-function ListSkeleton({ rowHeight = "h-24" }: { rowHeight?: string }) {
+function ListSkeleton({ rowHeight = "h-16" }: { rowHeight?: string }) {
+  // Flat row-shaped skeletons — they mirror the new divided list (glyph +
+  // two text lines) so loading → loaded never jumps.
   return (
-    <div className="space-y-2.5" aria-busy="true" aria-label="Loading">
+    <div className="divide-y divide-border/60" aria-busy="true" aria-label="Loading">
       {[0, 1, 2, 3].map((i) => (
-        <Skeleton key={i} className={cn("w-full rounded-lg", rowHeight)} />
+        <div key={i} className="flex items-start gap-2.5 px-1.5 py-2.5">
+          <Skeleton className="h-9 w-9 shrink-0 rounded-xl" />
+          <div className="flex-1 space-y-2 py-0.5">
+            <Skeleton className={cn("w-full rounded-md", rowHeight === "h-20" ? "h-4" : "h-3.5")} />
+            <Skeleton className="h-3 w-3/5 rounded-md" />
+          </div>
+        </div>
       ))}
     </div>
   );
@@ -854,13 +927,11 @@ function ListSkeleton({ rowHeight = "h-24" }: { rowHeight?: string }) {
 
 function PanelSkeleton() {
   return (
-    <div className="space-y-2.5" aria-busy="true" aria-label="Loading the Knowledge Base">
-      <Skeleton className="h-9 w-full rounded-lg" />
-      <Skeleton className="h-9 w-2/3 rounded-lg" />
-      <Skeleton className="h-7 w-1/2 rounded-full" />
-      {[0, 1, 2].map((i) => (
-        <Skeleton key={i} className="h-24 w-full rounded-lg" />
-      ))}
+    <div className="space-y-3" aria-busy="true" aria-label="Loading the Knowledge Base">
+      <Skeleton className="h-9 w-full rounded-full" />
+      <Skeleton className="h-9 w-full rounded-full" />
+      <Skeleton className="h-7 w-2/3 rounded-full" />
+      <ListSkeleton />
     </div>
   );
 }
