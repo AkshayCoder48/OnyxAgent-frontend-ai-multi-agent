@@ -95,6 +95,12 @@ export interface SandboxAgentStatus {
   first_token_at?: number | null;
   last_token_at?: number | null;
   current_tool_execution_id?: string | null;
+  /** ms — the runner's last REAL execution activity (an event, a round, a
+   *  tool result, a token). The heartbeat can be fresh while the MAIN
+   *  thread is hung; this field tells a PROGRESSING run from a zombie.
+   *  Absent on runner versions ≤ 8 (progress-unknown — never stall
+   *  evidence). */
+  last_progress_at?: number | null;
   degraded?: boolean;
   tools_wire_mode?: string;
 }

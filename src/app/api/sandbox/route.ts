@@ -2646,7 +2646,7 @@ export async function POST(req: NextRequest) {
             `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; ` +
               `pgrep -f "${SCHED_PGREP_PATTERN}" >/dev/null 2>&1 && echo DAEMON; ` +
               `true`,
-            { timeoutMs: 10_000 },
+            { timeoutMs: 20_000 },
           );
           const out = probe.stdout ?? "";
           if (out.includes("RUNNER")) {
@@ -2668,7 +2668,47 @@ export async function POST(req: NextRequest) {
             });
           }
         } catch {
-          // fall through to the general live-process guard below
+          // FAIL-SAFE (V2 continuation fix): a liveness probe that could not
+          // run (envd busy under a heavy tool, a cold resume) must NEVER
+          // translate into pausing a possibly-live sandbox. Pause is a cost
+          // optimization — the E2B onTimeout pause preserves state anyway —
+          // so a false skip burns a little compute while a false pause
+          // KILLS a run mid-execution (the reported "progress shows but
+          // never continues" after a refresh).
+          return NextResponse.json({
+            ok: false,
+            paused: false,
+            reason: "liveness-probe-failed",
+            detail:
+              "Could not verify the sandbox is idle — pause skipped so any live execution keeps working.",
+          });
+        }
+        // EXEC-LANE GUARD (V2 continuation fix): Task-41 executions live in
+        // per-exec dirs (.onyx/exec/<id>/) and NEVER write the legacy
+        // agent_status.json the starting-run guard below reads — an exec run
+        // was protected ONLY by the pgrep probe above. Probe the exec roots
+        // directly: ANY per-execution meta in a live state means a run is
+        // executing (or queued for the scheduler daemon) and the pause must
+        // skip.
+        try {
+          const execProbe = await sandbox.commands.run(
+            `out=$(grep -lE '"state": *"(queued|starting|running|thinking|executing_tools|waiting_tool|reconnecting|recovering)"' ` +
+              `/home/user/.onyx/exec/*/meta.json 2>/dev/null | head -1); ` +
+              `[ -n "$out" ] && echo LIVE; true`,
+            { timeoutMs: 15_000 },
+          );
+          if ((execProbe.stdout ?? "").includes("LIVE")) {
+            return NextResponse.json({
+              ok: false,
+              paused: false,
+              reason: "exec-running",
+              detail:
+                "A sandbox execution (per-exec record) is live in this sandbox — pause skipped so it keeps working while the app is closed.",
+            });
+          }
+        } catch {
+          // best-effort — the pgrep probe above already guarded the live
+          // runner process; fall through to the legacy guards.
         }
         // STARTING-RUN GUARD: the detached-run launcher (agent_start)
         // writes run.json + a "starting" status BEFORE the Python runner

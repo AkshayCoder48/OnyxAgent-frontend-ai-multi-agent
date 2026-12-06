@@ -610,6 +610,36 @@ export interface AdoptDetachedRunResult {
 const ADOPT_POLL_MS = 4000;
 /** Consecutive "no sandbox resolvable" polls tolerated before failing. */
 const ADOPT_NO_SANDBOX_GRACE = 15;
+/** SUSTAINED-STALL GRACE (V2 continuation fix): a hung runner keeps its
+ *  heartbeat fresh forever (the heartbeat is a separate thread) — status
+ *  "running" + runnerAlive while the execution's last_progress_at NEVER
+ *  advances. The runner's own stall watchdog (RUN_STALL_LIMIT, 45 min)
+ *  lands it first; this client-side grace is the second line for a dead
+ *  watchdog: 50 minutes of sustained no-progress polling lands an honest
+ *  failure instead of a fake working state forever (PRD §8). Generous on
+ *  purpose — the worst LEGIT silent stretch (a 900s tool + 3×240s provider
+ *  retries + backoffs) is ~25 min. */
+const ADOPT_STALL_GRACE_MS = 50 * 60_000;
+
+/** SUSTAINED-STALL DETECTOR: true only when the run's reported progress
+ *  failed to advance across polls for longer than the grace window.
+ *  PROGRESS-UNKNOWN (no last_progress_at — an older runner, the legacy
+ *  lane's status poll, a sandbox mid-pause-resume) never accumulates
+ *  stall evidence: only a run that REPORTS progress and then stops
+ *  advancing can ever trip it. */
+export function createStallDetector(graceMs: number) {
+  let lastProgressAt: number | null | undefined = undefined;
+  let stalledSince: number | null = null;
+  return (progressAt: number | null | undefined, now = Date.now()): boolean => {
+    if (progressAt === null || progressAt === undefined || progressAt !== lastProgressAt) {
+      stalledSince = null;
+      lastProgressAt = progressAt;
+      return false;
+    }
+    if (stalledSince === null) stalledSince = now;
+    return now - stalledSince >= graceMs;
+  };
+}
 /** Consecutive "no status file + dead runner" polls before declaring the
  *  run dead (covers a wiped sandbox / killed runner mid-boot). */
 const ADOPT_DEAD_GRACE = 5;
@@ -894,6 +924,10 @@ export function execGetToStatusResponse(
           finished_at: typeof projection?.finished_at === "number" ? projection.finished_at : null,
           error: typeof projection?.error === "string" ? projection.error : null,
           run_id: typeof g.meta?.run_id === "string" ? g.meta.run_id : undefined,
+          last_progress_at:
+            typeof g.meta?.last_progress_at === "number"
+              ? (g.meta.last_progress_at as number)
+              : undefined,
         }
       : null,
     history: null,
@@ -1150,6 +1184,7 @@ export async function adoptDetachedRun(
   let deadStreak = 0;
   let deadWhileRunningStreak = 0;
   let queuedStreak = 0;
+  const stalled = createStallDetector(ADOPT_STALL_GRACE_MS);
   try {
     for (;;) {
       if (input.isCancelled()) return { status: "completed", cancelled: true };
@@ -1230,6 +1265,19 @@ export async function adoptDetachedRun(
           );
         }
         deadStreak = 0;
+        // SUSTAINED-STALL (V2 continuation fix): runnerAlive + a fresh
+        // heartbeat only prove the PROCESS exists — a hung main thread
+        // beats forever. When the execution's own progress marker never
+        // advances across polls for the full grace window, land an honest
+        // failure with the partial work instead of a spinner forever.
+        if (stalled(res.status?.last_progress_at ?? null)) {
+          return await landDetachedRun(
+            input,
+            row,
+            "failed",
+            "The execution stopped making progress (its runner was alive but no longer advancing — a dead connection or a hung operation). Here is the work it completed before it stalled.",
+          );
+        }
         input.onProgress?.(res.status!);
         continue;
       }

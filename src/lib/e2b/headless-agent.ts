@@ -120,6 +120,7 @@ export const HEADLESS_RUNNER_PY = String.raw`#!/usr/bin/env python3
 # well under a second.
 # ============================================================================
 
+import concurrent.futures
 import json
 import os
 import subprocess
@@ -176,6 +177,13 @@ TOOL_TIMEOUT_DEFAULT = 300
 TOOL_TIMEOUT_MAX = 900
 LLM_TIMEOUT_SECONDS = 240
 LLM_RETRIES = 3
+# STALL LIMIT (V2 continuation fix): the worst LEGITIMATE silent stretch in
+# one round is a 900s tool + 3x240s provider attempts + retry backoffs
+# (~25 min). Past 45 minutes with ZERO progress (no event, token, round or
+# tool result) the run is a zombie — a hung main thread whose heartbeat
+# thread still beats. The heartbeat watchdog below lands an honest failure
+# at that point; the client's sustained-stall landing is the second line.
+RUN_STALL_LIMIT_SECONDS = 45 * 60
 TOOL_RESULT_MAX_CHARS = 60000
 READ_CHUNK_CHARS = 24000
 
@@ -460,10 +468,25 @@ def _result_is_error(result):
 # ---------------------------------------------------------------------------
 
 EVENT_SEQ = 0
+LAST_PROGRESS_AT = None   # wall clock of the last REAL execution activity
+
+def _progress_ms():
+    """The progress marker in the SAME ms-int convention every other
+    timestamp in status/meta uses (LAST_PROGRESS_AT itself is a seconds
+    float — internal comparisons only)."""
+    return int(LAST_PROGRESS_AT * 1000) if LAST_PROGRESS_AT is not None else None
+
+def mark_progress():
+    """Stamp real progress (an event, a round, a tool result, a token).
+    The heartbeat mirrors this into meta so the outside world can tell a
+    PROGRESSING run from a hung one whose heartbeat still beats."""
+    global LAST_PROGRESS_AT
+    LAST_PROGRESS_AT = now()
 
 def emit_event(etype, data=None):
     global EVENT_SEQ
     EVENT_SEQ += 1
+    mark_progress()
     entry = {
         "i": EVENT_SEQ,
         "id": "ev_%d" % EVENT_SEQ,  # v8: stable event id alongside the seq
@@ -526,6 +549,7 @@ def proof_status_fields():
         "first_token_at": PROOF["first_token_at"],
         "last_token_at": PROOF["last_token_at"],
         "current_tool_execution_id": PROOF["tool_execution_id"],
+        "last_progress_at": _progress_ms(),
     }
 
 def _heartbeat_loop():
@@ -539,6 +563,36 @@ def _heartbeat_loop():
         snapshot = LAST_STATUS
         if not snapshot or snapshot.get("status") not in ("running", "starting"):
             return
+        # STALL WATCHDOG (V2 continuation fix): heartbeat freshness proves
+        # the PROCESS is alive, not that the RUN is progressing. A hung
+        # main thread (a socket that died when the sandbox was paused
+        # mid-run, a tool that ignored its bounds) leaves this heartbeat
+        # beating forever — the outside world would watch a "running" run
+        # that never produces another event. Land an honest failure at the
+        # stall limit and exit hard (the main thread is the hang; killing
+        # the process is the only way out). The adoption then lands a real
+        # error instead of polling a zombie (PRD: never display a fake
+        # working state for a dead worker).
+        try:
+            if (LAST_PROGRESS_AT is not None
+                    and META_STATE in ("running", "thinking", "executing_tools",
+                                       "waiting_tool")
+                    and now() - LAST_PROGRESS_AT > RUN_STALL_LIMIT_SECONDS):
+                stalled_for = int(now() - LAST_PROGRESS_AT)
+                stall_error = ("The run stalled — no progress for %d seconds "
+                               "(a dead connection or a hung tool)." % stalled_for)
+                write_result("failed", error=stall_error, error_code="stalled")
+                write_meta("failed", stage="stalled",
+                           error=stall_error, error_code="stalled",
+                           note="stall watchdog — heartbeat kept beating but the run made no progress")
+                emit_event("run.failed", {
+                    "error": "stalled: no progress for %ds" % stalled_for,
+                    "stalled_for_seconds": stalled_for,
+                })
+                stop_heartbeat()
+                os._exit(3)
+        except Exception:
+            pass  # the watchdog itself must never break the heartbeat
         try:
             payload = dict(snapshot)
             payload["last_update"] = int(now() * 1000)
@@ -620,6 +674,7 @@ def write_meta(state, stage=None, **extra):
             "state_ts": dict(STATE_TS),
             "updated_at": ts,
             "heartbeat_at": ts,
+            "last_progress_at": _progress_ms(),
             "runner_pid": os.getpid(),
             "runner_alive": True,
             "cancel_requested": CANCEL_NOTICED,
@@ -884,6 +939,29 @@ TOOL_HANDLERS = {
     "list_folder": tool_list_folder,
     "manage_todo": tool_manage_todo,
 }
+
+# BOUNDED DISPATCH (V2 continuation fix — PRD "never leave the agent
+# permanently waiting"): every handler runs in a worker thread under a HARD
+# deadline. A hung tool (a socket that died when the sandbox was paused
+# mid-run and auto-resumed, a stuck browser automation, a locked file)
+# must NEVER freeze the agent loop forever — the model receives an honest
+# timeout error and continues its next round. Python cannot kill an
+# ignoring thread; the abandoned worker leaks, bounded by the pool (a rare
+# event — the old behavior hung the WHOLE run forever).
+TOOL_DISPATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+def _tool_deadline_seconds(call_args):
+    """The dispatch deadline: a tool that declares timeout_seconds gets it
+    (clamped to the same 5..900 range tool_run_terminal enforces); every
+    other tool gets the 900s ceiling — instant filesystem handlers finish
+    in milliseconds and never see it."""
+    try:
+        requested = int((call_args or {}).get("timeout_seconds") or 0)
+    except (TypeError, ValueError):
+        requested = 0
+    if requested <= 0:
+        requested = TOOL_TIMEOUT_MAX
+    return max(5, min(requested, TOOL_TIMEOUT_MAX))
 
 # ---------------------------------------------------------------------------
 # LLM transport (stdlib urllib — no openai package needed)
@@ -1615,7 +1693,13 @@ def main():
                         "dispatch_confirmed": True,
                     })
                     try:
-                        result = handler(call_args)
+                        deadline = _tool_deadline_seconds(call_args)
+                        result = TOOL_DISPATCH_POOL.submit(
+                            handler, call_args).result(timeout=deadline)
+                    except concurrent.futures.TimeoutError:
+                        result = "error: tool timed out after %ds" % (
+                            _tool_deadline_seconds(call_args))
+                        mark_progress()
                     except Exception as exc:
                         result = "error: " + str(exc)
                     # Budget bookkeeping: a failure in this class escalates

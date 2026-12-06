@@ -201,6 +201,9 @@ with tempfile.TemporaryDirectory() as home:
     check("both metas report completed",
           bool(meta_a) and bool(meta_b) and meta_a.get("state") == "completed" and meta_b.get("state") == "completed",
           f"{meta_a and meta_a.get('state')}/{meta_b and meta_b.get('state')}")
+    check("metas carry last_progress_at (the progress-stall marker)",
+          isinstance(meta_a.get("last_progress_at"), int) and isinstance(meta_b.get("last_progress_at"), int),
+          f"{meta_a.get('last_progress_at')}/{meta_b.get('last_progress_at')}")
     # The collision check: A's history must contain ONLY A's work, B's only
     # B's — the legacy lane would have truncated/overwritten both.
     ha = read_json(f"{da}/history.json") or []
@@ -309,6 +312,84 @@ with tempfile.TemporaryDirectory() as home:
           result)
     check("zero-client history complete",
           any(m.get("role") == "tool" and "solo.txt" in str(m.get("content", "")) for m in hist), str(hist)[:120])
+
+# ═════════════════════════════════════════════════════════════════════════
+# 5. BOUNDED TOOL DISPATCH (V2 continuation fix) — a hung tool produces an
+#    honest timeout RESULT and the loop continues to the next round; the
+#    run completes (never "progress shows but never continues").
+# ═════════════════════════════════════════════════════════════════════════
+with tempfile.TemporaryDirectory() as home:
+    patched = "/tmp/headless_runner_v8.patched"
+    open(patched, "w").write(
+        open("/tmp/headless_runner_v8.py").read().replace('HOME = "/home/user"', f"HOME = {home!r}"))
+    globals()["RUNNER_PATH"] = patched
+    GW.script("mock-F", [
+        (200, {"content": None, "tool_calls": [tool_call(
+            "run_terminal",
+            {"command": "sleep 600", "timeout_seconds": 2})]}),
+        (200, {"content": "survived the hung tool"}),
+    ])
+    p = run_exec(home, "x_hung_tool", {"model": "mock-F"})
+    rc = p.wait(timeout=90)
+    exec_dir = f"{home}/.onyx/exec/x_hung_tool"
+    meta = read_json(f"{exec_dir}/meta.json")
+    hist = read_json(f"{exec_dir}/history.json") or []
+    tools = [m for m in hist if m.get("role") == "tool"]
+    check("hung tool: the run still COMPLETES", rc == 0 and meta and meta.get("state") == "completed",
+          f"rc={rc} state={meta and meta.get('state')}")
+    check("hung tool: the result is an honest timeout error",
+          len(tools) == 1 and "timed out" in str(tools[0].get("content", "")), str(tools)[:160])
+    finals = [m.get("content") for m in hist if m.get("role") == "assistant" and m.get("content")]
+    check("hung tool: the NEXT round still ran (loop continued)",
+          any("survived" in c for c in finals), str(finals))
+
+# ═════════════════════════════════════════════════════════════════════════
+# 6. THE STALL WATCHDOG (V2 continuation fix) — a main thread hung inside
+#    a no-deadline sleep must NEVER beat forever: the heartbeat watchdog
+#    lands an honest failed(stalled) + run.failed and exits the process,
+#    so the adoption lands a real error instead of polling a zombie.
+# ═════════════════════════════════════════════════════════════════════════
+HANG_ANCHOR_OLD = '''    "manage_todo": tool_manage_todo,
+}'''
+HANG_ANCHOR_NEW = '''    "manage_todo": tool_manage_todo,
+}
+
+def _hang_tool_no_deadline(args):
+    # A tool that ignores every internal bound — the handler deadlocks its
+    # pool worker AND the main thread waits on the pool's max deadline.
+    import time as _t
+    _t.sleep(100000)
+TOOL_HANDLERS["hang_forever"] = _hang_tool_no_deadline'''
+
+with tempfile.TemporaryDirectory() as home:
+    patched = "/tmp/headless_runner_v8.patched"
+    src = open("/tmp/headless_runner_v8.py").read()
+    src = src.replace('HOME = "/home/user"', f"HOME = {home!r}")
+    src = src.replace("RUN_STALL_LIMIT_SECONDS = 45 * 60", "RUN_STALL_LIMIT_SECONDS = 6")
+    src = src.replace(HANG_ANCHOR_OLD, HANG_ANCHOR_NEW)
+    open(patched, "w").write(src)
+    globals()["RUNNER_PATH"] = patched
+    GW.script("mock-G", [
+        (200, {"content": None, "tool_calls": [tool_call("hang_forever", {})]}),
+        (200, {"content": "never reached"}),
+    ])
+    started = time.time()
+    p = run_exec(home, "x_stall", {"model": "mock-G"})
+    rc = p.wait(timeout=90)
+    elapsed = time.time() - started
+    exec_dir = f"{home}/.onyx/exec/x_stall"
+    meta = read_json(f"{exec_dir}/meta.json")
+    result = read_json(f"{exec_dir}/result.json")
+    check("stalled run: the watchdog EXITED the process (no zombie)",
+          rc == 3 and elapsed < 60, f"rc={rc} elapsed={elapsed:.1f}s")
+    check("stalled run: meta lands failed", meta and meta.get("state") == "failed",
+          meta and meta.get("state"))
+    check("stalled run: error_code is stalled (stage-tagged)",
+          meta and meta.get("error_code") == "stalled", meta and meta.get("error_code"))
+    check("stalled run: result.json carries the stall too",
+          result and result.get("error_code") == "stalled", result)
+    check("stalled run: the run.failed event was emitted",
+          any("run.failed" in l for l in open(f"{exec_dir}/events.jsonl")))
 
 print()
 if failures:

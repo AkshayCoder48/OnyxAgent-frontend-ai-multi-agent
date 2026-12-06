@@ -32,6 +32,7 @@ import {
 
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
 const USE_CHAT = read("src/hooks/use-chat.ts");
+const RUNNER = read("src/lib/e2b/headless-agent.ts");
 const ROUTE = read("src/app/api/sandbox/route.ts");
 const EXEC_CONTROLLER = read("src/lib/e2b/exec-controller.ts");
 const LIFECYCLE = read("src/lib/e2b/lifecycle-client.ts");
@@ -137,8 +138,39 @@ describe("§9 matrix — every interruption row, pinned", () => {
     // The server-side pause guard double-checks BOTH processes.
     expect(ROUTE).toContain('pgrep -f "${SCHED_PGREP_PATTERN}"');
     expect(ROUTE).toContain('reason: "scheduler-armed"');
+    // V2 CONTINUATION: a probe that cannot run must NEVER fall through to
+    // pausing (a false pause kills a live run — the "progress shows but
+    // never continues" failure class).
+    expect(ROUTE).toContain('reason: "liveness-probe-failed"');
+    // V2 CONTINUATION: the exec lane (per-exec dirs) never writes the
+    // legacy agent_status.json the starting-run guard reads — the guard
+    // must probe the exec roots' OWN meta records for live states.
+    expect(ROUTE).toContain('reason: "exec-running"');
+    expect(ROUTE).toContain('/home/user/.onyx/exec/*/meta.json');
     // Rotation can never kill a sandbox with ANY live process.
     expect(ROUTE).toMatch(/rotation SKIPPED — \$\{blocking\.length\} live process/);
+  });
+
+  it("V2 continuation — the runner itself can never hang forever: every tool dispatch runs under a hard deadline and a stall watchdog lands an honest failure", () => {
+    // Bounded dispatch: the handler runs in a pool under a deadline — a
+    // hung tool returns an honest timeout result; the loop continues
+    // (verify-runner-v8.py row 5 proves it against the real Python).
+    expect(RUNNER).toContain("TOOL_DISPATCH_POOL = concurrent.futures.ThreadPoolExecutor");
+    expect(RUNNER).toContain(".result(timeout=deadline)");
+    expect(RUNNER).toContain('"error: tool timed out after %ds"');
+    // The stall watchdog: heartbeat freshness proves the PROCESS, not the
+    // RUN — a main thread hung with a beating heartbeat gets an honest
+    // failed(stalled) landing + process exit (row 6 proves it live).
+    expect(RUNNER).toContain("RUN_STALL_LIMIT_SECONDS");
+    expect(RUNNER).toContain('error_code="stalled"');
+    expect(RUNNER).toMatch(/os\._exit\(3\)/);
+    // The progress marker rides meta/status so the client can tell a
+    // progressing run from a zombie.
+    expect(RUNNER).toContain('"last_progress_at": _progress_ms()');
+    // CLIENT SECOND LINE: the adoption loop lands an honest failure after
+    // sustained no-progress polling while the run still claims running.
+    expect(DETACHED_RUN).toContain("createStallDetector(ADOPT_STALL_GRACE_MS)");
+    expect(DETACHED_RUN).toContain("stopped making progress");
   });
 
   it("the E2B lifecycle is owned by execution state, not connection state: rotation skips live processes (fail-safe) and cache eviction only kills >20h-stale sandboxes", () => {
