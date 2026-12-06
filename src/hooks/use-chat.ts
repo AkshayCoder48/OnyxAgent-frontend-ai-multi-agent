@@ -1449,7 +1449,15 @@ export function useChat(options: UseChatOptions = {}) {
           const resumeGenerationId =
             liveRow?.exec_id ?? liveRow?.id ?? fallbackRef?.runId ?? `resume_${turnId}`;
           if (bubble) {
-            execution.processor.adoptStreamingMessage(bubble.id, resumeGenerationId);
+            // HYDRATION MODE (the no-recap reattach): the replayed
+            // historical events RECONSTRUCT the original message state —
+            // restored reasoning blocks, tool cards and text — without
+            // presenting them as newly generated activity (no word-fade
+            // timelapse, no re-running pill). The processor flips to real
+            // streaming at the live edge; events after that stream normally.
+            execution.processor.adoptStreamingMessage(bubble.id, resumeGenerationId, {
+              hydrate: true,
+            });
           }
           const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
           const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);

@@ -1242,8 +1242,15 @@ export const MessageItem = React.memo(function MessageItem({
                   sources={sources}
                   genuiNodes={!streaming && it.partId === genuiHostPartId ? message.genui : undefined}
                   isStreaming={isTail}
-                  identityKey={it.partId}
                   message={message}
+                  // HYDRATION IDENTITY: while the message's state is being
+                  // reconstructed from replayed history (isHydrating), the
+                  // part streams under a SUFFIXED identity — the reveal
+                  // cache's pre-refresh entry for this part id must not
+                  // force the "finishing" drain (a word-fade recap of the
+                  // away-time content). The suffix drops at the live edge,
+                  // after which new words stream normally.
+                  identityKey={message.isHydrating ? `${it.partId}#hydrate` : it.partId}
                 />
               </React.Fragment>
             );

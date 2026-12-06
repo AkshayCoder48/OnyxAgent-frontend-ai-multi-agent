@@ -206,14 +206,20 @@ export function convertHistoryToAssistantMessage(
     }
   }
 
-  parts.push({
-    id: `part_${nanoid(8)}`,
-    type: "text",
-    content: finalText || "(the run finished without a final message)",
-  });
+  // The final text part only when one EXISTS — a tools-only round set
+  // lands its cards with no fabricated closing copy, and the empty case
+  // is handled by the caller (never a synthetic "(the run finished
+  // without a final message)" that wipes real streamed content).
+  if (finalText) {
+    parts.push({
+      id: `part_${nanoid(8)}`,
+      type: "text",
+      content: finalText,
+    });
+  }
 
   return {
-    content: finalText || "(the run finished without a final message)",
+    content: finalText,
     parts,
     toolCalls,
     failed: sawFailure,
@@ -1312,22 +1318,30 @@ async function landDetachedRun(
   let history: SandboxHistoryMessage[] = [];
   let sandboxTodos: unknown[] | null = null;
   if (client) {
-    try {
-      if (row.exec_id) {
-        // EXEC LANE: the execution's OWN persisted history (its own dir —
-        // the completed rounds + tool results of exactly this run).
-        const full = await client.execGet(row.exec_id, { includeHistory: true });
-        history = Array.isArray(full.history)
-          ? (full.history as SandboxHistoryMessage[])
-          : [];
-        sandboxTodos = (full.sandboxTodos as unknown[] | null) ?? null;
-      } else {
-        const full = await client.agentStatus({ includeHistory: true });
-        history = full.history ?? [];
-        sandboxTodos = full.sandboxTodos;
+    // RETRY (the missing-final-message fix): a single transient failure —
+    // the sandbox pausing at the landing moment, a cold auto-resume, a
+    // proxy blip — must never conclude "the run finished without a final
+    // message". One retry after a short delay.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (row.exec_id) {
+          // EXEC LANE: the execution's OWN persisted history (its own dir —
+          // the completed rounds + tool results of exactly this run).
+          const full = await client.execGet(row.exec_id, { includeHistory: true });
+          history = Array.isArray(full.history)
+            ? (full.history as SandboxHistoryMessage[])
+            : [];
+          sandboxTodos = (full.sandboxTodos as unknown[] | null) ?? null;
+        } else {
+          const full = await client.agentStatus({ includeHistory: true });
+          history = full.history ?? [];
+          sandboxTodos = full.sandboxTodos;
+        }
+        break;
+      } catch {
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 700));
+        // best-effort — land what we have
       }
-    } catch {
-      // best-effort — land what we have
     }
   }
 
@@ -1376,9 +1390,43 @@ async function landDetachedRun(
     (m) => m.role === "assistant" && (m.content ?? "").trim(),
   );
 
+  // PRESERVE-THE-STREAMED-MESSAGE (the "(the run finished without a final
+  // message)" wipe fix): the history fetch can still come back without the
+  // run's text (a sibling run in the shared sandbox rewrote
+  // chat_history.json, or both fetch attempts failed) — but the bubble row
+  // HOLDS the run's real generated state: the checkpointer cached the
+  // replayed content, reasoning blocks and tool cards into it the whole
+  // time. NEVER replace that with an empty/placeholder message. When the
+  // history has no final text, settle the EXISTING streamed state in place
+  // and only fall back to the history conversion when the bubble is empty
+  // too.
+  let preserveExisting = false;
+  if (!hasAssistantText && input.messageId) {
+    try {
+      const { conversationService: cs } = await import("@/lib/services");
+      const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
+        (r) => r.id === input.messageId,
+      );
+      const existingParts =
+        ((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? []);
+      const existingContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
+      if (existingContent || existingParts.length > 0) {
+        preserveExisting = true;
+      }
+    } catch {
+      // best-effort — fall through to the conversion
+    }
+  }
+
   // Honest closing copy for runs that never produced a final message.
   let content = converted.content;
   let parts: MessagePart[] = converted.parts;
+  if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && converted.parts.length === 0) {
+    // Truly nothing — no history text, no tools, no streamed bubble state:
+    // one honest line of fact (not a failure claim, not a summary).
+    content = "The run completed without producing a response.";
+    parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+  }
   if (finalStatus === "failed" && !hasAssistantText) {
     content = `The background run failed: ${runnerError ?? "it failed before producing a reply."}`;
     parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
@@ -1393,33 +1441,72 @@ async function landDetachedRun(
     ];
   }
 
+  // The tool calls the landing persists into the Dexie tool_calls table
+  // (the FILES footer / tool history). In the preserve path they come from
+  // the bubble's OWN streamed parts — the history conversion is empty by
+  // definition there.
+  let toolCallsToPersist = converted.toolCalls;
+  if (preserveExisting) {
+    try {
+      const { conversationService: cs } = await import("@/lib/services");
+      const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
+        (r) => r.id === input.messageId,
+      );
+      toolCallsToPersist = (((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? [])
+        .filter((p) => p.type === "tool" && p.toolCall)
+        .map((p) => (p as { toolCall: ToolCall }).toolCall));
+    } catch {
+      // best-effort — no tool rows on the preserve path
+      toolCallsToPersist = [];
+    }
+  }
+
   const now = Date.now();
   let resultMessageId: string | null = input.messageId;
   try {
     const { conversationService } = await import("@/lib/services");
     if (input.messageId) {
-      // LAND IN PLACE — rewrite the streaming placeholder bubble into the
-      // finished message (tool parts + final text + thinking + generation
-      // meta).
-      await conversationService.updateMessage(input.messageId, {
-        content,
-        parts,
-        thinking: converted.thinking || undefined,
-        is_streaming: false,
-        generation: {
-          startedAt: row.started_at,
-          completedAt: now,
-          durationMs: now - row.started_at,
-          failed: finalStatus === "failed",
-        },
-        exec_summary: execSummary ?? undefined,
-      } as never);
+      if (preserveExisting) {
+        // SETTLE IN PLACE (the never-wipe rule): the bubble's streamed
+        // content, reasoning blocks and tool cards ARE the run's real final
+        // state — keep them exactly as they streamed. Only the streaming
+        // flag + the generation summary change; the failure flag honestly
+        // marks a backend-confirmed failure (no synthetic copy on top of
+        // real content).
+        await conversationService.updateMessage(input.messageId, {
+          is_streaming: false,
+          generation: {
+            startedAt: row.started_at,
+            completedAt: now,
+            durationMs: now - row.started_at,
+            failed: finalStatus === "failed",
+          },
+          exec_summary: execSummary ?? undefined,
+        } as never);
+      } else {
+        // LAND IN PLACE — rewrite the streaming placeholder bubble into the
+        // finished message (tool parts + final text + thinking + generation
+        // meta).
+        await conversationService.updateMessage(input.messageId, {
+          content,
+          parts,
+          thinking: converted.thinking || undefined,
+          is_streaming: false,
+          generation: {
+            startedAt: row.started_at,
+            completedAt: now,
+            durationMs: now - row.started_at,
+            failed: finalStatus === "failed",
+          },
+          exec_summary: execSummary ?? undefined,
+        } as never);
+      }
       // Tool-call rows (Dexie tool_calls table) — same shape addMessage
       // writes, so the FILES footer / tool history keep working.
-      if (converted.toolCalls.length > 0) {
+      if (toolCallsToPersist.length > 0) {
         const db = getDB();
         await db.tool_calls.bulkAdd(
-          converted.toolCalls.map((tc) => ({
+          toolCallsToPersist.map((tc) => ({
             id: nanoid(),
             message_id: input.messageId!,
             tool_call_id: tc.id,

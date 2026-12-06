@@ -32,6 +32,13 @@ export interface ChatMessage {
   timestamp: Date;
   toolCalls?: ToolCall[];
   isStreaming?: boolean;
+  /** HYDRATION (the no-recap reattach): true while this message's state is
+   *  being RECONSTRUCTED from the execution's replayed historical events —
+   *  not newly generated activity. The typewriter renders pass-through (no
+   *  word-fade cascade over history) while true; the processor flips it off
+   *  at the live edge, after which new events stream normally. Transient,
+   *  store-only — never persisted. */
+  isHydrating?: boolean;
   /** Group ID for related messages in a multi-agent chain. */
   groupId?: string;
   /** IDs of attached files — kept for sending. Use ``files`` for rendering. */

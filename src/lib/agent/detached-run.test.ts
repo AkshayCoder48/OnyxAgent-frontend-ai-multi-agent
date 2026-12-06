@@ -86,16 +86,35 @@ describe("convertHistoryToAssistantMessage (the landing path)", () => {
     expect(out.failed).toBe(true); // the error: result marks the run
   });
 
-  it("reports honest copy when the run produced no final message", () => {
+  it("NEVER fabricates closing copy when the run produced no final message (the wipe fix)", () => {
     const history: SandboxHistoryMessage[] = [
       { role: "user", content: "hi" },
       { role: "assistant", content: "" },
     ];
     const out = convertHistoryToAssistantMessage(history);
-    expect(out.content).toBe("(the run finished without a final message)");
-    expect(out.parts.at(-1)).toMatchObject({ type: "text" });
+    // The old placeholder ("(the run finished without a final message)")
+    // REPLACED real streamed content at the landing — it is gone entirely.
+    // An empty history converts to an empty message; the landing decides
+    // what an honestly-empty run shows.
+    expect(out.content).toBe("");
+    expect(out.parts).toHaveLength(0);
     expect(out.toolCalls).toHaveLength(0);
     expect(out.failed).toBe(false);
+  });
+
+  it("a tools-only run keeps its cards with NO fabricated text part", () => {
+    const history: SandboxHistoryMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "c1", function: { name: "create_file", arguments: '{"path":"a.txt"}' } }],
+      },
+      { role: "tool", tool_call_id: "c1", content: "created a.txt" },
+    ];
+    const out = convertHistoryToAssistantMessage(history);
+    expect(out.parts).toHaveLength(1);
+    expect(out.parts[0]).toMatchObject({ type: "tool" });
+    expect(out.content).toBe("");
   });
 
   it("keeps only the LAST assistant text as the final message", () => {

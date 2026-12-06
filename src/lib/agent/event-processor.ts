@@ -62,6 +62,11 @@ function scheduleSearchIndexingFor(conversationId: string | null): void {
 /** STREAM-START GATE: one-time visual pause before a response begins
  *  visibly streaming — the request itself is never delayed. (Timeline PRD
  *  speed pass: 300ms → 120ms — “a bit faster, lower delay”.) */
+/** How long after the FIRST replayed event the live edge is declared —
+ * the SSE bridge forwards the whole historical backlog in one connect burst
+ * (the server's first poll), after which events arrive as they happen. */
+const HYDRATION_LIVE_EDGE_MS = 1800;
+
 const STREAM_START_DELAY_MS = 120;
 
 export interface AgentEventProcessorOptions {
@@ -161,8 +166,46 @@ export class AgentEventProcessor {
     this.currentUserMessageId = id;
   }
 
+  // ── HYDRATION MODE (the no-recap reattach) ────────────────────────────
+  /** While true, replayed historical events reconstruct the ORIGINAL
+   *  message state without presenting it as new activity: the streaming
+   *  message stays isStreaming:false (the typewriter renders pass-through —
+   *  full text instantly, no word-fade cascade over history — and the
+   *  working pill stays hidden). An armed live-edge timer flips the message
+   *  to REAL streaming shortly after the first replayed event, once the
+   *  replay burst has landed; events after that stream normally. A
+   *  terminal event during hydration settles the message in place instead
+   *  — the landing then owns the final state. */
+  private hydrating = false;
+  private hydrationTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private exitHydration(settled: boolean): void {
+    if (this.hydrationTimer !== null) {
+      clearTimeout(this.hydrationTimer);
+      this.hydrationTimer = null;
+    }
+    if (!this.hydrating) return;
+    this.hydrating = false;
+    const mid = this.currentMessageId;
+    if (!mid) return;
+    if (!this.store.getState().messages.some((m) => m.id === mid)) return;
+    this.store.getState().updateMessage(mid, (m) => ({
+      ...m,
+      isHydrating: false,
+      // Flip to REAL streaming only when the run is still going — a
+      // terminal event settles in place (never a working state on a
+      // finished message).
+      isStreaming: settled ? false : true,
+    }));
+  }
+
   /** Clear all pending timers (hub calls this when unregistering). */
   dispose(): void {
+    if (this.hydrationTimer !== null) {
+      clearTimeout(this.hydrationTimer);
+      this.hydrationTimer = null;
+    }
+    this.hydrating = false;
     for (const t of [this.textDeltaTimer, this.thinkingTimer, this.reasoningTimer, this.toolArgTimer, this.toolOutputTimer]) {
       if (t) clearTimeout(t);
     }
@@ -310,8 +353,17 @@ export class AgentEventProcessor {
    *  thinking parts, tool parts, text — a refresh shows ONE message
    *  continuing in place, never a frozen checkpoint bubble plus a
    *  duplicate live bubble below it, and never duplicated text. */
-  adoptStreamingMessage(messageId: string, generationId: string | null): void {
+  adoptStreamingMessage(
+    messageId: string,
+    generationId: string | null,
+    opts?: { hydrate?: boolean },
+  ): void {
     this.flush();
+    if (this.hydrationTimer !== null) {
+      clearTimeout(this.hydrationTimer);
+      this.hydrationTimer = null;
+    }
+    this.hydrating = opts?.hydrate === true;
     this.currentMessageId = messageId;
     this.currentMessageGeneration = generationId;
     if (generationId) this.activeGenerationId = generationId;
@@ -338,19 +390,35 @@ export class AgentEventProcessor {
         conversationId: this.opts.getConversationId() ?? undefined,
       });
     }
-    this.store.getState().updateMessage(messageId, (m) => ({
-      ...m,
-      // Empty slate — the replay re-appends every part with its own
-      // runner timestamps; the checkpointed copy in this row is stale
-      // the moment the first replayed event lands.
-      content: "",
-      parts: [],
-      thinking: "",
-      reasoning: "",
-      toolCalls: [],
-      isStreaming: true,
-      generation: undefined,
-    }));
+    this.store.getState().updateMessage(messageId, (m) =>
+      this.hydrating
+        ? {
+            ...m,
+            // HYDRATION (the no-recap reattach): KEEP the checkpointed
+            // state as the display base — the replay reconstructs the
+            // original timeline on top of it, and while it does the
+            // message renders SETTLED (isStreaming:false → the typewriter
+            // pass-through, no working pill): historical events must
+            // restore state, never replay as new activity. The live-edge
+            // timer (handle) flips this to real streaming once the
+            // replay burst has landed.
+            isStreaming: false,
+            isHydrating: true,
+          }
+        : {
+            ...m,
+            // Empty slate — the replay re-appends every part with its own
+            // runner timestamps; the checkpointed copy in this row is stale
+            // the moment the first replayed event lands.
+            content: "",
+            parts: [],
+            thinking: "",
+            reasoning: "",
+            toolCalls: [],
+            isStreaming: true,
+            generation: undefined,
+          },
+    );
   }
 
   // ── GENERATION SUMMARY ("Worked {time}" panel) ─────────────────────
@@ -446,6 +514,7 @@ export class AgentEventProcessor {
   /** Mark the streaming message's tool calls as stopped + finalize. Called
    *  by the hub's stop() — mirrors the old stopGeneration store mutations. */
   markStoppedByUser(): void {
+    this.exitHydration(true);
     if (this.currentMessageId) {
       const msgId = this.currentMessageId;
       const msg = this.store.getState().messages.find((m) => m.id === msgId);
@@ -488,6 +557,26 @@ export class AgentEventProcessor {
   handle = (wsEvent: WSEvent): void => {
     const eventGenId = getGenerationId(wsEvent);
     const activeGenId = this.activeGenerationId;
+
+    // ── HYDRATION LIVE-EDGE (the no-recap reattach): the replay burst
+    // lands back-to-back on one bridge connect; anything after it is LIVE.
+    // Arm on the first replayed event and flip to real streaming once the
+    // burst has had time to land; a terminal event settles in place
+    // instead (the landing owns the final state).
+    if (this.hydrating) {
+      const terminal =
+        wsEvent.type === "final_result" ||
+        wsEvent.type === "complete" ||
+        wsEvent.type === "error";
+      if (terminal) {
+        this.exitHydration(true);
+      } else if (this.hydrationTimer === null) {
+        this.hydrationTimer = setTimeout(() => {
+          this.hydrationTimer = null;
+          this.exitHydration(false);
+        }, HYDRATION_LIVE_EDGE_MS);
+      }
+    }
 
     // HONEST DURATIONS (bg-run replay fix): track the LATEST runner
     // wall-clock stamp seen on any event (`ts` rides text/reasoning deltas,

@@ -629,10 +629,19 @@ export function useWordTypewriter(
   ]);
 
   // ── Never-streamed pass-through (hydrated history) ─────────────────────
+  // RE-BASE (the no-recap reattach): a pass-through that GREW (hydration
+  // replay reconstructing the original message) must keep the engine's
+  // token refs pinned to the full text — otherwise a later `animate` flip
+  // (the live edge) would start the cascade from the mount-time seed and
+  // replay the whole hydrated base as a word-fade timelapse.
   React.useEffect(() => {
     if (animate || everAnimatedRef.current) return;
+    const tok = tokenizeWords(target, chunk);
+    tokRef.current = { tokens: tok, covered: target.length };
+    nTokRef.current = tok.length;
+    charsRef.current = target.length;
     setRevealChars((prev) => (prev >= target.length ? prev : target.length));
-  }, [animate, target]);
+  }, [animate, target, chunk]);
 
   const n = Math.min(revealChars, target.length);
   const text = animate || everAnimated ? target.slice(0, n) : target;
