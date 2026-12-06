@@ -1,4 +1,4 @@
-import type { GenUINode } from "@/lib/genui/types";
+import type { GenUINode, GenUIBlockEdit } from "@/lib/genui/types";
 
 export type MessageRole = "user" | "assistant" | "system";
 /** Rating values for message feedback. */
@@ -79,6 +79,12 @@ export interface ChatMessage {
    *  ``<<<genui>>>...<<</genui>>>`` block. Persisted to Dexie so the rich
    *  components survive reloads. Rendered by ``GenUIBlock`` after the text. */
   genui?: GenUINode[];
+  /** Manual GenUI source edits (View Code editor) — one entry per edited
+   *  block, keyed by the block's ordinal in the message text. The edited
+   *  JSON is ALSO rewritten into the message ``content`` (the single source
+   *  of truth for rendering); this field keeps the recoverable original +
+   *  version history. See lib/genui/edits.ts. */
+  genui_edits?: GenUIBlockEdit[];
   /** GENERATION SUMMARY (the "Worked {time}" panel): stamped by the event
    *  processor the moment the turn settles — completed, failed, or stopped.
    *  Persisted with the message so reopening the chat shows the same

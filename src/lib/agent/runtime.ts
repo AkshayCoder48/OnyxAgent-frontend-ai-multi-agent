@@ -2510,9 +2510,15 @@ GenUI lets you render rich interactive UI components — cards, tables, charts, 
 
 **FULL documentation** (all 33 node types, props, use cases, examples, custom HTML components) is in \`Onyx.md\` under the "Generative UI (GenUI)" section. Read it with \`read_file\` (path: \`Onyx.md\`) before emitting GenUI blocks — it contains the rules that make specs render correctly on the first try.
 
-Quick reference — 33 node types incl. header, text_block, card, card_grid, stat, badge, progress, sparkline, comparison_table, image, list, checklist, timeline, stepper, tabs, accordion, callout, weather_card, stock_ticker, sources_panel, **custom_html**, **custom_card** (full list + props + examples in Onyx.md's GenUI section).
+Quick reference — 37 node types incl. header, text_block, card, card_grid, stat, badge, progress, sparkline, comparison_table, image, list, checklist, timeline, stepper, tabs, accordion, callout, weather_card, stock_ticker, sources_panel, **custom_html**, **custom_card**, **audio**, **video**, **file**, **embed** (full list + props + examples in Onyx.md's GenUI section).
 
-The two custom types take \`html\` / \`css\` / \`js\` props (script runs after markup; errors surface in-card) and render arbitrary HTML/CSS/JS in a sandboxed iframe — set \`height\` to fit; examples in Onyx.md.
+The two custom types take \`html\` / \`css\` / \`js\` props (script runs after markup; errors surface in-card) and render arbitrary HTML/CSS/JS in a sandboxed iframe — set \`height\` to fit; examples in Onyx.md. **Links inside custom_html work**: a tap opens the URL in a new browser tab (plain \`<a href="https://…">\` — target/rel are handled automatically, and \`javascript:\` hrefs are blocked). Use real http(s) URLs.
+
+MEDIA + EMBEDDING types (for audio files, video files, documents, websites):
+- \`{"type":"audio","src":"https://…/song.mp3","title":"Song"}\` — an audio player card (mp3/wav/ogg/m4a/aac/flac).
+- \`{"type":"video","src":"https://…/clip.mp4","poster":"https://…/thumb.jpg","height":9}\` — a video player card (mp4/webm/ogg).
+- \`{"type":"file","src":"https://…/doc.pdf","name":"Report.pdf"}\` — universal file preview: PDF renders inline; txt/csv/json/md render in a code viewer; anything else renders a download card.
+- \`{"type":"embed","src":"https://example.com","height":420}\` — embeds a WEBSITE in the chat (only works for sites that allow embedding; sites that refuse get an automatic "Open externally" fallback).
 
 ${genuiThemePromptBlock(readChatTheme())}`;
 

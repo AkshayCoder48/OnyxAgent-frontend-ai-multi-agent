@@ -65,6 +65,13 @@ const LOADERS: Record<string, () => Promise<{ default: ComponentType<GenUICompon
   stock_ticker: () => import("./StockTicker"),
   custom_html: () => import("./CustomHTML"),
   custom_card: () => import("./CustomCard"),
+  // Media family (GenUI media PRD §3) — native players + file previews,
+  // all sharing the media-shared chrome + the media.ts URL gate.
+  audio: () => import("./Audio"),
+  video: () => import("./Video"),
+  file: () => import("./FilePreview"),
+  // External website embedding (PRD §2) — iframe + Open-externally fallback.
+  embed: () => import("./Embed"),
   root: () => import("./Root"),
   unknown_json: () => import("./UnknownFallback"),
 };

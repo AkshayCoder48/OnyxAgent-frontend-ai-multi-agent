@@ -57,3 +57,21 @@ export interface ProcessTextDeltaResult {
    *  sentinel seen yet). The UI uses this to show a shimmer placeholder. */
   inGenUI: boolean;
 }
+
+/** A manual source edit of ONE GenUI block (View Code editor, PRD §5–7).
+ *  Persisted on the message row so edits survive refreshes and chat
+ *  switching. `blockIndex` is the 0-based ordinal of the `<<<genui>>>`
+ *  block inside the message text — the identity that ties an edit to the
+ *  exact block it belongs to (never the wrong message or block). */
+export interface GenUIBlockEdit {
+  blockIndex: number;
+  /** The current edited JSON source (between the sentinels). */
+  source: string;
+  /** The FIRST-GENERATED source, frozen at the first edit — the recoverable
+   *  original "Reset" restores to. Never overwritten by later edits. */
+  originalSource: string;
+  /** ISO timestamp of the last edit. */
+  editedAt: string;
+  /** Version history (newest last), bounded — see edits.ts MAX_HISTORY. */
+  history: { source: string; editedAt: string }[];
+}

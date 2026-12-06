@@ -31,6 +31,8 @@ import {
 } from "@/components/assistant-ui/elements";
 import { ResearchPanel } from "./research-panel";
 import { GenUICreationGate } from "@/components/genui/GenUICreationGate";
+import { ViewCodeButton } from "@/components/genui/ViewCodeButton";
+const GenUIEditor = React.lazy(() => import("@/components/genui/GenUIEditor"));
 import { useGenUIFromText } from "@/hooks/useGenUIStream";
 import { extractGenUINodes } from "@/lib/genui/stream-parser";
 import type { GenUINode } from "@/lib/genui/types";
@@ -224,6 +226,7 @@ function TextBubble({
   genuiNodes,
   isStreaming,
   identityKey,
+  message,
 }: {
   text: string;
   showCursor: boolean;
@@ -242,6 +245,10 @@ function TextBubble({
    *  typewriter resume instead of replaying after a mid-stream remount
    *  (reconnect / route change, OnyxAgent stream spec §24). */
   identityKey?: string;
+  /** The owning message (assistant turns) — powers the GenUI View Code
+   *  editor: source extraction, per-block edit persistence. User turns
+   *  and legacy callers may omit it (no editor affordance then). */
+  message?: ChatMessage;
 }) {
   // WORD-FADE STREAM (user spec: "every word will stream and fade
   // synchronously"): while this bubble streams, the text is buffered and
@@ -278,6 +285,11 @@ function TextBubble({
     return () => window.clearTimeout(t);
   }, [isStreaming, animating]);
   const streamActive = Boolean(isStreaming) || streamGrace;
+
+  // GenUI View Code editor (rendering PRD §5-7): which block of THIS
+  // message is open in the editor (block ordinal, not array index). The
+  // editor is a lazy portal — only mounted when a block is open.
+  const [editingBlock, setEditingBlock] = React.useState<number | null>(null);
 
   // Parse the text for `<<<genui>>>` sentinels. Returns ordered segments
   // (text / genui / text / genui / ...) so interleaved text between multiple
@@ -391,6 +403,7 @@ function TextBubble({
   // Determine if cursor should show on the last text segment
   const lastTextIdx = renderSegments.map((s) => s.type).lastIndexOf("text");
 
+  let genuiSeen = 0;
   return (
     <div className="relative w-full max-w-full break-words">
       {renderSegments.map((seg, i) => {
@@ -420,12 +433,36 @@ function TextBubble({
         // thinking-UI-style "Creating …" line stands in (NO shimmer
         // placeholder card); when the spec completes it cross-fades into the
         // rendered block (creation line blurs out as the block blur-in).
+        //
+        // VIEW CODE (rendering PRD §5): completed blocks carry a hover /
+        // touch "View Code" button bound to THIS block's ordinal inside the
+        // message — the editor's identity for save/persistence.
+        const blockOrdinal = genuiSeen++;
+        const blockEdited = Boolean(
+          message?.genui_edits?.some((e) => e.blockIndex === blockOrdinal),
+        );
         return (
-          <div key={i} className={cn(i > 0 && "mt-3")}>
+          <div key={i} className={cn("group/genui relative", i > 0 && "mt-3")}>
+            {!seg.streaming && message ? (
+              <ViewCodeButton
+                edited={blockEdited}
+                onClick={() => setEditingBlock(blockOrdinal)}
+              />
+            ) : null}
             <GenUICreationGate spec={seg.spec} streaming={seg.streaming} />
           </div>
         );
       })}
+      {editingBlock !== null && message ? (
+        <React.Suspense fallback={null}>
+          <GenUIEditor
+            open
+            onClose={() => setEditingBlock(null)}
+            message={message}
+            blockIndex={editingBlock}
+          />
+        </React.Suspense>
+      ) : null}
     </div>
   );
 }
@@ -1206,6 +1243,7 @@ export const MessageItem = React.memo(function MessageItem({
                   genuiNodes={!streaming && it.partId === genuiHostPartId ? message.genui : undefined}
                   isStreaming={isTail}
                   identityKey={it.partId}
+                  message={message}
                 />
               </React.Fragment>
             );
@@ -1287,6 +1325,7 @@ export const MessageItem = React.memo(function MessageItem({
                     genuiNodes={!message.isStreaming ? message.genui : undefined}
                     isStreaming={Boolean(message.isStreaming)}
                     identityKey={message.id}
+                    message={message}
                   />
                 ) : null}
                 {/* No bar (a pure-text turn) — the status circle narrates. */}

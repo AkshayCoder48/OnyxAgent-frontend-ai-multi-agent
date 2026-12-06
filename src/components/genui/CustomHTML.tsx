@@ -86,6 +86,60 @@ ${js}
 `;
 }
 
+/**
+ * The link normalizer injected into EVERY custom_html iframe document
+ * (GenUI PRD §2 — external links must open their destination when tapped).
+ *
+ * Without `allow-popups` on the sandbox, a tap on `<a href="https://…">` did
+ * NOTHING — the sandboxed iframe may not open new browsing contexts at all.
+ * The iframe now runs with `allow-scripts allow-popups
+ * allow-popups-to-escape-sandbox` (still NO allow-same-origin — the widget
+ * can never touch the parent page's DOM/cookies/storage), and this script
+ * makes links well-behaved inside it:
+ *
+ *   - Anchors are force-opened as NEW TABS (`target="_blank"` + a document
+ *     `<base target="_blank">` default) — the navigation escapes the
+ *     sandbox as a normal top-level tab, never inside the little iframe.
+ *   - `javascript:` / `vbscript:` / `data:` hrefs are neutralized
+ *     (PRD §9 security — no scheme smuggling into the user's browser).
+ *   - Modifier + middle clicks keep browser-native behavior.
+ *   - `window.open(...)` is passed through for widgets that use it.
+ */
+const LINK_NORMALIZER = `<base target="_blank" rel="noopener noreferrer">
+<script>
+(function () {
+  'use strict';
+  var BLOCKED = /^(javascript|vbscript|file):/i;
+  function isHttpHref(h) {
+    try { var u = new URL(h, location.href); return u.protocol === 'http:' || u.protocol === 'https:'; }
+    catch (e) { return false; }
+  }
+  function normalize(el) {
+    if (!el || el.tagName !== 'A') return;
+    var href = el.getAttribute('href') || '';
+    if (!href) return;
+    if (BLOCKED.test(href.trim()) || href.trim().toLowerCase().indexOf('data:') === 0) {
+      el.setAttribute('href', '#');
+      el.setAttribute('data-genui-blocked', 'true');
+      el.addEventListener('click', function (e) { e.preventDefault(); });
+      return;
+    }
+    // Relative or absolute http(s) → open as a real top-level tab.
+    el.setAttribute('target', '_blank');
+    el.setAttribute('rel', 'noopener noreferrer');
+  }
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
+    var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (el) normalize(el);
+    // A link inside a BUTTON (or other clickable container) must not also
+    // trigger the parent's action: stop the bubble once we've normalized.
+    if (el) e.stopPropagation();
+  }, true);
+})();
+</script>`;
+
 export function CustomHTML({ props, streaming }: GenUIComponentProps) {
   const html = str(props.html);
   const js = extractJs(props);
@@ -123,7 +177,7 @@ export function CustomHTML({ props, streaming }: GenUIComponentProps) {
     ? (() => {
         let doc = html;
         // Inject theme vars + custom css into <head> (or create one).
-        const headInject = `<style>:root{${themeVars}}body{background:var(--chat-background);color:var(--chat-foreground);}</style>${customStyle}`;
+        const headInject = `${LINK_NORMALIZER}<style>:root{${themeVars}}body{background:var(--chat-background);color:var(--chat-foreground);}</style>${customStyle}`;
         if (/<head(\s[^>]*)?>/i.test(doc)) {
           doc = doc.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${headInject}`);
         } else {
@@ -144,7 +198,7 @@ export function CustomHTML({ props, streaming }: GenUIComponentProps) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
+${LINK_NORMALIZER}<style>
   :root { ${themeVars} }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -186,7 +240,7 @@ ${customScript}</body>
       <div className="bg-background overflow-hidden rounded-xl border">
         <iframe
           srcDoc={docContent}
-          sandbox="allow-scripts"
+          sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
           className="w-full border-0"
           style={{ height: `${height}px`, width, background: "transparent" }}
           title={title || "Custom widget"}

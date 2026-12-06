@@ -565,6 +565,68 @@ export function buildTextSegments(
 /** Extract + validate GenUI nodes from a message's full text — used by the
  *  persistence path (message.genui) with COMPLETE semantics: unterminated
  *  blocks (wrong close marker) parse via the tolerant fallbacks. */
+/* ── GenUI source extraction / replacement (View Code + live editing) ──────
+ *
+ * The "actual source" of a GenUI block is the raw JSON between the sentinels
+ * in the message text — not a reconstruction. These helpers give the View
+ * Code editor exactly that, per block, and rewrite one block's source in
+ * place so an edited preview persists through the normal render pipeline
+ * (the message text stays the single source of truth). */
+
+/** The raw JSON source of every `<<<genui>>>` block in `text`, in order.
+ *  Unterminated blocks (streaming) are skipped — an editor needs a closed
+ *  block. A block whose "close" was a wrongly-written second open sentinel
+ *  is still captured (findBlockEnd treats it as the close). */
+export function extractGenUIBlockSources(text: string): string[] {
+  if (!text || !text.includes(GENUI_OPEN)) return [];
+  const sources: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const openIdx = text.indexOf(GENUI_OPEN, cursor);
+    if (openIdx === -1) break;
+    const jsonStart = openIdx + GENUI_OPEN.length;
+    // complete=false: an UNTERMINATED (streaming) block is never editable —
+    // skip it (and everything after it).
+    const { closeIdx, closed } = findBlockEnd(text, jsonStart, false);
+    if (!closed || closeIdx < jsonStart) {
+      break;
+    }
+    sources.push(text.slice(jsonStart, closeIdx).trim());
+    cursor = closeIdx + GENUI_CLOSE.length;
+  }
+  return sources;
+}
+
+/** Replace the source of the `blockIndex`-th GenUI block (0-based) in
+ *  `text` with `newSource`. Returns the original text when the block does
+ *  not exist. The sentinels themselves are preserved. */
+export function replaceGenUIBlockSource(
+  text: string,
+  blockIndex: number,
+  newSource: string,
+): string {
+  if (!text || !text.includes(GENUI_OPEN)) return text;
+  let cursor = 0;
+  let idx = 0;
+  while (cursor < text.length) {
+    const openIdx = text.indexOf(GENUI_OPEN, cursor);
+    if (openIdx === -1) break;
+    const jsonStart = openIdx + GENUI_OPEN.length;
+    const { closeIdx, closed } = findBlockEnd(text, jsonStart, false);
+    if (!closed || closeIdx < jsonStart) break;
+    if (idx === blockIndex) {
+      return (
+        text.slice(0, jsonStart) +
+        "\n" + newSource.trim() + "\n" +
+        text.slice(closeIdx)
+      );
+    }
+    idx++;
+    cursor = closeIdx + GENUI_CLOSE.length;
+  }
+  return text;
+}
+
 export function extractGenUINodes(fullText: string): GenUINode[] | null {
   if (!fullText || !fullText.includes(GENUI_OPEN)) return null;
   const segments = buildTextSegments(fullText, undefined, true);

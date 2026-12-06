@@ -1,7 +1,5 @@
 "use client";
 
-import { ShineBorder } from "@/components/ui/shine-border";
-
 import * as React from "react";
 import { cn } from "@/lib/utils";
 import type { GenUINode, GenUISpec } from "@/lib/genui/types";
@@ -77,9 +75,10 @@ export function GenUICreationGate({
   return (
     <div className="relative">
       {showBlock ? (
-        // SHINE BORDER — AI-generated visual preview (Magic UI PRD §12).
+        // NO shine/glow wrapper (GenUI rendering PRD §4: no border beam, no
+        // animated border, no outer glow on the preview) — just the block
+        // entrance blur. Component styles INSIDE the spec stay untouched.
         <div className="mb-blur-in relative">
-          <ShineBorder />
           <GenUIBlock spec={spec!} streaming={false} />
         </div>
       ) : null}

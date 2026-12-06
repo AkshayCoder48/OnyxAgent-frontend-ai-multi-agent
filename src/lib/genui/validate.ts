@@ -17,8 +17,10 @@ import type { GenUINode, GenUISpec } from "./types";
 /** Maximum nesting depth for the node tree. */
 export const MAX_DEPTH = 4;
 
-/** URL schemes allowed in GenUI specs. */
-const ALLOWED_URL_SCHEMES = ["https:", "http:", "data:image/"];
+/** URL schemes allowed in GenUI specs. `blob:` is included so Onyx-generated
+ * files (object URLs) render; the media renderers re-gate everything through
+ * lib/genui/media.ts `normalizeMediaUrl` anyway. */
+const ALLOWED_URL_SCHEMES = ["https:", "http:", "data:image/", "blob:"];
 
 /** Known URL-bearing prop names per type. Used for URL sanitization.
  * Includes all common aliases the AI might use. */
@@ -27,6 +29,13 @@ const URL_PROPS_BY_TYPE: Record<string, string[]> = {
   sources_panel: [],
   card: ["href", "url"],
   agent_card: ["avatar", "avatarUrl", "href", "url"],
+  // Media family (GenUI media PRD): one URL gate for the whole family —
+  // see lib/genui/media.ts normalizeMediaUrl (also used inside the
+  // renderers so an unlisted alias can never smuggle a javascript: URL).
+  audio: ["src", "url", "href", "source"],
+  video: ["src", "url", "href", "source", "poster", "posterUrl", "thumbnail"],
+  file: ["src", "url", "href", "source", "downloadUrl"],
+  embed: ["src", "url", "href", "source"],
 };
 
 /** Allow-list of string prop names per type. Anything not listed is dropped.
@@ -78,6 +87,20 @@ const ALLOWED_PROPS_BY_TYPE: Record<string, string[]> = {
   // Root wrapper — the AI sometimes emits {"type":"root","children":[...]}.
   // Treated as a passthrough: no props, just renders children.
   root: [],
+  // ── Media family (GenUI media PRD) ──────────────────────────────────────
+  // audio: an <audio> player card. `src` is validated (URL_PROPS_BY_TYPE);
+  // mime/size are hints for display; controls are always on.
+  audio: ["src", "url", "href", "source", "title", "name", "label", "mime", "mimeType", "mime_type", "size", "bytes", "autoplay", "loop", "description"],
+  // video: a <video> player card (native controls: play/pause, seek,
+  // volume, fullscreen). `poster` is the poster/thumbnail image URL.
+  video: ["src", "url", "href", "source", "title", "name", "label", "poster", "posterUrl", "thumbnail", "thumb", "mime", "mimeType", "mime_type", "size", "bytes", "width", "height", "autoplay", "loop", "muted", "description"],
+  // file: universal file preview — PDF renders in a viewer, text/csv/json/md
+  // render inline, everything else renders a download card. Never a broken
+  // preview for an unsupported format.
+  file: ["src", "url", "href", "source", "downloadUrl", "title", "name", "filename", "label", "mime", "mimeType", "mime_type", "size", "bytes", "kind", "type", "description"],
+  // embed: external website embedding (iframe) — only for sites that permit
+  // it; blocked sites fall back to an "Open externally" card.
+  embed: ["src", "url", "href", "source", "title", "name", "label", "height", "width", "allowFullscreen", "fullscreen"],
   unknown_json: ["__raw", "__type"],
 };
 

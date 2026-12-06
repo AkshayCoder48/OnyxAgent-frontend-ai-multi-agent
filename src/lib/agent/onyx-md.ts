@@ -280,7 +280,7 @@ Wrap multiple nodes in \`{"nodes":[ ... ]}\`. A single bare object also works. \
 
 ---
 
-## The component catalog (33 types)
+## The component catalog (37 types)
 
 ### Layout & structure
 
@@ -517,11 +517,37 @@ You may put everything inline in \`html\` (with \`<style>\`/\`<script>\` tags) O
  "js":"document.getElementById('go').onclick=function(){var w=+document.getElementById('w').value,h=+document.getElementById('h').value;document.getElementById('r').textContent=w&&h?'BMI: '+(w/(h*h)).toFixed(1):'Enter values';};"}
 \`\`\`
 
-**33. unknown_json** — automatic fallback; never emit manually.
+**33. audio** — an audio player card (native controls: play/pause, seek, volume). Props: \`src\` (required, direct mp3/wav/ogg/m4a/aac/flac URL), \`title\`, \`mime\`, \`size\`.
+
+\`\`\`json
+{"type":"audio","src":"https://example.com/podcast-ep1.mp3","title":"Podcast — Episode 1","size":10485760}
+\`\`\`
+
+**34. video** — a video player card (native controls incl. fullscreen; responsive). Props: \`src\` (required, direct mp4/webm/ogg video URL), \`poster\` (thumbnail image URL), \`title\`, \`width\`/\`height\` (aspect), \`mime\`, \`size\`.
+
+\`\`\`json
+{"type":"video","src":"https://example.com/demo.mp4","poster":"https://example.com/thumb.jpg","title":"Product demo","height":9}
+\`\`\`
+
+**35. file** — universal file preview. PDF renders inline; txt/csv/json/md render in a code viewer; any other format renders a clean download card (never a broken preview). Props: \`src\` (required), \`name\`, \`mime\`, \`size\`.
+
+\`\`\`json
+{"type":"file","src":"https://example.com/report.pdf","name":"Q3 Report.pdf","mime":"application/pdf","size":524288}
+\`\`\`
+
+**36. embed** — embeds an external WEBSITE in the chat (iframe). Only sites that ALLOW embedding render inline; sites that refuse (X-Frame-Options/CSP) automatically get an "Open externally" fallback card — never try to bypass. Props: \`src\` (required, http/https only), \`title\`, \`height\` (default 420), \`width\`, \`allowFullscreen\`.
+
+\`\`\`json
+{"type":"embed","src":"https://example.com","title":"Example site","height":420}
+\`\`\`
+
+**37. unknown_json** — automatic fallback; never emit manually.
 
 ---
 
 ## THE custom_html / custom_card DEEP GUIDE
+
+**Links work in custom_html:** a tap on \<a href="https://…"\> opens the URL in a NEW BROWSER TAB (target/rel are added automatically; \`javascript:\` URLs are blocked). Use plain real http(s) URLs — no special handling needed. Middle/ctrl/cmd clicks behave natively.
 
 This is where GenUI becomes unlimited. The widget runs in a sandboxed iframe with \`allow-scripts\` (no access to the parent page, cookies, or storage — safe by design). Use it for games, calculators, demos, visualizations, simulations, timers, drawing pads — anything.
 
