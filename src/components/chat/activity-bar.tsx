@@ -254,7 +254,7 @@ export function ActivityBar({
         )}
         <span
           className={cn(
-            "min-w-0 truncate text-sm font-medium",
+            "line-clamp-2 min-w-0 break-words text-sm font-medium",
             failed ? "text-destructive/90" : "text-muted-foreground",
           )}
         >

@@ -132,9 +132,41 @@ function toolCaption(name: string, args: Record<string, unknown> | undefined): s
 }
 
 /**
+ * The LIVE REASONING TAIL — the model's actual current sentence, quoted in
+ * the collapsed bar while it thinks. This is the model's OWN streamed
+ * output (not a fabricated narration, not private internal plumbing): the
+ * user sees what the AI is genuinely working through, updating
+ * continuously as it streams. Derived from the message's own parts — no
+ * API round-trip, no rotating canned phrases.
+ */
+function reasoningTailOf(part: { content?: unknown } | undefined, max = 150): string | null {
+  const raw = typeof part?.content === "string" ? part.content : "";
+  // The current (possibly mid-sentence) tail: keep the last couple of
+  // sentences worth of chars, strip markdown noise.
+  const cleaned = raw
+    .replace(/\s+/g, " ")
+    .replace(/^[#>*`\-\s]+/, "")
+    .trim();
+  if (!cleaned) return null;
+  const tail = cleaned.length > max ? cleaned.slice(cleaned.length - max).trim() : cleaned;
+  return tail || null;
+}
+
+/**
  * Derive the CURRENT status caption for a streaming assistant message.
  * Settled messages (and non-assistant messages) return null — the caller
  * renders no live circle for them.
+ *
+ * Caption priority (all derived from REAL state — never a rotation):
+ *   1. A tool call executing → the arg-aware tool caption ("Searching
+ *      \"dragons\"", "Browsing example.com", "Running code").
+ *   2. The reasoning stream open → the model's OWN live reasoning tail
+ *      (its actual current sentence — AI-generated activity text, not the
+ *      generic "Thinking").
+ *   3. The answer tail streaming → "Writing".
+ *   4. Between rounds / before the first part → phase-aware openers
+ *      ("Understanding your request..." on round 1, "Continuing — round
+ *      N..." later).
  */
 export function statusCaptionFor(message: ChatMessage): string | null {
   if (message.role !== "assistant" || !message.isStreaming) return null;
@@ -154,20 +186,29 @@ export function statusCaptionFor(message: ChatMessage): string | null {
     break; // the LAST tool part is settled — no live tool
   }
 
-  // 2. Reasoning stream open → Thinking (the circle stays; caption reads
-  //    "Thinking" exactly like the pre-thinking state — continuity).
   const last = parts[parts.length - 1];
+
+  // 2. Reasoning stream open → the model's LIVE reasoning sentence (its
+  //    own streamed words) — never the generic "Thinking" label.
   if (
     parts.length > 0 &&
     (last?.type === "thinking" || last?.type === "reasoning") &&
-    last.reasoningEndedAt === undefined
+    (last as { reasoningEndedAt?: number }).reasoningEndedAt === undefined
   ) {
-    return "Thinking";
+    const tail = reasoningTailOf(last as { content?: unknown });
+    if (tail) return tail;
+    // Reasoning just opened, nothing streamed yet — the phase-aware opener.
+    const round = (last as { round?: number }).round ?? 1;
+    return round > 1 ? `Continuing — round ${round}…` : "Understanding your request…";
   }
 
   // 3. The tail is answer text → Writing.
   if (last?.type === "text" && last.content) return "Writing";
 
-  // 4. Between rounds / opening round → Thinking.
-  return "Thinking";
+  // 4. Between rounds / opening round → phase-aware, honest openers.
+  const lastRound = Math.max(
+    0,
+    ...parts.map((p) => (typeof (p as { round?: number }).round === "number" ? (p as { round?: number }).round ?? 0 : 0)),
+  );
+  return lastRound > 0 ? `Continuing — round ${lastRound + 1}…` : "Understanding your request…";
 }

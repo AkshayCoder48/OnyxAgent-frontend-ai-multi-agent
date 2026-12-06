@@ -118,7 +118,10 @@ describe("§9 matrix — every interruption row, pinned", () => {
     expect(liveStart).toBeGreaterThan(-1);
     const liveCall = USE_CHAT.slice(liveStart, USE_CHAT.indexOf("executionHub.finishExecution", liveStart));
     expect(liveCall).toMatch(/const feed = sandboxEventFeeder/);
-    expect(liveCall).toMatch(/onEvent: feed/);
+    // The live onEvent feeds the processor AND dispatches browser_tool_call
+    // events to the bridge executor (bridged registry tools — ask_user,
+    // memories, subagents — run in this tab while the runner polls).
+    expect(liveCall).toMatch(/feed\(ev\);\s*\n\s*dispatchBridgeCall\(ev\);/);
     // The live poll NEVER writes streamed content into the bubble — the
     // processor owns the timeline; the poll is only the terminal watchdog.
     expect(liveCall).not.toContain("writeBubbleStatus");
@@ -129,7 +132,10 @@ describe("§9 matrix — every interruption row, pinned", () => {
     expect(adoptStart).toBeGreaterThan(-1);
     const adoptLane = USE_CHAT.slice(adoptStart, USE_CHAT.indexOf("if (!result.cancelled)", adoptStart));
     expect(adoptLane).toMatch(/adoptStreamingMessage/);
-    expect(adoptLane).toMatch(/onEvent: feed/);
+    // The reattach onEvent feeds the processor AND dispatches bridge
+    // calls (a bridged ask_user asked before the refresh replays here —
+    // the card re-renders, the same run resumes with the answer).
+    expect(adoptLane).toMatch(/feed\(ev\);\s*\n\s*bridgeDispatch\(ev\);/);
   });
 
   it("Close browser / close mobile app / lose internet → execution continues: the execution is a detached OS process in the sandbox; the runner needs no viewer (zero-client harness row) and the pagehide pause skips protected sandboxes", () => {

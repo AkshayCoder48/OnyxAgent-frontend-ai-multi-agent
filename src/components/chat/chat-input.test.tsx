@@ -90,6 +90,23 @@ describe("composer redesign (PRD §5)", () => {
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
   });
 
+  it("STOP ONLY during background execution — NO Pause button next to Stop (user directive)", () => {
+    const onStop = vi.fn();
+    setup({ isProcessing: false, onStop, bgExecutionPhase: "running" });
+
+    // Exactly ONE execution control: the Stop square (the same morph the
+    // foreground path uses — one consistent Stop for every live phase).
+    expect(screen.getByRole("button", { name: "Stop generating" })).toBeTruthy();
+    // The Pause twin is gone — no pause label, no pause-looking control.
+    expect(screen.queryByRole("button", { name: "Pause execution" })).toBeNull();
+    expect(screen.queryByTitle(/Pause/)).toBeNull();
+  });
+
+  it("a PAUSED run renders no Resume button in the prompt box (Settings owns the lifecycle)", () => {
+    setup({ bgExecutionPhase: "paused" });
+    expect(screen.queryByRole("button", { name: "Resume execution" })).toBeNull();
+  });
+
   it("Enter sends, Shift+Enter does not (keyboard contract intact)", () => {
     const { onSend } = setup();
     const textarea = screen.getByLabelText(/Reply to OnyxAgent/);

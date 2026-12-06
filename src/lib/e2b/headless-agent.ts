@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 8;
+export const HEADLESS_RUNNER_VERSION = 9;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -76,6 +76,45 @@ export const AGENT_EVENTS_PATH = "/home/user/agent_events.jsonl";
 export const BACKGROUND_LOG_PATH = "/home/user/background.log";
 export const SANDBOX_TODOS_PATH = "/home/user/todos.json";
 export const CRON_LOG_PATH = "/home/user/cron_output.log";
+
+/**
+ * The runner's NATIVE tool surface — the single source of parity between
+ * this runner script and the app's dispatch (collectBridgeableTools
+ * excludes exactly these names so a tool is never BOTH native and
+ * bridged, and a native tool is never duplicated through the bridge).
+ * web_search + web_fetch run NATIVELY inside the sandbox (the search leg
+ * is server-proxied through app_url's /api/ddg-search; the fetch leg is
+ * the sandbox's own egress) so research works with NO browser connected.
+ */
+export const RUNNER_NATIVE_TOOL_NAMES = [
+  "run_terminal",
+  "create_file",
+  "write_file",
+  "read_file",
+  "edit_file",
+  "list_folder",
+  "manage_todo",
+  "web_search",
+  "web_fetch",
+] as const;
+
+/**
+ * Names the dispatch EXCLUDES from the browser bridge. The native surface
+ * above PLUS the registry umbrellas whose whole capability it already
+ * covers (files / web / code_exec / todos — the runner has native granular
+ * ops for every one of those actions). Shipping those umbrellas bridged
+ * would duplicate every capability with a browser-dependent twin that
+ * errors when no tab is open. Everything else (ask_user, subagents,
+ * memory, media, schedule, integrations, chats, workspace, custom tools…)
+ * bridges to the real registry handlers.
+ */
+export const RUNNER_BRIDGE_EXCLUDED_NAMES = [
+  ...RUNNER_NATIVE_TOOL_NAMES,
+  "files",
+  "web",
+  "code_exec",
+  "todos",
+] as const;
 
 /** pgrep pattern for the runner process (bracket trick: the pattern never
  *  matches the probing shell's own cmdline). */
@@ -123,6 +162,7 @@ export const HEADLESS_RUNNER_PY = String.raw`#!/usr/bin/env python3
 import concurrent.futures
 import json
 import os
+import re as _re
 import subprocess
 import sys
 import threading
@@ -284,6 +324,35 @@ TOOLS = [
                     "status": {"type": "string", "enum": ["not_planned", "in_progress", "done", "not_done"]},
                 },
                 "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for current information — news, docs, prices, library APIs, anything you cannot verify from context. Runs through the app's server-side search proxy (LangSearch/Miklium/DuckDuckGo fallbacks). ALWAYS prefer this over answering from stale training data; time-sensitive or unverifiable claims REQUIRE it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query (keywords work better than sentences)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Fetch a web page and return its readable text (HTML is stripped). The DEFAULT for reading articles, documentation pages and JSON/XML APIs. Use it for any URL before falling back to run_terminal curl (which is only for cases this tool cannot handle: downloads, custom headers, non-http protocols).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The absolute http(s) URL to fetch."},
+                    "max_chars": {"type": "integer", "description": "Optional cap on returned text (default 12000)."},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -880,6 +949,32 @@ def save_todos(todos):
 
 TODO_STATUSES = ("not_planned", "in_progress", "done", "not_done")
 
+def _todo_wire(t):
+    """A sandbox todo in the todo_event wire shape — the new shape (title +
+    the 4 Todo statuses) the app's live todo panel renders directly."""
+    return {
+        "id": str(t.get("id") or ""),
+        "title": str(t.get("title") or ""),
+        "content": str(t.get("title") or ""),
+        "status": t.get("status") if t.get("status") in TODO_STATUSES else "not_planned",
+        "active_form": str(t.get("title") or ""),
+        "parent_id": None,
+        "depends_on": [],
+    }
+
+def _emit_todo_event(event_type):
+    """Push the CURRENT todo list to the app's live todo panel (the same
+    todo_event the in-browser runtime emits) — every mutation shows up
+    immediately, not just at the landing."""
+    try:
+        emit_event("todo_event", {
+            "event_type": event_type,
+            "todo": None,
+            "all_todos": [_todo_wire(t) for t in load_todos()],
+        })
+    except Exception:
+        pass  # the panel sync is best-effort — the todos file stays truth
+
 def tool_manage_todo(args):
     # "operation" is accepted as an alias for "action" (models mix the two);
     # create/add and delete/remove are both valid; todo_id/todoId/id all work.
@@ -905,6 +1000,7 @@ def tool_manage_todo(args):
         }
         todos.append(todo)
         save_todos(todos)
+        _emit_todo_event("created")
         return json.dumps(todo, ensure_ascii=False)
     if action == "update":
         target = tid()
@@ -919,6 +1015,7 @@ def tool_manage_todo(args):
                     todo["status"] = status
                 todo["updated_at"] = int(now())
                 save_todos(todos)
+                _emit_todo_event("updated")
                 return json.dumps(todo, ensure_ascii=False)
         return "error: todo not found: " + target
     if action in ("remove", "delete"):
@@ -927,8 +1024,205 @@ def tool_manage_todo(args):
         if len(remaining) == len(todos):
             return "error: todo not found: " + target
         save_todos(remaining)
+        _emit_todo_event("removed")
         return "removed " + target
     return "error: unknown action: " + action
+
+# ---------------------------------------------------------------------------
+# NATIVE WEB TOOLS — run INSIDE the sandbox with NO browser connected.
+# web_search goes through the app's server-side /api/ddg-search proxy
+# (LangSearch/Miklium/DuckDuckGo fallbacks, the same engine the in-app
+# tool uses); web_fetch is the sandbox's own egress with HTML stripped to
+# readable text. These close the "my toolset doesn't expose web_search"
+# gap: the model gets REAL research tools that survive the app closing.
+# ---------------------------------------------------------------------------
+
+def _post_json(url, payload, timeout=45):
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "onyx-runner/9"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+
+def tool_web_search(args):
+    query = str(args.get("query") or args.get("q") or "").strip()
+    if not query:
+        return "error: query is required"
+    app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
+    if not app_url:
+        return ("error: web_search is not configured on this deployment (no app"
+                " origin in the run config). Use run_terminal with curl, or"
+                " finish with what you have and say web search is unavailable.")
+    last_err = None
+    for _attempt in range(2):
+        try:
+            payload = _post_json(app_url + "/api/ddg-search", {"query": query, "type": "web"})
+            rows = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                return "error: web_search proxy returned an unexpected response shape"
+            rows = [r for r in rows if isinstance(r, dict)]
+            if not rows:
+                return "No results found for: " + query
+            lines = []
+            for k, r in enumerate(rows[:10], 1):
+                title = str(r.get("title") or r.get("name") or "(untitled)").replace("\n", " ")
+                url = str(r.get("url") or r.get("link") or "").strip()
+                snip = str(r.get("snippet") or r.get("description") or r.get("content") or "").replace("\n", " ")
+                lines.append("%d. %s\n   %s\n   %s" % (k, title, snip, url))
+            return truncate("\n".join(lines), TOOL_RESULT_MAX_CHARS)
+        except Exception as exc:
+            last_err = str(exc)
+            time.sleep(1.2)
+    return "error: web_search failed twice: " + truncate(last_err or "unknown error", 300)
+
+def _html_to_text(html):
+    txt = _re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1\s*>", " ", html)
+    txt = _re.sub(r"(?is)<!--.*?-->", " ", txt)
+    txt = _re.sub(r"(?i)<(br|/p|/div|/li|/tr|/h[1-6])[^>]*>", "\n", txt)
+    txt = _re.sub(r"(?s)<[^>]+>", " ", txt)
+    for entity, plain in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"),
+                          ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'")):
+        txt = txt.replace(entity, plain)
+    txt = _re.sub(r"[ \t]+", " ", txt)
+    txt = _re.sub(r"\n\s*\n\s*", "\n\n", txt)
+    return txt.strip()
+
+def tool_web_fetch(args):
+    url = str(args.get("url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return "error: url must be an absolute http(s) URL"
+    try:
+        max_chars = int(args.get("max_chars") or 12000)
+    except Exception:
+        max_chars = 12000
+    max_chars = max(500, min(max_chars, TOOL_RESULT_MAX_CHARS))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; OnyxAgent/9.0)",
+        "Accept": "text/html,application/xhtml+xml,application/json,text/plain,*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read(700 * 1024)
+            charset = resp.headers.get_content_charset() or "utf-8"
+    except urllib.error.HTTPError as exc:
+        return "error: HTTP %s fetching %s" % (exc.code, url)
+    except Exception as exc:
+        return "error: " + str(exc)
+    text = raw.decode(charset, "replace")
+    if "html" in ctype:
+        text = _html_to_text(text)
+    elif not any(x in ctype for x in ("json", "javascript", "text/plain", "xml", "text/")):
+        return ("error: unsupported content type for reading: " + (ctype or "unknown")
+                + " — use run_terminal to download and inspect it instead")
+    if not text.strip():
+        return "error: the page returned no readable text (" + (ctype or "unknown") + ")"
+    return truncate(text, max_chars)
+
+# ---------------------------------------------------------------------------
+# BROWSER BRIDGE — tools whose REAL implementation lives in the user's
+# open app session (registry tools backed by local stores: ask_user,
+# chats, memories, skills, MCP servers, custom tools...). The runner
+# writes a request file + emits browser_tool_call; any connected tab
+# executes the REAL registry handler (the same code the in-browser
+# runtime runs — approvals + ask_user's interactive card included) and
+# writes the result back through /api/sandbox. The runner polls. With no
+# browser connected the call fails FAST (no ack) instead of hanging; the
+# run continues with an honest error the model can adapt to.
+# ---------------------------------------------------------------------------
+
+BRIDGE_DIR = HOME + "/.onyx/bridge"
+BRIDGE_DEFAULT_TIMEOUT = 240   # seconds — bridge tool result deadline
+BRIDGE_TIMEOUTS = {"ask_user": 900}  # an interactive question waits longest
+BRIDGE_ACK_FASTFAIL = 25      # no ack in 25s → nobody is listening
+
+def _bridge_token(call_id, name):
+    tok = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(call_id or name))[:80]
+    return tok or "call"
+
+# The parsed run config — module-level so native handlers (web_search)
+# can read app_url without plumbing cfg through every signature.
+RUN_CONFIG = {}
+
+# The MERGED tool surface the model sees: the native TOOLS above + the
+# app-serialized bridge_tools (loaded by load_bridge_tools in main). The
+# browser-side registry excludes the native names, so a tool is never both.
+BRIDGE_TOOL_NAMES = set()
+ACTIVE_TOOLS = TOOLS
+
+def load_bridge_tools(cfg):
+    """Merge the app-serialized browser-registry tools (name/description/
+    schema, serialized at dispatch from the SAME registry the in-browser
+    runtime uses) into the model's tool surface. Native tools always win —
+    a bridged def with a native name is dropped, never duplicated."""
+    global BRIDGE_TOOL_NAMES, ACTIVE_TOOLS
+    defs = []
+    raw = cfg.get("bridge_tools")
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else item
+            nm = str(fn.get("name") or "").strip()
+            if not nm or nm in _TOOL_SCHEMAS or nm in TOOL_HANDLERS:
+                continue
+            desc = str(fn.get("description") or "")[:2000]
+            params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {
+                "type": "object", "properties": {}}
+            defs.append({"type": "function", "function": {
+                "name": nm, "description": desc, "parameters": params}})
+    BRIDGE_TOOL_NAMES = set(d["function"]["name"] for d in defs)
+    ACTIVE_TOOLS = TOOLS + defs
+    for d in defs:
+        fn = d["function"]
+        _TOOL_SCHEMAS[fn["name"]] = fn.get("parameters") or {}
+    if defs:
+        log("bridge tools loaded: %d (%s...)"
+            % (len(defs), ", ".join(sorted(BRIDGE_TOOL_NAMES))[:300]))
+
+def tool_bridge(name, call_args, call_id):
+    os.makedirs(BRIDGE_DIR, exist_ok=True)
+    token = _bridge_token(call_id, name)
+    req_path = os.path.join(BRIDGE_DIR, token + ".req.json")
+    res_path = os.path.join(BRIDGE_DIR, token + ".res.json")
+    ack_path = os.path.join(BRIDGE_DIR, token + ".ack.json")
+    started = now()
+    deadline = started + BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)
+    try:
+        write_json(req_path, {"call_id": call_id, "name": name, "args": call_args,
+                              "at": int(started * 1000)})
+        emit_event("browser_tool_call", {"call_id": call_id, "name": name, "args": call_args})
+        acked = os.path.exists(ack_path)
+        while True:
+            if cancel_requested():
+                return "error: cancelled by user while waiting for the browser"
+            if os.path.exists(res_path):
+                payload = read_json(res_path, None)
+                if isinstance(payload, dict) and isinstance(payload.get("ok"), bool):
+                    if payload.get("ok"):
+                        result = payload.get("result")
+                        return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                    return "error: " + str(payload.get("error") or "the browser tool call failed")
+                return "error: unreadable bridge result for " + name
+            t = now()
+            if t >= deadline:
+                return ("error: the browser bridge timed out after %ds with no result — no open"
+                        " app session answered this call. Open the app and retry, or continue"
+                        " with another approach."
+                        % int(BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)))
+            if not acked:
+                acked = os.path.exists(ack_path)
+                if not acked and t - started >= BRIDGE_ACK_FASTFAIL:
+                    return ("error: no connected app session answered within %ds — this tool"
+                            " executes in your open app session. Open the app and retry, or"
+                            " continue with another approach." % BRIDGE_ACK_FASTFAIL)
+            time.sleep(2)
+    finally:
+        for path in (req_path, res_path, ack_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 TOOL_HANDLERS = {
     "run_terminal": tool_run_terminal,
@@ -938,6 +1232,8 @@ TOOL_HANDLERS = {
     "edit_file": tool_edit_file,
     "list_folder": tool_list_folder,
     "manage_todo": tool_manage_todo,
+    "web_search": tool_web_search,
+    "web_fetch": tool_web_fetch,
 }
 
 # BOUNDED DISPATCH (V2 continuation fix — PRD "never leave the agent
@@ -1193,7 +1489,10 @@ def llm_chat(cfg, messages, use_tools):
     if isinstance(temperature, (int, float)):
         body["temperature"] = temperature
     if use_tools:
-        body["tools"] = TOOLS
+        # The MERGED surface: native sandbox tools + the native web tools +
+        # the app-serialized browser-registry tools (bridge). This is what
+        # makes every registered tool actually reach the model.
+        body["tools"] = ACTIVE_TOOLS
         if TOOLS_WIRE_MODE == "full":
             body["tool_choice"] = "auto"
 
@@ -1474,6 +1773,13 @@ def main():
     prompt_preview = str(cfg.get("prompt") or "")[:160]
     total_rounds = int(cfg.get("max_rounds") or MAX_ROUNDS_DEFAULT)
 
+    # Native handlers read app_url from the module-level config; the
+    # bridge tool surface merges the app-serialized registry tools into
+    # the model's tool surface (schemas intact).
+    global RUN_CONFIG
+    RUN_CONFIG = cfg
+    load_bridge_tools(cfg)
+
     messages = []
     seed = cfg.get("seed_messages")
     if isinstance(seed, list):
@@ -1646,7 +1952,7 @@ def main():
             # can fix the call in one round.
             args_ok = True
             args_issue = None
-            if call_args is not None and handler is not None:
+            if call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
                 args_ok, args_issue = _validate_tool_args(name, call_args)
             if not args_ok:
                 invalid = {
@@ -1661,9 +1967,52 @@ def main():
                 result = json.dumps(invalid, ensure_ascii=False)
                 dispatched = False
                 retry_budget.record_failure(name, call_args if isinstance(call_args, dict) else {})
-            elif handler is None:
+            elif handler is None and name not in BRIDGE_TOOL_NAMES:
                 result = "error: unknown tool: " + name
                 dispatched = False
+            elif name in BRIDGE_TOOL_NAMES:
+                # BROWSER BRIDGE: the call executes in the user's open app
+                # session (the REAL registry handler — approvals and
+                # ask_user's interactive card included) while the runner
+                # polls for the result file. Runs INLINE (not in the
+                # dispatch pool) so cooperative cancellation + the
+                # bridge's own deadline are honored.
+                verdict, budget_msg = retry_budget.check(
+                    name, call_args if isinstance(call_args, dict) else {})
+                if verdict == "block":
+                    blocked = {
+                        "error": {
+                            "code": "REPETITION_BLOCKED",
+                            "tool": name,
+                            "message": budget_msg,
+                            "blocked": True,
+                        }
+                    }
+                    result = json.dumps(blocked, ensure_ascii=False)
+                    dispatched = False
+                else:
+                    dispatched = True
+                    emit_event("tool.dispatched", {
+                        "tool_execution_id": tool_execution_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "dispatch_confirmed": True,
+                        "bridged": True,
+                    })
+                    mark_progress()
+                    try:
+                        result = tool_bridge(
+                            name, call_args if isinstance(call_args, dict) else {}, call_id)
+                    except Exception as exc:
+                        result = "error: " + str(exc)
+                    if str(result).startswith("error:") or _result_is_error(result):
+                        retry_budget.record_failure(
+                            name, call_args if isinstance(call_args, dict) else {})
+                        if verdict == "advise" and budget_msg:
+                            result = str(result) + "\n\n" + budget_msg
+                    else:
+                        retry_budget.record_success(
+                            name, call_args if isinstance(call_args, dict) else {})
             else:
                 # RETRY BUDGET (Tool-Execution PRD Issue 3): gate literal
                 # repetition of a failing call BEFORE dispatch.

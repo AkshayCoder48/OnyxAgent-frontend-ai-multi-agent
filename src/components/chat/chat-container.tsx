@@ -406,8 +406,6 @@ export function ChatContainer(
     regenerate,
     editUserMessage,
     stopGeneration,
-    pauseExecution,
-    resumeExecution,
     clearMessages,
     queuedMessages,
     cancelQueued,
@@ -916,8 +914,6 @@ export function ChatContainer(
       onTodoAction={sendTodoAction}
       onStop={stopGeneration}
       bgExecutionPhase={bgPhase}
-      onPauseExecution={pauseExecution}
-      onResumeExecution={resumeExecution}
       onRegenerate={handleRegenerate}
       onEditUserMessage={handleEditUserMessage}
       branchInfo={branchInfo}
@@ -963,8 +959,6 @@ interface ChatUIProps {
   onTodoAction?: (action: "dismiss" | "reset" | "snapshot") => void;
   onStop?: () => void;
   bgExecutionPhase?: "running" | "paused";
-  onPauseExecution?: () => void;
-  onResumeExecution?: () => void;
   /** Message-action row (assistant-ui "Message actions"): re-run the turn
    *  that produced an assistant message. */
   onRegenerate?: (assistantMessageId: string) => void;
@@ -1005,8 +999,6 @@ function ChatUI({
   onTodoAction,
   onStop,
   bgExecutionPhase,
-  onPauseExecution,
-  onResumeExecution,
   onRegenerate,
   onEditUserMessage,
   branchInfo,
@@ -1221,8 +1213,6 @@ function ChatUI({
                 isProcessing={isProcessing}
                 onStop={onStop}
                 bgExecutionPhase={bgExecutionPhase}
-                onPauseExecution={onPauseExecution}
-                onResumeExecution={onResumeExecution}
                 slashContext={slashContext}
                 commands={slashCommands}
                 isConnected={isConnected}

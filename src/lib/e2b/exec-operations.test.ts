@@ -134,12 +134,17 @@ describe("pause model — the frontend never cancels, pausing never probes", () 
     expect(pauseFn).not.toContain("stopDetachedRun");
   });
 
-  it("the send button morphs Send → Pause → Resume with the Stop cancel beside", () => {
+  it("STOP ONLY in the prompt box — Pause/Resume are gone (user directive: 'remove pause button next to stop button')", () => {
     const input = read("src/components/chat/chat-input.tsx");
+    // The running phase and the foreground path share ONE Stop morph.
     expect(input).toContain('bgExecutionPhase === "running"');
-    expect(input).toContain('bgExecutionPhase === "paused"');
-    expect(input).toContain("Cancel execution");
-    expect(input).toMatch(/title="Pause/);
-    expect(input).toMatch(/title="Resume/);
+    expect(input).toMatch(/bgExecutionPhase === "running" \|\| isProcessing/);
+    // The Pause/Resume twins are GONE — Settings → E2B owns the sandbox
+    // lifecycle controls instead.
+    expect(input).not.toContain("onPauseExecution");
+    expect(input).not.toContain("onResumeExecution");
+    expect(input).not.toMatch(/title="Pause/);
+    expect(input).not.toMatch(/title="Resume/);
+    expect(input).toContain('import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react"');
   });
 });

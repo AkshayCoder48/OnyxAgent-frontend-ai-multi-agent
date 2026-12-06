@@ -46,7 +46,7 @@ export function ThinkingIndicator({
   return (
     <div
       data-slot="thinking-indicator"
-      className={cn("flex h-7 min-w-0 items-center gap-2.5", className)}
+      className={cn("flex min-h-7 min-w-0 items-center gap-2.5", className)}
       {...props}
     >
       {/* Leading liveness glyph — the reactive personality orb, or the plain
@@ -63,11 +63,12 @@ export function ThinkingIndicator({
         )
       )}
       {/* STATIC status text — keyed on its own content so a NEW status
-          (Thinking → Working) fades in once, then sits still. leading-snug
-          keeps descenders visible inside overflow-hidden rows. */}
+          fades in once, then sits still. LIVE captions can be longer (the
+          model's own reasoning sentence): wrap to two lines instead of
+          truncating — leading-snug keeps descenders visible. */}
       <span
         key={label}
-        className="text-muted-foreground animate-in fade-in duration-300 min-w-0 text-sm leading-snug motion-reduce:animate-none"
+        className="text-muted-foreground animate-in fade-in duration-300 line-clamp-2 min-w-0 break-words text-sm leading-snug motion-reduce:animate-none"
       >
         {label}
       </span>

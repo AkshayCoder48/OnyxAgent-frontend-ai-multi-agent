@@ -655,6 +655,18 @@ export function useChat(options: UseChatOptions = {}) {
       );
       let started: Awaited<ReturnType<typeof startDetachedRun>>;
       try {
+        // FULL TOOLSET (the tool-calling fix): the runner's native surface
+        // (sandbox files + terminal + todos + NATIVE web research) plus the
+        // browser-registry tools as BRIDGED defs — every registered tool
+        // reaches the model again, executed in the right environment.
+        const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
+        const { RUNNER_BRIDGE_EXCLUDED_NAMES } = await import("@/lib/e2b/headless-agent");
+        let bridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
+        try {
+          bridgeTools = collectBridgeableTools(new Set(RUNNER_BRIDGE_EXCLUDED_NAMES));
+        } catch {
+          bridgeTools = []; // the registry failed to load — the native tools still ship
+        }
         started = await startDetachedRun({
           userId,
           conversationId: convId,
@@ -667,6 +679,11 @@ export function useChat(options: UseChatOptions = {}) {
           temperature: opts.temperature ?? null,
           history,
           maxRounds: 400,
+          appUrl:
+            typeof window !== "undefined" && window.location?.origin
+              ? window.location.origin
+              : "",
+          bridgeTools,
         });
       } catch (err) {
         failTurn(
@@ -723,6 +740,17 @@ export function useChat(options: UseChatOptions = {}) {
       // execution just feels like normal streaming.
       const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
       const feed = sandboxEventFeeder(execution.processor, generationId);
+      // BROWSER BRIDGE: bridged registry tools (ask_user, memories, skills,
+      // MCP, custom tools) execute in THIS tab; their results write back
+      // into the sandbox where the runner's poll picks them up.
+      const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
+      const dispatchBridgeCall = makeBridgeDispatcher({
+        userId,
+        conversationId: convId,
+        sandboxId: started.sandboxId,
+        processor: execution.processor,
+        aiApiKey: runApiKey,
+      });
 
       // VIEWER-ONLY POLL LOOP (V2 PRD §3/§10): the execution runs inside
       // the E2B sandbox as a detached process — this loop only POLLS its
@@ -736,7 +764,10 @@ export function useChat(options: UseChatOptions = {}) {
         sandboxId: started.sandboxId,
         isCancelled: () => false,
         isPaused: () => isRunPaused(convId),
-        onEvent: feed,
+        onEvent: (ev) => {
+          feed(ev);
+          dispatchBridgeCall(ev);
+        },
         onProgress: async (st) => {
           recordProofStatus(st);
           // The placeholder row keeps its "response will stream here" line
@@ -1461,6 +1492,18 @@ export function useChat(options: UseChatOptions = {}) {
           }
           const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
           const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);
+          // BROWSER BRIDGE on reattach: a bridged call the model made before
+          // the refresh (an ask_user mid-question) replays through the SSE
+          // stream — the executor's dedup skips answered calls, unanswered
+          // ones re-execute here (the card re-renders) and the SAME run
+          // resumes with the answer in context.
+          const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
+          const bridgeDispatch = makeBridgeDispatcher({
+            userId,
+            conversationId: turnId,
+            sandboxId: liveRow?.sandbox_id ?? fallbackRef?.sandboxId ?? null,
+            processor: execution.processor,
+          });
           const result = await adoptDetachedRun({
             userId,
             conversationId: turnId,
@@ -1485,8 +1528,12 @@ export function useChat(options: UseChatOptions = {}) {
             fallbackRef,
             // THE LIVE/REPLAY BRIDGE: mapped events land in the processor
             // (which owns the claimed bubble) — full-history replay first,
-            // then the live tail.
-            onEvent: feed,
+            // then the live tail. browser_tool_call events ALSO ride to the
+            // bridge dispatcher (bridged registry tools execute here).
+            onEvent: (ev) => {
+              feed(ev);
+              bridgeDispatch(ev);
+            },
             onProgress: async (st) => {
               recordProofStatus(st);
               // The poll NEVER rewrites the claimed bubble's parts (the

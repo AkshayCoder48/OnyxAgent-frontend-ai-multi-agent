@@ -3,7 +3,7 @@
 import { memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui";
 import { RainbowButton } from "@/components/ui/rainbow-button";
-import { ArrowUp, Loader2, Paperclip, Pause, Play, Square } from "lucide-react";
+import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react";
 import { type FileUploadResponse, uploadFile } from "@/lib/file-api";
 import {
   BUILTIN_COMMANDS,
@@ -31,12 +31,11 @@ interface ChatInputProps {
   isProcessing?: boolean;
   /** When set, a stop control replaces the send button while processing. */
   onStop?: () => void;
-  /** BACKGROUND EXECUTION PHASE (the pause PRD): "running" → the primary
-   *  button becomes PAUSE (freeze the sandbox VM; the run is NOT cancelled)
-   *  with the Stop (cancel) square beside it; "paused" → RESUME. */
+  /** BACKGROUND EXECUTION PHASE: "running" → the primary submit morphs
+   *  into the Stop square (the sandbox run can be cancelled from here).
+   *  STOP ONLY (user directive): Pause/Resume are not in the prompt box —
+   *  Settings → E2B owns the sandbox lifecycle controls. */
   bgExecutionPhase?: "running" | "paused";
-  onPauseExecution?: () => void;
-  onResumeExecution?: () => void;
   /** Local actions for slash commands. Wire from <ChatContainer>. */
   slashContext?: SlashCommandContext;
   /** Effective slash commands (built-ins + user customs, after overrides). */
@@ -84,8 +83,6 @@ export const ChatInput = memo(function ChatInput({
   isProcessing,
   onStop,
   bgExecutionPhase,
-  onPauseExecution,
-  onResumeExecution,
   slashContext,
   commands,
   isConnected = true,
@@ -493,45 +490,11 @@ export const ChatInput = memo(function ChatInput({
               the icon-swap-in cross-fade morphs idle → active → generating
               instead of abruptly replacing buttons. */}
           <span className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center">
-            {bgExecutionPhase === "running" && onPauseExecution ? (
-              <>
-                {/* CANCEL stays explicit — the destructive action never hides. */}
-                <Button
-                  key="stop-bg"
-                  type="button"
-                  size="icon"
-                  onClick={onStop}
-                  className="icon-swap-in mr-1 h-9 w-9 rounded-full"
-                  title="Cancel execution"
-                  aria-label="Cancel execution"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                </Button>
-                <Button
-                  key="pause"
-                  type="button"
-                  size="icon"
-                  onClick={onPauseExecution}
-                  className="icon-swap-in h-9 w-9 rounded-full"
-                  title="Pause — freeze this run in your sandbox (state preserved; resume any time)"
-                  aria-label="Pause execution"
-                >
-                  <Pause className="h-4 w-4 fill-current" />
-                </Button>
-              </>
-            ) : bgExecutionPhase === "paused" && onResumeExecution ? (
-              <Button
-                key="resume"
-                type="button"
-                size="icon"
-                onClick={onResumeExecution}
-                className="icon-swap-in h-9 w-9 rounded-full"
-                title="Resume — the run continues exactly where it paused"
-                aria-label="Resume execution"
-              >
-                <Play className="h-4 w-4 fill-current" />
-              </Button>
-            ) : isProcessing && onStop ? (
+            {/* STOP ONLY (user directive: "remove pause button next to stop
+                button in prompt box"): the sandbox execution phase and the
+                foreground generation both show one Stop square. Pause/Resume
+                live in Settings → E2B, not here. */}
+            {(bgExecutionPhase === "running" || isProcessing) && onStop ? (
               <Button
                 key="stop"
                 type="button"

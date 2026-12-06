@@ -80,6 +80,17 @@ export interface DetachedRunConfig {
   seed_messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   temperature?: number | null;
   max_rounds?: number;
+  /** The app's public origin — the runner's NATIVE web_search calls its
+   *  /api/ddg-search proxy (the same engine the in-app tool uses), so web
+   *  research works with no browser connected. */
+  app_url?: string;
+  /** Browser-registry tool defs exposed as BRIDGED tools (they execute in
+   *  the user's open app session through the browser bridge). */
+  bridge_tools?: Array<{
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }>;
 }
 
 /** Hard limits for the seed (bounded history so the run config stays light
@@ -377,6 +388,18 @@ export interface StartDetachedRunInput {
   /** Prior conversation history (Dexie rows) — used for the seed. */
   history: Array<{ role: string; content: string }>;
   maxRounds?: number;
+  /** The app's public origin — gives the runner's NATIVE web_search a
+   *  server-proxied engine (its /api/ddg-search, the same one the in-app
+   *  tool uses) so research works with NO browser connected. */
+  appUrl?: string;
+  /** Browser-registry tool defs (name/description/schema — from
+   *  collectBridgeableTools) exposed to the model as BRIDGED tools: they
+   *  execute in the user's open app session through the browser bridge. */
+  bridgeTools?: ReadonlyArray<{
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }>;
 }
 
 export interface StartDetachedRunResult {
@@ -440,6 +463,10 @@ export async function startDetachedRun(
     seed_messages: seed,
     temperature: input.temperature ?? null,
     max_rounds: input.maxRounds ?? 400,
+    // NATIVE web research (no browser needed): the server-side search proxy.
+    app_url: input.appUrl ?? "",
+    // BRIDGED registry tools — execute in the user's open app session.
+    bridge_tools: [...(input.bridgeTools ?? [])],
   };
 
   // Same shared sandbox the chat's sandbox tools resolve to.
