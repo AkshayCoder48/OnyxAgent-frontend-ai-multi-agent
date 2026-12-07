@@ -169,7 +169,9 @@ describe("PRD §9 — response integrity tests (06–10)", () => {
     // honest empty line, which can then only fire when EVERY durable
     // source (history slice, event log, streamed bubble row) is empty.
     const emptyLine = DETACHED.indexOf('"The run completed without producing a response."');
-    const assembly = DETACHED.indexOf("if (!hasAssistantText && !preserveExisting && eventText) {");
+    const assembly = DETACHED.indexOf(
+      "if (!hasAssistantText && !preserveExisting && (eventText || eventThinking)) {",
+    );
     expect(assembly).toBeGreaterThan(-1);
     expect(assembly).toBeLessThan(emptyLine);
     const emptyGate = DETACHED.indexOf(
@@ -458,9 +460,13 @@ describe("PRD §9 — UI and persistence tests (19–20)", () => {
     expect(assembled.trimEnd().endsWith("the very end of the answer.")).toBe(true);
     expect(staleCheckpoint.length + 24).toBeLessThan(assembled.trim().length); // the guard's condition
     // WIRING — the STALE-PRESERVE GUARD: a shorter streamed copy must
-    // never settle over a longer durable event log.
+    // never settle over a longer durable event log. The guard compares the
+    // COMBINED evidence (text + reasoning) — the reasoning blocks are what
+    // a mid-replay checkpoint drops first (the bg-landing wipe fix).
     expect(DETACHED).toContain("STALE-PRESERVE GUARD");
-    expect(DETACHED).toMatch(/bubbleContent\.length \+ 24 < eventText\.trim\(\)\.length/);
+    expect(DETACHED).toMatch(
+      /bubbleContent\.length \+ bubbleThinking\.length \+ 24 < eventText\.length \+ eventThinking\.length|bubbleEvidence \+ 24 < logEvidence/,
+    );
     // WIRING — the FINALIZING gate: the adoption loop drains the SSE
     // bridge (600ms quiet, 4s hard cap) and awaits flushBeforeLand BEFORE
     // landDetachedRun writes anything.

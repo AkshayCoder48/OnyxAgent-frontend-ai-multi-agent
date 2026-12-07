@@ -93,3 +93,6 @@ db/cloud-config.key
 # Expo mobile exports — build output, never tracked (accidentally added in f243ec1)
 mobile/dist-web/
 mobile/.expo/
+
+# runtime data (audit 3.6 — never track local sqlite + web-session screenshots)
+db/

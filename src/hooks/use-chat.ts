@@ -191,13 +191,37 @@ function makeDetachedCheckpointer(
    *  Serialized behind any in-flight throttled write; bypasses the
    *  throttle (the run is over — there is no "later tick" to wait for). */
   flushNow: (messageId: string | null) => Promise<void>;
+  /** PERMANENT STOP — the adoption has landed. No later tick may ever
+   *  write again: a trailing SSE event (the bridge draining its tail
+   *  after the landing) fires checkpoint() one last time, and its write
+   *  would OVERWRITE the landed row with the exec store's mid-replay
+   *  state — the reported "enter the ui after the bg run finished and it
+   *  deletes all the reasoning and text, keeps only the tool call". */
+  dispose: () => void;
 } {
   let lastAt = 0;
+  let disposed = false;
   let chain: Promise<void> = Promise.resolve();
   const write = async (messageId: string): Promise<void> => {
+    if (disposed) return;
     const msg = store.getState().messages.find((m) => m.id === messageId);
     if (!msg || msg.isStreaming === false) return;
     const { conversationService } = await import("@/lib/services");
+    // NEVER CLOBBER A LANDED ROW — the exec store's message keeps
+    // isStreaming:true forever on the sandbox lane (the terminal
+    // response.completed event is deliberately unmapped, so nothing
+    // settles the store-side flag), which made the store-side guard
+    // above blind exactly when it mattered: the landing had already
+    // rewritten the Dexie row (is_streaming:false + the full response),
+    // and the trailing checkpoint then OVERWROTE it with the thinner
+    // in-flight state. The DEXIE row is the landing's exclusive property
+    // once it is settled — a checkpoint may only ever write while the row
+    // still says it is streaming.
+    const settled = await conversationService
+      .getMessageById(messageId)
+      .then((row) => !!row && (row as { is_streaming?: boolean }).is_streaming !== true)
+      .catch(() => false);
+    if (settled) return;
     await conversationService.saveAgentCheckpoint(
       conversationId,
       userId,
@@ -220,7 +244,7 @@ function makeDetachedCheckpointer(
   };
   return {
     checkpoint: (messageId) => {
-      if (!messageId || !conversationId) return;
+      if (!messageId || !conversationId || disposed) return;
       const now = Date.now();
       if (now - lastAt < 2_500) return;
       lastAt = now;
@@ -229,12 +253,52 @@ function makeDetachedCheckpointer(
       });
     },
     flushNow: (messageId) => {
-      if (!messageId || !conversationId) return Promise.resolve();
+      if (!messageId || !conversationId || disposed) return Promise.resolve();
       const p = chain.then(() => write(messageId));
       chain = p.catch(() => undefined);
       return p;
     },
+    dispose: () => {
+      disposed = true;
+      // Let any in-flight write finish; the Dexie guard inside write()
+      // already refuses to touch a settled row, so the drained write is
+      // at worst a no-op.
+      chain = Promise.resolve();
+    },
   };
+}
+
+/** After a detached adoption lands, the exec store's bubble must SHOW the
+ *  landed state and stop "working": the sandbox lane never emits the
+ *  processor's terminal events (response.completed is deliberately
+ *  unmapped), so the store-side message stays isStreaming:true with the
+ *  mid-replay view — the live paint then contradicts the database (the
+ *  reported "enter the ui after the bg run finished and it deletes all
+ *  the reasoning and text, keeps only the tool call"). The LANDED Dexie
+ *  row is the authority — sync the store's copy from it, best-effort. */
+async function settleExecBubbleFromRow(
+  execution: { store: { getState: () => { updateMessage: (id: string, updater: (m: ChatMessage) => ChatMessage) => void } } },
+  bubbleId: string | null,
+  conversationId: string,
+  userId: string,
+): Promise<void> {
+  if (!bubbleId) return;
+  try {
+    const { conversationService } = await import("@/lib/services");
+    const row = await conversationService.getMessageById(bubbleId);
+    if (!row) return; // messages deleted mid-run — nothing to show
+    const { conversationMessageToChatMessage } = await import("@/lib/conversation-to-chat");
+    const landed = conversationMessageToChatMessage(
+      row as Parameters<typeof conversationMessageToChatMessage>[0],
+    );
+    execution.store.getState().updateMessage(bubbleId, (m) => ({
+      ...m,
+      ...landed,
+      isStreaming: false,
+    }));
+  } catch {
+    // best-effort — the DB read path repaints the view anyway
+  }
 }
 
 /** Map sandbox runner stream events → the processor vocabulary: the shared,
@@ -905,6 +969,15 @@ export function useChat(options: UseChatOptions = {}) {
         execution.id,
         result.status === "completed" ? "completed" : "failed",
       );
+      // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix): the
+      // landing owns the row now — stop the checkpointer (a trailing SSE
+      // tick must not overwrite the landed row with the exec store's
+      // thinner in-flight copy) and settle the exec store's bubble with
+      // the LANDED state so the live paint matches the database.
+      checkpointStreamed.dispose();
+      if (!result.cancelled && bubbleId) {
+        await settleExecBubbleFromRow(execution, bubbleId, convId, userId);
+      }
       await refreshConversationRows(convId, userId);
     },
     [],
@@ -1732,6 +1805,14 @@ export function useChat(options: UseChatOptions = {}) {
               execution.id,
               result.status === "completed" ? "completed" : "failed",
             );
+          }
+          // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix):
+          // stop the checkpointer and settle the exec store's bubble with
+          // the LANDED row — the paint must never keep a mid-replay cut of
+          // a run the database already holds complete.
+          checkpointStreamed.dispose();
+          if (!result.cancelled) {
+            await settleExecBubbleFromRow(execution, bubble?.id ?? null, turnId, userId);
           }
           await refreshConversationRows(turnId, userId);
           return;

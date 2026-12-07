@@ -1441,6 +1441,75 @@ export function assembleTextFromEvents(
   return text;
 }
 
+/** Assemble the run's CHAIN OF THOUGHT from the durable event log — the
+ *  reasoning.delta counterpart of assembleTextFromEvents. The streamed
+ *  reasoning blocks are exactly what a mid-replay checkpoint drops (the
+ *  tool cards land first, the text/reasoning deltas trail), so the
+ *  landing's evidence chain needs the SAME durable backstop for thinking
+ *  it already had for text — otherwise a failed history fetch at the
+ *  landing moment wipes every reasoning block while keeping the tools
+ *  (the reported "it delete all the reasoning … keeps only toolm call"). */
+export function assembleThinkingFromEvents(
+  events: Array<{ type?: string; data?: unknown } | null | undefined>,
+): string {
+  let text = "";
+  for (const ev of events) {
+    if (!ev || ev.type !== "reasoning.delta") continue;
+    const chunk = ev.data as { text?: unknown; reasoning?: unknown; content?: unknown } | undefined;
+    const piece =
+      typeof chunk?.text === "string"
+        ? chunk.text
+        : typeof chunk?.reasoning === "string"
+          ? chunk.reasoning
+          : typeof chunk?.content === "string"
+            ? chunk.content
+            : "";
+    text += piece;
+  }
+  return text;
+}
+
+/** Assemble the run's TOOL CARDS from the durable event log: tool.started
+ *  (call_id + name + args) joined with tool.result (the card's payload).
+ *  When the history fetch fails wholesale, the bubble is empty and the
+ *  conversion has nothing — the event log is then the ONLY source that
+ *  still knows which tools ran. Without this the landing rebuilt text +
+ *  reasoning but silently dropped every tool card (the mirrored half of
+ *  the "keeps only toolm call" wipe). */
+export function assembleToolPartsFromEvents(
+  events: Array<{ type?: string; data?: unknown; ts?: number } | null | undefined>,
+): MessagePart[] {
+  const results = new Map<string, string>();
+  for (const ev of events) {
+    if (!ev || ev.type !== "tool.result") continue;
+    const d = ev.data as { call_id?: unknown; result?: unknown } | undefined;
+    const id = typeof d?.call_id === "string" ? d.call_id : "";
+    if (!id) continue;
+    results.set(id, typeof d?.result === "string" ? d.result : JSON.stringify(d?.result ?? ""));
+  }
+  const parts: MessagePart[] = [];
+  for (const ev of events) {
+    if (!ev || ev.type !== "tool.started") continue;
+    const d = ev.data as { call_id?: unknown; name?: unknown; args?: unknown } | undefined;
+    const id = typeof d?.call_id === "string" ? d.call_id : "";
+    if (!id || !results.has(id)) continue; // still running — no card yet
+    const toolCall: ToolCall = {
+      id,
+      name: typeof d?.name === "string" ? d.name : "unknown",
+      args:
+        d && typeof d.args === "object" && d.args !== null
+          ? (d.args as Record<string, unknown>)
+          : {},
+      result: results.get(id),
+      status: "completed",
+      startedAt: typeof ev.ts === "number" ? ev.ts : Date.now(),
+      endedAt: Date.now(),
+    };
+    parts.push({ id: `part_${nanoid(8)}`, type: "tool", toolCall });
+  }
+  return parts;
+}
+
 /** Terminal landing shared by adoptDetachedRun: fetch the full history,
  *  convert the new slice, write it into the bubble (or append), settle the
  *  Dexie row + store + pause-exemption flag. */
@@ -1532,13 +1601,21 @@ async function landDetachedRun(
   // records (events.jsonl via exec_events — append-immediate, independent
   // of chat_history.json and of the throttled checkpointer). A failed or
   // stale history fetch is NEVER proof that no response was produced.
+  // BOTH the text AND the reasoning stream assemble from the log: the
+  // reasoning blocks are exactly what a mid-replay checkpoint drops (tool
+  // cards land first, the text/thinking deltas trail), so a text-only
+  // backstop still wipes every reasoning block at the landing moment.
   let eventText = "";
+  let eventThinking = "";
   let eventToolResults = 0;
+  let eventToolParts: MessagePart[] = [];
   if (!hasAssistantText && row.exec_id && client) {
     try {
       const evs = await client.execEvents(row.exec_id, -1);
       const events = Array.isArray(evs.events) ? evs.events : [];
       eventText = assembleTextFromEvents(events).trim();
+      eventThinking = assembleThinkingFromEvents(events).trim();
+      eventToolParts = assembleToolPartsFromEvents(events);
       eventToolResults = events.filter((e) => e?.type === "tool.result").length;
     } catch {
       // best-effort — the empty-response gate below still protects
@@ -1558,6 +1635,7 @@ async function landDetachedRun(
   let preserveExisting = false;
   let streamedToolParts: MessagePart[] = [];
   let bubbleContent = "";
+  let bubbleThinking = "";
   if (input.messageId) {
     try {
       const { conversationService: cs } = await import("@/lib/services");
@@ -1567,6 +1645,17 @@ async function landDetachedRun(
       const existingParts =
         ((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? []);
       bubbleContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
+      bubbleThinking = (
+        (bubbleRow as { thinking?: string | null } | null)?.thinking ?? ""
+      ).trim();
+      // The reasoning ALSO lives in thinking PARTS (the live stream's
+      // shape) — a bubble can hold zero thinking-string and still carry
+      // full reasoning blocks as parts (appendThinkingDelta writes those).
+      const partThinking = existingParts
+        .filter((p) => p.type === "thinking")
+        .map((p) => (p.content ?? "").trim())
+        .join("");
+      if (partThinking.length > bubbleThinking.length) bubbleThinking = partThinking;
       streamedToolParts = existingParts.filter((p) => p.type === "tool");
       if (!hasAssistantText && (bubbleContent || existingParts.length > 0)) {
         preserveExisting = true;
@@ -1577,17 +1666,23 @@ async function landDetachedRun(
   }
 
   // STALE-PRESERVE GUARD (the tail-loss backstop): the event log is the
-  // AUTHORITATIVE record of everything the runner streamed. If the
-  // persisted bubble's text is a TRUNCATED copy of it (the SSE bridge was
-  // still delivering the tail when the final flush fired, or a throttled
-  // checkpoint lost the race), settling in place would persist the shorter
-  // intermediate version FOREVER — the reported "the last parts of the
-  // response are missing". When the durable log proves meaningfully more
-  // text than the bubble holds, do NOT preserve: the event-log assembly
-  // below lands the full answer with the bubble's tool cards (PRD §3C —
-  // never settle for a shorter intermediate version of a longer response).
-  if (preserveExisting && !hasAssistantText && eventText) {
-    if (bubbleContent.length + 24 < eventText.trim().length) {
+  // AUTHORITATIVE record of everything the runner streamed — text AND
+  // reasoning. If the persisted bubble holds a TRUNCATED copy of it (the
+  // SSE bridge was still delivering the tail when the final flush fired,
+  // or a throttled checkpoint lost the race), settling in place would
+  // persist the shorter intermediate version FOREVER — the reported
+  // "the last parts of the response are missing" and the reported
+  // "delete all the reasoning and normal generated text, keeps only the
+  // tool call" (a mid-replay checkpoint holds the tool cards but not the
+  // trailing text/reasoning deltas). When the durable log proves
+  // meaningfully more EVIDENCE than the bubble holds, do NOT preserve:
+  // the event-log assembly below lands the full answer with the bubble's
+  // tool cards (PRD §3C — never settle for a shorter intermediate version
+  // of a longer response).
+  if (preserveExisting && !hasAssistantText && (eventText || eventThinking)) {
+    const bubbleEvidence = bubbleContent.length + bubbleThinking.length;
+    const logEvidence = eventText.length + eventThinking.length;
+    if (bubbleEvidence + 24 < logEvidence) {
       preserveExisting = false;
     }
   }
@@ -1595,6 +1690,7 @@ async function landDetachedRun(
   // Honest closing copy for runs that never produced a final message.
   let content = converted.content;
   let parts: MessagePart[] = converted.parts;
+  let thinking = converted.thinking;
 
   // EVENT-LOG ASSEMBLY — UNGATED (the "empty response replaced the real
   // one" fix): the history fetch can fail WHOLESALE (converted empty) or
@@ -1602,15 +1698,44 @@ async function landDetachedRun(
   // the durable event log holds the streamed answer. Assemble it ahead of
   // whatever tool evidence exists (the history conversion's parts, else
   // the streamed bubble's), so the empty-response line can NEVER fire
-  // while real output exists in any durable source.
-  if (!hasAssistantText && !preserveExisting && eventText) {
-    const toolEvidence =
-      converted.parts.length > 0 ? converted.parts : streamedToolParts;
-    content = eventText;
-    parts = [
-      ...toolEvidence,
-      { id: `part_${nanoid(8)}`, type: "text", content: eventText },
-    ];
+  // while real output exists in any durable source. The assembled
+  // REASONING rides as a thinking part + the thinking string — the same
+  // shape the live stream produced, so the reasoning panel renders it
+  // identically after the landing.
+  if (!hasAssistantText && !preserveExisting && (eventText || eventThinking)) {
+    // Tool evidence precedence: the history conversion's parts (the most
+    // faithful — reasoning + cards together), else the streamed bubble's
+    // cards, else the event log's own cards (a wholesale history-fetch
+    // failure with an empty bubble — the log is then the only source that
+    // knows which tools ran).
+    const toolEvidence: MessagePart[] =
+      converted.parts.length > 0
+        ? converted.parts
+        : streamedToolParts.length > 0
+          ? streamedToolParts
+          : eventToolParts;
+    // Timeline order — the converter's own: the reasoning block first, the
+    // tool cards, then the closing text. Never duplicate thinking: the
+    // conversion's parts may already carry its own thinking blocks.
+    const evidenceHasThinking = toolEvidence.some((p) => p.type === "thinking");
+    const thinkingPart: MessagePart[] =
+      eventThinking && !evidenceHasThinking
+        ? [
+            {
+              id: `part_${nanoid(8)}`,
+              type: "thinking" as const,
+              content: eventThinking,
+              round: 1,
+              roundStartedAt: Date.now(),
+            },
+          ]
+        : [];
+    const textPart: MessagePart[] = eventText
+      ? [{ id: `part_${nanoid(8)}`, type: "text", content: eventText }]
+      : [];
+    parts = [...thinkingPart, ...toolEvidence, ...textPart];
+    content = eventText || converted.content;
+    if (eventThinking) thinking = eventThinking;
   }
 
   if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && parts.length === 0) {
@@ -1692,6 +1817,14 @@ async function landDetachedRun(
       // best-effort — no tool rows on the preserve path
       toolCallsToPersist = [];
     }
+  } else {
+    // The landed PARTS are the authority: the event-log assembly can carry
+    // tool cards the history conversion never saw (a failed fetch) — the
+    // FILES footer must not silently lose them.
+    const fromParts = parts
+      .filter((p) => p.type === "tool" && p.toolCall)
+      .map((p) => (p as { toolCall: ToolCall }).toolCall);
+    if (fromParts.length > toolCallsToPersist.length) toolCallsToPersist = fromParts;
   }
 
   const now = Date.now();
@@ -1741,11 +1874,15 @@ async function landDetachedRun(
       } else {
         // LAND IN PLACE — rewrite the streaming placeholder bubble into the
         // finished message (tool parts + final text + thinking + generation
-        // meta).
-        await conversationService.updateMessage(input.messageId, {
+        // meta). THINKING KEY SAFETY: updateMessage spreads the patch over
+        // the row, so `thinking: undefined` (a history conversion without
+        // reasoning) would WIPE the checkpointed thinking string — the
+        // reported "it delete all the reasoning". Pass the key only when a
+        // source actually holds thinking (the conversion's, else the
+        // event-log assembly's).
+        const patch: Record<string, unknown> = {
           content,
           parts,
-          thinking: converted.thinking || undefined,
           is_streaming: false,
           generation: {
             startedAt: row.started_at,
@@ -1754,7 +1891,9 @@ async function landDetachedRun(
             failed: finalStatus === "failed",
           },
           exec_summary: execSummary ?? undefined,
-        } as never);
+        };
+        if (thinking && thinking.trim()) patch.thinking = thinking;
+        await conversationService.updateMessage(input.messageId, patch as never);
       }
       // Tool-call rows (Dexie tool_calls table) — same shape addMessage
       // writes, so the FILES footer / tool history keep working.
@@ -1782,7 +1921,7 @@ async function landDetachedRun(
         role: "assistant",
         content,
         parts,
-        thinking: converted.thinking || undefined,
+        thinking: (thinking && thinking.trim()) || undefined,
         toolCalls: converted.toolCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,

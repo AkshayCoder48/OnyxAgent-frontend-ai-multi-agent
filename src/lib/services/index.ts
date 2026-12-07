@@ -436,6 +436,18 @@ export const conversationService = {
     await db.conversations.delete(id);
   },
 
+  /** Fetch ONE message row by id (no joins) — used by the detached
+   *  checkpointer's never-clobber guard: a checkpoint may only write while
+   *  the row still says it is streaming; the landing owns the row after. */
+  async getMessageById(messageId: string): Promise<ConversationMessage | null> {
+    try {
+      const row = (await db.messages.get(messageId)) as ConversationMessage | undefined;
+      return row ?? null;
+    } catch {
+      return null;
+    }
+  },
+
   async getMessages(conversationId: string, userId?: string): Promise<ConversationMessage[]> {
     const rows = await db.messages
       .where("conversation_id")
