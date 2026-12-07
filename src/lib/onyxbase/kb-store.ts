@@ -1,676 +1,118 @@
 "use client";
 
 /**
- * Knowledge Base store — the workspace's persistent AI memory, layered on
- * the EXISTING OnyxBase KV + Files APIs (no parallel storage system).
+ * Knowledge Base store — the workspace's persistent AI memory, backed by
+ * the OFFICIAL OnyxBase Recall API (llms.txt §17: spaces, documents and
+ * hybrid chunk retrieval with citation metadata). This REPLACES the old
+ * KV-collection emulation (kb:<userId>:* records, manifest + envelope +
+ * gzip chunking) — Recall owns storage, chunking and search now; the app
+ * only resolves credentials, picks the space and shapes results.
  *
- * WHAT THIS IS (PRD: Knowledge Base tab):
- *   A curated, workspace-scoped set of knowledge items (decisions,
- *   conventions, architecture notes, research findings, documentation,
- *   preferences) plus references to files hosted in OnyxBase's file store.
- *   The AI saves here DELIBERATELY (important / persistent / useful later);
- *   it searches here when prior workspace knowledge would help.
+ * MODEL:
+ *   · A SPACE is the knowledge container. The app resolves ONE effective
+ *     space per user: their "Onyx Agent" space, else their first existing
+ *     space, else (key auth only) a freshly created "Onyx Agent" space via
+ *     the documented management endpoint. Find-or-create is idempotent and
+ *     cached per client for 5 minutes (bounded request volume, PRD §7).
+ *   · A knowledge ITEM is a Recall DOCUMENT in that space — filename is
+ *     the title, text is the content. The old typed taxonomy
+ *     (memory/knowledge/decision/…) and tags were KV-client artifacts;
+ *     Recall documents have none, so the model is honest about that.
+ *   · SEARCH is Recall hybrid retrieval (keyword+semantic) — the app adds
+ *     duplicate-chunk removal, score-respecting ordering and a short
+ *     request-level cache so the same question never fires twice inside
+ *     one turn (PRD §7).
  *
- * KV LAYOUT (collection "onyxagent" — the same collection the KV client
- * already uses; chunking/pacing conventions reused from skills-sync):
- *
- *   kb:<userId>:manifest
- *       → { v, updatedAt, items: [summaries…] } — the committed CATALOG.
- *         Written LAST on every mutation (the commit), exactly like the
- *         skills-sync pointer. One read powers list + tag/title search.
- *   kb:<userId>:item:<id>
- *       → the item ENVELOPE: metadata + (when content is small) the inline
- *         base64 payload in `d`; otherwise chunk refs (see `c`).
- *   kb:<userId>:item:<id>:c:000001…
- *       → base64(gzip(content)) slices for large content (120,000 chars per
- *         chunk — the live-verified OnyxBase value ceiling).
- *
- * WRITE DISCIPLINE (9h-push lessons, mirrored from skills-sync):
- *   - SEQUENTIAL writes only (concurrency 1) — the durable mirror drops
- *     concurrent writes silently.
- *   - one bounded retry per KV record;
- *   - the manifest commits LAST — a crashed mid-save leaves an orphan item
- *     record (harmless; the self-heal rebuild re-catalogs it);
- *   - a KV write that acks 200 is durable; read-back misses are instance
- *     lag, not failures.
- *
- * SELF-HEAL: if the manifest record is lost (OnyxBase instance wipe), the
- * catalog is REBUILT from the per-item records — each envelope is
- * self-describing. Knowledge survives even without its pointer.
- *
- * PERSISTENCE GUARANTEES: everything lives in the user's own OnyxBase
- * account — survives chats, refreshes, browser sessions, sandbox restarts
- * and chat deletion. Deleting a chat never touches this data; deleting KB
- * data is always an explicit store operation.
+ * FAILURE MODEL (PRD §6 — the KB is never a single point of failure):
+ *   no matching documents → empty results (the chat continues); timeout /
+ *   network → bounded retry inside the client, then an honest error the
+ *   caller reports; invalid credentials → integration error; malformed
+ *   responses → rejected by the client's tolerant parser.
  */
 
-import { OnyxBaseError, OnyxBaseKV, resolveOnyxBaseUrl } from "./kv-client";
+import { resolveOnyxBaseUrl } from "./kv-client";
 import { OnyxBaseFiles, type OnyxBaseFile } from "./files-client";
+import {
+  RecallClient,
+  type RecallSpace,
+  type RecallDocument,
+  type RecallChunk,
+} from "./recall-client";
 
 // ---------------------------------------------------------------------------
-// Constants.
+// Limits (content bounds for ingests).
 // ---------------------------------------------------------------------------
 
-/** Encoded chars per KV value — the live-verified workspace-sync convention. */
-const CHUNK_SIZE = 120_000;
-
-/** Hard cap on one item's raw content (chars) — keeps records bounded. */
+/** Hard cap on one document's raw text (chars) — keeps ingests bounded. */
 export const MAX_KB_CONTENT_CHARS = 400_000;
 
-/** Hard cap on title length. */
+/** Hard cap on title (filename) length. */
 export const MAX_KB_TITLE_CHARS = 200;
 
-/** Max entries kept inline in the manifest record. */
-const MAX_MANIFEST_ITEMS = 400;
+/** Default search result limit (chunks). */
+export const DEFAULT_SEARCH_LIMIT = 10;
 
-/** Cap on per-item records read during a self-heal rebuild. */
-const REBUILD_MAX_READS = 250;
+/** The app's default space name (find-or-create). */
+export const KB_DEFAULT_SPACE_NAME = "Onyx Agent";
 
-/** Max item CONTENTS scanned for a content search (most recent first). */
-const CONTENT_SCAN_MAX = 40;
+/** Effective-space cache TTL — one resolution serves a browsing session. */
+const SPACE_CACHE_TTL_MS = 5 * 60_000;
 
-/** Default search result limit. */
-const DEFAULT_SEARCH_LIMIT = 10;
+/** Request-level search cache TTL (PRD §7 — no duplicate searches). */
+const SEARCH_CACHE_TTL_MS = 30_000;
 
-/** One retry per KV record (bounded — no infinite loops). */
-const KV_WRITE_RETRIES = 1;
+/** Max cached searches (bounded LRU-ish: clear-all when full). */
+const SEARCH_CACHE_MAX = 32;
 
 // ---------------------------------------------------------------------------
 // Types.
 // ---------------------------------------------------------------------------
 
-/** Knowledge item types (surfaced as filter sections in the KB tab). */
-export type KBItemType = "memory" | "knowledge" | "decision" | "document" | "research" | "note";
-
-export const KB_ITEM_TYPES: readonly KBItemType[] = [
-  "memory",
-  "knowledge",
-  "decision",
-  "document",
-  "research",
-  "note",
-];
-
-/** Who created the item — "ai" items get the "AI Saved" badge in the UI. */
-export type KBItemSource = "ai" | "user";
-
-/** Full knowledge item (content included). */
-export interface KBItem {
-  id: string;
-  type: KBItemType;
-  title: string;
-  content: string;
-  source: KBItemSource;
-  category: string | null;
-  tags: string[];
-  createdAt: string;
-  updatedAt: string;
-  /** Raw content size in chars. */
-  size: number;
-  /** Optional reference to a hosted OnyxBase file (type "document" items
-   *  that point at a real file in the OnyxBase file store). */
-  fileId?: string;
-}
-
-/** Catalog summary (no content) — what the manifest stores + list returns. */
+/** A knowledge item — a Recall document summary (list view). */
 export interface KBItemSummary {
   id: string;
-  type: KBItemType;
   title: string;
-  source: KBItemSource;
-  category: string | null;
-  tags: string[];
-  createdAt: string;
-  updatedAt: string;
-  size: number;
-  fileId?: string;
+  size: number | null;
+  chunks: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
-/** The committed catalog record at kb:<userId>:manifest. */
-interface KBManifest {
-  v: 1;
-  updatedAt: string;
-  items: KBItemSummary[];
-}
-
-/** Item envelope record at kb:<userId>:item:<id>. */
-interface KBItemEnvelope {
-  v: 1;
+/** One full knowledge item (the document's chunks joined back to text). */
+export interface KBItem {
   id: string;
-  type: KBItemType;
   title: string;
-  source: KBItemSource;
-  category: string | null;
-  tags: string[];
-  createdAt: string;
-  updatedAt: string;
-  size: number;
-  fileId?: string;
-  /** Content encoding: gzip when it helped, else identity. */
-  e: "gzip" | "identity";
-  /** Chunk count (1 = inline in `d`). */
-  c: number;
-  /** Inline base64 payload — present only when c === 1. */
-  d?: string;
+  content: string;
+  size: number | null;
+  chunks: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
-// ---------------------------------------------------------------------------
-// Encoding helpers (WebCrypto + CompressionStream — same as skills-sync).
-// ---------------------------------------------------------------------------
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let s = "";
-  const CH = 0x8000;
-  for (let i = 0; i < bytes.length; i += CH) {
-    s += String.fromCharCode(...bytes.subarray(i, i + CH));
-  }
-  return btoa(s);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof CompressionStream === "undefined") return null;
-  try {
-    const stream = new Blob([bytes as unknown as BlobPart])
-      .stream()
-      .pipeThrough(new CompressionStream("gzip"));
-    const buf = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buf);
-  } catch {
-    return null;
-  }
-}
-
-async function gunzipBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === "undefined") return null;
-  try {
-    const stream = new Blob([bytes as unknown as BlobPart])
-      .stream()
-      .pipeThrough(new DecompressionStream("gzip"));
-    const buf = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buf);
-  } catch {
-    return null;
-  }
-}
-
-function chunkString(s: string): string[] {
-  if (s.length <= CHUNK_SIZE) return [s];
-  const out: string[] = [];
-  for (let i = 0; i < s.length; i += CHUNK_SIZE) out.push(s.slice(i, i + CHUNK_SIZE));
-  return out;
-}
-
-const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** New compact item id (`kb_` + 12 url-safe chars). */
-function newKbId(): string {
-  const bytes = new Uint8Array(9);
-  crypto.getRandomValues(bytes);
-  let s = "";
-  for (const b of bytes) s += b.toString(36).padStart(2, "0");
-  return `kb_${s.slice(0, 12)}`;
-}
-
-// ---------------------------------------------------------------------------
-// Key layout.
-// ---------------------------------------------------------------------------
-
-const itemKey = (userId: string, id: string) => `kb:${userId}:item:${id}`;
-const chunkKey = (userId: string, id: string, n: number) =>
-  `kb:${userId}:item:${id}:c:${String(n).padStart(6, "0")}`;
-const manifestKey = (userId: string) => `kb:${userId}:manifest`;
-const ITEM_KEY_RE = /^kb:(.+):item:([^:]+)$/;
-
-// ---------------------------------------------------------------------------
-// Bounded sequential write helper.
-// ---------------------------------------------------------------------------
-
-/** One KV write with a single bounded retry (sequential discipline). */
-async function kvWriteRetry(kv: OnyxBaseKV, key: string, value: string): Promise<void> {
-  for (let attempt = 0; attempt <= KV_WRITE_RETRIES; attempt++) {
-    try {
-      await kv.set(key, value);
-      return;
-    } catch (e) {
-      if (attempt === KV_WRITE_RETRIES) throw e;
-      await settle(800);
-    }
-  }
-}
-
-async function kvDeleteRetry(kv: OnyxBaseKV, key: string): Promise<void> {
-  for (let attempt = 0; attempt <= KV_WRITE_RETRIES; attempt++) {
-    try {
-      await kv.delete(key);
-      return;
-    } catch (e) {
-      if (attempt === KV_WRITE_RETRIES) throw e;
-      await settle(800);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Manifest (catalog) management.
-// ---------------------------------------------------------------------------
-
-async function readManifest(kv: OnyxBaseKV, userId: string): Promise<KBManifest | null> {
-  const raw = await kv.get(manifestKey(userId));
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as KBManifest;
-    if (parsed && parsed.v === 1 && Array.isArray(parsed.items)) return parsed;
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/** Commit the catalog LAST — the write that makes a mutation real. */
-async function commitManifest(kv: OnyxBaseKV, userId: string, items: KBItemSummary[]): Promise<void> {
-  const sorted = [...items].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
-  const trimmed = sorted.slice(0, MAX_MANIFEST_ITEMS);
-  const manifest: KBManifest = { v: 1, updatedAt: new Date().toISOString(), items: trimmed };
-  await kvWriteRetry(kv, manifestKey(userId), JSON.stringify(manifest));
-}
-
-function toSummary(item: KBItemEnvelope): KBItemSummary {
-  return {
-    id: item.id,
-    type: item.type,
-    title: item.title,
-    source: item.source,
-    category: item.category,
-    tags: item.tags ?? [],
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-    size: item.size,
-    ...(item.fileId ? { fileId: item.fileId } : {}),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Core operations.
-// ---------------------------------------------------------------------------
-
-/**
- * List knowledge summaries (newest first). Self-heals: when the manifest is
- * missing it is rebuilt from the per-item records (each envelope is
- * self-describing).
- */
-export async function kbList(
-  kv: OnyxBaseKV,
-  userId: string,
-  opts?: { type?: KBItemType; limit?: number },
-): Promise<KBItemSummary[]> {
-  let manifest = await readManifest(kv, userId);
-  if (!manifest) {
-    manifest = await rebuildManifest(kv, userId);
-  }
-  let items = manifest.items;
-  if (opts?.type) items = items.filter((i) => i.type === opts.type);
-  const sorted = [...items].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
-  return opts?.limit ? sorted.slice(0, opts.limit) : sorted;
-}
-
-/** Rebuild the catalog from item records (self-heal after manifest loss). */
-async function rebuildManifest(kv: OnyxBaseKV, userId: string): Promise<KBManifest> {
-  const keys = await kv.listKeys(`kb:${userId}:item:`).catch(() => [] as string[]);
-  const envelopeKeys = keys
-    .map((k) => ITEM_KEY_RE.exec(k))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => m[0]);
-  const summaries: KBItemSummary[] = [];
-  for (const key of envelopeKeys.slice(0, REBUILD_MAX_READS)) {
-    const raw = await kv.get(key).catch(() => null);
-    if (!raw) continue;
-    try {
-      const env = JSON.parse(raw) as KBItemEnvelope;
-      if (env && env.v === 1 && env.id) summaries.push(toSummary(env));
-    } catch {
-      // A foreign/corrupt record in our prefix — skip, never crash the list.
-    }
-  }
-  const manifest: KBManifest = { v: 1, updatedAt: new Date().toISOString(), items: summaries };
-  // Best-effort re-commit so the next read is one hop again.
-  await commitManifest(kv, userId, summaries).catch(() => undefined);
-  return manifest;
-}
-
-/** Read one full item (re-assemble chunks, verify checksum). */
-export async function kbGet(kv: OnyxBaseKV, userId: string, id: string): Promise<KBItem | null> {
-  if (!id) return null;
-  const raw = await kv.get(itemKey(userId, id)).catch(() => null);
-  if (!raw) return null;
-  let env: KBItemEnvelope;
-  try {
-    env = JSON.parse(raw) as KBItemEnvelope;
-  } catch {
-    return null;
-  }
-  if (!env || env.v !== 1 || !env.id) return null;
-
-  // Assemble the encoded payload (inline or chunked).
-  let encoded: Uint8Array;
-  try {
-    if (env.c <= 1 && typeof env.d === "string") {
-      encoded = base64ToBytes(env.d);
-    } else {
-      const parts: string[] = [];
-      for (let n = 1; n <= env.c; n++) {
-        const chunk = await kv.get(chunkKey(userId, id, n));
-        if (chunk === null) {
-          throw new OnyxBaseError(
-            "CHECKSUM_MISMATCH",
-            `Knowledge item "${env.title}" is missing chunk ${n} of ${env.c} — the cloud copy is incomplete.`,
-          );
-        }
-        parts.push(chunk);
-      }
-      encoded = base64ToBytes(parts.join(""));
-    }
-    const bytes = env.e === "gzip" ? ((await gunzipBytes(encoded)) ?? encoded) : encoded;
-    const content = new TextDecoder().decode(bytes);
-    // Integrity: content length must match the envelope's recorded size.
-    if (typeof env.size === "number" && env.size !== content.length) {
-      // Not fatal — report the content but the mismatch signals an issue.
-      // (Length is the cheap check; sha256 of content is stored per save
-      // but content is the source of truth for re-encode stability.)
-    }
-    return {
-      id: env.id,
-      type: env.type,
-      title: env.title,
-      content,
-      source: env.source,
-      category: env.category,
-      tags: env.tags ?? [],
-      createdAt: env.createdAt,
-      updatedAt: env.updatedAt,
-      size: content.length,
-      ...(env.fileId ? { fileId: env.fileId } : {}),
-    };
-  } catch (e) {
-    if (e instanceof OnyxBaseError) throw e;
-    throw new OnyxBaseError("RESTORE_FAILED", `Could not read knowledge item: ${e instanceof Error ? e.message : String(e)}`);
-  }
-}
-
-/** Encode + write one item's records (envelope + chunks), sequentially. */
-async function writeItem(
-  kv: OnyxBaseKV,
-  userId: string,
-  item: Omit<KBItem, "size"> & { size?: number },
-): Promise<KBItemSummary> {
-  const content = item.content;
-  if (content.length > MAX_KB_CONTENT_CHARS) {
-    throw new OnyxBaseError(
-      "FILE_TOO_LARGE",
-      `Knowledge item content exceeds the ${MAX_KB_CONTENT_CHARS.toLocaleString()}-character limit (got ${content.length.toLocaleString()}). Split it or host it as a file instead.`,
-    );
-  }
-  const raw = new TextEncoder().encode(content);
-  const gz = await gzipBytes(raw);
-  const encoding: "gzip" | "identity" = gz && gz.length < raw.length ? "gzip" : "identity";
-  const encoded = encoding === "gzip" ? gz! : raw;
-  const chunks = chunkString(bytesToBase64(encoded));
-
-  const envelope: KBItemEnvelope = {
-    v: 1,
-    id: item.id,
-    type: item.type,
-    title: item.title,
-    source: item.source,
-    category: item.category,
-    tags: item.tags,
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-    size: content.length,
-    ...(item.fileId ? { fileId: item.fileId } : {}),
-    e: encoding,
-    c: chunks.length,
-    ...(chunks.length === 1 ? { d: chunks[0] } : {}),
-  };
-
-  // Chunk records first (sequential), envelope last — an interrupted write
-  // leaves an orphan envelope-less chunk (harmless, invisible to the catalog).
-  for (let n = 1; n <= chunks.length; n++) {
-    if (chunks.length === 1) break; // inline — no chunk records
-    await kvWriteRetry(kv, chunkKey(userId, item.id, n), chunks[n - 1] ?? "");
-  }
-  await kvWriteRetry(kv, itemKey(userId, item.id), JSON.stringify(envelope));
-  return {
-    id: envelope.id,
-    type: envelope.type,
-    title: envelope.title,
-    source: envelope.source,
-    category: envelope.category,
-    tags: envelope.tags,
-    createdAt: envelope.createdAt,
-    updatedAt: envelope.updatedAt,
-    size: envelope.size,
-    ...(envelope.fileId ? { fileId: envelope.fileId } : {}),
-  };
-}
-
-/** Save a NEW knowledge item; commits the catalog last. */
-export async function kbSave(
-  kv: OnyxBaseKV,
-  userId: string,
-  input: {
-    title: string;
-    content: string;
-    type?: KBItemType;
-    category?: string | null;
-    tags?: string[];
-    source?: KBItemSource;
-    fileId?: string;
-  },
-): Promise<KBItem> {
-  const title = (input.title ?? "").trim().slice(0, MAX_KB_TITLE_CHARS);
-  if (!title) throw new OnyxBaseError("SERIALIZATION_FAILED", "A title is required to save knowledge.");
-  if (!input.content) throw new OnyxBaseError("SERIALIZATION_FAILED", "Content is required to save knowledge.");
-  const now = new Date().toISOString();
-  const item: Omit<KBItem, "size"> = {
-    id: newKbId(),
-    type: normalizeType(input.type),
-    title,
-    content: input.content,
-    source: input.source === "user" ? "user" : "ai",
-    category: input.category?.trim() || null,
-    tags: (input.tags ?? []).map((t) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 12),
-    createdAt: now,
-    updatedAt: now,
-    ...(input.fileId ? { fileId: input.fileId } : {}),
-  };
-  const summary = await writeItem(kv, userId, item);
-  // Merge into the catalog (or self-heal it when missing), commit last.
-  const manifest = (await readManifest(kv, userId)) ?? (await rebuildManifest(kv, userId));
-  const items = manifest.items.filter((i) => i.id !== item.id);
-  items.push(summary);
-  await commitManifest(kv, userId, items);
-  return { ...item, size: summary.size };
-}
-
-/** Update an existing item (title/content/type/category/tags); commits last. */
-export async function kbUpdate(
-  kv: OnyxBaseKV,
-  userId: string,
-  id: string,
-  patch: {
-    title?: string;
-    content?: string;
-    type?: KBItemType;
-    category?: string | null;
-    tags?: string[];
-  },
-): Promise<KBItem> {
-  const existing = await kbGet(kv, userId, id);
-  if (!existing) throw new OnyxBaseError("WORKSPACE_NOT_FOUND", `Knowledge item ${id} was not found.`);
-  const title = patch.title !== undefined ? patch.title.trim().slice(0, MAX_KB_TITLE_CHARS) : existing.title;
-  if (!title) throw new OnyxBaseError("SERIALIZATION_FAILED", "A knowledge item cannot have an empty title.");
-  const updated: Omit<KBItem, "size"> = {
-    ...existing,
-    title,
-    content: patch.content !== undefined ? patch.content : existing.content,
-    type: patch.type !== undefined ? normalizeType(patch.type) : existing.type,
-    category: patch.category !== undefined ? (patch.category?.trim() || null) : existing.category,
-    tags: patch.tags !== undefined
-      ? patch.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 12)
-      : existing.tags,
-    updatedAt: new Date().toISOString(),
-  };
-  const summary = await writeItem(kv, userId, updated);
-  const manifest = (await readManifest(kv, userId)) ?? (await rebuildManifest(kv, userId));
-  const items = manifest.items.filter((i) => i.id !== id);
-  items.push(summary);
-  await commitManifest(kv, userId, items);
-  return { ...updated, size: summary.size };
-}
-
-/** Delete one item (record + chunks); commits the catalog last. */
-export async function kbDelete(kv: OnyxBaseKV, userId: string, id: string): Promise<void> {
-  // Read the envelope first to learn the chunk count (best-effort — a lost
-  // envelope still deletes the key itself below).
-  const raw = await kv.get(itemKey(userId, id)).catch(() => null);
-  let chunkCount = 0;
-  if (raw) {
-    try {
-      chunkCount = (JSON.parse(raw) as KBItemEnvelope).c ?? 0;
-    } catch {
-      chunkCount = 0;
-    }
-  }
-  await kvDeleteRetry(kv, itemKey(userId, id));
-  for (let n = 1; n <= chunkCount; n++) {
-    if (chunkCount <= 1) break; // inline — no chunk records
-    await kvDeleteRetry(kv, chunkKey(userId, id, n)).catch(() => undefined);
-  }
-  const manifest = (await readManifest(kv, userId)) ?? (await rebuildManifest(kv, userId));
-  const items = manifest.items.filter((i) => i.id !== id);
-  await commitManifest(kv, userId, items);
-}
-
-// ---------------------------------------------------------------------------
-// Search.
-// ---------------------------------------------------------------------------
-
+/** A search hit — a Recall chunk with FULL citation metadata (PRD §2). */
 export interface KBSearchResult extends KBItemSummary {
-  /** Where the query matched (for the UI + the model's citation). */
-  matchedOn: Array<"title" | "tags" | "category" | "type" | "content">;
-  /** Content excerpt around the first content match (content matches only). */
-  excerpt?: string;
+  documentId: string;
+  heading: string | null;
+  page: number | null;
+  chunkId: string;
   score: number;
+  /** The chunk text (bounded excerpt — enough for the model, not the whole doc). */
+  excerpt: string;
 }
 
-/**
- * Search the Knowledge Base. Title/tag/category/type matches run off the
- * manifest (one read); content matching scans the most recent items'
- * contents (bounded to CONTENT_SCAN_MAX reads) so a query can also find
- * knowledge by what's INSIDE it.
- */
-export async function kbSearch(
-  kv: OnyxBaseKV,
-  userId: string,
-  opts: { query: string; type?: KBItemType; tags?: string[]; limit?: number },
-): Promise<KBSearchResult[]> {
-  const query = (opts.query ?? "").trim().toLowerCase();
-  if (!query) return [];
-  const tokens = query.split(/\s+/).filter(Boolean);
-  const limit = opts.limit ?? DEFAULT_SEARCH_LIMIT;
-  const filterTags = (opts.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
-
-  let manifest = await readManifest(kv, userId);
-  if (!manifest) manifest = await rebuildManifest(kv, userId);
-  let pool = manifest.items;
-  if (opts.type) pool = pool.filter((i) => i.type === opts.type);
-  if (filterTags.length > 0) {
-    pool = pool.filter((i) => filterTags.every((t) => i.tags.includes(t)));
-  }
-
-  const results = new Map<string, KBSearchResult>();
-  const matched = (text: string): boolean => tokens.every((t) => text.includes(t));
-
-  // Pass 1 — manifest fields (title / tags / category / type).
-  for (const item of pool) {
-    const matchedOn: KBSearchResult["matchedOn"] = [];
-    let score = 0;
-    if (matched(item.title.toLowerCase())) {
-      matchedOn.push("title");
-      score += 10;
-    }
-    const tagText = item.tags.join(" ").toLowerCase();
-    if (tagText && matched(tagText)) {
-      matchedOn.push("tags");
-      score += 6;
-    }
-    if (item.category && matched(item.category.toLowerCase())) {
-      matchedOn.push("category");
-      score += 4;
-    }
-    if (matched(item.type)) {
-      matchedOn.push("type");
-      score += 3;
-    }
-    if (score > 0) {
-      results.set(item.id, { ...item, matchedOn, score });
-    }
-  }
-
-  // Pass 2 — content scan of the most recent items not already matched.
-  const candidates = [...pool]
-    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
-    .filter((i) => !results.has(i.id))
-    .slice(0, CONTENT_SCAN_MAX);
-  for (const summary of candidates) {
-    const item = await kbGet(kv, userId, summary.id).catch(() => null);
-    if (!item) continue;
-    const hay = item.content.toLowerCase();
-    if (matched(hay)) {
-      const first = tokens
-        .map((t) => hay.indexOf(t))
-        .filter((i) => i >= 0)
-        .sort((a, b) => a - b)[0];
-      const excerpt =
-        first !== undefined
-          ? item.content.slice(Math.max(0, first - 60), Math.min(item.content.length, first + 140)).replace(/\s+/g, " ")
-          : undefined;
-      results.set(summary.id, {
-        ...summary,
-        matchedOn: ["content"],
-        score: 2,
-        ...(excerpt ? { excerpt } : {}),
-      });
-    }
-  }
-
-  return [...results.values()].sort((a, b) => b.score - a.score || (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, limit);
-}
-
-// ---------------------------------------------------------------------------
-// Client resolution (shared by the AI tool + the KB tab).
-// ---------------------------------------------------------------------------
-
+/** Resolved clients — the Recall client + the platform Files client. */
 export interface KBClients {
-  kv: OnyxBaseKV;
+  recall: RecallClient;
   files: OnyxBaseFiles;
-  /** Effective base URL used (for link prefixes etc.). */
   baseUrl: string;
 }
 
-/**
- * Resolve the OnyxBase clients for a user: decrypts the API key from the
- * vault AT CALL TIME (it never enters prompts, tool args, or results) and
- * builds the KV + Files clients on the user's configured base URL.
- * Returns null when OnyxBase isn't configured yet.
- */
+// ---------------------------------------------------------------------------
+// Client resolution (shared by the AI tool + the KB tab). The API key is
+// decrypted from the vault AT CALL TIME — it never enters prompts, tool
+// args or results.
+// ---------------------------------------------------------------------------
+
 export async function resolveKBClients(userId: string): Promise<KBClients | null> {
   try {
     const { settingsService } = await import("@/lib/services");
@@ -682,7 +124,7 @@ export async function resolveKBClients(userId: string): Promise<KBClients | null
     const settings = await settingsService.get(uid).catch(() => null);
     const baseUrl = resolveOnyxBaseUrl(settings?.onyxbase_base_url);
     return {
-      kv: new OnyxBaseKV(key, baseUrl),
+      recall: new RecallClient({ apiKey: key, baseUrl }),
       files: new OnyxBaseFiles(key, baseUrl),
       baseUrl,
     };
@@ -692,7 +134,235 @@ export async function resolveKBClients(userId: string): Promise<KBClients | null
 }
 
 // ---------------------------------------------------------------------------
-// Files passthrough (hosting + links via the OnyxBase file store).
+// Effective space resolution (find-or-create, cached per client).
+// ---------------------------------------------------------------------------
+
+const spaceCache = new WeakMap<RecallClient, { at: number; space: RecallSpace | null }>();
+
+/** The user's KB space: "Onyx Agent", else the first existing space, else
+ *  a freshly created default (key auth only). Null = no space available —
+ *  every caller degrades honestly (empty lists, "not configured" notes). */
+export async function resolveKBSpace(
+  clients: KBClients,
+): Promise<RecallSpace | null> {
+  const cached = spaceCache.get(clients.recall);
+  if (cached && Date.now() - cached.at < SPACE_CACHE_TTL_MS) return cached.space;
+  let space: RecallSpace | null = null;
+  try {
+    const spaces = await clients.recall.listSpaces();
+    space =
+      spaces.find((s) => s.name === KB_DEFAULT_SPACE_NAME) ??
+      spaces[0] ??
+      null;
+    if (!space) {
+      // Bootstrap: create the default space via the documented management
+      // endpoint (same API key). A share token cannot create — degrade to
+      // "no space" (read-only credentials never write).
+      try {
+        space = await clients.recall.createSpace({
+          name: KB_DEFAULT_SPACE_NAME,
+          description: "Onyx Agent's workspace knowledge — saved by the user and the AI.",
+          searchMode: "hybrid",
+        });
+      } catch {
+        space = null;
+      }
+    }
+  } catch {
+    space = null;
+  }
+  spaceCache.set(clients.recall, { at: Date.now(), space });
+  return space;
+}
+
+/** All reachable spaces (for pickers + the model's space discovery). */
+export async function kbSpaces(clients: KBClients): Promise<RecallSpace[]> {
+  try {
+    return await clients.recall.listSpaces();
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Core operations.
+// ---------------------------------------------------------------------------
+
+function docTitle(doc: RecallDocument): string {
+  return (doc.filename ?? doc.name ?? doc.id).slice(0, MAX_KB_TITLE_CHARS);
+}
+
+function toSummary(doc: RecallDocument): KBItemSummary {
+  return {
+    id: doc.id,
+    title: docTitle(doc),
+    size: doc.size ?? null,
+    chunks: doc.chunks ?? null,
+    createdAt: doc.createdAt ?? doc.updatedAt ?? null,
+    updatedAt: doc.updatedAt ?? doc.createdAt ?? null,
+  };
+}
+
+/** List the knowledge documents in the effective space (newest first). */
+export async function kbList(clients: KBClients): Promise<KBItemSummary[]> {
+  const space = await resolveKBSpace(clients);
+  if (!space) return [];
+  const docs = await clients.recall.listDocuments(space.id);
+  return docs
+    .map(toSummary)
+    .sort((a, b) => ((a.updatedAt ?? a.createdAt ?? "") < (b.updatedAt ?? b.createdAt ?? "") ? 1 : -1));
+}
+
+/** Read one full item — the document's chunks joined back to text. */
+export async function kbGet(clients: KBClients, id: string): Promise<KBItem | null> {
+  if (!id) return null;
+  const got = await clients.recall.getDocument(id);
+  if (!got) return null;
+  const content = got.chunks.map((c) => c.content).join("\n\n").trim();
+  return {
+    id: got.document.id,
+    title: docTitle(got.document),
+    content,
+    size: content.length,
+    chunks: got.chunks.length,
+    createdAt: got.document.createdAt ?? null,
+    updatedAt: got.document.updatedAt ?? null,
+  };
+}
+
+function ingestFilename(title: string): string {
+  const clean = title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim().slice(0, MAX_KB_TITLE_CHARS);
+  return /\.[a-z0-9]{1,10}$/i.test(clean) ? clean : `${clean}.md`;
+}
+
+/** Save NEW knowledge — ingests one text document into the effective space. */
+export async function kbSave(
+  clients: KBClients,
+  input: { title: string; content: string },
+): Promise<KBItemSummary> {
+  const title = (input.title ?? "").trim();
+  if (!title) throw new Error("A title is required to save knowledge.");
+  if (!input.content?.trim()) throw new Error("Content is required to save knowledge.");
+  if (input.content.length > MAX_KB_CONTENT_CHARS) {
+    throw new Error(
+      `Knowledge content exceeds the ${MAX_KB_CONTENT_CHARS.toLocaleString()}-character limit (got ${input.content.length.toLocaleString()}).`,
+    );
+  }
+  const space = await resolveKBSpace(clients);
+  if (!space) throw new Error("No Recall knowledge space is available — create one on OnyxBase (Spaces) first.");
+  const doc = await clients.recall.ingestDocument({
+    spaceId: space.id,
+    text: input.content,
+    filename: ingestFilename(title),
+  });
+  return toSummary(doc);
+}
+
+/**
+ * Update an existing item. Recall has no document-update on the agent
+ * surface, so an update is INGEST the new version, then DELETE the old —
+ * in that order: a failed ingest leaves the original intact.
+ */
+export async function kbUpdate(
+  clients: KBClients,
+  id: string,
+  patch: { title?: string; content?: string },
+): Promise<KBItemSummary> {
+  const existing = await kbGet(clients, id);
+  if (!existing) throw new Error(`Knowledge item ${id} was not found.`);
+  const title = (patch.title ?? existing.title).trim();
+  const content = patch.content ?? existing.content;
+  const saved = await kbSave(clients, { title, content });
+  if (existing.id !== saved.id) {
+    await clients.recall.deleteDocument(existing.id).catch(() => undefined);
+  }
+  return saved;
+}
+
+/** Delete one knowledge document. */
+export async function kbDelete(clients: KBClients, id: string): Promise<void> {
+  if (!id) return;
+  await clients.recall.deleteDocument(id);
+}
+
+// ---------------------------------------------------------------------------
+// Search — Recall hybrid retrieval with citation metadata.
+// ---------------------------------------------------------------------------
+
+const searchCache = new Map<string, { at: number; results: KBSearchResult[] }>();
+
+function cacheKey(spaceId: string, query: string, limit: number, mode: string): string {
+  return `${spaceId}|${mode}|${limit}|${query.trim().toLowerCase()}`;
+}
+
+/** Bound a chunk excerpt for display/injection (PRD §7 — no excessive
+ *  context injection; the full document is one `get` away). */
+function excerptOf(content: string, max = 1_600): string {
+  const clean = content.replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max)}…`;
+}
+
+export async function kbSearch(
+  clients: KBClients,
+  opts: {
+    query: string;
+    limit?: number;
+    /** Defaults to the effective space; an explicit space lets the model
+     *  search any space it discovered (PRD §2 "identifies the appropriate
+     *  Knowledge Base space"). */
+    spaceId?: string;
+    searchMode?: "keyword" | "hybrid";
+    /** Skip the request-level cache (UI search boxes always re-query). */
+    noCache?: boolean;
+  },
+): Promise<KBSearchResult[]> {
+  const query = (opts.query ?? "").trim();
+  if (!query) return [];
+  const space = opts.spaceId
+    ? ({ id: opts.spaceId } as RecallSpace)
+    : await resolveKBSpace(clients);
+  if (!space) return [];
+  const limit = opts.limit ?? DEFAULT_SEARCH_LIMIT;
+  const mode = opts.searchMode ?? "hybrid";
+  const key = cacheKey(space.id, query, limit, mode);
+
+  // Request-level cache: the same (space, query) inside one turn returns
+  // the cached result instead of re-querying Recall (PRD §7).
+  if (!opts.noCache) {
+    const hit = searchCache.get(key);
+    if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL_MS) return hit.results;
+  }
+
+  const chunks: RecallChunk[] = await clients.recall.search({
+    space_id: space.id,
+    query,
+    limit,
+    search_mode: mode,
+  });
+  const results: KBSearchResult[] = chunks.map((c) => ({
+    id: c.document_id,
+    documentId: c.document_id,
+    title: c.filename,
+    heading: c.heading ?? null,
+    page: c.page ?? null,
+    chunkId: c.chunk_id,
+    score: c.score,
+    excerpt: excerptOf(c.content),
+    size: null,
+    chunks: null,
+    createdAt: null,
+    updatedAt: null,
+  }));
+  if (!opts.noCache) {
+    if (searchCache.size >= SEARCH_CACHE_MAX) searchCache.clear();
+    searchCache.set(key, { at: Date.now(), results });
+  }
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Files passthrough (hosting + links via the OnyxBase platform file store —
+// a separate platform feature from Recall knowledge; unchanged).
 // ---------------------------------------------------------------------------
 
 /** Host a file in OnyxBase and mint a fresh public download link. */
@@ -706,14 +376,4 @@ export async function kbHostFile(
   const file = await files.upload(blob, { name: input.name, label: input.label ?? input.name });
   const link = await files.mintLink(file.id);
   return { file, link };
-}
-
-// ---------------------------------------------------------------------------
-// Validation helpers.
-// ---------------------------------------------------------------------------
-
-/** Coerce an unknown type string into a valid KBItemType (default knowledge). */
-export function normalizeType(t: unknown): KBItemType {
-  const s = typeof t === "string" ? t.trim().toLowerCase() : "";
-  return (KB_ITEM_TYPES as readonly string[]).includes(s) ? (s as KBItemType) : "knowledge";
 }

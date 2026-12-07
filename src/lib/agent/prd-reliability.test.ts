@@ -187,7 +187,7 @@ describe("PRD §9 — response integrity tests (06–10)", () => {
     expect(USE_CHAT).toContain("function makeDetachedCheckpointer(");
     expect(USE_CHAT).toContain("conversationService.saveAgentCheckpoint(");
     expect(USE_CHAT.match(/if \(now - lastAt < 2_500\) return;/g)).toHaveLength(1);
-    expect(USE_CHAT.match(/checkpointStreamed\(bubble/g)).toHaveLength(2);
+    expect(USE_CHAT.match(/checkpointStreamed\.checkpoint\(bubble/g)).toHaveLength(2);
     // NO-DOWNGRADE GUARD (the late-checkpoint race): a queued checkpoint
     // can never resurrect a settled row over the landed final content.
     const services = read("src/lib/services/index.ts");
@@ -448,5 +448,54 @@ describe("PRD §9 — UI and persistence tests (19–20)", () => {
     // preserved — no appended duplicate), and the tool evidence is kept.
     expect(DETACHED).toContain("resultMessageId: string | null = input.messageId");
     expect(DETACHED).toContain("...streamedToolParts,");
+  });
+
+  it("21 response-completion integrity — the FINALIZING gate: the last parts of a long answer survive the landing (the missing-tail fix)", () => {
+    // UNIT — the critical long-response regression (PRD §8): a 10-section
+    // answer with a conclusion at the very end. The runner's event log holds
+    // every section; the persisted bubble row holds only a THROTTLED
+    // CHECKPOINT (missing the tail — the ≤2.5s-stale copy the settle-in-
+    // place path used to keep). The landed message must contain the LAST
+    // section and the conclusion, not the stale prefix.
+    const sections = Array.from({ length: 10 }, (_, i) => `Section ${i + 1}: ${"body paragraph ".repeat(40)}`);
+    const full = [...sections, "Conclusion: the very end of the answer."].join("\n\n");
+    const events = Array.from({ length: sections.length + 1 }, (_, i) => ({
+      type: "response.delta",
+      data: { text: (i < sections.length ? sections[i] : "Conclusion: the very end of the answer.") + "\n\n" },
+    }));
+    const staleCheckpoint = full.slice(0, Math.floor(full.length * 0.7)); // the tail never checkpointed
+    const assembled = assembleTextFromEvents(events);
+    // Assembly is lossless: every section AND the conclusion, in order.
+    expect(assembled).toBe(full + "\n\n");
+    expect(assembled.trimEnd().endsWith("the very end of the answer.")).toBe(true);
+    expect(staleCheckpoint.length + 24).toBeLessThan(assembled.trim().length); // the guard's condition
+    // WIRING — the STALE-PRESERVE GUARD: a shorter streamed copy must
+    // never settle over a longer durable event log.
+    expect(DETACHED).toContain("STALE-PRESERVE GUARD");
+    expect(DETACHED).toMatch(/bubbleContent\.length \+ 24 < eventText\.trim\(\)\.length/);
+    // WIRING — the FINALIZING gate: the adoption loop drains the SSE
+    // bridge (600ms quiet, 4s hard cap) and awaits flushBeforeLand BEFORE
+    // landDetachedRun writes anything.
+    expect(DETACHED).toContain("const finishLanding = async (");
+    expect(DETACHED).toMatch(/await input\.flushBeforeLand\?\.\(\);\s*[\s\S]*?return await landDetachedRun/);
+    expect(DETACHED.match(/finishLanding\(/g)?.length).toBeGreaterThanOrEqual(4);
+    // WIRING — the final unthrottled checkpoint: both adoption lanes flush
+    // the processor's buffers then persist the store's COMPLETE message
+    // (flushNow bypasses the throttle; the old .checkpoint() calls stay
+    // throttled).
+    expect(USE_CHAT).toContain("flushNow: (messageId) => {");
+    expect(USE_CHAT).toContain("execution.processor.flush();");
+    expect(USE_CHAT.match(/await checkpointStreamed\.flushNow\(/g)).toHaveLength(2);
+    expect(USE_CHAT.match(/checkpointStreamed\.checkpoint\(/g)).toHaveLength(2);
+    // The provider's own output is never capped by the app (PRD §5): the
+    // runner's request body carries no max_tokens at all — only model,
+    // messages, stream, temperature, tools.
+    const RUNNER = read("src/lib/e2b/headless-agent.ts");
+    expect(RUNNER).not.toMatch(/max_tokens|max_completion_tokens/);
+    // And the runner's stream reader flushes its batchers at every exit
+    // path (normal end + cooperative cancel) so the durable log never
+    // misses the tail either.
+    expect(RUNNER).toMatch(/batcher\.flush\(\)\s*[\s\S]{0,80}think_batcher\.flush\(\)\s*[\s\S]{0,120}raise CancelledError/);
+    expect(RUNNER).toMatch(/\[DONE\][\s\S]{0,2400}batcher\.flush\(\)/);
   });
 });

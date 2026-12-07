@@ -623,6 +623,16 @@ export interface AdoptDetachedRunInput {
    *  (exec_get/Sandbox.connect resumes it), and must never accumulate
    *  dead-streak evidence (a frozen runner is not a dead runner). */
   isPaused?: () => boolean;
+  /** RESPONSE-COMPLETION INTEGRITY (the missing-tail fix): awaited ONCE,
+   *  immediately before the terminal landing writes anything — the caller
+   *  flushes its live execution state (the processor's buffered text deltas
+   *  into the store, then the store's FULL streamed message into the Dexie
+   *  row as one final unthrottled checkpoint). Without this the settle-
+   *  in-place path kept the THROTTLED checkpoint (up to 2.5s stale — the
+   *  final paragraphs of the answer never reached the row, and the refresh
+   *  repainted the tail-less copy). The adoption loop drains the SSE
+   *  bridge first, so the store is complete by the time this fires. */
+  flushBeforeLand?: () => Promise<void>;
 }
 
 /** One structured event from the runner's replay log (agent_events.jsonl),
@@ -1198,7 +1208,9 @@ export async function adoptDetachedRun(
   // runs server-side with zero streaming dependency; the caller just polls
   // exec_get to terminal and lands the durably-persisted result. The
   // legacy/scheduled lanes that DO want events open the bridge here.
+  let lastEventAt = 0; // the last SSE event arrival — the drain gate below
   const onEventForward = (ev: SandboxStreamEvent) => {
+    lastEventAt = Date.now();
     try {
       input.onEvent?.(ev);
     } catch {
@@ -1219,6 +1231,41 @@ export async function adoptDetachedRun(
           onEventForward,
         )
     : null;
+
+  // ── FINALIZING — the response-completion lifecycle's terminal gate ──
+  // Between the poll seeing terminal and the landing's authoritative write
+  // two tail-loss bugs lived (the reported "the last parts of the AI's
+  // response are missing"):
+  //   (1) the SSE DRAIN: the runner flushes its final batched events into
+  //       events.jsonl BEFORE writing the terminal result, but the bridge
+  //       may still be delivering them — landing at the first terminal poll
+  //       persisted a store state missing the run's tail. Wait for the
+  //       stream to go QUIET (bounded: 600ms of silence, a 4s hard cap —
+  //       never an unbounded wait).
+  //   (2) the FINAL FLUSH (input.flushBeforeLand): the caller pushes the
+  //       processor's buffered text deltas into the store, then writes the
+  //       store's COMPLETE message into the Dexie row as one final
+  //       unthrottled checkpoint. Without it the settle-in-place path kept
+  //       the ≤2.5s-stale throttled checkpoint — the final paragraphs of
+  //       the answer never reached the persisted row.
+  const finishLanding = async (
+    status: "completed" | "failed" | "stopped",
+    error: string | null,
+  ): Promise<AdoptDetachedRunResult> => {
+    if (input.isCancelled()) return { status: "completed", cancelled: true };
+    const drainDeadline = Date.now() + 4_000;
+    while (lastEventAt > 0 && Date.now() < drainDeadline) {
+      if (Date.now() - lastEventAt >= 600) break; // stream quiet — caught up
+      if (input.isCancelled()) return { status: "completed", cancelled: true };
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    try {
+      await input.flushBeforeLand?.();
+    } catch {
+      // best-effort — the landing's evidence chain still protects content
+    }
+    return await landDetachedRun(input, row, status, error);
+  };
 
   let noSandboxStreak = 0;
   let deadStreak = 0;
@@ -1299,9 +1346,7 @@ export async function adoptDetachedRun(
         if (res.runnerAlive) {
           deadWhileRunningStreak = 0;
         } else if (++deadWhileRunningStreak >= ADOPT_DEAD_WHILE_RUNNING_GRACE) {
-          return await landDetachedRun(
-            input,
-            row,
+          return await finishLanding(
             "failed",
             "The sandbox runner process stopped mid-run (its status still said 'running'). Here is the work it completed before it stopped.",
           );
@@ -1313,9 +1358,7 @@ export async function adoptDetachedRun(
         // advances across polls for the full grace window, land an honest
         // failure with the partial work instead of a spinner forever.
         if (stalled(res.status?.last_progress_at ?? null)) {
-          return await landDetachedRun(
-            input,
-            row,
+          return await finishLanding(
             "failed",
             "The execution stopped making progress (its runner was alive but no longer advancing — a dead connection or a hung operation). Here is the work it completed before it stalled.",
           );
@@ -1324,7 +1367,7 @@ export async function adoptDetachedRun(
         continue;
       }
       if (st === "completed" || st === "failed" || st === "stopped") {
-        return await landDetachedRun(input, row, st, res.status?.error ?? null);
+        return await finishLanding(st, res.status?.error ?? null);
       }
 
       // No status file — the runner is only alive if pgrep says so.
@@ -1333,7 +1376,7 @@ export async function adoptDetachedRun(
         continue;
       }
       if (++deadStreak >= ADOPT_DEAD_GRACE) {
-        return await landDetachedRun(input, row, "failed", "the sandbox runner vanished before producing a status");
+        return await finishLanding("failed", "the sandbox runner vanished before producing a status");
       }
     }
   } finally {
@@ -1515,6 +1558,7 @@ async function landDetachedRun(
   // too.
   let preserveExisting = false;
   let streamedToolParts: MessagePart[] = [];
+  let bubbleContent = "";
   if (input.messageId) {
     try {
       const { conversationService: cs } = await import("@/lib/services");
@@ -1523,13 +1567,29 @@ async function landDetachedRun(
       );
       const existingParts =
         ((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? []);
-      const existingContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
+      bubbleContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
       streamedToolParts = existingParts.filter((p) => p.type === "tool");
-      if (!hasAssistantText && (existingContent || existingParts.length > 0)) {
+      if (!hasAssistantText && (bubbleContent || existingParts.length > 0)) {
         preserveExisting = true;
       }
     } catch {
       // best-effort — fall through to the conversion
+    }
+  }
+
+  // STALE-PRESERVE GUARD (the tail-loss backstop): the event log is the
+  // AUTHORITATIVE record of everything the runner streamed. If the
+  // persisted bubble's text is a TRUNCATED copy of it (the SSE bridge was
+  // still delivering the tail when the final flush fired, or a throttled
+  // checkpoint lost the race), settling in place would persist the shorter
+  // intermediate version FOREVER — the reported "the last parts of the
+  // response are missing". When the durable log proves meaningfully more
+  // text than the bubble holds, do NOT preserve: the event-log assembly
+  // below lands the full answer with the bubble's tool cards (PRD §3C —
+  // never settle for a shorter intermediate version of a longer response).
+  if (preserveExisting && !hasAssistantText && eventText) {
+    if (bubbleContent.length + 24 < eventText.trim().length) {
+      preserveExisting = false;
     }
   }
 

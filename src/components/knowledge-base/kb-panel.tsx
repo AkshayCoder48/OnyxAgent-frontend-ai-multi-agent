@@ -54,17 +54,13 @@ import {
   resolveKBClients,
   type KBClients,
   type KBItemSummary,
-  type KBItemType,
   type KBSearchResult,
 } from "@/lib/onyxbase/kb-store";
 import { KBAddDialog } from "./kb-add-dialog";
 import { KBItemDialog } from "./kb-item-dialog";
 import {
-  KB_TYPE_DOT_CLASS,
-  KB_TYPE_FILTERS,
-  KB_TYPE_META,
-  KBTypeGlyph,
-  TagChips,
+  CitationMeta,
+  DocGlyph,
   kbErrorMessage,
   timeAgo,
 } from "./kb-shared";
@@ -95,7 +91,6 @@ export function KnowledgeBasePanel() {
   const [view, setView] = React.useState<KBView>("knowledge");
   const [query, setQuery] = React.useState("");
   const [debounced, setDebounced] = React.useState("");
-  const [typeFilter, setTypeFilter] = React.useState<KBItemType | "all">("all");
 
   const [allItems, setAllItems] = React.useState<KBItemSummary[]>([]);
   const [listLoading, setListLoading] = React.useState(true);
@@ -150,7 +145,7 @@ export function KnowledgeBasePanel() {
     setListError(null);
     (async () => {
       try {
-        const list = await kbList(clients.kv, userId);
+        const list = await kbList(clients);
         if (!cancelled) setAllItems(list);
       } catch (e) {
         const msg = kbErrorMessage(e);
@@ -180,10 +175,12 @@ export function KnowledgeBasePanel() {
     setSearchLoading(true);
     (async () => {
       try {
-        const results = await kbSearch(clients.kv, userId, {
+        // Hybrid (keyword+semantic) Recall retrieval — fresh every query
+        // (noCache: the search box is the user's explicit intent).
+        const results = await kbSearch(clients, {
           query: q,
-          type: typeFilter === "all" ? undefined : typeFilter,
-          limit: 50,
+          limit: 20,
+          noCache: true,
         });
         if (!cancelled) setSearchResults(results);
       } catch (e) {
@@ -198,15 +195,10 @@ export function KnowledgeBasePanel() {
     return () => {
       cancelled = true;
     };
-  }, [clients, userId, debounced, typeFilter, refreshKey]);
+  }, [clients, debounced, refreshKey]);
 
-  const filteredItems = React.useMemo(
-    () => (typeFilter === "all" ? allItems : allItems.filter((i) => i.type === typeFilter)),
-    [allItems, typeFilter],
-  );
-
-  /** What the list shows: search hits when searching, else the filtered list. */
-  const displayed: KBItemSummary[] = searching ? (searchResults ?? []) : filteredItems;
+  /** What the list shows: search hits when searching, else the catalog. */
+  const displayed: KBItemSummary[] = searching ? (searchResults ?? []) : allItems;
 
   const dialogSummary = React.useMemo(
     () => (dialog ? (allItems.find((i) => i.id === dialog.itemId) ?? null) : null),
@@ -221,7 +213,7 @@ export function KnowledgeBasePanel() {
       // delete runs behind it; on failure it is restored.
       setAllItems((prev) => prev.filter((i) => i.id !== item.id));
       try {
-        await kbDelete(clients.kv, userId, item.id);
+        await kbDelete(clients, item.id);
         toast.success("Knowledge deleted", { description: item.title });
         refresh();
       } catch (e) {
@@ -338,7 +330,7 @@ export function KnowledgeBasePanel() {
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search titles, tags, content…"
+                  placeholder="Hybrid search — keywords or meaning…"
                   aria-label="Search knowledge"
                   className="h-9 rounded-full border-transparent bg-foreground/[0.05] pr-9 pl-9.5 text-[12.5px] focus-visible:border-transparent focus-visible:bg-foreground/[0.07]"
                 />
@@ -360,43 +352,10 @@ export function KnowledgeBasePanel() {
               </div>
               {searching && searchResults !== null ? (
                 <p className="text-muted-foreground px-1 text-[10.5px]">
-                  {searchResults.length} {searchResults.length === 1 ? "match" : "matches"}
+                  {searchResults.length} {searchResults.length === 1 ? "match" : "matches"} ·
+                  hybrid retrieval with citations
                 </p>
               ) : null}
-              <div
-                className="scrollbar-thin -mx-3 flex items-center gap-1.5 overflow-x-auto px-3 pb-0.5"
-                role="group"
-                aria-label="Filter knowledge by type"
-              >
-                {KB_TYPE_FILTERS.map((f) => {
-                  const active = typeFilter === f.value;
-                  return (
-                    <button
-                      key={f.value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setTypeFilter(f.value)}
-                      className={cn(
-                        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors",
-                        active
-                          ? "bg-primary/15 text-primary"
-                          : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-                      )}
-                    >
-                      {f.value !== "all" ? (
-                        <span
-                          aria-hidden
-                          className={cn(
-                            "h-1.5 w-1.5 shrink-0 rounded-full",
-                            KB_TYPE_DOT_CLASS[f.value as keyof typeof KB_TYPE_DOT_CLASS],
-                          )}
-                        />
-                      ) : null}
-                      {f.label}
-                    </button>
-                  );
-                })}
-              </div>
             </>
           )}
         </div>
@@ -431,22 +390,20 @@ export function KnowledgeBasePanel() {
                 <KnowledgeEmptyState
                   searching={searching}
                   query={debounced.trim()}
-                  typeFilter={typeFilter}
                   onClearSearch={() => setQuery("")}
                   onAdd={() => setAddOpen(true)}
                 />
               ) : (
                 <div className="divide-y divide-border/60">
-                  {displayed.map((item) => {
-                    const result = searching
-                      ? searchResults?.find((r) => r.id === item.id)
+                  {displayed.map((item, idx) => {
+                    const hit: KBSearchResult | undefined = searching
+                      ? (searchResults ?? [])[idx]
                       : undefined;
                     return (
                       <KnowledgeRow
-                        key={item.id}
+                        key={`${item.id}-${hit?.chunkId ?? "doc"}`}
                         item={item}
-                        excerpt={result?.excerpt}
-                        matchedOn={result?.matchedOn}
+                        hit={hit}
                         onOpen={(i) => setDialog({ itemId: i.id, edit: false })}
                         onEdit={(i) => setDialog({ itemId: i.id, edit: true })}
                         onDelete={deleteItem}
@@ -477,8 +434,7 @@ export function KnowledgeBasePanel() {
           <KBAddDialog
             open={addOpen}
             onOpenChange={setAddOpen}
-            kv={clients.kv}
-            userId={userId}
+            clients={clients}
             onSaved={refresh}
           />
           <KBItemDialog
@@ -486,8 +442,7 @@ export function KnowledgeBasePanel() {
             onOpenChange={(o) => {
               if (!o) setDialog(null);
             }}
-            kv={clients.kv}
-            userId={userId}
+            clients={clients}
             itemId={dialog?.itemId ?? null}
             summary={dialogSummary}
             initialEdit={dialog?.edit ?? false}
@@ -506,19 +461,19 @@ export function KnowledgeBasePanel() {
 
 interface KnowledgeRowProps {
   item: KBItemSummary;
-  excerpt?: string;
-  matchedOn?: string[];
+  /** The search hit (a Recall chunk) when this row came from a search. */
+  hit?: KBSearchResult;
   onOpen: (item: KBItemSummary) => void;
   onEdit: (item: KBItemSummary) => void;
   onDelete: (item: KBItemSummary) => void | Promise<void>;
 }
 
-function KnowledgeRow({ item, excerpt, matchedOn, onOpen, onEdit, onDelete }: KnowledgeRowProps) {
+function KnowledgeRow({ item, hit, onOpen, onEdit, onDelete }: KnowledgeRowProps) {
   return (
-    // New row design: flat editorial row — no card border; a soft hover
-    // surface + the type glyph tile carry the visual weight instead.
+    // Flat editorial row — no card border; a soft hover surface + the
+    // document glyph tile carry the visual weight.
     <article className="group -mx-1.5 flex items-start gap-2.5 rounded-xl px-1.5 py-2.5 transition-colors hover:bg-foreground/[0.035]">
-      <KBTypeGlyph type={item.type} />
+      <DocGlyph />
       <div className="min-w-0 flex-1">
         {/* The whole text block opens the detail dialog (large touch target). */}
         <button
@@ -529,35 +484,24 @@ function KnowledgeRow({ item, excerpt, matchedOn, onOpen, onEdit, onDelete }: Kn
         >
           <h4 className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-foreground">
             <span className="truncate">{item.title}</span>
-            {item.source === "ai" ? (
-              <Sparkles
-                aria-label="Saved by the AI"
-                className="text-primary h-3 w-3 shrink-0"
-              />
-            ) : null}
           </h4>
-          {excerpt ? (
-            <p className="mt-0.5 line-clamp-1 text-[11.5px] leading-relaxed text-muted-foreground">
-              {excerpt}
+          {hit?.excerpt ? (
+            <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
+              {hit.excerpt}
             </p>
           ) : null}
           <p className="text-muted-foreground/80 mt-0.5 flex items-center gap-1.5 truncate text-[10.5px]">
-            {matchedOn && matchedOn.length > 0 ? (
-              <span className="text-primary/80 truncate">matched in {matchedOn.join(" · ")}</span>
+            {hit ? (
+              <CitationMeta hit={hit} />
             ) : (
               <>
-                <span>{KB_TYPE_META[item.type]}</span>
-                <span aria-hidden>·</span>
+                {item.chunks != null ? <span>{item.chunks} chunks</span> : null}
+                {item.chunks != null ? <span aria-hidden>·</span> : null}
               </>
             )}
             <span>updated {timeAgo(item.updatedAt)}</span>
           </p>
         </button>
-        {item.tags.length > 0 ? (
-          <div className="mt-1">
-            <TagChips tags={item.tags} max={2} />
-          </div>
-        ) : null}
       </div>
         {/* min-h/w-11 = 44px touch targets (spec); quiet hover-revealed
             actions that melt into the flat row. */}
@@ -802,13 +746,11 @@ function KBFilesCompact({ clients, refreshKey, onChanged, onCount }: KBFilesComp
 function KnowledgeEmptyState({
   searching,
   query,
-  typeFilter,
   onClearSearch,
   onAdd,
 }: {
   searching: boolean;
   query: string;
-  typeFilter: KBItemType | "all";
   onClearSearch: () => void;
   onAdd: () => void;
 }) {
@@ -817,26 +759,10 @@ function KnowledgeEmptyState({
       <PanelEmptyState
         icon={<SearchX aria-hidden className="h-5 w-5 text-muted-foreground" />}
         title={`No matches for “${query}”`}
-        hint="Try different keywords, or clear the search to browse everything."
+        hint="Recall's hybrid search found nothing — try different words, or clear the search to browse everything."
         action={
           <Button variant="outline" size="sm" onClick={onClearSearch}>
             Clear search
-          </Button>
-        }
-      />
-    );
-  }
-  if (typeFilter !== "all") {
-    const label = KB_TYPE_META[typeFilter].toLowerCase();
-    return (
-      <PanelEmptyState
-        icon={<LibraryBig aria-hidden className="h-5 w-5 text-muted-foreground" />}
-        title={`No ${label} items yet`}
-        hint="Items the AI saves with this type will appear here — or add one yourself."
-        action={
-          <Button variant="outline" size="sm" onClick={onAdd}>
-            <Plus aria-hidden />
-            Add knowledge
           </Button>
         }
       />

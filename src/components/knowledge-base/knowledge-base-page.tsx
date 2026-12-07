@@ -49,10 +49,10 @@ import {
   kbDelete,
   kbGet,
   kbList,
+  kbSpaces,
   kbSearch,
   resolveKBClients,
   type KBItemSummary,
-  type KBItemType,
   type KBClients,
   type KBSearchResult,
 } from "@/lib/onyxbase/kb-store";
@@ -60,11 +60,8 @@ import { KBAddDialog } from "./kb-add-dialog";
 import { KBItemDialog } from "./kb-item-dialog";
 import { KBFilesView } from "./kb-files-view";
 import {
-  KB_TYPE_DOT_CLASS,
-  KB_TYPE_FILTERS,
-  KB_TYPE_META,
-  KBTypeGlyph,
-  TagChips,
+  CitationMeta,
+  DocGlyph,
   kbErrorMessage,
   timeAgo,
 } from "./kb-shared";
@@ -89,7 +86,6 @@ export function KnowledgeBasePage() {
 
   const [query, setQuery] = React.useState("");
   const [debounced, setDebounced] = React.useState("");
-  const [typeFilter, setTypeFilter] = React.useState<KBItemType | "all">("all");
 
   const [allItems, setAllItems] = React.useState<KBItemSummary[]>([]);
   const [listLoading, setListLoading] = React.useState(true);
@@ -98,7 +94,7 @@ export function KnowledgeBasePage() {
   const [searchLoading, setSearchLoading] = React.useState(false);
 
   const [usage, setUsage] = React.useState<OnyxBaseUsage | null>(null);
-  const [account, setAccount] = React.useState<string | null>(null);
+  const [spaceCount, setSpaceCount] = React.useState<number | null>(null);
 
   const [view, setView] = React.useState<"knowledge" | "files">("knowledge");
   const [addOpen, setAddOpen] = React.useState(false);
@@ -145,7 +141,7 @@ export function KnowledgeBasePage() {
     setListError(null);
     (async () => {
       try {
-        const list = await kbList(clients.kv, userId);
+        const list = await kbList(clients);
         if (!cancelled) setAllItems(list);
       } catch (e) {
         const msg = kbErrorMessage(e);
@@ -175,10 +171,12 @@ export function KnowledgeBasePage() {
     setSearchLoading(true);
     (async () => {
       try {
-        const results = await kbSearch(clients.kv, userId, {
+        // Hybrid (keyword+semantic) Recall retrieval — fresh every query
+        // (the search box is the user's explicit intent).
+        const results = await kbSearch(clients, {
           query: q,
-          type: typeFilter === "all" ? undefined : typeFilter,
-          limit: 50,
+          limit: 20,
+          noCache: true,
         });
         if (!cancelled) setSearchResults(results);
       } catch (e) {
@@ -193,44 +191,33 @@ export function KnowledgeBasePage() {
     return () => {
       cancelled = true;
     };
-  }, [clients, userId, debounced, typeFilter, refreshKey]);
+  }, [clients, debounced, refreshKey]);
 
-  // Storage strip — account usage (files + bytes) and the key's account name.
+  // Storage strip — account usage (files + bytes) and the reachable Recall
+  // spaces (one listSpaces request, cached server-side by the strip's cadence).
   React.useEffect(() => {
     if (!clients) {
       setUsage(null);
-      setAccount(null);
+      setSpaceCount(null);
       return;
     }
     let cancelled = false;
     (async () => {
-      const [statsRes, whoRes] = await Promise.allSettled([
+      const [statsRes, spacesRes] = await Promise.allSettled([
         clients.files.stats(),
-        clients.kv.whoami(),
+        kbSpaces(clients),
       ]);
       if (cancelled) return;
       if (statsRes.status === "fulfilled") setUsage(statsRes.value);
-      if (whoRes.status === "fulfilled") {
-        setAccount(whoRes.value.apiKey?.name ?? whoRes.value.user ?? null);
-      }
+      if (spacesRes.status === "fulfilled") setSpaceCount(spacesRes.value.length);
     })();
     return () => {
       cancelled = true;
     };
   }, [clients, refreshKey]);
 
-  const filteredItems = React.useMemo(
-    () => (typeFilter === "all" ? allItems : allItems.filter((i) => i.type === typeFilter)),
-    [allItems, typeFilter],
-  );
-
-  const searchMap = React.useMemo(
-    () => new Map((searchResults ?? []).map((r) => [r.id, r] as const)),
-    [searchResults],
-  );
-
-  /** What the list shows: search hits when searching, else the filtered list. */
-  const displayed: KBItemSummary[] = searching ? (searchResults ?? []) : filteredItems;
+  /** What the list shows: search hits when searching, else the catalog. */
+  const displayed: KBItemSummary[] = searching ? (searchResults ?? []) : allItems;
 
   const dialogSummary = React.useMemo(
     () => (dialog ? (allItems.find((i) => i.id === dialog.itemId) ?? null) : null),
@@ -242,7 +229,7 @@ export function KnowledgeBasePage() {
       if (!clients || !userId) return;
       setCopyingId(item.id);
       try {
-        const full = await kbGet(clients.kv, userId, item.id);
+        const full = await kbGet(clients, item.id);
         if (!full) throw new Error("The item content could not be read.");
         await navigator.clipboard.writeText(full.content);
         toast.success("Copied to clipboard", { description: item.title });
@@ -259,7 +246,7 @@ export function KnowledgeBasePage() {
     async (item: KBItemSummary) => {
       if (!clients || !userId) return;
       try {
-        await kbDelete(clients.kv, userId, item.id);
+        await kbDelete(clients, item.id);
         toast.success("Knowledge deleted", { description: item.title });
         refresh();
       } catch (e) {
@@ -303,7 +290,7 @@ export function KnowledgeBasePage() {
           <NotConfiguredCard />
         ) : (
           <>
-            <StorageStrip itemCount={allItems.length} usage={usage} account={account} />
+            <StorageStrip itemCount={allItems.length} usage={usage} spaceCount={spaceCount} />
 
             <Tabs value={view} onValueChange={(v) => setView(v as typeof view)}>
               <TabsList className="h-10 inline-flex w-auto gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
@@ -345,7 +332,7 @@ export function KnowledgeBasePage() {
                     <Input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="Search titles, tags, categories and content…"
+                      placeholder="Hybrid search — keywords or meaning…"
                       aria-label="Search knowledge"
                       className="h-10 rounded-full border-transparent bg-foreground/[0.05] pr-10 pl-10 focus-visible:border-transparent focus-visible:bg-foreground/[0.07]"
                     />
@@ -367,44 +354,10 @@ export function KnowledgeBasePage() {
                   </div>
                   {searching && searchResults !== null ? (
                     <p className="text-muted-foreground text-xs">
-                      {searchResults.length}{" "}
-                      {searchResults.length === 1 ? "match" : "matches"}
+                      {searchResults.length} {searchResults.length === 1 ? "match" : "matches"} ·
+                      hybrid retrieval with citations
                     </p>
                   ) : null}
-                  <div
-                    className="flex flex-wrap items-center gap-1.5"
-                    role="group"
-                    aria-label="Filter knowledge by type"
-                  >
-                    {KB_TYPE_FILTERS.map((f) => {
-                      const active = typeFilter === f.value;
-                      return (
-                        <button
-                          key={f.value}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setTypeFilter(f.value)}
-                          className={cn(
-                            "inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors",
-                            active
-                              ? "bg-primary/15 text-primary"
-                              : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-                          )}
-                        >
-                          {f.value !== "all" ? (
-                            <span
-                              aria-hidden
-                              className={cn(
-                                "h-1.5 w-1.5 shrink-0 rounded-full",
-                                KB_TYPE_DOT_CLASS[f.value as keyof typeof KB_TYPE_DOT_CLASS],
-                              )}
-                            />
-                          ) : null}
-                          {f.label}
-                        </button>
-                      );
-                    })}
-                  </div>
                 </div>
 
                 {listError ? (
@@ -431,20 +384,20 @@ export function KnowledgeBasePage() {
                   <KnowledgeEmptyState
                     searching={searching}
                     query={debounced.trim()}
-                    typeFilter={typeFilter}
                     onClearSearch={() => setQuery("")}
                     onAdd={() => setAddOpen(true)}
                   />
                 ) : (
                   <div className="scrollbar-thin max-h-[65dvh] divide-y divide-border/60 overflow-y-auto pr-1">
-                    {displayed.map((item) => {
-                      const result = searching ? searchMap.get(item.id) : undefined;
+                    {displayed.map((item, idx) => {
+                      const hit: KBSearchResult | undefined = searching
+                        ? (searchResults ?? [])[idx]
+                        : undefined;
                       return (
                         <KnowledgeItemCard
-                          key={item.id}
+                          key={`${item.id}-${hit?.chunkId ?? "doc"}`}
                           item={item}
-                          excerpt={result?.excerpt}
-                          matchedOn={result?.matchedOn}
+                          hit={hit}
                           copying={copyingId === item.id}
                           onOpen={(i) => setDialog({ itemId: i.id, edit: false })}
                           onEdit={(i) => setDialog({ itemId: i.id, edit: true })}
@@ -475,8 +428,7 @@ export function KnowledgeBasePage() {
           <KBAddDialog
             open={addOpen}
             onOpenChange={setAddOpen}
-            kv={clients.kv}
-            userId={userId}
+            clients={clients}
             onSaved={refresh}
           />
           <KBItemDialog
@@ -484,8 +436,7 @@ export function KnowledgeBasePage() {
             onOpenChange={(o) => {
               if (!o) setDialog(null);
             }}
-            kv={clients.kv}
-            userId={userId}
+            clients={clients}
             itemId={dialog?.itemId ?? null}
             summary={dialogSummary}
             initialEdit={dialog?.edit ?? false}
@@ -504,8 +455,8 @@ export function KnowledgeBasePage() {
 
 interface KnowledgeItemCardProps {
   item: KBItemSummary;
-  excerpt?: string;
-  matchedOn?: string[];
+  /** The search hit (a Recall chunk) when this row came from a search. */
+  hit?: KBSearchResult;
   copying: boolean;
   onOpen: (item: KBItemSummary) => void;
   onEdit: (item: KBItemSummary) => void;
@@ -515,8 +466,7 @@ interface KnowledgeItemCardProps {
 
 function KnowledgeItemCard({
   item,
-  excerpt,
-  matchedOn,
+  hit,
   copying,
   onOpen,
   onEdit,
@@ -524,10 +474,10 @@ function KnowledgeItemCard({
   onDelete,
 }: KnowledgeItemCardProps) {
   return (
-    // New row design: flat editorial row at page scale — glyph tile carries
-    // the type, hover surface replaces the card border.
+    // Flat editorial row at page scale — the document glyph tile carries the
+    // visual weight, the hover surface replaces a card border.
     <article className="group -mx-2 flex items-start gap-3.5 rounded-2xl px-2 py-3.5 transition-colors hover:bg-foreground/[0.03]">
-      <KBTypeGlyph type={item.type} className="h-10 w-10" />
+      <DocGlyph className="h-10 w-10" />
       <div className="min-w-0 flex-1">
         {/* The whole title block opens the detail dialog (large touch target). */}
         <button
@@ -538,31 +488,18 @@ function KnowledgeItemCard({
         >
           <h3 className="flex items-center gap-1.5 truncate text-[15px] font-semibold text-foreground">
             <span className="truncate">{item.title}</span>
-            {item.source === "ai" ? (
-              <Sparkles
-                aria-label="Saved by the AI"
-                className="text-primary h-3.5 w-3.5 shrink-0"
-              />
-            ) : null}
           </h3>
-          {item.category ? (
-            <p className="text-muted-foreground mt-0.5 truncate text-xs">{item.category}</p>
-          ) : null}
         </button>
-        {excerpt ? (
+        {hit?.excerpt ? (
           <p className="text-muted-foreground mt-1 line-clamp-2 text-[13px] leading-relaxed">
-            {excerpt}
+            {hit.excerpt}
           </p>
         ) : null}
-        {item.tags.length > 0 ? (
-          <div className="mt-1.5">
-            <TagChips tags={item.tags} max={4} />
-          </div>
-        ) : null}
         <p className="text-muted-foreground/80 mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px]">
-          <span>{KB_TYPE_META[item.type]}</span>
-          {matchedOn && matchedOn.length > 0 ? (
-            <span className="text-primary/80">matched in {matchedOn.join(" · ")}</span>
+          {hit ? (
+            <CitationMeta hit={hit} />
+          ) : item.chunks != null ? (
+            <span>{item.chunks} chunks</span>
           ) : null}
           <span>updated {timeAgo(item.updatedAt)}</span>
         </p>
@@ -642,20 +579,20 @@ function KnowledgeItemCard({
 function StorageStrip({
   itemCount,
   usage,
-  account,
+  spaceCount,
 }: {
   itemCount: number;
   usage: OnyxBaseUsage | null;
-  account: string | null;
+  spaceCount: number | null;
 }) {
   const tiles: { icon: typeof LibraryBig; value: string; label: string }[] = [
     {
       icon: LibraryBig,
       value: String(itemCount),
-      label: itemCount === 1 ? "knowledge item" : "knowledge items",
+      label: itemCount === 1 ? "knowledge document" : "knowledge documents",
     },
     { icon: Paperclip, value: String(usage?.files ?? "—"), label: "hosted files" },
-    { icon: Database, value: formatBytes(usage?.fileBytes) || "—", label: "file storage" },
+    { icon: Database, value: String(spaceCount ?? "—"), label: spaceCount === 1 ? "recall space" : "recall spaces" },
   ];
   return (
     <section
@@ -681,8 +618,7 @@ function StorageStrip({
       <div className="flex items-center justify-between gap-2 sm:col-span-3">
         <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
           <Cloud aria-hidden className="h-3.5 w-3.5 shrink-0" />
-          Persisted in OnyxBase
-          {account ? <span className="text-foreground/70 font-medium">{account}</span> : null}
+          Persisted in OnyxBase Recall — hybrid search with citations
         </span>
       </div>
     </section>
@@ -696,13 +632,11 @@ function StorageStrip({
 function KnowledgeEmptyState({
   searching,
   query,
-  typeFilter,
   onClearSearch,
   onAdd,
 }: {
   searching: boolean;
   query: string;
-  typeFilter: KBItemType | "all";
   onClearSearch: () => void;
   onAdd: () => void;
 }) {
@@ -711,26 +645,10 @@ function KnowledgeEmptyState({
       <EmptyState
         icon={<SearchX aria-hidden className="h-5 w-5 text-muted-foreground" />}
         title={`No matches for “${query}”`}
-        hint="Try different keywords, or clear the search to browse everything."
+        hint="Recall's hybrid search found nothing — try different words, or clear the search to browse everything."
         action={
           <Button variant="outline" size="sm" onClick={onClearSearch}>
             Clear search
-          </Button>
-        }
-      />
-    );
-  }
-  if (typeFilter !== "all") {
-    const label = KB_TYPE_META[typeFilter].toLowerCase();
-    return (
-      <EmptyState
-        icon={<LibraryBig aria-hidden className="h-5 w-5 text-muted-foreground" />}
-        title={`No ${label} items yet`}
-        hint="Items the AI saves with this type will appear here — or add one yourself."
-        action={
-          <Button variant="outline" size="sm" onClick={onAdd}>
-            <Plus aria-hidden />
-            Add knowledge
           </Button>
         }
       />

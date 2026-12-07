@@ -183,42 +183,57 @@ function makeDetachedCheckpointer(
   store: { getState: () => { messages: ChatMessage[] } },
   userId: string,
   conversationId: string,
-): (messageId: string | null) => void {
+): {
+  /** Throttled (~2.5s) — the steady-state SSE checkpoint. */
+  checkpoint: (messageId: string | null) => void;
+  /** IMMEDIATE + awaited — the FINALIZING write (flushBeforeLand): the
+   *  complete streamed state lands in Dexie before the landing reads it.
+   *  Serialized behind any in-flight throttled write; bypasses the
+   *  throttle (the run is over — there is no "later tick" to wait for). */
+  flushNow: (messageId: string | null) => Promise<void>;
+} {
   let lastAt = 0;
   let chain: Promise<void> = Promise.resolve();
-  return (messageId) => {
-    if (!messageId || !conversationId) return;
-    const now = Date.now();
-    if (now - lastAt < 2_500) return;
-    lastAt = now;
-    chain = chain
-      .then(async () => {
-        const msg = store.getState().messages.find((m) => m.id === messageId);
-        if (!msg || msg.isStreaming === false) return;
-        const { conversationService } = await import("@/lib/services");
-        await conversationService.saveAgentCheckpoint(
-          conversationId,
-          userId,
-          messageId,
-          {
-            content: msg.content ?? "",
-            thinking: msg.thinking || undefined,
-            reasoning: msg.reasoning || undefined,
-            parts: msg.parts ?? [],
-            toolCalls: (msg.toolCalls ?? []).map((tc) => ({
-              id: tc.id,
-              name: tc.name,
-              args: (tc.args ?? {}) as Record<string, unknown>,
-              result: tc.result,
-              status: tc.status === "running" ? "running" : tc.status === "error" ? "error" : "completed",
-            })),
-            isStreaming: true,
-          },
-        );
-      })
-      .catch(() => {
+  const write = async (messageId: string): Promise<void> => {
+    const msg = store.getState().messages.find((m) => m.id === messageId);
+    if (!msg || msg.isStreaming === false) return;
+    const { conversationService } = await import("@/lib/services");
+    await conversationService.saveAgentCheckpoint(
+      conversationId,
+      userId,
+      messageId,
+      {
+        content: msg.content ?? "",
+        thinking: msg.thinking || undefined,
+        reasoning: msg.reasoning || undefined,
+        parts: msg.parts ?? [],
+        toolCalls: (msg.toolCalls ?? []).map((tc) => ({
+          id: tc.id,
+          name: tc.name,
+          args: (tc.args ?? {}) as Record<string, unknown>,
+          result: tc.result,
+          status: tc.status === "running" ? "running" : tc.status === "error" ? "error" : "completed",
+        })),
+        isStreaming: true,
+      },
+    );
+  };
+  return {
+    checkpoint: (messageId) => {
+      if (!messageId || !conversationId) return;
+      const now = Date.now();
+      if (now - lastAt < 2_500) return;
+      lastAt = now;
+      chain = chain.then(() => write(messageId)).catch(() => {
         // non-fatal — the next tick (or the landing) retries
       });
+    },
+    flushNow: (messageId) => {
+      if (!messageId || !conversationId) return Promise.resolve();
+      const p = chain.then(() => write(messageId));
+      chain = p.catch(() => undefined);
+      return p;
+    },
   };
 }
 
@@ -892,10 +907,19 @@ export function useChat(options: UseChatOptions = {}) {
         sandboxId: started.sandboxId,
         isCancelled: () => false,
         isPaused: () => isRunPaused(convId),
+        // FINALIZING (the missing-tail fix): drain the SSE, push the
+        // processor's buffered deltas into the store, then persist the
+        // store's COMPLETE streamed message as the final checkpoint —
+        // the landing's settle-in-place then keeps the FULL answer, not
+        // the ≤2.5s-stale throttled copy.
+        flushBeforeLand: async () => {
+          execution.processor.flush();
+          await checkpointStreamed.flushNow(bubbleId);
+        },
         onEvent: (ev) => {
           feed(ev);
           dispatchBridgeCall(ev);
-          checkpointStreamed(bubbleId);
+          checkpointStreamed.checkpoint(bubbleId);
         },
         onProgress: async (st) => {
           recordProofStatus(st);
@@ -1632,6 +1656,12 @@ export function useChat(options: UseChatOptions = {}) {
           // INCREMENTAL CHECKPOINT (PRD §3) — same throttled persistence the
           // live send lane uses, so the reattached replay checkpoints too.
           const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, turnId);
+          // FINALIZING (the missing-tail fix) — same drain + final
+          // checkpoint contract the live send lane uses.
+          const flushBeforeLand = async () => {
+            execution.processor.flush();
+            await checkpointStreamed.flushNow(bubble?.id ?? null);
+          };
           // BROWSER BRIDGE on reattach: a bridged call the model made before
           // the refresh (an ask_user mid-question) replays through the SSE
           // stream — the executor's dedup skips answered calls, unanswered
@@ -1666,6 +1696,7 @@ export function useChat(options: UseChatOptions = {}) {
               executionHub.getSummary(execution.id)?.status === "stopped",
             isPaused: () => isRunPaused(turnId),
             fallbackRef,
+            flushBeforeLand,
             // THE LIVE/REPLAY BRIDGE: mapped events land in the processor
             // (which owns the claimed bubble) — full-history replay first,
             // then the live tail. browser_tool_call events ALSO ride to the
@@ -1673,7 +1704,7 @@ export function useChat(options: UseChatOptions = {}) {
             onEvent: (ev) => {
               feed(ev);
               bridgeDispatch(ev);
-              checkpointStreamed(bubble?.id ?? null);
+              checkpointStreamed.checkpoint(bubble?.id ?? null);
             },
             onProgress: async (st) => {
               recordProofStatus(st);

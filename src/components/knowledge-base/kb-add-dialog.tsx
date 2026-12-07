@@ -2,8 +2,7 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import type { OnyxBaseKV } from "@/lib/onyxbase/kv-client";
-import { kbSave } from "@/lib/onyxbase/kb-store";
+import { kbSave, type KBClients } from "@/lib/onyxbase/kb-store";
 import {
   Dialog,
   DialogContent,
@@ -17,31 +16,27 @@ import { kbErrorMessage } from "./kb-shared";
 interface KBAddDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  kv: OnyxBaseKV;
-  userId: string;
+  clients: KBClients;
   /** Bump to re-list after a successful save. */
   onSaved: () => void;
 }
 
 const EMPTY_INITIAL = {
   title: "",
-  type: "knowledge" as const,
-  category: "",
-  tags: "",
   content: "",
 };
 
 /**
- * "Add knowledge" dialog — user-created items (source: "user") saved straight
- * into the workspace's persistent Knowledge Base.
+ * "Add knowledge" dialog — user-created knowledge documents ingested into
+ * the workspace's persistent Recall space (hybrid-indexed on ingest).
  */
-export function KBAddDialog({ open, onOpenChange, kv, userId, onSaved }: KBAddDialogProps) {
+export function KBAddDialog({ open, onOpenChange, clients, onSaved }: KBAddDialogProps) {
   const [saving, setSaving] = React.useState(false);
 
   async function handleSubmit(values: KBItemFormSubmit) {
     setSaving(true);
     try {
-      await kbSave(kv, userId, { ...values, source: "user" });
+      await kbSave(clients, values);
       toast.success("Knowledge saved", { description: values.title });
       onOpenChange(false);
       onSaved();
@@ -59,7 +54,7 @@ export function KBAddDialog({ open, onOpenChange, kv, userId, onSaved }: KBAddDi
           <DialogTitle>Add knowledge</DialogTitle>
           <DialogDescription>
             Saved to this workspace&apos;s persistent Knowledge Base — it survives chats, sessions
-            and restarts.
+            and restarts, and becomes searchable with hybrid retrieval.
           </DialogDescription>
         </DialogHeader>
         <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-6 py-5">

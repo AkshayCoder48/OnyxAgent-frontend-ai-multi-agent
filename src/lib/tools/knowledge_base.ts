@@ -1,20 +1,31 @@
 "use client";
 
 // Knowledge Base tool — ONE unified tool for the workspace's persistent
-// AI memory, backed by OnyxBase (the existing KV + Files platform).
+// AI memory, backed by the OFFICIAL OnyxBase Recall API (spaces, documents,
+// hybrid chunk retrieval with citation metadata — llms.txt §17).
 //
 // The model never sees separate low-level storage tools: every operation
-// (search / get / save / update / delete / list / file hosting / links)
-// rides this single `knowledge_base` tool with an `action` parameter —
-// the same one-tool-per-domain convention as manage_memory etc.
+// (space discovery / search / get / save / update / delete / list / file
+// hosting / links) rides this single `knowledge_base` tool with an `action`
+// parameter — the same one-tool-per-domain convention as manage_memory etc.
 //
-// SECURITY MODEL: the OnyxBase API key is
-// resolved from the encrypted vault HERE, at execution time. It is never
-// part of any tool schema, argument, prompt, or result.
+// RETRIEVAL WORKFLOW (PRD §2): the model identifies when knowledge
+// retrieval is relevant, discovers the space ("list_spaces" — or the
+// default effective space when omitted), searches ("search" — hybrid
+// retrieval, duplicate chunks removed, scores respected), and cites what
+// it used (every hit carries filename, heading, page, document id, chunk
+// id and score). Retrieved chunks are injected into the model's context
+// BY THIS TOOL RESULT — the answer then uses them.
+//
+// SECURITY MODEL: the OnyxBase API key is resolved from the encrypted
+// vault HERE, at execution time. It is never part of any tool schema,
+// argument, prompt, or result.
 
 import { registerTool } from "./registry";
 import {
   resolveKBClients,
+  resolveKBSpace,
+  kbSpaces,
   kbSave,
   kbGet,
   kbUpdate,
@@ -24,25 +35,28 @@ import {
   kbHostFile,
   MAX_KB_CONTENT_CHARS,
   MAX_KB_TITLE_CHARS,
-  type KBItemType,
-  type KBItemSummary,
   type KBSearchResult,
+  type KBItemSummary,
 } from "@/lib/onyxbase/kb-store";
 
 const NOT_CONFIGURED =
-  "The Knowledge Base isn't configured yet. Ask the user to add their OnyxBase API key in Settings → API Keys (the same key that powers the cloud workspace) — then workspace knowledge can persist across chats.";
+  "The Knowledge Base isn't configured yet. Ask the user to add their OnyxBase API key in Settings → API Keys — then workspace knowledge can persist across chats.";
 
-const USAGE_RULES = `Save DELIBERATELY — only information that is important, persistent and likely to be useful later: project decisions, user preferences, architecture knowledge, coding conventions, safe API/config knowledge, research findings, task conclusions, important generated artifacts, or anything the user explicitly asks you to remember. Do NOT save temporary reasoning, ordinary conversation, ephemeral tool output, duplicates, or sensitive secrets. Search the Knowledge Base when prior workspace knowledge could materially improve your response.`;
+const NO_SPACE =
+  "No Recall knowledge space exists on this OnyxBase account yet. Ask the user to create a space on OnyxBase (Spaces), or save knowledge once with the API key set so the default space can be created.";
 
-const KNOWLEDGE_BASE_DESCRIPTION = `The workspace Knowledge Base — persistent AI memory that survives across chats, sessions and restarts (OnyxBase-backed). ${USAGE_RULES}
+const USAGE_RULES = `Save DELIBERATELY — only information that is important, persistent and likely to be useful later: project decisions, user preferences, architecture knowledge, coding conventions, safe API/config knowledge, research findings, task conclusions, important generated artifacts, or anything the user explicitly asks you to remember. Do NOT save temporary reasoning, ordinary conversation, ephemeral tool output, duplicates, or sensitive secrets. Search the Knowledge Base when prior workspace knowledge could materially improve your response — and CITE what you used (filename and heading) in the answer.`;
+
+const KNOWLEDGE_BASE_DESCRIPTION = `The workspace Knowledge Base — persistent AI memory that survives across chats, sessions and restarts (OnyxBase Recall: spaces, documents, hybrid chunk search). ${USAGE_RULES}
 
 Pass \`action\` plus only the fields that action needs:
-- "search": find saved knowledge by keyword (matches titles, tags AND content). Requires \`query\`; optional \`type\`, \`limit\` (default 10). Use this BEFORE answering questions that prior workspace knowledge could inform.
-- "get": read one full knowledge item by \`id\`.
-- "save": persist NEW knowledge. Requires \`title\` + \`content\`; optional \`type\` ("memory" | "knowledge" | "decision" | "document" | "research" | "note"), \`tags\` (string array), \`category\`. Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
-- "update": modify an existing item. Requires \`id\`; optional \`title\`, \`content\`, \`type\`, \`tags\`, \`category\`.
-- "delete": remove an item permanently. Requires \`id\`.
-- "list": list saved knowledge (newest first). Optional \`type\` filter, \`limit\` (default 50).
+- "list_spaces": discover the available knowledge spaces (name + id + document count). Use this FIRST when a question might need a specific space; omitting space_id searches the default space.
+- "search": hybrid retrieval over a space. Requires \`query\`; optional \`space_id\` (from list_spaces), \`limit\` (default 10). Returns matching document chunks with citations — filename, heading, page, score, document id, chunk id. Read them and cite the filename in your answer.
+- "get": read one full knowledge document by \`id\`.
+- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
+- "update": modify an existing item. Requires \`id\`; optional \`title\`, \`content\`. (Implemented as ingest-new-then-delete-old — a failed edit never destroys the original.)
+- "delete": remove a document permanently. Requires \`id\`.
+- "list": list saved knowledge documents (newest first).
 - "save_file": HOST a file in the persistent OnyxBase file store and get a public download link. Requires \`name\` + \`content\` (file text) or \`content_base64\` (binary); optional \`mime_type\`, \`label\`. Returns the fileId + a fresh link. Use for important generated artifacts that must outlive the sandbox.
 - "get_file": fetch a hosted file's metadata + a fresh download link. Requires \`file_id\`.
 - "list_files": list hosted files.
@@ -55,12 +69,26 @@ interface KBOpResult {
   [k: string]: unknown;
 }
 
-/** Human one-line summary for a KB item (used by list/search results). */
-function summaryLine(s: KBItemSummary | KBSearchResult): string {
-  const tags = s.tags.length ? ` [${s.tags.join(", ")}]` : "";
-  const rawExcerpt = "excerpt" in s ? (s as KBSearchResult).excerpt : undefined;
-  const excerpt = typeof rawExcerpt === "string" ? ` — ${rawExcerpt.slice(0, 100)}` : "";
-  return `${s.id} · (${s.type}${s.source === "ai" ? ", ai-saved" : ""}) "${s.title}"${tags}${excerpt} · updated ${s.updatedAt}`;
+/** Human citation line for a search hit (the model's citation surface). */
+function citationLine(r: KBSearchResult): string {
+  const where = [r.heading, r.page != null ? `p.${r.page}` : null].filter(Boolean).join(", ");
+  const meta = [
+    `score ${Number.isFinite(r.score) ? r.score.toFixed(2) : "n/a"}`,
+    `doc ${r.documentId || r.id}`,
+    r.chunkId ? `chunk ${r.chunkId}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `“${r.title}”${where ? ` (${where})` : ""} — ${meta}\n${r.excerpt}`;
+}
+
+function summaryLine(s: KBItemSummary): string {
+  const bits = [
+    s.size != null ? `${s.size.toLocaleString()} chars` : null,
+    s.chunks != null ? `${s.chunks} chunks` : null,
+    s.updatedAt ? `updated ${s.updatedAt}` : null,
+  ].filter(Boolean);
+  return `${s.id} · “${s.title}”${bits.length ? ` · ${bits.join(" · ")}` : ""}`;
 }
 
 registerTool(
@@ -72,6 +100,7 @@ registerTool(
       action: {
         type: "string",
         enum: [
+          "list_spaces",
           "search",
           "get",
           "save",
@@ -85,28 +114,25 @@ registerTool(
         ],
         description: "Which Knowledge Base operation to perform.",
       },
-      query: { type: "string", description: "Search keywords (action 'search')." },
-      id: { type: "string", description: "Knowledge item id (actions 'get', 'update', 'delete')." },
+      query: { type: "string", description: "Search keywords or the question (action 'search')." },
+      space_id: {
+        type: "string",
+        description: "Knowledge space to search (from 'list_spaces'); omit for the default space.",
+      },
+      id: { type: "string", description: "Knowledge document id (actions 'get', 'update', 'delete')." },
       title: {
         type: "string",
-        description: `Item title, max ${MAX_KB_TITLE_CHARS} chars (actions 'save', 'update').`,
+        description: `Item title (becomes the document filename), max ${MAX_KB_TITLE_CHARS} chars (actions 'save', 'update').`,
       },
       content: {
         type: "string",
-        description: "Knowledge content to persist ('save', 'update'), or the file TEXT for 'save_file'.",
+        description: "Knowledge text to persist ('save', 'update'), or the file TEXT for 'save_file'.",
       },
       content_base64: {
         type: "string",
         description: "Base64 file bytes for 'save_file' (binary files).",
       },
-      type: {
-        type: "string",
-        enum: ["memory", "knowledge", "decision", "document", "research", "note"],
-        description: "Item type ('save', 'update', or filter for 'search' / 'list').",
-      },
-      tags: { type: "array", items: { type: "string" }, description: "Retrieval tags ('save', 'update')." },
-      category: { type: "string", description: "Optional category ('save', 'update')." },
-      limit: { type: "number", description: "Max results ('search' default 10, 'list' default 50)." },
+      limit: { type: "number", description: "Max chunks returned ('search', default 10)." },
       name: { type: "string", description: "File name for 'save_file'." },
       mime_type: { type: "string", description: "Optional MIME type for 'save_file'." },
       label: { type: "string", description: "Optional human label for 'save_file'." },
@@ -118,110 +144,125 @@ registerTool(
   async (args, ctx): Promise<KBOpResult> => {
     const action = String(args.action ?? "");
 
-    // ---- resolve the OnyxBase clients (execution-time key decryption) ----
+    // ---- resolve the clients (execution-time key decryption) ----
     const clients = await resolveKBClients(ctx.userId);
     if (!clients) {
       return { error: "NOT_CONFIGURED", message: NOT_CONFIGURED };
     }
 
     try {
-      // ---- action: search ----
+      // ---- action: list_spaces (space discovery — PRD §2 step 3) ----
+      if (action === "list_spaces") {
+        const spaces = await kbSpaces(clients);
+        if (spaces.length === 0) return { action, count: 0, spaces: [], note: NO_SPACE };
+        const effective = await resolveKBSpace(clients);
+        return {
+          action,
+          count: spaces.length,
+          default_space_id: effective?.id,
+          spaces: spaces.map(
+            (s) =>
+              `${s.id} · “${s.name}”${s.documentCount != null ? ` · ${s.documentCount} documents` : ""}${
+                effective?.id === s.id ? " · (default)" : ""
+              }`,
+          ),
+        };
+      }
+
+      // ---- action: search (hybrid retrieval with citations) ----
       if (action === "search") {
         if (!args.query) return { error: "query is required for action 'search'" };
-        const results = await kbSearch(clients.kv, ctx.userId, {
+        const spaceId = args.space_id ? String(args.space_id) : undefined;
+        const results = await kbSearch(clients, {
           query: String(args.query),
-          type: (args.type as KBItemType | undefined) ?? undefined,
           limit: (args.limit as number | undefined) ?? undefined,
+          spaceId,
         });
+        if (results.length === 0) {
+          return {
+            action: "search",
+            query: args.query,
+            count: 0,
+            results: [],
+            note: "No matching knowledge found — continue without workspace context.",
+          };
+        }
         return {
           action: "search",
           query: args.query,
+          space_id: spaceId,
           count: results.length,
-          results: results.map(summaryLine),
-          note:
-            results.length === 0
-              ? "No matching knowledge saved yet for this workspace."
-              : undefined,
+          results: results.map(citationLine),
+          note: "Cite the filename (and heading) when you use retrieved knowledge in the answer.",
         };
       }
 
       // ---- action: get ----
       if (action === "get") {
         if (!args.id) return { error: "id is required for action 'get'" };
-        const item = await kbGet(clients.kv, ctx.userId, String(args.id));
+        const item = await kbGet(clients, String(args.id));
         if (!item) return { error: `Knowledge item ${args.id} was not found` };
         return {
           action: "get",
           item: {
             id: item.id,
-            type: item.type,
             title: item.title,
             content: item.content,
-            source: item.source,
-            category: item.category,
-            tags: item.tags,
+            chunks: item.chunks,
             createdAt: item.createdAt,
             updatedAt: item.updatedAt,
-            ...(item.fileId ? { fileId: item.fileId } : {}),
           },
         };
       }
 
-      // ---- action: save ----
+      // ---- action: save (ingest into Recall) ----
       if (action === "save") {
         if (!args.title || !args.content) {
           return { error: "title and content are required for action 'save'" };
         }
-        const item = await kbSave(clients.kv, ctx.userId, {
+        const item = await kbSave(clients, {
           title: String(args.title),
           content: String(args.content),
-          type: args.type as KBItemType | undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as unknown[]).map(String) : undefined,
-          category: args.category ? String(args.category) : undefined,
-          source: "ai",
         });
         return {
           action: "save",
           id: item.id,
-          message: `Saved "${item.title}" to the workspace Knowledge Base — it persists across chats.`,
+          message: `Saved “${item.title}” to the workspace Knowledge Base — it persists across chats.`,
         };
       }
 
-      // ---- action: update ----
+      // ---- action: update (ingest new + delete old) ----
       if (action === "update") {
         if (!args.id) return { error: "id is required for action 'update'" };
-        const item = await kbUpdate(clients.kv, ctx.userId, String(args.id), {
+        const item = await kbUpdate(clients, String(args.id), {
           title: args.title !== undefined ? String(args.title) : undefined,
           content: args.content !== undefined ? String(args.content) : undefined,
-          type: args.type as KBItemType | undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as unknown[]).map(String) : undefined,
-          category: args.category !== undefined ? String(args.category ?? "") || null : undefined,
         });
         return {
           action: "update",
           id: item.id,
-          message: `Updated "${item.title}" in the Knowledge Base.`,
+          message: `Updated “${item.title}” in the Knowledge Base.`,
         };
       }
 
       // ---- action: delete ----
       if (action === "delete") {
         if (!args.id) return { error: "id is required for action 'delete'" };
-        await kbDelete(clients.kv, ctx.userId, String(args.id));
+        await kbDelete(clients, String(args.id));
         return { action: "delete", id: String(args.id), message: "Deleted from the Knowledge Base." };
       }
 
       // ---- action: list ----
       if (action === "list") {
-        const items = await kbList(clients.kv, ctx.userId, {
-          type: (args.type as KBItemType | undefined) ?? undefined,
-          limit: (args.limit as number | undefined) ?? undefined,
-        });
+        const items = await kbList(clients);
         return {
           action: "list",
           count: items.length,
           items: items.map(summaryLine),
-          note: items.length === 0 ? "The Knowledge Base is empty for this workspace." : undefined,
+          note:
+            items.length === 0
+              ? "The Knowledge Base is empty for this workspace."
+              : undefined,
         };
       }
 
@@ -256,7 +297,7 @@ registerTool(
           size: file.size,
           url: link.proxyUrl || link.url,
           url_expires_in_sec: link.expiresInSec,
-          message: `Hosted "${file.name ?? args.name}" in the Knowledge Base file store. The link is fresh for ~55 minutes — call get_file with file_id to mint a new one anytime.`,
+          message: `Hosted “${file.name ?? args.name}” in the OnyxBase file store. The link is fresh for ~55 minutes — call get_file with file_id to mint a new one anytime.`,
         };
       }
 
@@ -293,7 +334,7 @@ registerTool(
             (f) =>
               `${f.id} · "${f.name ?? f.label ?? f.fileId ?? f.id}"${f.size ? ` (${f.size} bytes)` : ""}${f.fileId ? ` /f/${f.fileId}` : ""}`,
           ),
-          note: listing.files.length === 0 ? "No files are hosted in the Knowledge Base yet." : undefined,
+          note: listing.files.length === 0 ? "No files are hosted yet." : undefined,
         };
       }
 
@@ -306,7 +347,9 @@ registerTool(
 
       return { error: `Unknown action: ${action}` };
     } catch (e) {
-      // OnyxBaseError → structured error; anything else → honest message.
+      // RecallError / OnyxBaseError → structured error; anything else → honest message.
+      // NEVER corrupt the chat: the failure is a tool result the model can
+      // report and continue from (PRD §6).
       const message = e instanceof Error ? e.message : String(e);
       return { error: "KB_OPERATION_FAILED", message };
     }

@@ -2,9 +2,8 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { Copy, Loader2, Paperclip, Pencil, Trash2 } from "lucide-react";
-import type { OnyxBaseKV } from "@/lib/onyxbase/kv-client";
-import { kbDelete, kbGet, kbUpdate, type KBItem, type KBItemSummary } from "@/lib/onyxbase/kb-store";
+import { Copy, Loader2, Pencil, Trash2 } from "lucide-react";
+import { kbDelete, kbGet, kbUpdate, type KBItem, type KBItemSummary, type KBClients } from "@/lib/onyxbase/kb-store";
 import {
   Dialog,
   DialogContent,
@@ -24,13 +23,12 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { KBItemForm } from "./kb-item-form";
-import { AISavedBadge, TypeBadge, formatDateTime, kbErrorMessage, timeAgo } from "./kb-shared";
+import { formatDateTime, kbErrorMessage, timeAgo } from "./kb-shared";
 
 interface KBItemDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  kv: OnyxBaseKV;
-  userId: string;
+  clients: KBClients;
   itemId: string | null;
   /** Summary of the opened row — powers the header instantly while kbGet runs. */
   summary: KBItemSummary | null;
@@ -41,15 +39,15 @@ interface KBItemDialogProps {
 }
 
 /**
- * Knowledge item detail dialog — read-only view (with copy) plus an edit mode
- * (title / type / category / tags / content) backed by kbUpdate. Full content
- * is fetched lazily via kbGet each time the dialog opens.
+ * Knowledge document detail dialog — read-only view (with copy) plus an
+ * edit mode (title / content) backed by kbUpdate (ingest-new-then-delete-
+ * old — a failed edit never destroys the original). Full text is fetched
+ * lazily via kbGet (the document's chunks joined) each time it opens.
  */
 export function KBItemDialog({
   open,
   onOpenChange,
-  kv,
-  userId,
+  clients,
   itemId,
   summary,
   initialEdit = false,
@@ -64,7 +62,7 @@ export function KBItemDialog({
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
 
-  // Fetch the full item (content included) each time the dialog opens.
+  // Fetch the full document (text joined from chunks) each time it opens.
   React.useEffect(() => {
     if (!open || !itemId) return;
     let cancelled = false;
@@ -74,7 +72,7 @@ export function KBItemDialog({
     setEditing(initialEdit);
     (async () => {
       try {
-        const full = await kbGet(kv, userId, itemId);
+        const full = await kbGet(clients, itemId);
         if (cancelled) return;
         if (!full) {
           setLoadError("This item could not be found — it may have been deleted elsewhere.");
@@ -90,7 +88,7 @@ export function KBItemDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, itemId, kv, userId, initialEdit]);
+  }, [open, itemId, clients, initialEdit]);
 
   /** What the header shows — the loaded item, else the row summary. */
   const display: KBItemSummary | null = item ?? summary;
@@ -105,18 +103,12 @@ export function KBItemDialog({
     }
   }
 
-  async function handleSave(values: {
-    title: string;
-    type: KBItem["type"];
-    category: string | null;
-    tags: string[];
-    content: string;
-  }) {
+  async function handleSave(values: { title: string; content: string }) {
     if (!itemId) return;
     setSaving(true);
     try {
-      const updated = await kbUpdate(kv, userId, itemId, values);
-      setItem(updated);
+      const updated = await kbUpdate(clients, itemId, values);
+      setItem({ ...updated, content: values.content });
       setEditing(false);
       toast.success("Knowledge updated", { description: updated.title });
       onSaved();
@@ -131,7 +123,7 @@ export function KBItemDialog({
     if (!itemId) return;
     setDeleting(true);
     try {
-      await kbDelete(kv, userId, itemId);
+      await kbDelete(clients, itemId);
       toast.success("Knowledge deleted", { description: display?.title ?? undefined });
       setDeleteOpen(false);
       onOpenChange(false);
@@ -151,8 +143,8 @@ export function KBItemDialog({
           <DialogDescription className="flex flex-wrap items-center gap-2">
             {display ? (
               <>
-                <TypeBadge type={display.type} />
-                {display.source === "ai" ? <AISavedBadge /> : null}
+                {item?.chunks != null ? <span>{item.chunks} chunks</span> : null}
+                {item?.chunks != null ? <span aria-hidden>·</span> : null}
                 <span>Updated {timeAgo(display.updatedAt)}</span>
               </>
             ) : (
@@ -168,9 +160,6 @@ export function KBItemDialog({
                 key={`kb-edit-form-${item.id}`}
                 initial={{
                   title: item.title,
-                  type: item.type,
-                  category: item.category ?? "",
-                  tags: item.tags.join(", "),
                   content: item.content,
                 }}
                 submitLabel="Save changes"
@@ -210,42 +199,20 @@ export function KBItemDialog({
                     </span>
                     <span>
                       <span className="text-foreground/70">Size</span>{" "}
-                      {item.size.toLocaleString()} chars
+                      {(item.size ?? 0).toLocaleString()} chars
                     </span>
+                    {item.chunks != null ? (
+                      <span>
+                        <span className="text-foreground/70">Chunks</span> {item.chunks}
+                      </span>
+                    ) : null}
                   </div>
-
-                  {item.category && (
-                    <p className="text-sm text-muted-foreground">
-                      <span className="text-foreground/70">Category:</span> {item.category}
-                    </p>
-                  )}
-
-                  {item.tags.length > 0 && (
-                    <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
-                      <span className="text-foreground/70">Tags:</span>
-                      {item.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="rounded-full bg-foreground/[0.05] px-2 py-0.5 text-[11px]"
-                        >
-                          {tag}
-                        </span>
-                      ))}
-                    </p>
-                  )}
 
                   <div className="rounded-lg border bg-muted/40 p-4">
                     <p className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground/90">
                       {item.content || "This item has no content."}
                     </p>
                   </div>
-
-                  {item.fileId && (
-                    <p className="flex items-center gap-1.5 rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
-                      <Paperclip aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                      Linked hosted file <span className="font-mono">{item.fileId}</span>
-                    </p>
-                  )}
                 </div>
               ) : null}
             </div>
