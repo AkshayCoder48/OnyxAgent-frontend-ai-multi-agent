@@ -35,6 +35,13 @@
  */
 
 import { resolveOnyxBaseUrl } from "./kv-client";
+import {
+  classifyHttpStatus,
+  classifyThrown,
+  parseRetryAfterMs,
+  withRetry,
+  type RetryErrorKind,
+} from "@/lib/utils/retry";
 
 // ---------------------------------------------------------------------------
 // Types (the documented wire shapes).
@@ -88,12 +95,16 @@ export interface RecallClientOptions {
   baseUrl?: string;
   /** Per-request timeout ms (default 10_000; bounded, never infinite). */
   timeoutMs?: number;
+  /** Retry-sleep override — the test hook for the 5-retry policy's waits. */
+  retrySleep?: (ms: number) => Promise<void>;
 }
 
 /** Structured Recall failure — `code` is the documented platform error. */
 export class RecallError extends Error {
   code: string;
   status?: number;
+  /** The provider's Retry-After window in ms (rate limits), when sent. */
+  retryAfterMs?: number | null;
   constructor(code: string, message: string, status?: number) {
     super(message);
     this.name = "RecallError";
@@ -107,14 +118,13 @@ export class RecallError extends Error {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_TIMEOUT_MS = 10_000;
-/** One bounded retry (transient network / 5xx / 429 only — never 4xx). */
-const RETRIES = 1;
 
 export class RecallClient {
   private readonly apiKey?: string;
   private readonly shareToken?: string;
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly retrySleep?: (ms: number) => Promise<void>;
 
   constructor(opts: RecallClientOptions) {
     this.apiKey = opts.apiKey?.trim() || undefined;
@@ -124,6 +134,7 @@ export class RecallClient {
     }
     this.baseUrl = resolveOnyxBaseUrl(opts.baseUrl).replace(/\/+$/, "");
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.retrySleep = opts.retrySleep;
   }
 
   /** Effective instance base URL (for dashboard links in the UI). */
@@ -146,54 +157,81 @@ export class RecallClient {
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     if (this.shareToken) headers["X-Share-Token"] = this.shareToken;
 
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt <= RETRIES; attempt++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), init?.timeoutMs ?? this.timeoutMs);
-      try {
-        const resp = await fetch(url.toString(), {
-          method,
-          headers,
-          body: init?.body === undefined ? undefined : JSON.stringify(init.body),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (!resp.ok) {
-          const err = await this.toRecallError(resp);
-          // Transient (5xx / 429) → one bounded retry, honoring Retry-After.
-          const retryable = resp.status >= 500 || resp.status === 429;
-          if (retryable && attempt < RETRIES) {
-            const ra = Number.parseInt(resp.headers.get("Retry-After") ?? "", 10);
-            const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 5_000) : 600;
-            await new Promise((r) => setTimeout(r, waitMs));
-            lastError = err;
-            continue;
+    // THE CLASSIFIED 5-RETRY POLICY (user directive: retry 5 times, detect
+    // the error type): transient failures (network / timeout / 429 / 5xx)
+    // retry up to 5 times with backoff + jitter, honoring the provider's
+    // Retry-After; structural 4xx (auth / not found / bad request) fails
+    // on the FIRST attempt — five retries on an invalid key would only
+    // waste the user's time. The classifier feeds on the RecallError's
+    // status/code; every wait is bounded (15s/attempt, 45s total).
+    try {
+      return await withRetry(
+        async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), init?.timeoutMs ?? this.timeoutMs);
+          try {
+            const resp = await fetch(url.toString(), {
+              method,
+              headers,
+              body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+              signal: controller.signal,
+            });
+            clearTimeout(timer);
+            if (!resp.ok) {
+              const err = await this.toRecallError(resp);
+              if (err.status != null && (err.status >= 500 || err.status === 429)) {
+                // Transient — carry the provider's Retry-After so the
+                // retry ladder honors the REAL window.
+                err.retryAfterMs = parseRetryAfterMs(resp.headers.get("Retry-After"));
+                throw err;
+              }
+              throw err; // 4xx — classified structural, never retried
+            }
+            const text = await resp.text();
+            if (!text) return null;
+            try {
+              return JSON.parse(text) as unknown;
+            } catch {
+              throw new RecallError("MALFORMED_RESPONSE", `Recall returned a non-JSON body for ${method} ${path}.`);
+            }
+          } catch (e) {
+            clearTimeout(timer);
+            if (e instanceof DOMException && e.name === "AbortError") {
+              // This client has NO external signal — an AbortError here is
+              // always OUR timeout (translated so the classifier sees
+              // "timeout", never a user "aborted").
+              throw new RecallError(
+                "TIMEOUT",
+                `Recall request timed out after ${init?.timeoutMs ?? this.timeoutMs}ms (${method} ${path}).`,
+              );
+            }
+            throw e;
           }
-          throw err;
-        }
-        const text = await resp.text();
-        if (!text) return null;
-        try {
-          return JSON.parse(text) as unknown;
-        } catch {
-          throw new RecallError("MALFORMED_RESPONSE", `Recall returned a non-JSON body for ${method} ${path}.`);
-        }
-      } catch (e) {
-        clearTimeout(timer);
-        if (e instanceof RecallError) throw e;
-        // Abort / network failure → one bounded retry.
-        if (attempt < RETRIES) {
-          lastError = e;
-          await new Promise((r) => setTimeout(r, 600));
-          continue;
-        }
-        throw new RecallError(
-          e instanceof DOMException && e.name === "AbortError" ? "TIMEOUT" : "NETWORK",
-          e instanceof Error ? e.message : String(e),
-        );
-      }
+        },
+        {
+          retries: 5,
+          maxTotalDelayMs: 45_000,
+          retryAfterMsFrom: (e) => (e instanceof RecallError ? e.retryAfterMs ?? null : null),
+          classify: (e): RetryErrorKind => {
+            if (e instanceof RecallError) {
+              if (e.status != null) return classifyHttpStatus(e.status, e.message);
+              if (e.code === "TIMEOUT") return "timeout";
+              if (e.code === "NETWORK") return "network";
+            }
+            return classifyThrown(e);
+          },
+          ...(this.retrySleep ? { sleep: this.retrySleep } : {}),
+        },
+      );
+    } catch (e) {
+      // Preserve the client's error contract: the last failure surfaces as
+      // a RecallError (code + status), whatever withRetry rethrew.
+      if (e instanceof RecallError) throw e;
+      throw new RecallError(
+        e instanceof DOMException && e.name === "AbortError" ? "TIMEOUT" : "NETWORK",
+        e instanceof Error ? e.message : String(e),
+      );
     }
-    throw lastError instanceof Error ? lastError : new RecallError("UNKNOWN", "unreachable");
   }
 
   /** Map a documented platform error response onto RecallError. */

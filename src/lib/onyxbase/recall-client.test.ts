@@ -238,47 +238,48 @@ describe("RecallClient failure model", () => {
     expect(calls).toHaveLength(1); // 4xx is not retried
   });
 
-  it("429 rate limit → ONE bounded retry, honoring Retry-After", async () => {
+  it("429 rate limits retry up to FIVE times, honoring Retry-After", async () => {
     let n = 0;
     mockFetch(() => {
       n += 1;
-      return n === 1
+      return n <= 5
         ? jsonResponse({ error: "rate_limited" }, { status: 429, headers: { "Retry-After": "0" } })
         : jsonResponse({ spaces: [] });
     });
-    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep });
     expect(await c.listSpaces()).toEqual([]);
-    expect(n).toBe(2); // exactly one retry — never an infinite loop
+    expect(n).toBe(6); // the initial attempt + 5 retries — the provider's own
+    // Retry-After (0s) was honored, so the ladder never guessed a window
   });
 
-  it("5xx transient → ONE bounded retry then success", async () => {
+  it("5xx transient failures retry through the 5-retry policy", async () => {
     let n = 0;
     mockFetch(() => {
       n += 1;
-      return n === 1
+      return n <= 5
         ? new Response("boom", { status: 500 })
         : jsonResponse({ results: [] });
     });
-    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep });
     expect(await c.search({ space_id: "sp", query: "x" })).toEqual([]);
-    expect(n).toBe(2);
+    expect(n).toBe(6);
   });
 
-  it("5xx twice → fails after the single bounded retry", async () => {
+  it("a persistent 5xx fails after the FIFTH retry (6 attempts, never more)", async () => {
     mockFetch(() => new Response("boom", { status: 502 }));
-    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
-    await expect(c.listSpaces()).rejects.toBeInstanceOf(RecallError);
-    expect(calls).toHaveLength(2);
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep });
+    await expect(c.listSpaces()).rejects.toMatchObject({ code: "http_error", status: 502 });
+    expect(calls).toHaveLength(6); // bounded — an infinite loop is impossible
   });
 
-  it("network failure / abort → TIMEOUT error after the bounded retry", async () => {
+  it("network failure / timeout → TIMEOUT error after the 5 retries", async () => {
     mockFetch(() => {
       throw new DOMException("The operation was aborted.", "AbortError");
     });
-    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, timeoutMs: 25 });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, timeoutMs: 25, retrySleep: noSleep });
     const err = await c.listSpaces().catch((e: unknown) => e);
     expect((err as RecallError).code).toBe("TIMEOUT");
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(6);
   });
 });
 
@@ -286,12 +287,15 @@ describe("RecallClient failure model", () => {
 // Store — effective space + the request-level search cache.
 // ---------------------------------------------------------------------------
 
+/** The test sleep hook — the 5-retry ladder never actually waits. */
+const noSleep = async () => undefined;
+
 /** A fake clients pair: a RecallClient on a mock fetch + a null-ish files
  *  client (the store's files passthrough is untouched by these tests). */
 function fakeClients(handler: (call: MockCall) => Response | Promise<Response>): KBClients {
   mockFetch(handler);
   return {
-    recall: new RecallClient({ apiKey: "k", baseUrl: BASE }),
+    recall: new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep }),
     files: {} as unknown as KBClients["files"],
     baseUrl: BASE,
   };

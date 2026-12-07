@@ -209,10 +209,16 @@ MAX_ROUNDS_DEFAULT = 400
 TOOL_TIMEOUT_DEFAULT = 300
 TOOL_TIMEOUT_MAX = 900
 LLM_TIMEOUT_SECONDS = 240
-LLM_RETRIES = 3
+# RETRY POLICY (user directive: "retry 5 times, detect the type of error"):
+# 6 total attempts = the initial try + up to 5 retries. Only TRANSIENT
+# classes retry (see _classify_llm_error): rate limits honor the
+# provider's Retry-After; 5xx/network/timeout failures back off
+# exponentially; structural failures (auth, bad request, not-found) and a
+# stream that already delivered content fail on the FIRST attempt.
+LLM_RETRIES = 6
 # STALL LIMIT (V2 continuation fix): the worst LEGITIMATE silent stretch in
-# one round is a 900s tool + 3x240s provider attempts + retry backoffs
-# (~25 min). Past 45 minutes with ZERO progress (no event, token, round or
+# one round is a 900s tool + 6x240s provider attempts + retry backoffs
+# (~50 min). Past 45 minutes with ZERO progress (no event, token, round or
 # tool result) the run is a zombie — a hung main thread whose heartbeat
 # thread still beats. The heartbeat watchdog below lands an honest failure
 # at that point; the client's sustained-stall landing is the second line.
@@ -786,6 +792,19 @@ class CancelledError(Exception):
     """Cooperative cancellation — completed rounds are already persisted in
     history.json; the runner stops cleanly between operations."""
 
+# True once the CURRENT llm_chat attempt flushed any content/reasoning
+# delta to the event log (set by DeltaBatcher.flush, reset at each attempt
+# start). A failure after that point is a MID-STREAM failure: the partial
+# answer is already durable, so llm_chat_with_retries must NOT re-send the
+# request — the regenerated copy would duplicate the streamed text.
+CONTENT_EMITTED = [False]
+
+def _mark_content_emitted():
+    CONTENT_EMITTED[0] = True
+
+def _llm_attempt_emitted():
+    return CONTENT_EMITTED[0]
+
 class DeltaBatcher:
     """Batch token deltas before writing an event line — one JSONL entry per
     ~0.35s (or 160 chars) instead of one per token, so the SSE tailer and the
@@ -819,6 +838,11 @@ class DeltaBatcher:
         self.buf = []
         self.size = 0
         self.last_flush = now()
+        # MID-STREAM RETRY GUARD: once ANY content/reasoning delta reached
+        # the durable event log, this attempt is no longer safely
+        # retryable — a re-send would append a REGENERATED copy after the
+        # partial one (duplicated text). _llm_attempt_emitted() tracks this.
+        _mark_content_emitted()
         emit_event(self.etype, {"text": text})
 
 def safe_path(raw):
@@ -1413,7 +1437,7 @@ def parse_sse_stream(resp, req_id):
     think_batcher.flush()
     PROOF["stream_state"] = "idle"
     if not content_parts and not tool_acc and not reasoning_parts:
-        raise LlmError("empty streaming response from the model gateway")
+        raise LlmError("empty streaming response from the model gateway", None, "empty_response")
     tool_calls = []
     for idx in sorted(tool_acc):
         slot = tool_acc[idx]
@@ -1466,7 +1490,7 @@ def sanitize_messages_for_gateway(messages):
 def llm_chat(cfg, messages, use_tools):
     url = str(cfg.get("chat_url") or "")
     if not url:
-        raise LlmError("run config is missing chat_url")
+        raise LlmError("run config is missing chat_url", None, "config_error")
     api_key = str(cfg.get("api_key") or "")
     pool_raw = cfg.get("api_key_pool")
     api_keys = [str(k) for k in pool_raw if str(k)] if isinstance(pool_raw, list) else []
@@ -1524,6 +1548,8 @@ def llm_chat(cfg, messages, use_tools):
         "method": "POST",
         "messages_count": len(send_messages),
     })
+    # Each attempt starts with a clean emission slate (the guard above).
+    CONTENT_EMITTED[0] = False
     try:
         with urllib.request.urlopen(req, timeout=LLM_TIMEOUT_SECONDS) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -1561,7 +1587,26 @@ def llm_chat(cfg, messages, use_tools):
         })
         # v8: the classification (auth/rejected/rate-limited/unavailable) is
         # attached here — the terminal records + the UI name the stage.
-        raise LlmError("HTTP %d from the model gateway: %s" % (exc.code, detail), exc.code)
+        err = LlmError("HTTP %d from the model gateway: %s" % (exc.code, detail), exc.code)
+        # RATE-LIMIT DETECTION: carry the provider's Retry-After (seconds or
+        # HTTP-date) so the retry ladder waits the REAL window, not a guess.
+        try:
+            ra = (exc.headers or {}).get("Retry-After") if hasattr(exc, "headers") else None
+            if ra:
+                try:
+                    err.retry_after = max(0.0, float(ra))
+                except ValueError:
+                    parsed = None
+                    try:
+                        import email.utils as _eu
+                        parsed = _eu.parsedate_to_datetime(ra).timestamp() - now()
+                    except Exception:
+                        parsed = None
+                    if parsed is not None:
+                        err.retry_after = max(0.0, parsed)
+        except Exception:
+            pass
+        raise err
     except CancelledError:
         raise  # cooperative cancel — never a provider failure
     except Exception as exc:
@@ -1572,6 +1617,12 @@ def llm_chat(cfg, messages, use_tools):
             "duration_ms": int((now() - t_req_started) * 1000),
         })
         text = str(exc)
+        # MID-STREAM FAILURE: content already reached the durable event log
+        # — re-sending would duplicate the streamed text, so this failure
+        # type is NEVER retried (the run lands with the partial work).
+        if _llm_attempt_emitted():
+            raise LlmError("stream interrupted after partial content: %s" % text,
+                           None, "stream_interrupted")
         if "timed out" in text or "timeout" in text.lower():
             raise LlmError(text, None, "provider_timeout")
         raise LlmError(text, None, "network_error")
@@ -1599,6 +1650,48 @@ def _model_missing(exc):
     text = str(exc).lower()
     return ("does not exist" in text or "not found" in text or "no such model" in text
             or "unknown model" in text or "invalid model" in text)
+
+def _classify_llm_error(exc):
+    """Error-type detection for the retry ladder (user directive: "retry 5
+    times, detect the type of error"). Returns a kind string when ANOTHER
+    attempt can genuinely succeed, None when the failure is structural or
+    unsafe to retry. The kind surface mirrors src/lib/utils/retry.ts:
+
+      rate_limit    — HTTP 429 (the ladder honors the provider's
+                      Retry-After when it was captured)
+      server        — HTTP 5xx / 408 / 409 (gateway + upstream hiccups)
+      network       — a connection-level failure before any response
+      timeout       — the 240s provider attempt timed out
+      empty_response — a 200 that carried NO fragment at all (gateway
+                      flake; nothing was emitted, so a retry is safe)
+      malformed     — a 200 whose body did not parse (often a load-balanced
+                      misroute; the next attempt may hit a healthy backend)
+
+    NEVER retried: stream_interrupted (the partial answer is already in the
+    durable event log — a re-send would append a regenerated duplicate),
+    config_error (our own run config is wrong), provider_auth (401/403 —
+    five retries on a bad key only waste time), gateway_rejected (400 — the
+    compatibility ladder owns structural fixes), and any 4xx the ladders
+    above do not handle (404 model-fallback, 422, …)."""
+    code = getattr(exc, "code", None)
+    status = getattr(exc, "http_status", None)
+    if code == "stream_interrupted":
+        return None
+    if code == "config_error":
+        return None
+    if status == 429:
+        return "rate_limit"
+    if status is None:
+        if code in ("provider_timeout", "network_error"):
+            return code
+        if code == "empty_response":
+            return "empty_response"
+        if code == "provider_error":
+            return "malformed"
+        return None
+    if status in (408, 409) or status >= 500:
+        return "server"
+    return None
 
 def llm_chat_with_retries(cfg, messages, use_tools):
     """Retry transient failures (429/5xx/network) with backoff. Structured
@@ -1686,16 +1779,23 @@ def llm_chat_with_retries(cfg, messages, use_tools):
                 log("rotating api key (index %d)" % (KEY_INDEX % len(api_keys)))
                 time.sleep(5.0)
                 continue
-            transient = exc.http_status is None or exc.http_status in (408, 409, 429, 500, 502, 503, 504) or exc.http_status >= 500
-            if not transient or attempt == LLM_RETRIES:
+            kind = _classify_llm_error(exc)
+            if kind is None or attempt == LLM_RETRIES:
                 raise
+            # RATE LIMITS: honor the provider's own Retry-After window when
+            # it was captured (capped at 60s); otherwise keep the ladder.
+            if kind == "rate_limit":
+                ra = getattr(exc, "retry_after", None)
+                if ra is not None:
+                    delay = min(float(ra), 60.0)
             emit_event("provider.request_retry", {
                 "attempt": attempt,
                 "retries": LLM_RETRIES,
                 "http_status": exc.http_status,
+                "error_kind": kind,
                 "delay_s": delay,
             })
-            log("LLM attempt %d/%d failed (%s) — retrying in %.0fs" % (attempt, LLM_RETRIES, exc, delay))
+            log("LLM attempt %d/%d failed (%s — %s) — retrying in %.0fs" % (attempt, LLM_RETRIES, kind, exc, delay))
             time.sleep(delay)
             delay = min(delay * 2, 30.0)
     raise last_error

@@ -58,6 +58,12 @@ import {
 import { filterToolsForRequest, priorToolUseAnnotation, usedToolNamesFromHistory } from "@/lib/tools/request-scoping";
 import "@/lib/tools"; // Side-effect: registers all built-in tools (datetime, chart, ask_user, e2b_*, etc.)
 import { ONYX_MD_DIGEST, ONYX_MD_DIGEST_TOOLS } from "@/lib/agent/onyx-md-digest";
+import {
+  classifyHttpStatus,
+  classifyThrown,
+  isRetryableKind,
+  RETRY_KIND_LABEL,
+} from "@/lib/utils/retry";
 import { promptKb } from "@/lib/agent/tool-digest";
 import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wait";
 import { conversationService, settingsService } from "@/lib/services";
@@ -1147,14 +1153,18 @@ async function streamRound(
 
   emit({ type: "llm_started", timestamp: nowISO() });
 
-  // RATE-LIMIT POLICY (user-requested change): NO automatic retries on
-  // 429/529/rate-limit — the old backoff loop silently burned 3+ extra
-  // requests per failure (devouring rate-limited providers' quotas) while
-  // the UI showed "retrying automatically". A rate limit now FAILS FAST
-  // with a clear, actionable message + full provider body in the Logs
-  // panel. Two narrow exceptions still retry because they never reach the
-  // model (zero quota cost): the 400 self-healing ladder (it FIXES the
-  // request, not just re-sends it) and the transient-gateway retry below.
+  // RETRY POLICY (user directive 2026-12: "retry 5 times, detect the type
+  // of error"): every provider failure is classified (rate limit / server /
+  // network / timeout vs auth / bad request / not found / user-abort) via
+  // the central classifier in lib/utils/retry.ts, and only the TRANSIENT
+  // classes retry — up to 5 times, with jittered exponential backoff that
+  // honors the provider's Retry-After. Rate limits now RETRY with the
+  // provider's own window (superseding the earlier fail-fast policy) — a
+  // 429 response means the request was REJECTED, never served, so a
+  // respectful retry costs no tokens. Structural failures still fail on
+  // the FIRST attempt (five retries on a 401 or a malformed body would
+  // only waste the user's time), and the 400 self-healing ladder is
+  // unchanged: it FIXES the request rather than re-sending it.
   let response: Response;
   // ERROR-BODY ACCUMULATOR (single-consumption semantics): the 400 branch
   // reads the body ONCE — no clone() — and the !ok error branch below REUSES
@@ -1164,9 +1174,30 @@ async function streamRound(
   // Firefox/undici that surfaces as "Response body object should not be
   // disturbed or locked". One read, one owner, zero clones.
   let errorBodyText = "";
-  // TRANSIENT GATEWAY RETRY (HTTP 502 fix): 502/503/504 blips get up to 2
-  // quick retries inside this loop — see the retry block below.
-  let gatewayRetries = 0;
+  // TRANSIENT RETRY STATE: the classified ladder below counts every
+  // transient retry (server / rate-limit / network / timeout) against the
+  // 5-retry budget; the delay ladder starts at 700ms (1.5s for rate
+  // limits) and doubles, capped at 15s, always with jitter.
+  let providerRetries = 0;
+  const PROVIDER_MAX_RETRIES = 5;
+  /** Abort-aware sleep: wake early on the user's Stop so the next fetch
+   *  throws AbortError immediately (the clean user-stop path). */
+  const providerRetrySleep = async (ms: number) => {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      if (signal) {
+        if (signal.aborted) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      }
+    });
+  };
   // Set when a 400 exhausted the self-healing ladder — the failure is NOT
   // structural, so the error branch surfaces the honest content-filter
   // explanation instead of the provider's cryptic generic body.
@@ -1190,14 +1221,33 @@ async function streamRound(
     if (provider.apiKey && !isCleartextUpstream) {
       authHeaders.Authorization = `Bearer ${provider.apiKey}`;
     }
-    response = await fetch(requestUrl, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify(body),
-      signal,
-      // Prevent browser/proxy from buffering the response.
-      cache: "no-store",
-    });
+    try {
+      response = await fetch(requestUrl, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(body),
+        signal,
+        // Prevent browser/proxy from buffering the response.
+        cache: "no-store",
+      });
+    } catch (e) {
+      // FETCH-LEVEL FAILURES are classified too: a network/timeout failure
+      // retries within the same 5-retry budget; the caller's abort (the
+      // user pressed Stop) is sacred and rethrows untouched.
+      const kind = classifyThrown(e);
+      if (kind !== "aborted" && isRetryableKind(kind) && providerRetries < PROVIDER_MAX_RETRIES) {
+        providerRetries += 1;
+        const ladder = 700 * Math.pow(2, providerRetries - 1);
+        const delayMs = Math.min(15_000, Math.floor(ladder / 2 + Math.random() * (ladder / 2 + 1)));
+        console.warn(`[agent] provider ${RETRY_KIND_LABEL[kind]} (${e instanceof Error ? e.message : String(e)}) — retrying in ${delayMs}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`);
+        logWarn("llm", `Provider ${RETRY_KIND_LABEL[kind]} — retrying in ${delayMs}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`, {
+          context: { model: provider.model, retry_in_ms: delayMs, error_kind: kind },
+        });
+        await providerRetrySleep(delayMs);
+        continue;
+      }
+      throw e; // the user's stop, a structural failure, or the 5 retries are spent
+    }
     // Per-response scoping: a stale body text from a previous attempt must
     // never leak into the next response's error reporting.
     errorBodyText = "";
@@ -1287,47 +1337,36 @@ async function streamRound(
       ladderExhausted = true;
     }
 
-    // TRANSIENT GATEWAY RETRY (HTTP 502 fix): 502/503/504 come from the
-    // provider's load balancer (e.g. the AWS ALB "502 Bad Gateway" HTML
-    // page) when its upstream briefly hiccups — the request was NEVER
-    // processed, so an immediate retry costs no quota and almost always
-    // succeeds. Deliberately NOT rate-limit retrying (429/529 stay
-    // fail-fast): the model never saw this request. Max 2 quick retries;
-    // a failure that survives them surfaces below with the full body + an
-    // honest explanation.
-    if (
-      (response.status === 502 || response.status === 503 || response.status === 504) &&
-      gatewayRetries < 2
-    ) {
-      gatewayRetries += 1;
-      const delayMs = gatewayRetries === 1 ? 700 : 1600;
-      console.warn(
-        `[agent] provider gateway hiccup (HTTP ${response.status}) — retrying in ${delayMs}ms (${gatewayRetries}/2)`,
+    // THE CLASSIFIED TRANSIENT LADDER (user directive: retry 5 times,
+    // detect the type): rate limits (429/529 — the request was rejected,
+    // never served, so a retry costs no tokens), gateway blips (502/503/504
+    // — the load balancer hiccuped, the model never saw the request) and
+    // other 5xx/408 all retry with jittered backoff, honoring the
+    // provider's Retry-After when it sends one. Structural statuses (401,
+    // 403, 404, 422, and a 400 the self-heal ladder could not fix) fall
+    // through to the honest typed error below — retrying those can never
+    // succeed.
+    const retryKind = classifyHttpStatus(response.status, errorBodyText, response.headers);
+    if (isRetryableKind(retryKind) && providerRetries < PROVIDER_MAX_RETRIES) {
+      providerRetries += 1;
+      const retryAfterSec = parseRetryAfterSeconds(response.headers.get("retry-after"));
+      const retryAfterMs = retryAfterSec != null ? retryAfterSec * 1000 : null;
+      const ladderBase = retryKind === "rate_limit" ? 1500 : 700;
+      const ladder = ladderBase * Math.pow(2, providerRetries - 1);
+      const delayMs = Math.min(
+        15_000,
+        retryAfterMs ?? Math.floor(ladder / 2 + Math.random() * (ladder / 2 + 1)),
       );
-      logWarn("llm", `Provider gateway hiccup (HTTP ${response.status}) — retrying in ${delayMs}ms (${gatewayRetries}/2)`, {
-        context: { model: provider.model, status: response.status, retry_in_ms: delayMs },
+      console.warn(
+        `[agent] provider ${RETRY_KIND_LABEL[retryKind]} (HTTP ${response.status}) — retrying in ${Math.round(delayMs)}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`,
+      );
+      logWarn("llm", `Provider ${RETRY_KIND_LABEL[retryKind]} (HTTP ${response.status}) — retrying in ${Math.round(delayMs)}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`, {
+        context: { model: provider.model, status: response.status, retry_in_ms: delayMs, error_kind: retryKind },
       });
-      // Sleep, but wake early if the user aborts — the next fetch then
-      // throws AbortError immediately, which keeps the clean user-stop path.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, delayMs);
-        if (signal) {
-          if (signal.aborted) {
-            clearTimeout(timer);
-            resolve();
-            return;
-          }
-          signal.addEventListener("abort", () => {
-            clearTimeout(timer);
-            resolve();
-          }, { once: true });
-        }
-      });
+      await providerRetrySleep(delayMs);
       continue;
     }
 
-    // No rate-limit auto-retry (removed per user request) — fall through;
-    // the !response.ok branch below surfaces a clear error.
     break;
   }
 
@@ -1365,11 +1404,10 @@ async function streamRound(
     if (response.status === 404) {
       detail = `${detail.slice(0, 200)} — endpoint not found. Check the provider Base URL: the app calls {base}/chat/completions, so gateways like freeaixyz4all need the base "https://freeaixyz4all.vercel.app/api/v1" (not the site root).`;
     }
-    // RATE-LIMIT fast-fail message (no auto-retry): make the next step
-    // obvious instead of a cryptic provider string. The provider's
-    // Retry-After header (now passed through the proxy) rides the message
-    // so the rate-limit wait ladder below can honor the REAL window
-    // instead of guessing 5s→120s.
+    // RATE-LIMIT message (after the 5 classified retries are spent): make
+    // the next step obvious instead of a cryptic provider string. The
+    // provider's Retry-After header rides the message so the user knows
+    // the REAL window before re-sending.
     if (response.status === 429 || response.status === 529 || /rate.?limit|too many requests|quota exceeded|resource_exhausted/i.test(rawBody)) {
       const retryAfterRaw = response.headers.get("retry-after");
       const retryAfterSec = parseRetryAfterSeconds(retryAfterRaw);
