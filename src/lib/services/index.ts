@@ -635,6 +635,19 @@ export const conversationService = {
     // an orphan write (see assertConversationExists).
     await assertConversationExists(conversationId);
     const existing = await db.messages.get(messageId);
+    // NO-DOWNGRADE GUARD (the late-checkpoint race): a throttled streaming
+    // checkpoint that was still queued when the run LANDED must never
+    // resurrect the settled row (is_streaming flipped back to true and the
+    // landed final content/tool rows replaced by the partial state). Once a
+    // row is settled (is_streaming === false), streaming checkpoints are
+    // no-ops — only the landing / final save owns the terminal write.
+    if (
+      existing &&
+      (existing as { is_streaming?: boolean }).is_streaming === false &&
+      input.isStreaming === true
+    ) {
+      return existing as unknown as ConversationMessage;
+    }
     const ts = nowISO();
     const row = {
       id: messageId,

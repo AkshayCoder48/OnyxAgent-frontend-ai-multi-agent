@@ -1375,15 +1375,26 @@ export function buildDetachedSeedRows<T extends { id: string }>(
  *  sandbox; independent of chat_history.json AND of the browser
  *  checkpointer's throttled writes). PRD §3 "completion validation": a
  *  missing history fetch is NEVER proof that no response was produced —
- *  the event log is the authoritative streaming record. */
+ *  the event log is the authoritative streaming record.
+ *
+ *  FIELD NOTE: the runner's response.delta records carry the chunk on
+ *  `data.text` (the SSE mapper renames it to `content` for the processor
+ *  vocabulary). Read BOTH — the raw event log (exec_events) uses `text`,
+ *  and any future/proxy shape using `content` still assembles. */
 export function assembleTextFromEvents(
   events: Array<{ type?: string; data?: unknown } | null | undefined>,
 ): string {
   let text = "";
   for (const ev of events) {
     if (!ev || ev.type !== "response.delta") continue;
-    const chunk = (ev.data as { content?: unknown } | undefined)?.content;
-    if (typeof chunk === "string") text += chunk;
+    const chunk = ev.data as { text?: unknown; content?: unknown } | undefined;
+    const piece =
+      typeof chunk?.text === "string"
+        ? chunk.text
+        : typeof chunk?.content === "string"
+          ? chunk.content
+          : "";
+    text += piece;
   }
   return text;
 }
@@ -1525,55 +1536,83 @@ async function landDetachedRun(
   // Honest closing copy for runs that never produced a final message.
   let content = converted.content;
   let parts: MessagePart[] = converted.parts;
-  if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && converted.parts.length === 0) {
-    if (eventText) {
-      // EVENT-LOG ASSEMBLY: the durable event log holds the run's streamed
-      // answer — assemble it as the final message (tool history from the
-      // streamed bubble preserved ahead of the text; the empty-response
-      // line must never replace real output).
-      content = eventText;
-      parts = [
-        ...streamedToolParts,
-        { id: `part_${nanoid(8)}`, type: "text", content: eventText },
-      ];
-    } else {
-      // Truly nothing — no history text, no event-log text, no streamed
-      // bubble state: one honest line of fact (not a failure claim, not a
-      // summary).
-      content = "The run completed without producing a response.";
-      parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
-    }
+
+  // EVENT-LOG ASSEMBLY — UNGATED (the "empty response replaced the real
+  // one" fix): the history fetch can fail WHOLESALE (converted empty) or
+  // lose only the final text while keeping tool results — in BOTH shapes
+  // the durable event log holds the streamed answer. Assemble it ahead of
+  // whatever tool evidence exists (the history conversion's parts, else
+  // the streamed bubble's), so the empty-response line can NEVER fire
+  // while real output exists in any durable source.
+  if (!hasAssistantText && !preserveExisting && eventText) {
+    const toolEvidence =
+      converted.parts.length > 0 ? converted.parts : streamedToolParts;
+    content = eventText;
+    parts = [
+      ...toolEvidence,
+      { id: `part_${nanoid(8)}`, type: "text", content: eventText },
+    ];
+  }
+
+  if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && parts.length === 0) {
+    // Truly nothing — no history text, no event-log text, no streamed
+    // bubble state: one honest line of fact (not a failure claim, not a
+    // summary).
+    content = "The run completed without producing a response.";
+    parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+  }
+  if (
+    finalStatus === "completed" &&
+    !hasAssistantText &&
+    !preserveExisting &&
+    !eventText &&
+    parts.length > 0 &&
+    !content.trim()
+  ) {
+    // Tool work survived but NO source has final text: keep the tool cards
+    // (never destroy them) and add an honest closing note.
+    const note = "The run completed its tool work without a final text response.";
+    parts = [...parts, { id: `part_${nanoid(8)}`, type: "text", content: note }];
+    content = note;
   }
   if (finalStatus === "failed" && !hasAssistantText) {
     if (preserveExisting || eventText || eventToolResults > 0) {
       // REAL partial work exists — never destroy it with a bare error
-      // line. Append the failure note AFTER the preserved/assembled work.
+      // line. The ungated assembly above (or the preserved bubble) already
+      // holds the evidence; append the honest failure note AFTER it.
       const note = `The background run failed before finishing: ${
         runnerError ?? "it stopped before producing a complete reply."
       }`;
-      parts = preserveExisting
-        ? streamedToolParts
-        : [
-            ...streamedToolParts,
-            ...(eventText
-              ? [{ id: `part_${nanoid(8)}`, type: "text", content: eventText } as MessagePart]
-              : []),
-          ];
-      parts = [...parts, { id: `part_${nanoid(8)}`, type: "text", content: note } as MessagePart];
-      content = [...(eventText ? [eventText] : []), note].join("\n\n");
+      const evidence =
+        parts.length > 0
+          ? parts
+          : [
+              ...streamedToolParts,
+              ...converted.parts.filter((p) => p.type === "tool"),
+            ];
+      parts = [
+        ...evidence,
+        { id: `part_${nanoid(8)}`, type: "text", content: note } as MessagePart,
+      ];
+      content = [...(content.trim() ? [content.trim()] : []), note].join("\n\n");
     } else {
       content = `The background run failed: ${runnerError ?? "it failed before producing a reply."}`;
       parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
     }
   } else if (finalStatus === "stopped" && !hasAssistantText) {
-    content =
-      converted.toolCalls.length > 0
-        ? "The sandbox run was stopped — here is the work it completed first."
-        : "The sandbox run was stopped before it produced any output.";
-    parts = [
-      ...parts.filter((p) => p.type === "tool"),
-      { id: `part_${nanoid(8)}`, type: "text", content },
-    ];
+    // KEEP EVERYTHING assembled so far (the ungated assembly's text part +
+    // tool evidence — the old filter(p => p.type === "tool") DROPPED the
+    // assembled answer text), then the honest stop note after it.
+    const hadWork =
+      converted.toolCalls.length > 0 ||
+      eventToolResults > 0 ||
+      parts.length > 0 ||
+      !!content.trim();
+    const stopNote = hadWork
+      ? "The sandbox run was stopped — here is the work it completed first."
+      : "The sandbox run was stopped before it produced any output.";
+    parts = [...parts, { id: `part_${nanoid(8)}`, type: "text", content: stopNote }];
+    content = [...(content.trim() ? [content.trim()] : []), stopNote].join("\n\n");
   }
 
   // The tool calls the landing persists into the Dexie tool_calls table

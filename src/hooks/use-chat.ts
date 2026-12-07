@@ -164,6 +164,64 @@ async function refreshConversationRows(conversationId: string, userId: string): 
 // persist as the final message. The ActivityBar's live caption narrates
 // every background state now.)
 
+/**
+ * DETACHED-LANE CHECKPOINTER (PRD §3 "persist generated content
+ * incrementally"): the foreground loop checkpoints its streamed message to
+ * Dexie every ~2.5s (runtime.ts's saveAgentCheckpoint), but the DETACHED
+ * lane — where every E2B turn actually runs — had NO such writer: the
+ * bubble row stayed EMPTY in Dexie for the whole run, so a mid-run
+ * refresh rendered a blank bubble and the landing's preserve-the-streamed
+ * -state evidence never triggered (the reported "The run completed
+ * without producing a response." over a full streamed answer). This
+ * checkpointer gives the detached lane the same throttled incremental
+ * persistence: every ~2.5s of streamed events, the adopted bubble's
+ * CURRENT streamed state (content, reasoning, tool cards, parts) is
+ * upserted as an is_streaming checkpoint. Serialized writes (each waits
+ * for the previous); failures are non-fatal (the next tick retries).
+ */
+function makeDetachedCheckpointer(
+  store: { getState: () => { messages: ChatMessage[] } },
+  userId: string,
+  conversationId: string,
+): (messageId: string | null) => void {
+  let lastAt = 0;
+  let chain: Promise<void> = Promise.resolve();
+  return (messageId) => {
+    if (!messageId || !conversationId) return;
+    const now = Date.now();
+    if (now - lastAt < 2_500) return;
+    lastAt = now;
+    chain = chain
+      .then(async () => {
+        const msg = store.getState().messages.find((m) => m.id === messageId);
+        if (!msg || msg.isStreaming === false) return;
+        const { conversationService } = await import("@/lib/services");
+        await conversationService.saveAgentCheckpoint(
+          conversationId,
+          userId,
+          messageId,
+          {
+            content: msg.content ?? "",
+            thinking: msg.thinking || undefined,
+            reasoning: msg.reasoning || undefined,
+            parts: msg.parts ?? [],
+            toolCalls: (msg.toolCalls ?? []).map((tc) => ({
+              id: tc.id,
+              name: tc.name,
+              args: (tc.args ?? {}) as Record<string, unknown>,
+              result: tc.result,
+              status: tc.status === "running" ? "running" : tc.status === "error" ? "error" : "completed",
+            })),
+            isStreaming: true,
+          },
+        );
+      })
+      .catch(() => {
+        // non-fatal — the next tick (or the landing) retries
+      });
+  };
+}
+
 /** Map sandbox runner stream events → the processor vocabulary: the shared,
  *  unit-tested mapper lives in lib/agent/sandbox-stream-events.ts (imported
  *  below) so the live send path and the reattach-on-return path feed the
@@ -822,6 +880,11 @@ export function useChat(options: UseChatOptions = {}) {
       // durable record (exec_get) as a watchdog for the terminal landing
       // (the run survives refresh, close, offline by itself). The live
       // view comes from onEvent; the poll never writes streamed content.
+      // INCREMENTAL CHECKPOINT (PRD §3): every ~2.5s of streamed events the
+      // adopted bubble's state lands in Dexie — a mid-run refresh renders
+      // the checkpointed partial, and the landing's preserve-the-streamed
+      // -state evidence has real rows to find.
+      const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, convId);
       const result = await adoptDetachedRun({
         userId,
         conversationId: convId,
@@ -832,6 +895,7 @@ export function useChat(options: UseChatOptions = {}) {
         onEvent: (ev) => {
           feed(ev);
           dispatchBridgeCall(ev);
+          checkpointStreamed(bubbleId);
         },
         onProgress: async (st) => {
           recordProofStatus(st);
@@ -1565,6 +1629,9 @@ export function useChat(options: UseChatOptions = {}) {
           }
           const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
           const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);
+          // INCREMENTAL CHECKPOINT (PRD §3) — same throttled persistence the
+          // live send lane uses, so the reattached replay checkpoints too.
+          const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, turnId);
           // BROWSER BRIDGE on reattach: a bridged call the model made before
           // the refresh (an ask_user mid-question) replays through the SSE
           // stream — the executor's dedup skips answered calls, unanswered
@@ -1606,6 +1673,7 @@ export function useChat(options: UseChatOptions = {}) {
             onEvent: (ev) => {
               feed(ev);
               bridgeDispatch(ev);
+              checkpointStreamed(bubble?.id ?? null);
             },
             onProgress: async (st) => {
               recordProofStatus(st);

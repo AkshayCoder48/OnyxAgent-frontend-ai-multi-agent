@@ -133,32 +133,66 @@ describe("PRD §9 — response integrity tests (06–10)", () => {
     expect(DETACHED).toContain("SETTLE IN PLACE (the never-wipe rule)");
   });
 
-  it("07 an empty history fetch is NEVER proof of no response — the durable event log is assembled first (unit + wiring)", () => {
+  it("07 an empty history fetch is NEVER proof of no response — the durable event log is assembled first (unit + wiring) — the runner emits data.text", () => {
     // UNIT: the assembly joins the streamed answer from the event log.
+    // (FIELD REGRESSION GUARD: the runner's raw events.jsonl records carry
+    // the chunk on data.TEXT — the SSE mapper renames it to content — the
+    // first version of the assembler read only data.content and assembled
+    // an empty string, so the honest empty line still fired over a full
+    // streamed answer.)
     const events = [
       { type: "run.started", data: {} },
       { type: "round.started", data: { round: 1 } },
-      { type: "reasoning.delta", data: { content: "thinking…" } },
-      { type: "response.delta", data: { content: "Here is " } },
+      { type: "reasoning.delta", data: { text: "thinking…" } },
+      { type: "response.delta", data: { text: "Here is " } },
       { type: "tool.started", data: { name: "run_terminal" } },
       { type: "tool.result", data: { output: "ok" } },
-      { type: "response.delta", data: { content: "your calculator." } },
+      { type: "response.delta", data: { text: "your calculator." } },
       { type: "round.completed", data: {} },
     ];
     expect(assembleTextFromEvents(events)).toBe("Here is your calculator.");
+    // The mapper-normalized `content` shape still assembles (tolerant).
+    expect(assembleTextFromEvents([
+      { type: "response.delta", data: { content: "b" } },
+    ])).toBe("b");
     // Non-string chunks and foreign events are ignored.
     expect(assembleTextFromEvents([
-      { type: "response.delta", data: { content: 42 } },
-      { type: "response.delta", data: { content: "a" } },
+      { type: "response.delta", data: { text: 42 } },
+      { type: "response.delta", data: { text: "a" } },
       { type: "response.delta" },
       null,
     ])).toBe("a");
-    // WIRING: the landing consults the event log BEFORE the honest empty
-    // line, and only writes the empty line when eventText is empty too.
+    // WIRING: the event-log assembly is UNGATED — it fires whether the
+    // history fetch failed wholesale (converted empty) or only lost the
+    // final text while keeping tool results — and it runs BEFORE the
+    // honest empty line, which can then only fire when EVERY durable
+    // source (history slice, event log, streamed bubble row) is empty.
     const emptyLine = DETACHED.indexOf('"The run completed without producing a response."');
-    const eventGate = DETACHED.indexOf("if (eventText) {");
-    expect(eventGate).toBeGreaterThan(-1);
-    expect(eventGate).toBeLessThan(emptyLine);
+    const assembly = DETACHED.indexOf("if (!hasAssistantText && !preserveExisting && eventText) {");
+    expect(assembly).toBeGreaterThan(-1);
+    expect(assembly).toBeLessThan(emptyLine);
+    const emptyGate = DETACHED.indexOf(
+      "if (finalStatus === \"completed\" && !hasAssistantText && !preserveExisting && parts.length === 0) {",
+    );
+    expect(emptyGate).toBeGreaterThan(assembly);
+    // Tool work with no text anywhere keeps the tool cards + an honest
+    // note — never a bare empty line over real tool output.
+    expect(DETACHED).toContain(
+      "The run completed its tool work without a final text response.",
+    );
+    // INCREMENTAL PERSISTENCE (PRD §3 "persist generated content
+    // incrementally"): the detached lane checkpoints the streamed state
+    // to Dexie every ~2.5s (same cadence as the foreground loop's
+    // runtime.ts saveAgentCheckpoint) — wired into BOTH adoption lanes.
+    expect(USE_CHAT).toContain("function makeDetachedCheckpointer(");
+    expect(USE_CHAT).toContain("conversationService.saveAgentCheckpoint(");
+    expect(USE_CHAT.match(/if \(now - lastAt < 2_500\) return;/g)).toHaveLength(1);
+    expect(USE_CHAT.match(/checkpointStreamed\(bubble/g)).toHaveLength(2);
+    // NO-DOWNGRADE GUARD (the late-checkpoint race): a queued checkpoint
+    // can never resurrect a settled row over the landed final content.
+    const services = read("src/lib/services/index.ts");
+    expect(services).toContain("NO-DOWNGRADE GUARD");
+    expect(services).toMatch(/is_streaming === false &&\s*\n\s*input\.isStreaming === true/);
   });
 
   it("08 reconnect after completion — the landing settles the EXISTING row (identity preserved) and the reattach refreshes the settled rows", () => {
@@ -182,8 +216,9 @@ describe("PRD §9 — response integrity tests (06–10)", () => {
     // OWN streamed parts — tool history is never cleared on settle.
     expect(DETACHED).toContain("toolCallsToPersist");
     expect(DETACHED).toMatch(/\.filter\(\(p\) => p\.type === "tool" && p\.toolCall\)/);
-    // The stopped path also keeps tool parts ahead of the closing note.
-    expect(DETACHED).toContain("...parts.filter((p) => p.type === \"tool\"),");
+    // The stopped path keeps the assembled text + tool parts ahead of the
+    // closing note (the old filter dropped the assembled answer text).
+    expect(DETACHED).toContain("KEEP EVERYTHING assembled so far");
   });
 });
 
