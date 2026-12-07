@@ -96,3 +96,6 @@ mobile/.expo/
 
 # runtime data (audit 3.6 — never track local sqlite + web-session screenshots)
 db/
+
+# the audit report lists the app's weaknesses — never commit it (PDF rule)
+AUDIT.md

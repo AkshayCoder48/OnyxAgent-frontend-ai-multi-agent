@@ -121,8 +121,14 @@ function isPassthroughResponseHeader(name: string): boolean {
  * Build a CORS preflight / response header set.
  */
 function corsHeaders(): Record<string, string> {
+  // SAME-ORIGIN ONLY (pre-launch audit 6.2): the wildcard "*" made this
+  // proxy callable from ANY website the visitor had open — an attacker
+  // page could drive the relay with its own keys. With the app origin
+  // pinned, only same-origin pages can use the proxy; deployments that
+  // need cross-origin use set NEXT_PUBLIC_APP_URL.
+  const origin = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
   return {
-    "access-control-allow-origin": "*",
+    ...(origin ? { "access-control-allow-origin": origin } : {}),
     "access-control-allow-methods": "POST, OPTIONS",
     "access-control-allow-headers":
       "Content-Type, Authorization, x-target-url, x-oai-*, anthropic-*",
@@ -144,6 +150,34 @@ function safeParseTargetUrl(raw: string | null): URL | null {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     return null;
+  }
+  // SSRF GUARD (pre-launch audit 5.4): this route must never relay to
+  // loopback (127.0.0.1), the cloud metadata endpoint (169.254.169.254),
+  // RFC1918/CGNAT ranges, or multicast/reserved space — an anonymous
+  // caller used to read internal services straight back through the
+  // proxy. Literal IPs are blocked here; hostnames resolving to private
+  // ranges are blocked by resolvePublicHost at fetch time (net-guard).
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if ([a, b, Number(m[3]), Number(m[4])].some((p) => p > 255)) return null;
+    if (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT
+      (a === 169 && b === 254) || // link-local + cloud metadata
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19))
+    ) {
+      return null;
+    }
+  } else if (
+    host === "::1" || host === "::" || host.startsWith("fe") ||
+    host.startsWith("fc") || host.startsWith("fd") || host.startsWith("ff") ||
+    host.startsWith("::ffff:")
+  ) {
+    return null; // IPv6 loopback / link-local / ULA / multicast / v4-mapped
   }
   return url;
 }

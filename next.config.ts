@@ -34,6 +34,13 @@ const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   // X-Frame-Options: DENY is production-only (dev preview needs iframes).
   ...(_isDev ? [] : [{ key: "X-Frame-Options", value: "DENY" }]),
+  // HSTS (pre-launch audit 10.1 — production only; dev runs on plain http).
+  ...(_isDev ? [] : [
+    {
+      key: "Strict-Transport-Security",
+      value: "max-age=31536000; includeSubDomains",
+    },
+  ]),
   { key: "X-XSS-Protection", value: "1; mode=block" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },

@@ -129,12 +129,18 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   }
 
   try {
+    // SSRF GUARD (pre-launch audit 5.4): resolve the host and refuse any
+    // private/loopback/link-local address BEFORE connecting — this route
+    // returns the fetched page's text to the caller, so it must never be
+    // pointed at internal services or the cloud metadata endpoint.
+    const { resolvePublicHost } = await import("@/lib/net-guard");
+    await resolvePublicHost(target.hostname.toLowerCase().replace(/^\[|\]$/g, ""));
     const res = await fetch(target.toString(), {
       redirect: "follow",
       signal: AbortSignal.timeout(12_000),
       headers: {
         "user-agent": USER_AGENT,
-        accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "accept-language": "en-US,en;q=0.9",
       },
     });

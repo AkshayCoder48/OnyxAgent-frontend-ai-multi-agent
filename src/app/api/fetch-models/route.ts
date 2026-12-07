@@ -47,6 +47,20 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  // SSRF GUARD (pre-launch audit 5.4): the caller-supplied base URL must
+  // be a public http(s) host — never loopback, link-local (cloud metadata)
+  // or RFC1918 space. Validate once on the base host; every candidate URL
+  // below is derived from it.
+  try {
+    const { assertSafeOutboundUrl } = await import("@/lib/net-guard");
+    assertSafeOutboundUrl(baseUrl);
+  } catch {
+    return NextResponse.json(
+      { error: "baseUrl must be a public http(s) URL" },
+      { status: 400 },
+    );
+  }
+
   // Add User-Agent and Accept headers — some providers (OpenRouter, g4f)
   // return 403 for requests missing these.
   const headers: Record<string, string> = {
