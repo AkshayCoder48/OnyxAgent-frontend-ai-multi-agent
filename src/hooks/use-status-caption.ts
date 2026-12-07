@@ -132,25 +132,17 @@ function toolCaption(name: string, args: Record<string, unknown> | undefined): s
 }
 
 /**
- * The LIVE REASONING TAIL — the model's actual current sentence, quoted in
- * the collapsed bar while it thinks. This is the model's OWN streamed
- * output (not a fabricated narration, not private internal plumbing): the
- * user sees what the AI is genuinely working through, updating
- * continuously as it streams. Derived from the message's own parts — no
- * API round-trip, no rotating canned phrases.
+ * SIMPLE STATUS WORDS ONLY (user directive: "simple words like synonyms of
+ * continuing… not write current thinking texts and round numbers"). The
+ * caption narrates the PHASE, never the model's private stream: no quoted
+ * reasoning, no round numbers — just plain activity words.
  */
-function reasoningTailOf(part: { content?: unknown } | undefined, max = 150): string | null {
-  const raw = typeof part?.content === "string" ? part.content : "";
-  // The current (possibly mid-sentence) tail: keep the last couple of
-  // sentences worth of chars, strip markdown noise.
-  const cleaned = raw
-    .replace(/\s+/g, " ")
-    .replace(/^[#>*`\-\s]+/, "")
-    .trim();
-  if (!cleaned) return null;
-  const tail = cleaned.length > max ? cleaned.slice(cleaned.length - max).trim() : cleaned;
-  return tail || null;
-}
+const SIMPLE_STATUS = {
+  thinking: "Thinking…",
+  continuing: "Continuing…",
+  working: "Working…",
+  writing: "Writing…",
+} as const;
 
 /**
  * Derive the CURRENT status caption for a streaming assistant message.
@@ -160,13 +152,12 @@ function reasoningTailOf(part: { content?: unknown } | undefined, max = 150): st
  * Caption priority (all derived from REAL state — never a rotation):
  *   1. A tool call executing → the arg-aware tool caption ("Searching
  *      \"dragons\"", "Browsing example.com", "Running code").
- *   2. The reasoning stream open → the model's OWN live reasoning tail
- *      (its actual current sentence — AI-generated activity text, not the
- *      generic "Thinking").
- *   3. The answer tail streaming → "Writing".
- *   4. Between rounds / before the first part → phase-aware openers
- *      ("Understanding your request..." on round 1, "Continuing — round
- *      N..." later).
+ *   2. The reasoning stream open → "Thinking…" (a plain word — the
+ *      model's own reasoning text stays in the reasoning block, never
+ *      in the status line).
+ *   3. The answer tail streaming → "Writing…".
+ *   4. Between rounds / opening round → "Continuing…" / "Working…" —
+ *      simple synonyms, no round numbers.
  */
 export function statusCaptionFor(message: ChatMessage): string | null {
   if (message.role !== "assistant" || !message.isStreaming) return null;
@@ -188,27 +179,20 @@ export function statusCaptionFor(message: ChatMessage): string | null {
 
   const last = parts[parts.length - 1];
 
-  // 2. Reasoning stream open → the model's LIVE reasoning sentence (its
-  //    own streamed words) — never the generic "Thinking" label.
+  // 2. Reasoning stream open → the plain "Thinking…" word. Never the
+  //    model's own streamed reasoning text (it stays in the reasoning
+  //    block where the user can expand it) and never a round number.
   if (
     parts.length > 0 &&
     (last?.type === "thinking" || last?.type === "reasoning") &&
     (last as { reasoningEndedAt?: number }).reasoningEndedAt === undefined
   ) {
-    const tail = reasoningTailOf(last as { content?: unknown });
-    if (tail) return tail;
-    // Reasoning just opened, nothing streamed yet — the phase-aware opener.
-    const round = (last as { round?: number }).round ?? 1;
-    return round > 1 ? `Continuing — round ${round}…` : "Understanding your request…";
+    return SIMPLE_STATUS.thinking;
   }
 
   // 3. The tail is answer text → Writing.
-  if (last?.type === "text" && last.content) return "Writing";
+  if (last?.type === "text" && last.content) return SIMPLE_STATUS.writing;
 
-  // 4. Between rounds / opening round → phase-aware, honest openers.
-  const lastRound = Math.max(
-    0,
-    ...parts.map((p) => (typeof (p as { round?: number }).round === "number" ? (p as { round?: number }).round ?? 0 : 0)),
-  );
-  return lastRound > 0 ? `Continuing — round ${lastRound + 1}…` : "Understanding your request…";
+  // 4. Between rounds / opening round → simple synonyms of continuing.
+  return parts.length > 0 ? SIMPLE_STATUS.continuing : SIMPLE_STATUS.working;
 }

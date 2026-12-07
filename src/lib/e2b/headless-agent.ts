@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 9;
+export const HEADLESS_RUNNER_VERSION = 10;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -99,22 +99,14 @@ export const RUNNER_NATIVE_TOOL_NAMES = [
 ] as const;
 
 /**
- * Names the dispatch EXCLUDES from the browser bridge. The native surface
- * above PLUS the registry umbrellas whose whole capability it already
- * covers (files / web / code_exec / todos — the runner has native granular
- * ops for every one of those actions). Shipping those umbrellas bridged
- * would duplicate every capability with a browser-dependent twin that
- * errors when no tab is open. Everything else (ask_user, subagents,
- * memory, media, schedule, integrations, chats, workspace, custom tools…)
- * bridges to the real registry handlers.
+ * OBSOLETE — kept for reference only. The dispatch now bridges the FULL
+ * registry (user directive: "give access to full registry of tool to ai"),
+ * excluding nothing but the runner's native names themselves (RUNNER_NATIVE_TOOL_NAMES):
+ * a tool executes in exactly one environment and native always wins. The
+ * umbrellas (files/web/code_exec/todos) DO ship — the model gets both the
+ * always-available native granular ops and the richer bridged umbrella
+ * actions (ocr_document, send_file, image_search…).
  */
-export const RUNNER_BRIDGE_EXCLUDED_NAMES = [
-  ...RUNNER_NATIVE_TOOL_NAMES,
-  "files",
-  "web",
-  "code_exec",
-  "todos",
-] as const;
 
 /** pgrep pattern for the runner process (bracket trick: the pattern never
  *  matches the probing shell's own cmdline). */
@@ -168,6 +160,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = "/home/user"
@@ -1037,11 +1030,11 @@ def tool_manage_todo(args):
 # gap: the model gets REAL research tools that survive the app closing.
 # ---------------------------------------------------------------------------
 
-def _post_json(url, payload, timeout=45):
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=body, method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "onyx-runner/9"})
+def _get_json(url, timeout=45):
+    # GET is the route's ONLY method (a POST gets HTTP 405 Method Not
+    # Allowed — the exact failure the runner shipped with). Params ride
+    # the querystring exactly like the in-app tool's fetch.
+    req = urllib.request.Request(url, headers={"User-Agent": "onyx-runner/10"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace") or "{}")
 
@@ -1052,12 +1045,14 @@ def tool_web_search(args):
     app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
     if not app_url:
         return ("error: web_search is not configured on this deployment (no app"
-                " origin in the run config). Use run_terminal with curl, or"
-                " finish with what you have and say web search is unavailable.")
+                " origin in the run config). Use the bridged 'web' tool (its"
+                " web_search action runs through the open app session), or"
+                " run_terminal with curl.")
+    qs = urllib.parse.urlencode({"q": query, "type": "web", "limit": "10"})
     last_err = None
     for _attempt in range(2):
         try:
-            payload = _post_json(app_url + "/api/ddg-search", {"query": query, "type": "web"})
+            payload = _get_json(app_url + "/api/ddg-search?" + qs)
             rows = payload.get("results") if isinstance(payload, dict) else None
             if not isinstance(rows, list):
                 return "error: web_search proxy returned an unexpected response shape"
@@ -1074,7 +1069,9 @@ def tool_web_search(args):
         except Exception as exc:
             last_err = str(exc)
             time.sleep(1.2)
-    return "error: web_search failed twice: " + truncate(last_err or "unknown error", 300)
+    return ("error: web_search failed twice: " + truncate(last_err or "unknown error", 300)
+            + ". Use the bridged 'web' tool (its web_search action runs through"
+              " the open app session), or run_terminal with curl.")
 
 def _html_to_text(html):
     txt = _re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1\s*>", " ", html)

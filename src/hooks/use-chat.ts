@@ -111,28 +111,47 @@ async function refreshConversationRows(conversationId: string, userId: string): 
     if (
       (useConversationStore.getState().currentConversationId ?? null) === conversationId
     ) {
-      useChatStore.setState({
-        messages: refreshed.map((row) =>
-          conversationMessageToChatMessage({
-            id: row.id,
-            conversation_id: row.conversation_id,
-            role: row.role,
-            content: row.content,
-            created_at: row.created_at,
-            tool_calls: row.tool_calls,
-            user_rating: row.user_rating,
-            rating_count: row.rating_count,
-            files: row.files,
-            thinking: (row as { thinking?: string | null }).thinking,
-            reasoning: (row as { reasoning?: string | null }).reasoning,
-            parts: (row as { parts?: unknown[] | null }).parts as
-              | import("@/types").MessagePart[]
-              | null
-              | undefined,
-            generation: (row as { generation?: ChatMessage["generation"] }).generation,
-          }),
-        ),
+      // LIVE-TIMELINE PROTECTION (the "response not showing" fix): a
+      // streaming row's parts live in THIS store (the processor owns
+      // them; Dexie only receives throttled checkpoints every couple of
+      // seconds). Replacing a live row with its stale Dexie copy blanked
+      // the streamed timeline mid-run — the bubble fell back to the empty
+      // placeholder while the real response was streaming. Keep the
+      // store's live version for every row that is streaming WITH parts.
+      const liveRows = useChatStore.getState().messages;
+      const liveProtected = new Map(
+        liveRows
+          .filter((m) => m.isStreaming && (m.parts?.length ?? 0) > 0)
+          .map((m) => [m.id, m] as const),
+      );
+      const next = refreshed.map((row) => {
+        const mapped = conversationMessageToChatMessage({
+          id: row.id,
+          conversation_id: row.conversation_id,
+          role: row.role,
+          content: row.content,
+          created_at: row.created_at,
+          tool_calls: row.tool_calls,
+          user_rating: row.user_rating,
+          rating_count: row.rating_count,
+          files: row.files,
+          thinking: (row as { thinking?: string | null }).thinking,
+          reasoning: (row as { reasoning?: string | null }).reasoning,
+          parts: (row as { parts?: unknown[] | null }).parts as
+            | import("@/types").MessagePart[]
+            | null
+            | undefined,
+          generation: (row as { generation?: ChatMessage["generation"] }).generation,
+        });
+        return liveProtected.get(mapped.id) ?? mapped;
       });
+      // A live row whose Dexie checkpoint has not landed yet must not be
+      // dropped from the list by the refresh either — keep it visible.
+      const presentIds = new Set(next.map((m) => m.id));
+      for (const m of liveProtected.values()) {
+        if (!presentIds.has(m.id)) next.push(m);
+      }
+      useChatStore.setState({ messages: next });
     }
   } catch {
     // best-effort — rows refresh on the next poll / load instead
@@ -660,10 +679,14 @@ export function useChat(options: UseChatOptions = {}) {
         // browser-registry tools as BRIDGED defs — every registered tool
         // reaches the model again, executed in the right environment.
         const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
-        const { RUNNER_BRIDGE_EXCLUDED_NAMES } = await import("@/lib/e2b/headless-agent");
+        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/e2b/headless-agent");
         let bridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
         try {
-          bridgeTools = collectBridgeableTools(new Set(RUNNER_BRIDGE_EXCLUDED_NAMES));
+          // FULL REGISTRY (user directive: "give access to full registry of
+          // tool to ai"): every registered tool ships — umbrellas included —
+          // except the runner's own native names (a tool executes in exactly
+          // one environment; native always wins).
+          bridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
         } catch {
           bridgeTools = []; // the registry failed to load — the native tools still ship
         }
@@ -702,17 +725,16 @@ export function useChat(options: UseChatOptions = {}) {
       // id, no scanning): the SSE stream renders into it live, the throttled
       // checkpointer caches partial work every ~2.5s, the landing rewrites it
       // in place, and the reattach-on-return path adopts it after a reload.
-      // DIRECT-VISIBLE-STREAM copy (PRD §6): present-tense, in-chat — never
-      // "working in the background, wait until it finishes" framing, which
-      // read like a background-job queue instead of a live response.
-      const workingText =
-        "Onyx is working — the response will stream here in real time.";
+      // EMPTY by design (user directive: never show "the response will
+      // stream here" text): the row narrates through the ActivityBar's live
+      // caption (Working…/Thinking…/tool captions) — there is no filler line
+      // that can linger if a fetch hiccups, and nothing to clean up later.
       let bubbleId: string | null = null;
       try {
         const placeholder = await conversationService.addMessage(convId, userId, {
           role: "assistant",
-          content: workingText,
-          parts: [{ id: `part_${nanoid(8)}`, type: "text", content: workingText }],
+          content: "",
+          parts: [],
         });
         await conversationService.updateMessage(placeholder.id, {
           is_streaming: true,
@@ -726,6 +748,16 @@ export function useChat(options: UseChatOptions = {}) {
       // events stream in) shares the RUN's id as its generation id — every
       // streamed round, tool card and token lands in the same message.
       const generationId = started.runId;
+      // CLAIM the placeholder row BEFORE the first generation event (the
+      // reattach path's pattern): the streamed timeline renders into THIS
+      // bubble — never a second row spawned below it, and never an
+      // orphaned "working" bubble the landing has to clean up. The claim
+      // resets the row to an empty slate; every streamed event appends
+      // into it. (Adopting FIRST also means the model_request_start below
+      // REUSES this row instead of creating its own.)
+      if (bubbleId) {
+        execution.processor.adoptStreamingMessage(bubbleId, generationId);
+      }
       execution.processor.handle({
         type: "model_request_start",
         data: { round: 1, generation_id: generationId, model: runModel },
@@ -770,11 +802,11 @@ export function useChat(options: UseChatOptions = {}) {
         },
         onProgress: async (st) => {
           recordProofStatus(st);
-          // The placeholder row keeps its "response will stream here" line
-          // until the first live event lands — this poll NEVER rewrites
-          // the row's parts (that would clobber the streamed timeline the
-          // processor owns). It only repaints the row view (the landing
-          // rewrites it authoritatively at terminal).
+          // The poll NEVER rewrites the streaming row's parts (that would
+          // clobber the streamed timeline the processor owns) —
+          // refreshConversationRows protects live streaming rows and only
+          // repaints the settled ones. The landing rewrites the row
+          // authoritatively at terminal.
           await refreshConversationRows(convId, userId);
         },
       });

@@ -26,7 +26,6 @@ import path from "node:path";
 import {
   HEADLESS_RUNNER_PY,
   RUNNER_NATIVE_TOOL_NAMES,
-  RUNNER_BRIDGE_EXCLUDED_NAMES,
 } from "./headless-agent";
 import { collectBridgeableTools } from "@/lib/agent/browser-tool-bridge";
 import { hasTool } from "@/lib/tools/registry";
@@ -82,7 +81,7 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
   });
 
   it("No shadowing: the bridge NEVER bridges a native tool name", () => {
-    const native = new Set(RUNNER_BRIDGE_EXCLUDED_NAMES);
+    const native = new Set(RUNNER_NATIVE_TOOL_NAMES);
     const bridged = collectBridgeableTools(native);
     for (const t of bridged) {
       expect(native.has(t.name), `bridged tool ${t.name} must not be native`).toBe(false);
@@ -91,7 +90,7 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
 
   it("Coverage: web research, ask_user and todo tracking all reach the model in the E2B lane", () => {
     const native = new Set(RUNNER_NATIVE_TOOL_NAMES);
-    const bridged = collectBridgeableTools(new Set(RUNNER_BRIDGE_EXCLUDED_NAMES));
+    const bridged = collectBridgeableTools(native);
     const surface = new Set([...native, ...bridged.map((t) => t.name)]);
     // The four capabilities the integration lost — each now reachable.
     expect(surface.has("web_search"), "web_search reachable").toBe(true);
@@ -101,7 +100,7 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
   });
 
   it("Bridged defs are well-formed (name + description + object schema) — schemas survive serialization", () => {
-    const bridged = collectBridgeableTools(new Set(RUNNER_BRIDGE_EXCLUDED_NAMES));
+    const bridged = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
     expect(bridged.length).toBeGreaterThan(10); // the real registry ships dozens
     for (const t of bridged.slice(0, 40)) {
       expect(typeof t.name).toBe("string");
@@ -136,21 +135,25 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
     }
   });
 
-  it("No capability duplication: the umbrellas the native surface covers are NOT bridged (one environment per capability)", () => {
-    const excluded = new Set(RUNNER_BRIDGE_EXCLUDED_NAMES);
-    for (const umbrella of ["files", "web", "code_exec", "todos"]) {
-      expect(excluded.has(umbrella), `umbrella ${umbrella} is bridge-excluded`).toBe(true);
-    }
-    const bridged = collectBridgeableTools(excluded);
+  it("FULL REGISTRY (user directive): every umbrella ships through the bridge alongside the natives", () => {
+    const native = new Set(RUNNER_NATIVE_TOOL_NAMES);
+    const bridged = collectBridgeableTools(native);
     const bridgedNames = new Set(bridged.map((t) => t.name));
-    for (const umbrella of ["files", "web", "code_exec", "todos"]) {
-      expect(bridgedNames.has(umbrella), `${umbrella} never bridges (native owns it)`).toBe(false);
+    // All twelve registry umbrellas — the model gets the full capability
+    // surface (the always-available native granulars PLUS the richer
+    // bridged umbrella actions like ocr_document, send_file, image_search).
+    for (const umbrella of [
+      "files", "web", "code_exec", "subagents", "schedule",
+      "integrations", "chats", "memory", "todos", "media",
+      "workspace", "custom_tools",
+    ]) {
+      expect(bridgedNames.has(umbrella), `umbrella ${umbrella} bridges to the registry`).toBe(true);
     }
   });
 
   it("Registry sanity: ask_user registers and ships through the bridge (the E2B lane's real consumer)", () => {
     expect(hasTool("ask_user")).toBe(true);
-    const bridged = collectBridgeableTools(new Set(RUNNER_BRIDGE_EXCLUDED_NAMES));
+    const bridged = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
     const bridgedNames = new Set(bridged.map((t) => t.name));
     expect(bridgedNames.has("ask_user")).toBe(true);
     // The bridge keeps the rich browser-only capabilities.

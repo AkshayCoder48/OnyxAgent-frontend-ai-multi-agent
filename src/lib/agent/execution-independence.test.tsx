@@ -61,6 +61,40 @@ describe("§9 unit — no-touch flags", () => {
 
 // ── SOURCE PINS: the architecture's load-bearing walls ─────────────────────
 
+describe("live placeholder + refresh protection (the 'response not showing' fix)", () => {
+  it("the detached placeholder bubble is EMPTY — never the 'response will stream here' filler text", () => {
+    expect(USE_CHAT).not.toContain("will stream here");
+    expect(USE_CHAT).not.toContain("Onyx is working —");
+  });
+
+  it("the live path CLAIMS the placeholder row (the reattach pattern) BEFORE the first generation event", () => {
+    const liveStart = USE_CHAT.indexOf("Placeholder bubble — a REAL Dexie row");
+    expect(liveStart).toBeGreaterThan(-1);
+    const liveLane = USE_CHAT.slice(liveStart, USE_CHAT.indexOf("executionHub.finishExecution", liveStart));
+    const adoptAt = liveLane.indexOf("adoptStreamingMessage(bubbleId");
+    expect(adoptAt, "the placeholder row is adopted in the live lane").toBeGreaterThan(-1);
+    // The claim happens BEFORE the model_request_start handle so the
+    // generation reuses the claimed row — no orphaned second bubble.
+    expect(adoptAt).toBeLessThan(liveLane.indexOf('type: "model_request_start"'));
+  });
+
+  it("refreshConversationRows NEVER clobbers a live streaming row with its stale Dexie checkpoint", () => {
+    const fnStart = USE_CHAT.indexOf("async function refreshConversationRows");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fn = USE_CHAT.slice(fnStart, USE_CHAT.indexOf("/** Rewrite ONE message row", fnStart));
+    expect(fn).toContain("LIVE-TIMELINE PROTECTION");
+    expect(fn).toMatch(/m\.isStreaming && \(m\.parts\?\.length \?\? 0\) > 0/);
+    // A live row whose Dexie checkpoint has not landed yet is kept visible.
+    expect(fn).toContain("!presentIds.has(m.id)");
+  });
+
+  it("the adoption poll fetches fast (2s cadence, sub-second first poll)", () => {
+    const detached = read("src/lib/agent/detached-run.ts");
+    expect(detached).toContain("const ADOPT_POLL_MS = 2000;");
+    expect(detached).toContain("const ADOPT_FIRST_POLL_MS = 750;");
+  });
+});
+
 describe("§9 matrix — every interruption row, pinned", () => {
   it("Abort SSE request / HTTP request timeout / E2B stream disconnect → execution continues: the SSE route's GET handler contains NO kill, cancel or pause — a closed stream is a closed viewer, nothing more", () => {
     const getStart = ROUTE.indexOf("export async function GET");

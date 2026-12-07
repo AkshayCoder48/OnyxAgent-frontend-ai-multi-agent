@@ -640,7 +640,14 @@ export interface AdoptDetachedRunResult {
   cancelled: boolean;
 }
 
-const ADOPT_POLL_MS = 4000;
+// FETCH FAST (user directive): 2s watchdog cadence — the terminal landing
+// and the proof-status painting land quickly after the run finishes, while
+// the loop stays cheap (exec_get is one small sandbox call).
+const ADOPT_POLL_MS = 2000;
+/** The FIRST poll of a fresh adoption happens even sooner — the runner's
+ *  startup events (round.started, the first reasoning deltas) usually
+ *  arrive within a second, and an early poll catches a failed start fast. */
+const ADOPT_FIRST_POLL_MS = 750;
 /** Consecutive "no sandbox resolvable" polls tolerated before failing. */
 const ADOPT_NO_SANDBOX_GRACE = 15;
 /** SUSTAINED-STALL GRACE (V2 continuation fix): a hung runner keeps its
@@ -1217,6 +1224,7 @@ export async function adoptDetachedRun(
   let deadStreak = 0;
   let deadWhileRunningStreak = 0;
   let queuedStreak = 0;
+  let firstPoll = true;
   const stalled = createStallDetector(ADOPT_STALL_GRACE_MS);
   try {
     for (;;) {
@@ -1231,7 +1239,8 @@ export async function adoptDetachedRun(
         await new Promise((r) => setTimeout(r, 5000));
         continue;
       }
-      await new Promise((r) => setTimeout(r, ADOPT_POLL_MS));
+      await new Promise((r) => setTimeout(r, firstPoll ? ADOPT_FIRST_POLL_MS : ADOPT_POLL_MS));
+      firstPoll = false;
       if (input.isCancelled()) return { status: "completed", cancelled: true };
 
       let res: AgentStatusResponse;

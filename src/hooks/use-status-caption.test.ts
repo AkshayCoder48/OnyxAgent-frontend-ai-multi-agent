@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 /**
- * statusCaptionFor v2 — the working bar never shows a bare "Thinking"
- * again. The collapsed bar's label is derived from REAL state:
- *   · a running tool → the arg-aware tool caption;
- *   · an open reasoning stream → the model's OWN live reasoning sentence
- *     (its actual streamed words — AI-generated activity text, no API
- *     round-trip, never a canned rotation);
- *   · the answer tail → "Writing";
- *   · between rounds / before the first part → phase-aware openers
- *     ("Understanding your request…" / "Continuing — round N…").
+ * statusCaptionFor — SIMPLE STATUS WORDS ONLY (user directive: "simple
+ * words like synonyms of continuing… not write current thinking texts and
+ * round numbers"). The collapsed bar's label narrates the PHASE:
+ *   · a running tool → the arg-aware tool caption (those stay);
+ *   · an open reasoning stream → "Thinking…" — a plain word. The model's
+ *     own reasoning text NEVER leaks into the status line (it stays in the
+ *     reasoning block), and NO round numbers are ever shown;
+ *   · the answer tail → "Writing…";
+ *   · between rounds → "Continuing…"; a fresh turn → "Working…".
  */
 import { describe, expect, it } from "vitest";
 import { statusCaptionFor } from "./use-status-caption";
@@ -34,14 +34,15 @@ const think = (content: string, round = 1): MessagePart =>
     roundStartedAt: Date.now(),
   }) as unknown as MessagePart;
 
-const toolPart = (name: string, args: Record<string, unknown>, status = "running"): MessagePart =>
+const toolPart = (name: string, args: Record<string, unknown>, status = "running", round = 1): MessagePart =>
   ({
     id: "p_tool1",
     type: "tool",
+    round,
     toolCall: { id: "tc1", name, args, status, startedAt: Date.now() },
   }) as unknown as MessagePart;
 
-describe("statusCaptionFor v2 — no more generic 'Thinking'", () => {
+describe("statusCaptionFor — simple status words, no leaked reasoning", () => {
   it("settled / user messages → null (no live circle)", () => {
     expect(statusCaptionFor({ ...streaming([]), isStreaming: false })).toBeNull();
     expect(statusCaptionFor({ ...streaming([]), role: "user" })).toBeNull();
@@ -55,40 +56,36 @@ describe("statusCaptionFor v2 — no more generic 'Thinking'", () => {
     expect(statusCaptionFor(streaming([toolPart("run_terminal", {})]))).toBe("Running code");
   });
 
-  it("an open reasoning stream shows the model's OWN live sentence — the last words it streamed", () => {
-    const content =
-      "The user wants a chart of quarterly revenue. I should fetch the data first, then compute the totals per quarter, then pick a bar chart because time is categorical";
-    const caption = statusCaptionFor(streaming([think(content)]));
-    expect(caption).toBeTruthy();
-    expect(caption).not.toBe("Thinking");
-    // The CURRENT tail of the model's actual reasoning (not its beginning).
-    expect(caption).toContain("bar chart because time is categorical");
+  it("an open reasoning stream shows the plain word Thinking — NEVER the model's own reasoning text", () => {
+    const secret = "the decisive final thought about the user's private data";
+    const caption = statusCaptionFor(streaming([think("Reasoning sentence with " + secret)]));
+    expect(caption).toBe("Thinking…");
+    // The streamed reasoning words must NOT leak into the status line.
+    expect(caption).not.toContain(secret);
   });
 
-  it("a long reasoning stream is clamped to a readable tail", () => {
-    const caption = statusCaptionFor(streaming([think("x".repeat(3000) + " the decisive final thought here")]));
-    expect(caption!.length).toBeLessThanOrEqual(160);
-    expect(caption).toContain("the decisive final thought here");
-  });
-
-  it("reasoning just opened (nothing streamed yet) → the phase-aware opener", () => {
-    expect(statusCaptionFor(streaming([think("")]))).toBe("Understanding your request…");
-    expect(statusCaptionFor(streaming([think("", 3)]))).toBe("Continuing — round 3…");
+  it("NO round numbers ever appear in a caption", () => {
+    for (const parts of [
+      [think("", 3)],
+      [think("x", 7)],
+      [think("x", 2), toolPart("run_terminal", {}, "completed", 2)],
+      [],
+    ] as MessagePart[][]) {
+      const caption = statusCaptionFor(streaming([...parts]));
+      expect(caption ?? "").not.toMatch(/round|\d/);
+    }
   });
 
   it("the answer tail → Writing", () => {
     const caption = statusCaptionFor(
       streaming([think("planned it"), { id: "p_tx", type: "text", content: "Here is the answer so far" } as unknown as MessagePart]),
     );
-    expect(caption).toBe("Writing");
+    expect(caption).toBe("Writing…");
   });
 
-  it("between rounds → phase-aware openers, never bare 'Thinking'", () => {
-    expect(statusCaptionFor(streaming([]))).toBe("Understanding your request…");
-    // A settled round-2 tool part, no live stream yet → the next round's opener.
-    const caption = statusCaptionFor(
-      streaming([think("round two", 2), toolPart("run_terminal", {}, "completed")]),
-    );
-    expect(caption).toBe("Continuing — round 3…");
+  it("between rounds → Continuing; a fresh turn → Working — simple synonyms, nothing else", () => {
+    expect(statusCaptionFor(streaming([]))).toBe("Working…");
+    expect(statusCaptionFor(streaming([toolPart("run_terminal", {}, "completed")]))).toBe("Continuing…");
+    expect(statusCaptionFor(streaming([think("x", 2), toolPart("run_terminal", {}, "completed", 2)]))).toBe("Continuing…");
   });
 });
