@@ -1287,8 +1287,25 @@ async function getSandbox(
   conversationId: string | null,
   mode: "shared" | "separate",
   clientSandboxId?: string | null,
+  /** The CLIENT's dead-sandbox retry (PRD §2): the browser already tried
+   *  this (apiKey, conversation) with its stored id and got a dead-sandbox
+   *  error — skip the in-memory cache AND the client id (both may hold the
+   *  same dead handle) and resolve a fresh one via the metadata lookup /
+   *  create. Only the recovery path ever sets this; ordinary calls keep
+   *  the full resolution chain. */
+  forceFresh = false,
 ): Promise<Sandbox> {
   const key = cacheKey(apiKey, conversationId, mode);
+
+  if (forceFresh) {
+    // A dead-sandbox retry — the cached + client handles are known-stale.
+    // Jump straight to the metadata lookup (age-guarded; connect failures
+    // return null) and then a fresh create.
+    console.log("[sandbox] getSandbox: forceFresh (client dead-sandbox retry) — skipping cached handles");
+    const byMetadata = await resolveSandboxByMetadata(apiKey, conversationId, mode);
+    if (byMetadata) return byMetadata;
+    return await createAndCacheSandbox(apiKey, conversationId, mode);
+  }
 
   // 1. Check the in-memory cache first.
   const cached = lookupCached(apiKey, conversationId, mode);
@@ -1441,11 +1458,33 @@ async function getSandbox(
   //     lost its localStorage id (fresh device, cleared storage, another
   //     browser), find this (apiKey, scope, conversation)'s PREVIOUS
   //     sandbox by its creation metadata and reconnect — instead of
+  //     (extracted into resolveSandboxByMetadata so the forceFresh path
+  //     shares the exact same resolution + guards below)
   //     cold-creating an empty workspace. Sandbox.connect auto-RESUMES a
   //     paused sandbox, so a workspace frozen by the E2B timeout pause
   //     picks right back up with its full filesystem + RAM state.
   //     Age-guarded (<20h): older ones are near the 24h hard TTL and are
   //     the stale-reclaim's territory.
+  const byMetadata = await resolveSandboxByMetadata(apiKey, conversationId, mode);
+  if (byMetadata) return byMetadata;
+
+  // 3. Create a new sandbox.
+  return await createAndCacheSandbox(apiKey, conversationId, mode);
+}
+
+/** METADATA LOOKUP (E2B persistency) — find this (apiKey, scope,
+ *  conversation)'s PREVIOUS sandbox by its creation metadata and
+ *  reconnect, instead of cold-creating an empty workspace. Shared by the
+ *  ordinary resolution chain (step 2.5) and the forceFresh recovery path
+ *  (both need the SAME state + age guards). Returns null when no
+ *  candidate exists or the connect fails — the callers fall through to a
+ *  fresh create. */
+async function resolveSandboxByMetadata(
+  apiKey: string,
+  conversationId: string | null,
+  mode: "shared" | "separate",
+): Promise<Sandbox | null> {
+  const key = cacheKey(apiKey, conversationId, mode);
   try {
     const paginator = Sandbox.list({
       apiKey,
@@ -1481,9 +1520,7 @@ async function getSandbox(
     // Metadata lookup failed (API blip / SDK list error) — fall through to
     // a fresh create; the previous sandbox is still findable next time.
   }
-
-  // 3. Create a new sandbox.
-  return await createAndCacheSandbox(apiKey, conversationId, mode);
+  return null;
 }
 
 interface RequestBody {
@@ -1492,6 +1529,10 @@ interface RequestBody {
   args?: Record<string, unknown>;
   conversationId?: string | null;
   sandboxMode?: "shared" | "separate";
+  /** Dead-sandbox recovery (PRD §2): set by the CLIENT's one retry after a
+   *  dead-sandbox error — the server then skips its cached/client handles
+   *  (both may hold the same dead id) when resolving creating actions. */
+  forceFreshSandbox?: boolean;
   /** Client-provided sandbox ID — if set, the server tries to reconnect
    *  to this sandbox instead of creating a new one. This is critical for
    *  Vercel serverless — each request may hit a different instance with
@@ -3525,9 +3566,37 @@ export async function POST(req: NextRequest) {
       // ═══════════════════════════════════════════════════════════════════
 
       case "exec_create": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await execCreate(sandbox, args as { executionId?: string; config: Record<string, unknown> });
-        return NextResponse.json(result);
+        // DEAD-SANDBOX RECOVERY at dispatch (PRD §2 — the reported
+        // "Sandbox run failed to start: The sandbox was not found: This
+        // error is likely due to sandbox timeout"): E2B returns HTTP 502
+        // with a "was not found" body for an evicted sandbox (the SDK
+        // surfaces it as a timeout-class error), and this instance's
+        // 2-minute liveness fast path can hand the controller a handle
+        // that dies seconds later — the controller then throws and the
+        // turn START died. A start must NEVER fail on a stale handle:
+        // evict the entry, create a GUARANTEED-FRESH sandbox, retry the
+        // launch once. execCreate is idempotent per execution id, so the
+        // retry can never double-launch.
+        const launchOn = (sb: Sandbox) =>
+          execCreate(sb, args as { executionId?: string; config: Record<string, unknown> });
+        try {
+          const sandbox = await getSandbox(
+            apiKey,
+            conversationId,
+            sandboxMode,
+            clientSandboxId,
+            body.forceFreshSandbox === true,
+          );
+          return NextResponse.json(await launchOn(sandbox));
+        } catch (e) {
+          if (!isDeadSandboxError(e)) throw e;
+          console.warn(
+            `[sandbox] exec_create: dead sandbox handle (${e instanceof Error ? e.message : String(e)}) — evicting the entry and retrying on a fresh sandbox`,
+          );
+          evictCacheEntry(sandboxMode, cacheKey(apiKey, conversationId, sandboxMode));
+          const fresh = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
+          return NextResponse.json(await launchOn(fresh));
+        }
       }
 
       case "exec_get": {

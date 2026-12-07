@@ -278,7 +278,10 @@ export class E2BClient {
     args: Record<string, unknown> = {},
     timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
   ): Promise<T> {
-    const doCall = async (sandboxId: string | null): Promise<Response> => {
+    const doCall = async (
+      sandboxId: string | null,
+      forceFresh = false,
+    ): Promise<Response> => {
       // Per-attempt abort controller — each fetch gets its own full budget.
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -295,6 +298,11 @@ export class E2BClient {
             // Pass the sandbox ID so the server can reconnect to an existing
             // sandbox instead of creating a new one on each serverless cold start.
             sandboxId: sandboxId,
+            // DEAD-SANDBOX RETRY (PRD §2): after a dead-sandbox error the
+            // server skips its cached/client handles (both may hold the
+            // same dead id) and resolves a fresh sandbox for creating
+            // actions. Only the recovery retry ever sets this.
+            ...(forceFresh ? { forceFreshSandbox: true } : {}),
           }),
           signal: controller.signal,
         });
@@ -393,10 +401,12 @@ export class E2BClient {
       if (typeof window !== "undefined") {
         window.localStorage.removeItem(this.sandboxIdKey());
       }
-      // Retry the original action with sandboxId=null. The server will see
-      // no clientSandboxId, skip the cache lookup (which we just evicted by
-      // failing), and create a fresh sandbox.
-      res = await doCall(null);
+      // Retry the original action with sandboxId=null AND forceFresh —
+      // the server's in-memory cache can still hold the same dead handle
+      // (its 2-minute liveness fast path would re-serve it), so the retry
+      // asks the server to skip cached handles entirely and resolve a
+      // fresh sandbox.
+      res = await doCall(null, true);
       data = await res.json().catch(() => ({}));
       // Cache the new sandbox ID if the retry succeeded.
       if (res.ok && !(data as { error?: string })?.error) {

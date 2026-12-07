@@ -1341,6 +1341,53 @@ export async function adoptDetachedRun(
   }
 }
 
+/** The seed window for a detached turn over the ACTIVE branch rows
+ *  (PRD §4 regenerate / §6 edit & send):
+ *    · regenerate (reuseUserMessageId): everything STRICTLY BEFORE the
+ *      reused user prompt — the retired reply never re-enters the model's
+ *      context, so Response A can never be replayed into Response B;
+ *    · edit fork (parentMessageId set): everything UP TO AND INCLUDING the
+ *      fork parent — the old branch's prompt + reply stay out of the new
+ *      attempt's context;
+ *    · edit fork at the ROOT (parentMessageId null): the empty window —
+ *      the fork starts the conversation over;
+ *    · normal send: the full active path (append semantics).
+ *  A reuse id that is not on the active path (stale/legacy) degrades to
+ *  the full path — never an empty seed for an ordinary send. */
+export function buildDetachedSeedRows<T extends { id: string }>(
+  activeRows: T[],
+  opts: { reuseUserMessageId?: string | null; parentMessageId?: string | null },
+): T[] {
+  if (opts.reuseUserMessageId) {
+    const at = activeRows.findIndex((r) => r.id === opts.reuseUserMessageId);
+    if (at >= 0) return activeRows.slice(0, at);
+  }
+  if (opts.parentMessageId !== undefined) {
+    if (opts.parentMessageId === null) return [];
+    const at = activeRows.findIndex((r) => r.id === opts.parentMessageId);
+    if (at >= 0) return activeRows.slice(0, at + 1);
+  }
+  return activeRows;
+}
+
+/** Assemble a run's final answer text from its DURABLE event log
+ *  (events.jsonl — append-immediate, written by the runner inside the
+ *  sandbox; independent of chat_history.json AND of the browser
+ *  checkpointer's throttled writes). PRD §3 "completion validation": a
+ *  missing history fetch is NEVER proof that no response was produced —
+ *  the event log is the authoritative streaming record. */
+export function assembleTextFromEvents(
+  events: Array<{ type?: string; data?: unknown } | null | undefined>,
+): string {
+  let text = "";
+  for (const ev of events) {
+    if (!ev || ev.type !== "response.delta") continue;
+    const chunk = (ev.data as { content?: unknown } | undefined)?.content;
+    if (typeof chunk === "string") text += chunk;
+  }
+  return text;
+}
+
 /** Terminal landing shared by adoptDetachedRun: fetch the full history,
  *  convert the new slice, write it into the bubble (or append), settle the
  *  Dexie row + store + pause-exemption flag. */
@@ -1426,6 +1473,25 @@ async function landDetachedRun(
     (m) => m.role === "assistant" && (m.content ?? "").trim(),
   );
 
+  // COMPLETION VALIDATION (PRD §3): before EVER writing an empty-response
+  // line, inspect EVERY durable source the run left behind — the persisted
+  // assistant content (the Dexie bubble row, below) AND the streaming event
+  // records (events.jsonl via exec_events — append-immediate, independent
+  // of chat_history.json and of the throttled checkpointer). A failed or
+  // stale history fetch is NEVER proof that no response was produced.
+  let eventText = "";
+  let eventToolResults = 0;
+  if (!hasAssistantText && row.exec_id && client) {
+    try {
+      const evs = await client.execEvents(row.exec_id, -1);
+      const events = Array.isArray(evs.events) ? evs.events : [];
+      eventText = assembleTextFromEvents(events).trim();
+      eventToolResults = events.filter((e) => e?.type === "tool.result").length;
+    } catch {
+      // best-effort — the empty-response gate below still protects
+    }
+  }
+
   // PRESERVE-THE-STREAMED-MESSAGE (the "(the run finished without a final
   // message)" wipe fix): the history fetch can still come back without the
   // run's text (a sibling run in the shared sandbox rewrote
@@ -1437,7 +1503,8 @@ async function landDetachedRun(
   // and only fall back to the history conversion when the bubble is empty
   // too.
   let preserveExisting = false;
-  if (!hasAssistantText && input.messageId) {
+  let streamedToolParts: MessagePart[] = [];
+  if (input.messageId) {
     try {
       const { conversationService: cs } = await import("@/lib/services");
       const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
@@ -1446,7 +1513,8 @@ async function landDetachedRun(
       const existingParts =
         ((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? []);
       const existingContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
-      if (existingContent || existingParts.length > 0) {
+      streamedToolParts = existingParts.filter((p) => p.type === "tool");
+      if (!hasAssistantText && (existingContent || existingParts.length > 0)) {
         preserveExisting = true;
       }
     } catch {
@@ -1458,14 +1526,45 @@ async function landDetachedRun(
   let content = converted.content;
   let parts: MessagePart[] = converted.parts;
   if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && converted.parts.length === 0) {
-    // Truly nothing — no history text, no tools, no streamed bubble state:
-    // one honest line of fact (not a failure claim, not a summary).
-    content = "The run completed without producing a response.";
-    parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+    if (eventText) {
+      // EVENT-LOG ASSEMBLY: the durable event log holds the run's streamed
+      // answer — assemble it as the final message (tool history from the
+      // streamed bubble preserved ahead of the text; the empty-response
+      // line must never replace real output).
+      content = eventText;
+      parts = [
+        ...streamedToolParts,
+        { id: `part_${nanoid(8)}`, type: "text", content: eventText },
+      ];
+    } else {
+      // Truly nothing — no history text, no event-log text, no streamed
+      // bubble state: one honest line of fact (not a failure claim, not a
+      // summary).
+      content = "The run completed without producing a response.";
+      parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+    }
   }
   if (finalStatus === "failed" && !hasAssistantText) {
-    content = `The background run failed: ${runnerError ?? "it failed before producing a reply."}`;
-    parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+    if (preserveExisting || eventText || eventToolResults > 0) {
+      // REAL partial work exists — never destroy it with a bare error
+      // line. Append the failure note AFTER the preserved/assembled work.
+      const note = `The background run failed before finishing: ${
+        runnerError ?? "it stopped before producing a complete reply."
+      }`;
+      parts = preserveExisting
+        ? streamedToolParts
+        : [
+            ...streamedToolParts,
+            ...(eventText
+              ? [{ id: `part_${nanoid(8)}`, type: "text", content: eventText } as MessagePart]
+              : []),
+          ];
+      parts = [...parts, { id: `part_${nanoid(8)}`, type: "text", content: note } as MessagePart];
+      content = [...(eventText ? [eventText] : []), note].join("\n\n");
+    } else {
+      content = `The background run failed: ${runnerError ?? "it failed before producing a reply."}`;
+      parts = [{ id: `part_${nanoid(8)}`, type: "text", content }];
+    }
   } else if (finalStatus === "stopped" && !hasAssistantText) {
     content =
       converted.toolCalls.length > 0

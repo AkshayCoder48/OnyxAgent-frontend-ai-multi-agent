@@ -158,29 +158,11 @@ async function refreshConversationRows(conversationId: string, userId: string): 
   }
 }
 
-/** Rewrite ONE message row's content (single text part + flat content kept
- *  in sync) — the in-bubble status/final update path for detached runs. */
-async function writeBubbleStatus(
-  messageId: string,
-  content: string,
-  streaming: boolean,
-): Promise<void> {
-  try {
-    await conversationService.updateMessage(messageId, {
-      content,
-      is_streaming: streaming,
-      parts: [
-        {
-          id: `${messageId}:bg:${Date.now().toString(36)}`,
-          type: "text",
-          content,
-        },
-      ],
-    } as never);
-  } catch {
-    // best-effort — the next poll rewrites the row anyway
-  }
-}
+// (writeBubbleStatus — REMOVED. It wrote status/placeholder text INTO the
+// message row's parts; the PRD's response-integrity rules (§3) require
+// loading indicators to live OUTSIDE the assistant content and never
+// persist as the final message. The ActivityBar's live caption narrates
+// every background state now.)
 
 /** Map sandbox runner stream events → the processor vocabulary: the shared,
  *  unit-tested mapper lives in lib/agent/sandbox-stream-events.ts (imported
@@ -587,6 +569,12 @@ export function useChat(options: UseChatOptions = {}) {
       const failTurn = (message: string) => {
         execution.processor.handle({ type: "error", data: { message } });
         executionHub.finishExecution(execution.id, "failed");
+        // RESTORE THE RETIRED BRANCH (PRD §4 failure handling): a failed
+        // regenerate/edit start must leave the LAST SUCCESSFUL response
+        // visible. The retired rows were only removed from the live store —
+        // they are still in Dexie — so one row refresh brings them back
+        // alongside this honest failure notice.
+        void refreshConversationRows(convId, userId);
       };
 
       // ONE detached run per sandbox at a time — a second would overwrite
@@ -647,24 +635,54 @@ export function useChat(options: UseChatOptions = {}) {
         return;
       }
 
-      // Load the history BEFORE persisting the new user row, so the seed
-      // never duplicates the prompt we are about to append.
+      // THE SEED — the ACTIVE BRANCH ONLY (PRD §4/§6): the raw Dexie list
+      // holds EVERY sibling branch (retired replies, old edit forks).
+      // Seeding it verbatim replayed Response A into Response B's context
+      // and leaked old forks into every later send. resolveActiveBranch
+      // keeps the active parent chain; buildDetachedSeedRows then slices
+      // the right window for the turn kind (regenerate → up to the reused
+      // prompt; edit fork → up to the fork parent; normal send → the whole
+      // active path).
       let history: Array<{ role: string; content: string }> = [];
+      let userRowId: string | null =
+        typeof opts.reuseUserMessageId === "string" ? opts.reuseUserMessageId : null;
       try {
         const rows = await conversationService.getMessages(convId, userId);
-        history = rows.map((r) => ({ role: r.role, content: r.content }));
+        const { resolveActiveBranch } = await import("@/lib/chat/branches");
+        const { buildDetachedSeedRows } = await import("@/lib/agent/detached-run");
+        const activeLeafId = await conversationService.getActiveLeaf(convId);
+        const activeRows = resolveActiveBranch(rows, activeLeafId);
+        const seedRows = buildDetachedSeedRows(activeRows, {
+          reuseUserMessageId: userRowId,
+          parentMessageId: opts.parentMessageId,
+        });
+        history = seedRows.map((r) => ({ role: r.role, content: r.content }));
       } catch {
         // empty seed (first message) — fine
       }
 
-      try {
-        await conversationService.addMessage(convId, userId, {
-          role: "user",
-          content: opts.userMessage,
-          fileIds,
-        });
-      } catch (err) {
-        console.warn("[useChat] detached: failed to persist the user message", err);
+      // THE USER ROW (PRD §4 regenerate / §6 edit & send):
+      //   · REGENERATE (reuseUserMessageId): the prompt's row already
+      //     exists — NEVER insert a second copy of the user's prompt.
+      //   · EDIT & SEND (parentMessageId): the edited text forks as a NEW
+      //     sibling row AT the fork parent (the original rows stay intact
+      //     as the other sibling — the ‹ i/n › picker links them).
+      //   · normal send: append (parentless — the active-branch resolver
+      //     treats the newest row as the leaf).
+      if (!userRowId) {
+        try {
+          const added = await conversationService.addMessage(convId, userId, {
+            role: "user",
+            content: opts.userMessage,
+            fileIds,
+            ...(opts.parentMessageId !== undefined
+              ? { parentId: opts.parentMessageId }
+              : {}),
+          });
+          userRowId = added.id;
+        } catch (err) {
+          console.warn("[useChat] detached: failed to persist the user message", err);
+        }
       }
 
       // Dispatch to the sandbox (deploy → run config → detached launch →
@@ -735,11 +753,26 @@ export function useChat(options: UseChatOptions = {}) {
           role: "assistant",
           content: "",
           parts: [],
+          // The reply is the CHILD of the user row — the ‹ i/n › sibling
+          // picker (the regeneration count) links on parent_id, so a
+          // regenerated reply arrives as a TRUE sibling of the old one.
+          ...(userRowId ? { parentId: userRowId } : {}),
         });
         await conversationService.updateMessage(placeholder.id, {
           is_streaming: true,
         } as never);
         bubbleId = placeholder.id;
+        // POINT THE ACTIVE BRANCH AT THE NEW REPLY (PRD §7 state
+        // consistency): regenerate retires the old reply from the view but
+        // the stored leaf still pointed at it — a refresh would then
+        // resolve + paint the RETIRED branch and the next turn's seed
+        // would re-include the old reply. The new reply is the branch's
+        // leaf from the moment it exists.
+        try {
+          await conversationService.setActiveLeaf(convId, placeholder.id);
+        } catch {
+          // best-effort — a legacy flat conversation resolves without a leaf
+        }
       } catch (err) {
         console.warn("[useChat] detached: placeholder bubble could not be persisted", err);
       }
@@ -1189,6 +1222,23 @@ export function useChat(options: UseChatOptions = {}) {
       const global = useChatStore.getState();
       for (const m of doomed) global.removeMessage(m.id);
 
+      // 1.5 BACKFILL the retired reply's fork parent (legacy detached-lane
+      //     replies are parentless): with it, the old + new replies are TRUE
+      //     siblings under the same user row — the ‹ i/n › picker (the
+      //     regeneration count) links on parent_id, and switching versions
+      //     works. PRD §5: the count derives from PERSISTED rows (refresh-
+      //     and device-stable), never from transient frontend state.
+      if (!targetMsg.isTemporaryId && targetMsg.parent_id == null) {
+        void (async () => {
+          try {
+            const { conversationService } = await import("@/lib/services");
+            await conversationService.setMessageParent(targetMsg.id, userMsg.id);
+          } catch (err) {
+            console.warn("[useChat] regenerate: failed to backfill fork parent", err);
+          }
+        })();
+      }
+
       // 2. Re-run the turn reusing the EXISTING user message row (the
       //    fresh reply lands as its child — a sibling of the retired one).
       void doSendGuarded(userMsg.content, userMsg.fileIds, userMsg.files, {
@@ -1428,23 +1478,14 @@ export function useChat(options: UseChatOptions = {}) {
               (r as { is_streaming?: boolean }).is_streaming === true,
           );
           const bubble = streamingRows[streamingRows.length - 1] ?? null;
-          // LIVENESS LINE — only when the checkpointed bubble is still EMPTY.
-          // The old unconditional writeBubbleStatus REPLACED the row's parts
-          // with a single status line; when the SSE replay then failed
-          // (serverless cold start / proxy), the bubble stayed gutted — the
-          // reported "refreshed and it saved nothing / didn't continue from
-          // the tool call". The checkpointed partial must survive the
-          // reattach; the replay + checkpointer rebuild on top of it.
-          const bubbleHasContent =
-            ((bubble as { parts?: unknown[] | null } | null)?.parts?.length ?? 0) > 0 ||
-            !!(bubble as { content?: string } | null)?.content?.trim();
-          if (bubble && !bubbleHasContent) {
-            await writeBubbleStatus(
-              bubble.id,
-              "Onyx is still working — the live stream is reconnecting…",
-              true,
-            );
-          }
+          // NO PLACEHOLDER TEXT IN THE ROW (PRD §3): the old liveness line
+          // ("Onyx is still working — the live stream is reconnecting…")
+          // was written INTO the message row — the SSE replay then kept it
+          // as persisted content, and it could linger where the real
+          // response should be. The row stays EMPTY here; the ActivityBar's
+          // live caption narrates the reconnect instead (Working… /
+          // Continuing…), and the replay + checkpointer rebuild the real
+          // content on top of nothing.
           await refreshConversationRows(turnId, userId);
 
           // RESUME EXECUTION — register a background execution for the
