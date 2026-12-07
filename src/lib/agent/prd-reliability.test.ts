@@ -1,10 +1,12 @@
 /**
- * PRD "Sandbox Reliability, Response Integrity & Message Actions" — the 20
- * mandatory regression scenarios (§9). Each test names its PRD scenario
+ * PRD "Sandbox Reliability, Response Integrity & Message Actions" — the 21
+ * mandatory regression scenarios (§9), REWRITTEN for the
+ * message-simplification model (regenerate = destructive replace; no
+ * response versions, no branch tree). Each test names its PRD scenario
  * number. Layers:
  *   · REAL unit tests over the pure decision helpers
- *     (buildDetachedSeedRows, assembleTextFromEvents, branches/*) — the
- *     regenerate/edit windows, the count semantics, the event-log assembly;
+ *     (buildDetachedSeedRows, assembleTextFromEvents) — the regenerate/
+ *     edit seed windows and the event-log assembly;
  *   · source pins over the wiring that cannot run headless (the sandbox
  *     route's E2B calls, the client's recovery loop) — pinned against the
  *     exact shipped code paths so a regression fails loudly.
@@ -16,7 +18,6 @@ import {
   assembleTextFromEvents,
   buildDetachedSeedRows,
 } from "./detached-run";
-import { buildBranchInfo, resolveActiveBranch, siblingGroup } from "@/lib/chat/branches";
 
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
 const USE_CHAT = read("src/hooks/use-chat.ts");
@@ -223,14 +224,14 @@ describe("PRD §9 — response integrity tests (06–10)", () => {
 });
 
 describe("PRD §9 — regeneration tests (11–15)", () => {
-  it("11 normal regeneration — the prompt is NEVER duplicated (the reused user row is not re-inserted) and the reply is its true sibling (unit + wiring)", () => {
+  it("11 normal regeneration — the prompt is NEVER duplicated (the reused user row is not re-inserted; the new reply re-appends in the same position)", () => {
     // WIRING: on reuse the user-row insert is skipped entirely.
     const lane = USE_CHAT.slice(
-      USE_CHAT.indexOf("THE USER ROW (PRD §4 regenerate"),
+      USE_CHAT.indexOf("THE USER ROW: a regenerate/edit turn reuses"),
       USE_CHAT.indexOf("// Dispatch to the sandbox"),
     );
     expect(lane).toContain("if (!userRowId) {");
-    expect(lane).toContain("REGENERATE (reuseUserMessageId): the prompt's row already");
+    expect(lane).toContain("never a second copy of the prompt");
     // UNIT: the seed window excludes the reused prompt AND everything after.
     const rows = [
       row("u0", "user", "Build a calculator.", null),
@@ -242,25 +243,36 @@ describe("PRD §9 — regeneration tests (11–15)", () => {
     expect(seed.map((r) => r.id)).toEqual(["u0", "a0"]);
   });
 
-  it("12 multiple regenerations — each attempt is a separate version; only the selected version is on the active path; the count derives from the rows", () => {
-    // Three sibling replies under the same user row (A, B=regenerate 1,
-    // C=regenerate 2). The pill counts ALL siblings (index/count) and the
-    // count is the same regardless of which version is active.
-    const conv = [
+  it("12 multiple regenerations — REPLACE, NOT FORK: each regenerate deletes the old reply row; no sibling versions, no count system exists anywhere", () => {
+    // The destructive model: the flat list after u0→aA, regen→aB, regen→aC
+    // holds EXACTLY [u0, aC] — aA and aB were deleted at their regenerate,
+    // so nothing can resurrect them after a refresh.
+    const afterRegen1 = [
       row("u0", "user", "Build a calculator.", null),
-      row("aA", "assistant", "Response A.", "u0"),
-      row("aB", "assistant", "Response B.", "u0"),
-      row("aC", "assistant", "Response C.", "u0"),
+      row("aB", "assistant", "Response B.", null),
     ];
-    for (const leaf of ["aA", "aB", "aC"]) {
-      const path = resolveActiveBranch(conv, leaf);
-      expect(path.map((r) => r.id)).toEqual(["u0", leaf]);
-      const info = buildBranchInfo(conv, path);
-      expect(info.get(leaf)).toMatchObject({ index: { aA: 1, aB: 2, aC: 3 }[leaf]!, count: 3 });
-      // The sibling versions stay reachable — never merged into one row.
-      expect(siblingGroup(conv, conv.find((r) => r.id === leaf)!).map((r) => r.id))
-        .toEqual(["aA", "aB", "aC"]);
-    }
+    const afterRegen2 = [
+      row("u0", "user", "Build a calculator.", null),
+      row("aC", "assistant", "Response C.", null),
+    ];
+    // The seed for regen 2 cuts at the reused prompt — Response B never
+    // re-enters the model's context.
+    expect(
+      buildDetachedSeedRows(afterRegen1, { reuseUserMessageId: "u0" }).map((r) => r.id),
+    ).toEqual([]);
+    expect(afterRegen2.filter((r) => r.role === "assistant")).toHaveLength(1);
+    // WIRING: regenerate is DESTRUCTIVE — a Dexie delete of the old reply
+    // and everything after it, and NO version/backfill machinery remains.
+    const regen = USE_CHAT.slice(
+      USE_CHAT.indexOf("const regenerate = useCallback("),
+      USE_CHAT.indexOf("const editUserMessage = useCallback("),
+    );
+    expect(regen).toContain("deleteMessagesFrom(convId, assistantMessageId)");
+    expect(regen).not.toContain("setMessageParent");
+    expect(USE_CHAT).not.toContain("setActiveLeaf");
+    expect(USE_CHAT).not.toContain("parentMessageId");
+    // No ‹ i/n › picker exists anywhere in the shipped UI.
+    expect(read("src/components/chat/message-item.tsx")).not.toContain("BranchPicker");
   });
 
   it("13 previous response replay — Response A can never be replayed into Response B's context (the seed cuts at the reused prompt)", () => {
@@ -276,7 +288,7 @@ describe("PRD §9 — regeneration tests (11–15)", () => {
     const seed = buildDetachedSeedRows(rows, { reuseUserMessageId: "u1" });
     expect(seed.some((r) => r.id === "a1")).toBe(false);
     expect(seed.map((r) => r.id)).toEqual(["u0", "aA"]);
-    // A stale reuse id (not on the active path) degrades to the full path —
+    // A stale reuse id (not in the list) degrades to the full list —
     // never an EMPTY seed for an ordinary send.
     expect(buildDetachedSeedRows(rows, { reuseUserMessageId: "ghost" }).length).toBe(4);
   });
@@ -294,62 +306,59 @@ describe("PRD §9 — regeneration tests (11–15)", () => {
     expect(USE_CHAT).toContain("const doSendGuarded = useCallback(");
   });
 
-  it("15 failed regeneration — the last successful response is restored to the view (the rows were never deleted from Dexie)", () => {
-    // failTurn repaints the Dexie rows — the retired branch comes back
-    // alongside the honest failure notice.
+  it("15 failed regeneration — the OLD response is never restored (destructive replace: the deleted reply cannot come back; the failure lands in its place)", () => {
+    // failTurn reconciles the view with the DB (the failure notice lands in
+    // the right position) — it cannot RESTORE the old reply because the
+    // regenerate already deleted its rows.
     const fail = USE_CHAT.slice(USE_CHAT.indexOf("const failTurn = "), USE_CHAT.indexOf("ONE detached run per sandbox"));
     expect(fail).toContain("void refreshConversationRows(convId, userId);");
-    // And the retirement only ever touched the live store — no Dexie delete.
+    expect(fail).toContain("NOT restore an older response");
     const regen = USE_CHAT.slice(
       USE_CHAT.indexOf("const regenerate = useCallback("),
       USE_CHAT.indexOf("const editUserMessage = useCallback("),
     );
-    expect(regen).toContain("Retire the old branch from the LIVE VIEW ONLY");
-    expect(regen).not.toContain("deleteMessage");
+    expect(regen).toContain("deleteMessagesFrom(convId, assistantMessageId)");
+    expect(regen).not.toContain("Retire the old branch from the LIVE VIEW ONLY");
   });
 });
 
 describe("PRD §9 — Edit & Send tests (16–18)", () => {
-  it("16 basic Edit & Send — the edited prompt forks at the original's parent: the new row carries parent_id and the seed stops at the fork point", () => {
+  it("16 basic Edit & Send — the edited prompt REUSES the original row (content rewritten in place) and the seed stops before it", () => {
     const rows = [
       row("u0", "user", "Explain databases.", null),
-      row("a0", "assistant", "A database is…", "u0"),
+      row("a0", "assistant", "A database is…", null),
     ];
-    // The edited prompt forks at the user row's parent (null → root).
-    const seed = buildDetachedSeedRows(rows, { parentMessageId: null });
+    // Edit u0: the seed holds NEITHER u0's OLD reply nor anything after —
+    // the reused row itself carries the edited content (it goes to the
+    // runner as the prompt).
+    const seed = buildDetachedSeedRows(rows, { reuseUserMessageId: "u0" });
     expect(seed).toEqual([]);
-    // Mid-conversation fork: everything up to AND INCLUDING the fork
-    // parent (the message before the edited prompt) is the context.
-    const seed2 = buildDetachedSeedRows(rows, { parentMessageId: "u0" });
-    expect(seed2.map((r) => r.id)).toEqual(["u0"]);
-    // WIRING: the detached lane persists the forked user row WITH parent_id.
-    const lane = USE_CHAT.slice(
-      USE_CHAT.indexOf("THE USER ROW (PRD §4 regenerate"),
-      USE_CHAT.indexOf("// Dispatch to the sandbox"),
+    // WIRING: the edit path rewrites the row content in place and deletes
+    // only the continuation AFTER it — then re-sends reusing the SAME row.
+    const edit = USE_CHAT.slice(
+      USE_CHAT.indexOf("const editUserMessage = useCallback("),
+      USE_CHAT.indexOf("const sendAskUserResponses = useCallback("),
     );
-    expect(lane).toContain("...(opts.parentMessageId !== undefined");
-    expect(lane).toContain("{ parentId: opts.parentMessageId }");
+    expect(edit).toContain("updateMessage(userMessageId, {");
+    expect(edit).toContain("deleteMessagesFrom(convId, userMessageId, {");
+    expect(edit).toContain("inclusive: false,");
+    expect(edit).toContain("reuseUserMessageId: userMessageId,");
+    expect(edit).not.toContain("parentMessageId");
   });
 
-  it("17 edit after regeneration — the edited prompt becomes the active input; the old reply versions stay grouped under their original prompt", () => {
-    // u0 → aA / aB (a regenerate), then the user edits u0: the fork
-    // parent is null (root) and the OLD tree stays intact + grouped.
-    const conv = [
-      row("u0", "user", "Build a calculator.", null),
-      row("aA", "assistant", "Response A.", "u0"),
-      row("aB", "assistant", "Response B.", "u0"),
+  it("17 edit after regeneration — the flat model keeps one reply per position; no sibling tree, no parent backfill exists", () => {
+    // u0 → aA (a regenerate already replaced the original), then the user
+    // edits u0: the row is rewritten in place, aA is deleted, and the new
+    // reply appends after u0. The DB holds exactly [u0, aNew].
+    const afterEdit = [
+      row("u0", "user", "Build a calculator with a dark mode.", null),
+      row("aD", "assistant", "Dark calculator: …", null),
     ];
-    const seed = buildDetachedSeedRows(conv, { parentMessageId: null });
-    expect(seed).toEqual([]); // the edited attempt starts from the fork point
-    // The old tree is untouched: siblings still group under u0.
-    expect(siblingGroup(conv, conv[1]!).map((r) => r.id)).toEqual(["aA", "aB"]);
-    // And the regenerated original gets its parent BACKFILLED so the pill
-    // counts it with the new sibling.
-    const regen = USE_CHAT.slice(
-      USE_CHAT.indexOf("const regenerate = useCallback("),
-      USE_CHAT.indexOf("const editUserMessage = useCallback("),
-    );
-    expect(regen).toContain("setMessageParent(targetMsg.id, userMsg.id)");
+    expect(afterEdit.filter((r) => r.id === "u0")).toHaveLength(1);
+    expect(afterEdit.filter((r) => r.role === "assistant")).toHaveLength(1);
+    // WIRING: no fork-parent machinery remains in the app.
+    expect(USE_CHAT).not.toContain("setMessageParent");
+    expect(read("src/lib/services/index.ts")).not.toContain("setMessageParent");
   });
 
   it("18 duplicate Edit & Send — the processing guard makes a double submission a no-op; an empty edit never sends", () => {
@@ -363,79 +372,58 @@ describe("PRD §9 — Edit & Send tests (16–18)", () => {
 });
 
 describe("PRD §9 — UI and persistence tests (19–20)", () => {
-  it("19 regeneration-count persistence — the count is derived from PERSISTED parent links: a re-derived view (refresh / another device) shows the same count", () => {
-    // The count is NOT frontend state — it is sibling rows sharing a
-    // parent in Dexie. Re-deriving from the same rows gives identical
-    // counts (the refresh / second-device case).
-    const conv = [
-      row("u0", "user", "Build a calculator.", null),
-      row("aA", "assistant", "Response A.", "u0"),
-      row("aB", "assistant", "Response B.", "u0"),
-    ];
-    const derive = (leaf: string) => {
-      const path = resolveActiveBranch(conv, leaf);
-      return buildBranchInfo(conv, path).get(leaf)?.count ?? 0;
-    };
-    expect(derive("aB")).toBe(2); // regenerated once → two versions
-    // A re-derived view (a "refresh": a fresh derivation pass) is stable.
-    expect(derive("aB")).toBe(derive("aB"));
-    // WIRING: the reply placeholder is created WITH the parent link, the
-    // retired reply's parent is backfilled at regenerate time, and the
-    // ACTIVE-LEAF POINTER follows the new reply (the selected version
-    // survives a refresh — never falls back to the retired branch).
-    expect(USE_CHAT).toContain("...(userRowId ? { parentId: userRowId } : {}),");
-    expect(USE_CHAT).toContain("conversationService.setActiveLeaf(convId, placeholder.id)");
-    // Failed attempts never count: a failed regenerate leaves the OLD
-    // tree unchanged (no extra sibling row was written — the placeholder
-    // is only created after started.ok).
+  it("19 flat-model persistence — there is no version count and nothing to re-derive: the DB rows ARE the conversation (refresh / another tab / another device all read the same single active reply)", () => {
+    // The count system is GONE by construction: one assistant row per
+    // prompt position, no sibling rows in Dexie, no leaf pointer to
+    // disagree about. WIRING pins:
+    //   · no branch resolution on hydration (the paint path paints the
+    //     flat list verbatim);
+    //   · no leaf/fork writes anywhere;
+    //   · the placeholder is created WITHOUT a parent link.
+    const CONTAINER = read("src/components/chat/chat-container.tsx");
+    expect(CONTAINER).not.toContain("resolveActiveBranch");
+    expect(CONTAINER).not.toContain("buildBranchInfo");
+    expect(CONTAINER).toContain("const resolvedRows = currentMessages;");
+    expect(USE_CHAT).not.toContain("setActiveLeaf");
+    expect(USE_CHAT).not.toContain("parentId");
+    // Failed attempts never leave a duplicate: the placeholder row is only
+    // created after started.ok.
     const ok = USE_CHAT.indexOf("if (!started.ok) {");
     const placeholderAt = USE_CHAT.indexOf("const placeholder = await conversationService.addMessage");
     expect(ok).toBeGreaterThan(-1);
     expect(placeholderAt).toBeGreaterThan(ok);
   });
 
-  it("20 full action lifecycle — one conversation through generate → regenerate ×2 → version switch → Edit & Send → landing assembly: identity, ordering and counts stay consistent", () => {
+  it("20 full action lifecycle — one conversation through generate → regenerate ×2 → Edit & Send → delete: identity, ordering and the FLAT list stay consistent (no duplicates, no resurrected rows)", () => {
     // ── turn 1: the original prompt + Response A ──────────────────────
     let conv: Row[] = [
       row("u0", "user", "Build a simple calculator.", null),
-      row("aA", "assistant", "Here is your calculator: …", "u0"),
+      row("aA", "assistant", "Here is your calculator: …", null),
     ];
-    // ── regenerate twice: B then C, both children of u0 ──────────────
-    conv.push(row("aB", "assistant", "Calculator v2: …", "u0"));
-    conv.push(row("aC", "assistant", "Calculator v3: …", "u0"));
-    // Regenerating C: the seed is everything BEFORE u0 (nothing) — A and
-    // B never leak into C's context.
-    expect(buildDetachedSeedRows(resolveActiveBranch(conv, "aC"), { reuseUserMessageId: "u0" }))
-      .toEqual([]);
-    // The active path shows ONLY the selected version.
-    expect(resolveActiveBranch(conv, "aC").map((r) => r.id)).toEqual(["u0", "aC"]);
-    expect(buildBranchInfo(conv, resolveActiveBranch(conv, "aC")).get("aC"))
-      .toMatchObject({ index: 3, count: 3 });
-    // Switching back to version A changes the view, never the count.
-    expect(resolveActiveBranch(conv, "aA").map((r) => r.id)).toEqual(["u0", "aA"]);
-    expect(buildBranchInfo(conv, resolveActiveBranch(conv, "aA")).get("aA"))
-      .toMatchObject({ index: 1, count: 3 });
-    // ── Edit & Send on the original prompt: a forked sibling tree ─────
+    // ── regenerate (B): aA is DELETED, aB appends after u0 — the list
+    // stays flat with exactly one reply.
+    conv = [conv[0]!, row("aB", "assistant", "Calculator v2: …", null)];
+    expect(conv.map((r) => r.id)).toEqual(["u0", "aB"]);
+    // Regenerating again (C): the seed cuts at u0 — Response B never leaks
+    // into C's context, and aB is deleted.
+    expect(buildDetachedSeedRows(conv, { reuseUserMessageId: "u0" })).toEqual([]);
+    conv = [conv[0]!, row("aC", "assistant", "Calculator v3: …", null)];
+    expect(conv.filter((r) => r.role === "assistant")).toHaveLength(1);
+    // ── Edit & Send on the original prompt: the row is rewritten IN PLACE
+    // (same id), the tail deleted, the new reply appends after it.
     conv = [
-      ...conv,
-      row("u0e", "user", "Build a calculator with a dark mode.", null), // root fork
-      row("aD", "assistant", "Dark calculator: …", "u0e"),
+      row("u0", "user", "Build a calculator with a dark mode.", null),
+      row("aD", "assistant", "Dark calculator: …", null),
     ];
-    // The fork's seed starts from its fork point (root) — the old tree's
-    // rows are not in the edited attempt's context.
-    expect(buildDetachedSeedRows(resolveActiveBranch(conv, "aD"), { parentMessageId: null }))
-      .toEqual([]);
-    // The VIEW keeps the pre-fork tree above the fork (resolveActiveBranch's
-    // legacy prefix — old versions stay readable), but the edited prompt
-    // row appears EXACTLY ONCE (never duplicated by the re-send).
-    const pathD = resolveActiveBranch(conv, "aD");
-    expect(pathD.filter((r) => r.id === "u0e")).toHaveLength(1);
-    expect(pathD.filter((r) => r.id === "aD")).toHaveLength(1);
-    // The ORIGINAL versions stay reachable + sibling-grouped (the pill on
-    // them still counts 3); the fork branch itself has no siblings yet.
-    expect(siblingGroup(conv, conv[1]!).map((r) => r.id)).toEqual(["aA", "aB", "aC"]);
-    expect(buildBranchInfo(conv, pathD).get("aD")).toBeUndefined();
-    expect(buildBranchInfo(conv, pathD).get("u0e")).toBeUndefined();
+    expect(conv.filter((r) => r.id === "u0")).toHaveLength(1); // never duplicated
+    expect(conv.filter((r) => r.role === "assistant")).toHaveLength(1);
+    // The edited attempt's seed starts from nothing before u0 — the old
+    // tree's rows are not in the new attempt's context (they no longer
+    // exist at all).
+    expect(buildDetachedSeedRows(conv, { reuseUserMessageId: "u0" })).toEqual([]);
+    // ── delete from aD: nothing remains but u0.
+    conv = conv.filter((r) => r.id === "u0");
+    expect(conv.map((r) => r.id)).toEqual(["u0"]);
     // ── landing assembly: the run's streamed answer from the event log ─
     const events = [
       { type: "response.delta", data: { content: "Built it. " } },

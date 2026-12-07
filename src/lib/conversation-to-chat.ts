@@ -155,7 +155,6 @@ export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
     // while the turn was still running.
     isStreaming: (msg as { is_streaming?: boolean }).is_streaming === true,
     // CHAT BRANCHES fork linkage (absent on legacy rows).
-    parent_id: (msg as { parent_id?: string | null }).parent_id ?? undefined,
     toolCalls,
     parts,
     thinking,

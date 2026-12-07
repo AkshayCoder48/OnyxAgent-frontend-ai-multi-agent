@@ -5,14 +5,14 @@ import { cn } from "@/lib/utils";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
-import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";import { BranchPicker } from "./branch-picker";
+import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
 import { deriveAgentPhase } from "@/lib/agent/timeline";
 import { useWordTypewriter } from "@/components/assistant-ui/elements/letter-stream";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
 import { MarkdownContent } from "./markdown-content";
 import { useFilePreviewStore } from "@/stores";
 import { useSourcesPanelStore } from "@/stores/sources-panel-store";
-import { Copy, Check, CornerDownLeft, Pencil, Quote } from "lucide-react";
+import { Copy, Check, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react";
 import { getFileUrl, loadFileUrls } from "@/lib/file-api";
 import { extractSources } from "@/lib/chat-sources";
 import type { SourceItem } from "@/lib/chat-sources";
@@ -491,13 +491,8 @@ interface MessageItemProps {
   onRegenerate?: (assistantMessageId: string) => void;
   /** User-message actions: edit a sent prompt + re-run the turn from it. */
   onEditUserMessage?: (userMessageId: string, newContent: string) => void;
-  /** CHAT BRANCHES: sibling position for the ‹ i/n › picker (present only
-   *  when this message has 2+ forked siblings). */
-  branch?: { index: number; count: number };
-  /** CHAT BRANCHES: switch this message to its prev/next sibling. */
-  onSwitchBranch?: (messageId: string, direction: -1 | 1) => void;
-  /** CHAT BRANCHES: switching is disabled while a turn is live. */
-  branchesDisabled?: boolean;
+  /** Delete this message and everything after it (persists immediately). */
+  onDeleteFromMessage?: (messageId: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -522,9 +517,11 @@ function assistantCopyText(message: ChatMessage): string {
 function AssistantMessageActions({
   message,
   onRegenerate,
+  onDeleteFromMessage,
 }: {
   message: ChatMessage;
   onRegenerate?: (assistantMessageId: string) => void;
+  onDeleteFromMessage?: (messageId: string) => void;
 }) {
   const { copy, copied } = useCopyToClipboard();
   const [reaction, setReaction] = React.useState<Reaction>(null);
@@ -727,6 +724,14 @@ function AssistantMessageActions({
             >
               <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden /> Copy as Markdown
             </button>
+            {onDeleteFromMessage && (
+              <DeleteFromHereMenuItem
+                onConfirm={() => {
+                  setMoreOpen(false);
+                  onDeleteFromMessage(message.id);
+                }}
+              />
+            )}
           </div>
         </>
       ) : null}
@@ -783,14 +788,91 @@ function AssistantMessageActions({
   );
 }
 
+/** DELETE-FROM-HERE as a more-menu item (assistant rows): the first
+ *  click arms it IN PLACE (the item turns red and asks to confirm — the
+ *  menu stays open), the second executes; it disarms after 3s. */
+function DeleteFromHereMenuItem({ onConfirm }: { onConfirm: () => void }) {
+  const [armed, setArmed] = React.useState(false);
+  React.useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={() => {
+        if (armed) {
+          onConfirm();
+        } else {
+          setArmed(true);
+        }
+      }}
+      className={cn(
+        "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-foreground/85 transition-colors hover:bg-accent hover:text-foreground",
+        armed && "text-red-600 dark:text-red-400",
+      )}
+    >
+      <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      {armed ? "Click again to delete from here" : "Delete from here"}
+    </button>
+  );
+}
+
+/** DELETE-FROM-HERE glyph (message-simplification PRD §6): destructive —
+ *  the message AND everything after it go. Two quiet clicks, no dialog:
+ *  the first arms the button in place (it turns red and says so), the
+ *  second executes; it disarms itself after 3s. Same muted-glyph language
+ *  as copy/edit/regenerate. */
+function DeleteFromHereButton({
+  messageId,
+  onDelete,
+}: {
+  messageId: string;
+  onDelete: (messageId: string) => void;
+}) {
+  const [armed, setArmed] = React.useState(false);
+  React.useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        if (armed) {
+          setArmed(false);
+          onDelete(messageId);
+        } else {
+          setArmed(true);
+        }
+      }}
+      aria-label={armed ? "Confirm delete from here" : "Delete from here"}
+      title={armed ? "Click again to delete this message and everything after it" : "Delete from here"}
+      className={cn(
+        ghostButtonClass,
+        "h-7 gap-1 px-1.5",
+        armed && "text-red-600 dark:text-red-400",
+      )}
+    >
+      <Trash2 className="h-3.5 w-3.5" aria-hidden />
+      {armed && <span className="text-[11px] font-medium">Delete from here?</span>}
+    </button>
+  );
+}
+
 /** Copy + edit row under a USER message (the visible text never carries the
  *  hidden upload tags — copy/edit operate on the stripped prompt). */
 function UserMessageActions({
   message,
   onStartEdit,
+  onDeleteFromMessage,
 }: {
   message: ChatMessage;
   onStartEdit: () => void;
+  onDeleteFromMessage?: (messageId: string) => void;
 }) {
   const { copy, copied } = useCopyToClipboard();
   const displayText = React.useMemo(
@@ -831,6 +913,9 @@ function UserMessageActions({
       >
         <Pencil className="h-3.5 w-3.5" aria-hidden />
       </button>
+      {onDeleteFromMessage && (
+        <DeleteFromHereButton messageId={message.id} onDelete={onDeleteFromMessage} />
+      )}
     </div>
   );
 }
@@ -964,9 +1049,7 @@ export const MessageItem = React.memo(function MessageItem({
   onTodoDismiss,
   onRegenerate,
   onEditUserMessage,
-  branch,
-  onSwitchBranch,
-  branchesDisabled,
+  onDeleteFromMessage,
 }: MessageItemProps) {
   const isUser = message.role === "user";
   const openPreview = useFilePreviewStore((s) => s.open);
@@ -1433,22 +1516,6 @@ export const MessageItem = React.memo(function MessageItem({
           />
         )}
 
-        {/* CHAT BRANCHES — the ‹ i/n › variant picker on forked messages
-            (edited prompts + regenerated replies). Rendered for BOTH roles,
-            above the action rows; disabled while a turn is live. */}
-        {branch && branch.count > 1 && onSwitchBranch && !message.isStreaming && (
-          <div className={cn("mb-1 flex", isUser ? "justify-end" : "justify-start")}>
-            <BranchPicker
-              index={branch.index}
-              count={branch.count}
-              disabled={branchesDisabled}
-              onPrev={() => onSwitchBranch(message.id, -1)}
-              onNext={() => onSwitchBranch(message.id, 1)}
-              label={isUser ? "edit" : "response"}
-            />
-          </div>
-        )}
-
         {/* MESSAGE ACTION ROWS (assistant-ui "Message actions" + user
             edit/copy): visible ONLY once the turn settles — done OR
             stopped (user directive 2026-11-27 follow-up: "not visible
@@ -1458,12 +1525,17 @@ export const MessageItem = React.memo(function MessageItem({
             fills, regenerate spins). No hover-only opacity games
             (Realtime PRD §20–§21: no invisible hitboxes). */}
         {!isUser && !message.isStreaming && (
-          <AssistantMessageActions message={message} onRegenerate={onRegenerate} />
+          <AssistantMessageActions
+            message={message}
+            onRegenerate={onRegenerate}
+            onDeleteFromMessage={onDeleteFromMessage}
+          />
         )}
         {isUser && !editingUser && (
           <UserMessageActions
             message={message}
             onStartEdit={() => setEditingUser(true)}
+            onDeleteFromMessage={onDeleteFromMessage}
           />
         )}
       </div>
@@ -1506,11 +1578,7 @@ export const MessageItem = React.memo(function MessageItem({
     prev.onTodoDismiss === next.onTodoDismiss &&
     prev.onRegenerate === next.onRegenerate &&
     prev.onEditUserMessage === next.onEditUserMessage &&
-    // CHAT BRANCHES — the picker's position/count + switch wiring.
-    prev.branch?.index === next.branch?.index &&
-    prev.branch?.count === next.branch?.count &&
-    prev.onSwitchBranch === next.onSwitchBranch &&
-    prev.branchesDisabled === next.branchesDisabled
+    prev.onDeleteFromMessage === next.onDeleteFromMessage
   );
 });
 

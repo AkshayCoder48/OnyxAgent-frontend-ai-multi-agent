@@ -48,6 +48,11 @@ export interface ConversationRow extends Conversation {
   /** Last-message preview for sidebar — avoids a join on every list call. */
   last_message_preview?: string | null;
   last_message_at?: string | null;
+  /** LEGACY chat-branches field (retired architecture): present only on
+   *  rows written before the v12 migration cleared the pointers. Kept
+   *  typed so the v12 upgrade can null it — application code never reads
+   *  it. */
+  active_leaf_id?: string | null;
 }
 
 export interface MessageRow extends Omit<ConversationMessage, "parts"> {
@@ -58,6 +63,11 @@ export interface MessageRow extends Omit<ConversationMessage, "parts"> {
    *  Stored as `unknown[]` because the wire shape is loosely-typed JSON
    *  (the runtime parses parts lazily from the persisted JSON). */
   parts?: unknown[] | null;
+  /** LEGACY chat-branches field (retired architecture): present only on
+   *  rows written before the v12 migration cleared the fork links. Kept
+   *  typed so the v12 upgrade can null it — application code never reads
+   *  it. */
+  parent_id?: string | null;
 }
 
 export interface ToolCallRow extends ConversationToolCall {
@@ -262,6 +272,11 @@ export interface DetachedRunRow {
   error?: string | null;
   /** Dexie message id of the synced assistant result (dedupe guard). */
   result_message_id?: string | null;
+  /** Set when the run was stopped because the user DELETED the messages it
+   *  was rendering into (delete-from-here during generation): the landing
+   *  then writes NOTHING — a late completion must never recreate deleted
+   *  messages (message-simplification PRD §8). */
+  cancel_reason?: "messages_deleted" | null;
   /** True when this run was started by the detached ("sandbox runs") send
    *  toggle rather than a mid-turn adoption. Only affects the honest-failure
    *  copy shown when no result was produced. */
@@ -523,6 +538,112 @@ export class AppDatabase extends Dexie {
     // sandbox handoff consumes it exactly once.
     this.version(11).stores({
       interrupted_turns: "&id, user_id, conversation_id, status, updated_at",
+    });
+
+    // Version 12 — MESSAGE SIMPLIFICATION (the response-versioning removal
+    // PRD): the chat-branch architecture is RETIRED. Previously regenerate
+    // and edit-and-resend forked SIBLING rows (parent_id links + a
+    // per-conversation active_leaf_id pointer), and hydration resolved the
+    // active branch from the leaf — the root cause of the "old response
+    // reappears after refresh" bug: any stale leaf, racing write or
+    // hydration fallback could paint the RETIRED sibling above the fresh
+    // one. The new model is one flat created_at-ordered list per
+    // conversation — the DB IS the active conversation, there is no second
+    // row to resurrect, and regenerate/edit/delete operate destructively
+    // in place.
+    //
+    // This upgrade runs the branch resolution ONE FINAL TIME per
+    // conversation (the old algorithm, inlined — lib/chat/branches.ts is
+    // deleted) so legacy data lands on exactly what the user last saw:
+    //   · every NON-ACTIVE sibling row (retired replies, old edit forks)
+    //     is deleted together with its tool_calls / message_ratings /
+    //     chart_specs / search-index rows;
+    //   · parent_id is cleared on survivors and active_leaf_id on the
+    //     conversation (dead fields — nothing reads them anymore).
+    // Conversations that never branched (no parent links, no leaf pointer)
+    // pass through untouched.
+    this.version(12).upgrade(async (rawTx) => {
+      // The upgrade transaction's tables are untyped on Dexie's base
+      // Transaction — narrow them to the concrete row types this cleanup
+      // walks. Everything is best-effort per conversation: one bad row set
+      // must never abort the upgrade (or the DB open) for everyone.
+      const tx = rawTx as unknown as {
+        conversations: Table<ConversationRow, string>;
+        messages: Table<MessageRow, string>;
+        tool_calls: Table<ToolCallRow, string>;
+        message_ratings: Table<{ message_id: string }, string>;
+        chart_specs: Table<{ message_id: string }, string>;
+        message_search_index: Table<{ message_id: string }, string>;
+      };
+      type Branchy = { id: string; parent_id?: string | null };
+      const conversations = await tx.conversations.toArray();
+      for (const conv of conversations) {
+        try {
+          const rows: Array<MessageRow & Branchy> = await tx.messages
+            .where("conversation_id")
+            .equals(conv.id)
+            .sortBy("created_at");
+          if (rows.length === 0) continue;
+          const hasParents = rows.some((r) => r.parent_id != null);
+          const leafId = (conv as { active_leaf_id?: string | null }).active_leaf_id;
+          if (!hasParents && !leafId) continue; // already flat — nothing to prune
+
+          const byId = new Map(rows.map((r) => [r.id, r]));
+          let leaf = leafId ? byId.get(leafId) : undefined;
+          if (!leaf && hasParents) {
+            // No (valid) stored leaf but the tree exists → the newest
+            // branch (what the user last saw) — the old fallback rule.
+            leaf = rows[rows.length - 1]!;
+          }
+          if (!leaf) {
+            // A leaf pointer with nothing to resolve — just clear it.
+            await tx.conversations.update(conv.id, { active_leaf_id: null });
+            continue;
+          }
+
+          // The parent-chain walk + legacy prefix (resolveActiveBranch).
+          const chain: Array<MessageRow & Branchy> = [];
+          const seen = new Set<string>();
+          let cur: (MessageRow & Branchy) | undefined = leaf;
+          let oldest: MessageRow & Branchy = leaf;
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id);
+            chain.push(cur);
+            oldest = cur;
+            cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+          }
+          const oldestIdx = rows.indexOf(oldest);
+          const active = new Set(
+            [
+              ...(oldestIdx > 0 ? rows.slice(0, oldestIdx) : []),
+              ...chain,
+            ].map((r) => r.id),
+          );
+
+          const doomed = rows.filter((r) => !active.has(r.id)).map((r) => r.id);
+          if (doomed.length > 0) {
+            await tx.tool_calls.where("message_id").anyOf(doomed).delete();
+            await tx.message_ratings.where("message_id").anyOf(doomed).delete();
+            await tx.chart_specs.where("message_id").anyOf(doomed).delete();
+            try {
+              await tx.message_search_index.where("message_id").anyOf(doomed).delete();
+            } catch {
+              // index shape drift must never fail the upgrade
+            }
+            await tx.messages.bulkDelete(doomed);
+          }
+
+          // Strip the dead fork links from survivors.
+          for (const r of rows) {
+            if (active.has(r.id) && r.parent_id != null) {
+              await tx.messages.update(r.id, { parent_id: null });
+            }
+          }
+          await tx.conversations.update(conv.id, { active_leaf_id: null });
+        } catch {
+          // One conversation's cleanup must never abort the whole upgrade.
+        }
+      }
     });
   }
 }

@@ -555,6 +555,7 @@ export async function pollDetachedRunStatus(
 export async function stopDetachedRun(
   userId: string,
   conversationId: string,
+  opts?: { reason?: "messages_deleted" },
 ): Promise<boolean> {
   const store = useDetachedRunStore.getState();
   const view = store.runs[conversationId];
@@ -581,7 +582,13 @@ export async function stopDetachedRun(
   store.patchRun(conversationId, { status: "stopped", error: null });
   const row = await getDetachedRunForConversation(userId, conversationId);
   if (row && row.id === view.runId) {
-    await saveRunRow({ ...row, status: "stopped", finished_at: now, updated_at: now });
+    await saveRunRow({
+      ...row,
+      status: "stopped",
+      finished_at: now,
+      updated_at: now,
+      ...(opts?.reason ? { cancel_reason: opts.reason } : {}),
+    });
   }
   clearDetachedActive(view.sandboxId);
   return true;
@@ -1384,31 +1391,23 @@ export async function adoptDetachedRun(
   }
 }
 
-/** The seed window for a detached turn over the ACTIVE branch rows
- *  (PRD §4 regenerate / §6 edit & send):
- *    · regenerate (reuseUserMessageId): everything STRICTLY BEFORE the
- *      reused user prompt — the retired reply never re-enters the model's
- *      context, so Response A can never be replayed into Response B;
- *    · edit fork (parentMessageId set): everything UP TO AND INCLUDING the
- *      fork parent — the old branch's prompt + reply stay out of the new
- *      attempt's context;
- *    · edit fork at the ROOT (parentMessageId null): the empty window —
- *      the fork starts the conversation over;
- *    · normal send: the full active path (append semantics).
- *  A reuse id that is not on the active path (stale/legacy) degrades to
- *  the full path — never an empty seed for an ordinary send. */
+/** The seed window for a detached turn over the FLAT conversation rows
+ *  (message-simplification PRD — regenerate + edit & send):
+ *    · reuse (reuseUserMessageId — regenerate AND edit): everything
+ *      STRICTLY BEFORE the reused user prompt. The stale reply never
+ *      re-enters the model's context — Response A can never be replayed
+ *      into Response B — and for an edit the reused row itself already
+ *      carries the edited content (the runner gets it as the prompt);
+ *    · normal send: the full list (append semantics).
+ *  A reuse id that is not in the list (stale/legacy) degrades to the full
+ *  list — never an empty seed for an ordinary send. */
 export function buildDetachedSeedRows<T extends { id: string }>(
   activeRows: T[],
-  opts: { reuseUserMessageId?: string | null; parentMessageId?: string | null },
+  opts: { reuseUserMessageId?: string | null },
 ): T[] {
   if (opts.reuseUserMessageId) {
     const at = activeRows.findIndex((r) => r.id === opts.reuseUserMessageId);
     if (at >= 0) return activeRows.slice(0, at);
-  }
-  if (opts.parentMessageId !== undefined) {
-    if (opts.parentMessageId === null) return [];
-    const at = activeRows.findIndex((r) => r.id === opts.parentMessageId);
-    if (at >= 0) return activeRows.slice(0, at + 1);
   }
   return activeRows;
 }
@@ -1697,6 +1696,28 @@ async function landDetachedRun(
 
   const now = Date.now();
   let resultMessageId: string | null = input.messageId;
+
+  // ── DELETED-MESSAGE GUARDS (message-simplification PRD §8) ─────────────
+  // A background execution completing after the user deleted its messages
+  // must NEVER recreate them:
+  //   · cancel_reason "messages_deleted" — delete-from-here stopped this
+  //     run: land NOTHING (no update, no append, no tool rows);
+  //   · the claimed bubble row no longer exists — the messages were
+  //     deleted while this run was paused/cold: writing would either
+  //     no-op onto a deleted row (update path) or APPEND a resurrected
+  //     reply (no-bubble path). Land nothing either way.
+  if (row.cancel_reason === "messages_deleted") {
+    await saveRunRow({ ...row, status: "stopped", finished_at: now, updated_at: now });
+    return { status: "stopped", cancelled: false };
+  }
+  if (input.messageId) {
+    const bubbleStillExists = await getDB().messages.get(input.messageId);
+    if (!bubbleStillExists) {
+      await saveRunRow({ ...row, status: "stopped", finished_at: now, updated_at: now });
+      return { status: "stopped", cancelled: false };
+    }
+  }
+
   try {
     const { conversationService } = await import("@/lib/services");
     if (input.messageId) {

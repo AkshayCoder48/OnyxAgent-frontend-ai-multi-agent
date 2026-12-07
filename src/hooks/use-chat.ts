@@ -642,11 +642,11 @@ export function useChat(options: UseChatOptions = {}) {
       const failTurn = (message: string) => {
         execution.processor.handle({ type: "error", data: { message } });
         executionHub.finishExecution(execution.id, "failed");
-        // RESTORE THE RETIRED BRANCH (PRD §4 failure handling): a failed
-        // regenerate/edit start must leave the LAST SUCCESSFUL response
-        // visible. The retired rows were only removed from the live store —
-        // they are still in Dexie — so one row refresh brings them back
-        // alongside this honest failure notice.
+        // RECONCILE WITH THE DB (message-simplification PRD §3): a failed
+        // regenerate/edit start must NOT restore an older response — the
+        // retired rows are really gone (destructive replace). The refresh
+        // just reconciles the live store with the persisted rows so the
+        // honest failure notice lands in the right place.
         void refreshConversationRows(convId, userId);
       };
 
@@ -708,49 +708,34 @@ export function useChat(options: UseChatOptions = {}) {
         return;
       }
 
-      // THE SEED — the ACTIVE BRANCH ONLY (PRD §4/§6): the raw Dexie list
-      // holds EVERY sibling branch (retired replies, old edit forks).
-      // Seeding it verbatim replayed Response A into Response B's context
-      // and leaked old forks into every later send. resolveActiveBranch
-      // keeps the active parent chain; buildDetachedSeedRows then slices
-      // the right window for the turn kind (regenerate → up to the reused
-      // prompt; edit fork → up to the fork parent; normal send → the whole
-      // active path).
+      // THE SEED — the FLAT conversation (message-simplification PRD): the
+      // DB IS the active conversation — one row per position, no sibling
+      // branches, nothing retired hiding in the rows. For regenerate/edit
+      // turns (reuseUserMessageId) the seed stops AT the reused prompt —
+      // everything that followed it was destructively deleted before this
+      // turn started; a normal send seeds the whole list.
       let history: Array<{ role: string; content: string }> = [];
       let userRowId: string | null =
         typeof opts.reuseUserMessageId === "string" ? opts.reuseUserMessageId : null;
       try {
         const rows = await conversationService.getMessages(convId, userId);
-        const { resolveActiveBranch } = await import("@/lib/chat/branches");
         const { buildDetachedSeedRows } = await import("@/lib/agent/detached-run");
-        const activeLeafId = await conversationService.getActiveLeaf(convId);
-        const activeRows = resolveActiveBranch(rows, activeLeafId);
-        const seedRows = buildDetachedSeedRows(activeRows, {
+        const seedRows = buildDetachedSeedRows(rows, {
           reuseUserMessageId: userRowId,
-          parentMessageId: opts.parentMessageId,
         });
         history = seedRows.map((r) => ({ role: r.role, content: r.content }));
       } catch {
         // empty seed (first message) — fine
       }
 
-      // THE USER ROW (PRD §4 regenerate / §6 edit & send):
-      //   · REGENERATE (reuseUserMessageId): the prompt's row already
-      //     exists — NEVER insert a second copy of the user's prompt.
-      //   · EDIT & SEND (parentMessageId): the edited text forks as a NEW
-      //     sibling row AT the fork parent (the original rows stay intact
-      //     as the other sibling — the ‹ i/n › picker links them).
-      //   · normal send: append (parentless — the active-branch resolver
-      //     treats the newest row as the leaf).
+      // THE USER ROW: a regenerate/edit turn reuses the EXISTING user row
+      // (never a second copy of the prompt); a normal send appends one.
       if (!userRowId) {
         try {
           const added = await conversationService.addMessage(convId, userId, {
             role: "user",
             content: opts.userMessage,
             fileIds,
-            ...(opts.parentMessageId !== undefined
-              ? { parentId: opts.parentMessageId }
-              : {}),
           });
           userRowId = added.id;
         } catch (err) {
@@ -826,26 +811,11 @@ export function useChat(options: UseChatOptions = {}) {
           role: "assistant",
           content: "",
           parts: [],
-          // The reply is the CHILD of the user row — the ‹ i/n › sibling
-          // picker (the regeneration count) links on parent_id, so a
-          // regenerated reply arrives as a TRUE sibling of the old one.
-          ...(userRowId ? { parentId: userRowId } : {}),
         });
         await conversationService.updateMessage(placeholder.id, {
           is_streaming: true,
         } as never);
         bubbleId = placeholder.id;
-        // POINT THE ACTIVE BRANCH AT THE NEW REPLY (PRD §7 state
-        // consistency): regenerate retires the old reply from the view but
-        // the stored leaf still pointed at it — a refresh would then
-        // resolve + paint the RETIRED branch and the next turn's seed
-        // would re-include the old reply. The new reply is the branch's
-        // leaf from the moment it exists.
-        try {
-          await conversationService.setActiveLeaf(convId, placeholder.id);
-        } catch {
-          // best-effort — a legacy flat conversation resolves without a leaf
-        }
       } catch (err) {
         console.warn("[useChat] detached: placeholder bubble could not be persisted", err);
       }
@@ -946,12 +916,11 @@ export function useChat(options: UseChatOptions = {}) {
       fileIds?: string[],
       files?: ChatMessageFile[],
       turnOpts?: {
-        /** CHAT BRANCHES — regenerate: fork from the EXISTING user message
-         *  (no new user row; the fresh reply lands as its sibling). */
+        /** Regenerate / edit-and-resend: the turn reuses the EXISTING user
+         *  message row (no second copy of the prompt is inserted) — the old
+         *  reply and its continuation were destructively deleted before the
+         *  turn started, so the fresh reply re-appends in the SAME position. */
         reuseUserMessageId?: string;
-        /** CHAT BRANCHES — edit: the fork point the NEW user message
-         *  hangs from (the original's parent). */
-        parentMessageId?: string | null;
       },
     ) => {
       const userId = useAuthStore.getState().user?.id;
@@ -1033,9 +1002,9 @@ export function useChat(options: UseChatOptions = {}) {
       setActiveExecId(execution.id);
 
       const userMessageId = nanoid();
-      // CHAT BRANCHES — regenerate mode: the user message is ALREADY in the
-      // seeded view (the execution store mirrors the global store, which
-      // still holds it). Point the processor at the existing id (user_prompt
+      // REGENERATE / EDIT mode: the user message is ALREADY in the seeded
+      // view (the execution store mirrors the global store, which still
+      // holds it). Point the processor at the existing id (user_prompt
       // becomes a no-op swap) and skip the optimistic duplicate bubble.
       if (turnOpts?.reuseUserMessageId) {
         execution.processor.setUserMessageId(turnOpts.reuseUserMessageId);
@@ -1116,13 +1085,10 @@ export function useChat(options: UseChatOptions = {}) {
       const turnGenerationId = nanoid();
       opts.generationId = turnGenerationId;
 
-      // CHAT BRANCHES — thread the fork parameters into the runtime options
-      // (regenerate reuses the user row; edit forks at the original's parent).
+      // Regenerate / edit turns reuse the user row — thread it into the
+      // runtime options so the fg lane persists no second prompt copy.
       if (turnOpts?.reuseUserMessageId) {
         opts.reuseUserMessageId = turnOpts.reuseUserMessageId;
-      }
-      if (turnOpts?.parentMessageId !== undefined) {
-        opts.parentMessageId = turnOpts.parentMessageId;
       }
 
       // ── DETACHED SANDBOX RUN MODE (V2 persistent execution PRD §2) ──────
@@ -1216,7 +1182,7 @@ export function useChat(options: UseChatOptions = {}) {
       content: string,
       fileIds?: string[],
       files?: ChatMessageFile[],
-      turnOpts?: { reuseUserMessageId?: string; parentMessageId?: string | null },
+      turnOpts?: { reuseUserMessageId?: string },
     ) => {
       try {
         await doSend(content, fileIds, files, turnOpts);
@@ -1272,13 +1238,16 @@ export function useChat(options: UseChatOptions = {}) {
   }, []);
 
   /**
-   * REGENERATE (PRD §6) — re-run the turn that produced an assistant
-   * message. CHAT BRANCHES (2026-11-05): NON-DESTRUCTIVE — the original
-   * reply (and everything after it) stays saved as a sibling branch; the
-   * fresh reply forks from the SAME user message and becomes the new
-   * active branch (the ‹ i/n › picker appears on both). Blocked while an
-   * execution is live; reads the merged message view (execution store or
-   * global store — same content either way).
+   * REGENERATE — REPLACE, DON'T FORK (message-simplification PRD §3):
+   * re-run the turn that produced an assistant message. The old reply and
+   * everything after it are DELETED from Dexie and the live view; the
+   * fresh reply re-appends directly after the SAME user prompt, in the
+   * SAME conversation position. There is no sibling, no version history,
+   * nothing stored that a refresh could resurrect above the new reply.
+   * A failed regeneration lands its honest failure in the same position —
+   * an older response is never restored as the active message. Blocked
+   * while an execution is live; reads the merged message view (execution
+   * store or global store — same content either way).
    */
   const regenerate = useCallback(
     (assistantMessageId: string) => {
@@ -1303,47 +1272,39 @@ export function useChat(options: UseChatOptions = {}) {
       const convId = targetMsg.conversationId ?? conversationId ?? null;
       if (!convId) return;
 
-      // 1. Retire the old branch from the LIVE VIEW ONLY — the rows stay
-      //    in Dexie as the sibling branch (no deletes; the execution store
-      //    is seeded from this trimmed view below).
+      // 1. Remove the old reply + its continuation from the LIVE VIEW
+      //    (optimistic — the UI replaces immediately).
       const doomed = msgs.slice(idx);
       const global = useChatStore.getState();
       for (const m of doomed) global.removeMessage(m.id);
 
-      // 1.5 BACKFILL the retired reply's fork parent (legacy detached-lane
-      //     replies are parentless): with it, the old + new replies are TRUE
-      //     siblings under the same user row — the ‹ i/n › picker (the
-      //     regeneration count) links on parent_id, and switching versions
-      //     works. PRD §5: the count derives from PERSISTED rows (refresh-
-      //     and device-stable), never from transient frontend state.
-      if (!targetMsg.isTemporaryId && targetMsg.parent_id == null) {
-        void (async () => {
-          try {
-            const { conversationService } = await import("@/lib/services");
-            await conversationService.setMessageParent(targetMsg.id, userMsg.id);
-          } catch (err) {
-            console.warn("[useChat] regenerate: failed to backfill fork parent", err);
-          }
-        })();
-      }
-
-      // 2. Re-run the turn reusing the EXISTING user message row (the
-      //    fresh reply lands as its child — a sibling of the retired one).
-      void doSendGuarded(userMsg.content, userMsg.fileIds, userMsg.files, {
-        reuseUserMessageId: userMsg.id,
-      });
+      // 2. Persist the replacement deletion (atomic cascade: the reply, its
+      //    tool calls, ratings, charts — everything the deleted chain
+      //    exclusively owns), THEN re-run the turn reusing the SAME user
+      //    row. The deletion commits BEFORE the new turn's seed is read,
+      //    so the seed can never contain the retired reply.
+      void (async () => {
+        try {
+          const { conversationService } = await import("@/lib/services");
+          await conversationService.deleteMessagesFrom(convId, assistantMessageId);
+        } catch (err) {
+          console.warn("[useChat] regenerate: failed to delete the old response", err);
+        }
+        doSendGuarded(userMsg.content, userMsg.fileIds, userMsg.files, {
+          reuseUserMessageId: userMsg.id,
+        });
+      })();
     },
     [isProcessing, getMergedMessages, conversationId, doSendGuarded],
   );
 
   /**
-   * EDIT USER MESSAGE (assistant-ui "Edit user message" flow) — re-run the
-   * conversation from an edited prompt. CHAT BRANCHES (2026-11-05): NON-
-   * DESTRUCTIVE — the edited message and everything after it stay saved as
-   * a sibling branch; the edited text forks from the SAME parent and
-   * becomes the new active branch (the ‹ i/n › picker appears on both).
-   * The legacy rows are only retired from the LIVE VIEW (the execution
-   * store is seeded from the trimmed view).
+   * EDIT USER MESSAGE — UPDATE + REPLACE (message-simplification PRD §5):
+   * rewrite the user message's content IN PLACE (same row, same position),
+   * destructively delete everything that followed it, then generate a new
+   * response from the edited prompt. No fork, no retained branch — the
+   * old continuation cannot reappear after refresh because its rows no
+   * longer exist.
    */
   const editUserMessage = useCallback(
     (userMessageId: string, newContent: string) => {
@@ -1357,40 +1318,92 @@ export function useChat(options: UseChatOptions = {}) {
       const userMsg = msgs[idx]!;
       if (userMsg.role !== "user") return;
       const convId = userMsg.conversationId ?? conversationId ?? null;
+      if (!convId) return;
 
-      // The fork point: the edited prompt hangs from its predecessor on the
-      // active branch (null when editing the first message — root fork).
-      const forkParentId = idx > 0 ? (msgs[idx - 1]?.id ?? null) : null;
+      // 1. Optimistic live view: rewrite the prompt's content + drop the
+      //    outdated continuation (the assistant reply and everything after).
+      const global = useChatStore.getState();
+      for (const m of msgs.slice(idx + 1)) global.removeMessage(m.id);
+      global.updateMessage(userMessageId, (m) => ({ ...m, content: trimmed }));
 
-      // 1. Retire the old branch from the LIVE VIEW ONLY — the rows stay
-      //    in Dexie as the sibling branch (no deletes).
+      // 2. Persist: the row's content is rewritten in place and everything
+      //    after it is atomically deleted — then the new response is
+      //    generated reusing the SAME user row (never a second copy).
+      void (async () => {
+        try {
+          const { conversationService } = await import("@/lib/services");
+          await conversationService.updateMessage(userMessageId, {
+            content: trimmed,
+          } as never);
+          await conversationService.deleteMessagesFrom(convId, userMessageId, {
+            inclusive: false,
+          });
+        } catch (err) {
+          console.warn("[useChat] editUserMessage: failed to persist the edit", err);
+        }
+        doSendGuarded(trimmed, userMsg.fileIds, userMsg.files, {
+          reuseUserMessageId: userMessageId,
+        });
+      })();
+    },
+    [isProcessing, getMergedMessages, conversationId, doSendGuarded],
+  );
+
+  /**
+   * DELETE FROM HERE (message-simplification PRD §6): remove a message and
+   * EVERYTHING after it — from the live view AND Dexie (atomic cascade
+   * over the messages, their tool calls, ratings and charts). If the
+   * message being deleted is the live bubble of a running generation, the
+   * execution is stopped first so a late completion can never re-append
+   * the deleted chain. Deletion persists immediately and survives refresh
+   * — there is nothing left to rehydrate.
+   */
+  const deleteFromMessage = useCallback(
+    (messageId: string) => {
+      const msgs = getMergedMessages();
+      const idx = msgs.findIndex((m) => m.id === messageId);
+      if (idx < 0) return;
+      const target = msgs[idx]!;
+      const convId = target.conversationId ?? conversationId ?? null;
+
+      // 1. Stop any LIVE execution whose bubble is in the doomed tail —
+      //    a background/sandbox run finishing after the delete must never
+      //    recreate the deleted messages. The dual path mirrors
+      //    stopGeneration: the detached sandbox runner first (Stop must
+      //    kill the sandbox, not just the local execution), then the
+      //    in-page execution.
+      if (isProcessing && convId) {
+        const userId = useAuthStore.getState().user?.id;
+        const view = useDetachedRunStore.getState().runs[convId];
+        if (view && (view.status === "running" || view.status === "starting") && userId) {
+          // The reason marks the run row — the landing then guarantees a
+          // late completion NEVER recreates the deleted messages.
+          void import("@/lib/agent/detached-run").then((m) =>
+            m.stopDetachedRun(userId, convId!, { reason: "messages_deleted" }),
+          );
+        } else {
+          executionHub.stopFor(convId);
+        }
+      }
+
+      // 2. Optimistic live-view removal.
       const doomed = msgs.slice(idx);
       const global = useChatStore.getState();
       for (const m of doomed) global.removeMessage(m.id);
 
-      // 2. Backfill the ORIGINAL row's fork parent (legacy rows have none)
-      //    so the original and the edited prompt are true siblings — the
-      //    ‹ i/n › picker then counts them together.
-      if (convId && !userMsg.isTemporaryId && userMsg.parent_id == null) {
+      // 3. Persist the deletion.
+      if (convId && !target.isTemporaryId) {
         void (async () => {
           try {
             const { conversationService } = await import("@/lib/services");
-            await conversationService.setMessageParent(userMsg.id, forkParentId);
+            await conversationService.deleteMessagesFrom(convId, messageId);
           } catch (err) {
-            console.warn("[useChat] editUserMessage: failed to backfill fork parent", err);
+            console.warn("[useChat] deleteFromMessage: failed to persist", err);
           }
         })();
       }
-
-      // 3. Send the edited text as a fresh turn FORKED at the original's
-      //    parent (doSend re-attaches the upload tags from the original
-      //    file set; guarded — a start failure surfaces as a chat error
-      //    instead of a stuck spinner).
-      void doSendGuarded(trimmed, userMsg.fileIds, userMsg.files, {
-        parentMessageId: forkParentId,
-      });
     },
-    [isProcessing, getMergedMessages, conversationId, doSendGuarded],
+    [getMergedMessages, conversationId, isProcessing],
   );
 
   const sendAskUserResponses = useCallback((answers: AskUserAnswer[]) => {
@@ -1819,6 +1832,8 @@ export function useChat(options: UseChatOptions = {}) {
     regenerate,
     /** Edit a sent user message + re-run the turn from the edited prompt. */
     editUserMessage,
+    /** Delete a message and everything after it (persists immediately). */
+    deleteFromMessage,
     stopGeneration,
     pauseExecution,
     resumeExecution,

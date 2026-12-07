@@ -9,13 +9,6 @@ import { ChatEmptyState } from "./chat-empty-state";
 import { ChatInput } from "./chat-input";
 import { FilePreviewPanel } from "./file-preview-panel";
 import { MessageList } from "./message-list";
-import {
-  buildBranchInfo,
-  deepestLeafOf,
-  resolveActiveBranch,
-  siblingGroup,
-  type BranchPosition,
-} from "@/lib/chat/branches";
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
 import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
@@ -362,7 +355,6 @@ export function ChatContainer(
   const hydratedConversationId = useConversationStore(
     (s) => s.hydratedConversationId,
   );
-  const activeLeafId = useConversationStore((s) => s.activeLeafId);
   const isConversationLoading = useConversationStore((s) => s.isLoading);
   const replaceAllMessages = useChatStore((s) => s.replaceAllMessages);
   const restorePersisted = useChatStore((s) => s.restorePersisted);
@@ -405,6 +397,7 @@ export function ChatContainer(
     sendMessage,
     regenerate,
     editUserMessage,
+    deleteFromMessage,
     stopGeneration,
     clearMessages,
     queuedMessages,
@@ -452,14 +445,6 @@ export function ChatContainer(
   // DB fetch landing after the mount-refresh below, or server-appended
   // messages) repaints; an unchanged reference is a no-op.
   const paintedMessagesRef = useRef<unknown[] | null>(null);
-  // CHAT BRANCHES: the leaf the current paint was resolved from (a branch
-  // switch changes ONLY this — the messages array ref stays identical).
-  const paintedLeafRef = useRef<string | null | undefined>(undefined);
-  // CHAT BRANCHES: ‹ i/n › picker metadata for the painted path (per message
-  // id; only messages with 2+ forked siblings appear).
-  const [branchInfo, setBranchInfo] = useState<Map<string, BranchPosition>>(
-    () => new Map(),
-  );
 
   // Clear messages when conversation changes, but NOT when going from null to a new ID
   // (that happens when a new chat is saved - we want to keep the messages)
@@ -609,8 +594,7 @@ export function ChatContainer(
     // ‹ i/n › switch — same array, different branch) must ALSO repaint.
     if (
       loadedConvIdRef.current === currentConversationId &&
-      paintedMessagesRef.current === currentMessages &&
-      paintedLeafRef.current === activeLeafId
+      paintedMessagesRef.current === currentMessages
     ) {
       return;
     }
@@ -645,13 +629,11 @@ export function ChatContainer(
     // double-apply.
     loadedConvIdRef.current = currentConversationId;
     paintedMessagesRef.current = currentMessages;
-    paintedLeafRef.current = activeLeafId;
 
-    // CHAT BRANCHES: resolve the ACTIVE branch (parent-chain walk from the
-    // conversation's leaf — sibling branches stay in Dexie, never painted)
-    // + build the ‹ i/n › picker metadata from the FULL row set.
-    const resolvedRows = resolveActiveBranch(currentMessages, activeLeafId);
-    setBranchInfo(buildBranchInfo(currentMessages, resolvedRows));
+    // The DB IS the active conversation (message-simplification PRD): the
+    // flat row list paints verbatim — one row per position, nothing
+    // retired hiding behind a branch pointer.
+    const resolvedRows = currentMessages;
 
     // BATCHED PAINT (perf PRD §6): the old path issued clearMessages() + N
     // sequential addChatMessage() store writes — each one a full
@@ -685,7 +667,7 @@ export function ChatContainer(
       painted.push(chatMsg);
     });
     replaceAllMessages(painted);
-  }, [currentMessages, hydratedConversationId, replaceAllMessages, currentConversationId, activeLeafId]);
+  }, [currentMessages, hydratedConversationId, replaceAllMessages, currentConversationId]);
 
   // ── MOUNT REFRESH ─────────────────────────────────────────────────────
   // Once per mount: when the selected conversation is ALREADY marked
@@ -779,38 +761,15 @@ export function ChatContainer(
     [editUserMessage],
   );
 
-  // ── CHAT BRANCHES: the ‹ i/n › switch ─────────────────────────────────
-  // Switch the forked message to its prev/next sibling, land on that
-  // branch's DEEPEST message, and let the paint effect repaint (the store's
-  // leaf change drives it — the messages array ref is unchanged).
-  const handleSwitchBranch = useCallback(
-    (messageId: string, direction: -1 | 1) => {
-      const convState = useConversationStore.getState();
-      const convId = convState.currentConversationId;
-      if (!convId) return;
-      const all = convState.currentMessages;
-      const target = all.find((m) => m.id === messageId);
-      if (!target) return;
-      const group = siblingGroup(all, target);
-      const idx = group.findIndex((g) => g.id === messageId);
-      if (idx < 0) return;
-      const next = group[idx + direction];
-      if (!next) return;
-      const leaf = deepestLeafOf(all, next.id);
-      const newLeafId = leaf?.id ?? next.id;
-      // Optimistic store update → the paint effect repaints the branch.
-      convState.setActiveLeafFor(convId, newLeafId);
-      // Persist the pointer so the choice survives refresh.
-      void (async () => {
-        try {
-          const { conversationService } = await import("@/lib/services");
-          await conversationService.setActiveLeaf(convId, newLeafId);
-        } catch (err) {
-          console.warn("[chat] branch switch: failed to persist active leaf", err);
-        }
-      })();
+  // DELETE FROM HERE: remove a message and everything after it — the
+  // live view AND Dexie — and stop a live execution first so a late
+  // completion can never recreate the deleted chain. Delegates to
+  // use-chat's deleteFromMessage.
+  const handleDeleteFromMessage = useCallback(
+    (messageId: string) => {
+      deleteFromMessage(messageId);
     },
-    [],
+    [deleteFromMessage],
   );
 
   // Slash command handlers — passed down to ChatInput so the / palette can
@@ -916,9 +875,7 @@ export function ChatContainer(
       bgExecutionPhase={bgPhase}
       onRegenerate={handleRegenerate}
       onEditUserMessage={handleEditUserMessage}
-      branchInfo={branchInfo}
-      onSwitchBranch={handleSwitchBranch}
-      branchesDisabled={isProcessing}
+      onDeleteFromMessage={handleDeleteFromMessage}
       rateLimitStatus={rateLimitStatus}
       conversationId={currentConversationId}
     />
@@ -964,12 +921,8 @@ interface ChatUIProps {
   onRegenerate?: (assistantMessageId: string) => void;
   /** User-message actions: edit a sent prompt + re-run the turn from it. */
   onEditUserMessage?: (userMessageId: string, newContent: string) => void;
-  /** CHAT BRANCHES: ‹ i/n › picker metadata (per message id). */
-  branchInfo?: Map<string, BranchPosition>;
-  /** CHAT BRANCHES: switch a message to its prev/next sibling branch. */
-  onSwitchBranch?: (messageId: string, direction: -1 | 1) => void;
-  /** CHAT BRANCHES: disable switching while a turn is live. */
-  branchesDisabled?: boolean;
+  /** Delete a message and everything after it (persists immediately). */
+  onDeleteFromMessage?: (messageId: string) => void;
   /** Rate-limit backoff note (PRD §7) — shown instead of a dead-looking turn. */
   rateLimitStatus?: string | null;
 }
@@ -1001,9 +954,7 @@ function ChatUI({
   bgExecutionPhase,
   onRegenerate,
   onEditUserMessage,
-  branchInfo,
-  onSwitchBranch,
-  branchesDisabled,
+  onDeleteFromMessage,
   rateLimitStatus,
 }: ChatUIProps) {
   // PROJECTS: while a project workspace is open, the zero-message screen is
@@ -1088,9 +1039,7 @@ function ChatUI({
                 onTodoDismiss={onTodoAction ? handleTodoDismiss : undefined}
                 onRegenerate={onRegenerate}
                 onEditUserMessage={onEditUserMessage}
-                branchInfo={branchInfo}
-                onSwitchBranch={onSwitchBranch}
-                branchesDisabled={branchesDisabled}
+                onDeleteFromMessage={onDeleteFromMessage}
               />
             </div>
           )}
