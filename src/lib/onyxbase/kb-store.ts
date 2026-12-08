@@ -332,7 +332,11 @@ export async function kbSave(
   const space = input.spaceId
     ? ({ id: input.spaceId } as RecallSpace)
     : await resolveKBSpace(clients);
-  if (!space) throw new Error("No Recall knowledge space is available — create one on OnyxBase (Spaces) first.");
+  if (!space) {
+    throw new Error(
+      'No Recall knowledge space is available yet — create one with the knowledge_base tool\'s "create_space" action (pass title, optionally space_description), then retry this save. The agent can create spaces itself; the user never has to do it manually.',
+    );
+  }
   const doc = await clients.recall.ingestDocument({
     spaceId: space.id,
     text: input.content,

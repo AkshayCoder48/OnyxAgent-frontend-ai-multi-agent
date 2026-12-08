@@ -44,21 +44,27 @@ const NOT_CONFIGURED =
   "The Knowledge Base isn't configured yet. Ask the user to add their OnyxBase API key in Settings → API Keys — then workspace knowledge can persist across chats.";
 
 const NO_SPACE =
-  "No Recall knowledge space exists on this OnyxBase account yet. Ask the user to create a space on OnyxBase (Spaces), or save knowledge once with the API key set so the default space can be created.";
+  'No Recall knowledge space exists yet — CREATE one NOW with the "create_space" action (title + optional space_description), then retry. Never tell the user to create spaces manually on OnyxBase: the knowledge_base tool creates them itself.';
 
 const USAGE_RULES = `Save DELIBERATELY — only information that is important, persistent and likely to be useful later: project decisions, user preferences, architecture knowledge, coding conventions, safe API/config knowledge, research findings, task conclusions, important generated artifacts, or anything the user explicitly asks you to remember. Do NOT save temporary reasoning, ordinary conversation, ephemeral tool output, duplicates, or sensitive secrets. Search the Knowledge Base when prior workspace knowledge could materially improve your response — and CITE what you used (filename and heading) in the answer.`;
 
 const KNOWLEDGE_BASE_DESCRIPTION = `The workspace Knowledge Base — persistent AI memory that survives across chats, sessions and restarts (OnyxBase Recall: spaces, documents, hybrid chunk search). ${USAGE_RULES}
 
-Pass \`action\` plus only the fields that action needs:
-- "list_spaces": discover the available knowledge spaces (name + id + document count). Use this FIRST when a question might need a specific space; omitting space_id searches the default space.
-- "create_space": create a NEW knowledge space (organize knowledge by project/topic). Requires \`title\` (the space name); optional \`space_description\`. Returns the space id — use it as \`space_id\` on save/search/list.
+SUB-TOOLS — pass \`action\` plus only the fields that sub-tool needs:
+
+Spaces:
+- "list_spaces": discover the knowledge spaces (id + name + document count + which is default). Use FIRST when a question might need a specific space.
+- "create_space": create a knowledge space. Requires \`title\` (the space name); optional \`space_description\`. Returns its \`space_id\` — use it on save/search/list to scope to that space. SELF-SERVE RULE: if any action reports "no knowledge space available", call create_space IMMEDIATELY and retry the failed action — the model creates spaces itself; NEVER tell the user to create them manually on OnyxBase.
+
+Knowledge (documents):
 - "search": hybrid retrieval over a space. Requires \`query\`; optional \`space_id\` (from list_spaces), \`limit\` (default 10). Returns matching document chunks with citations — filename, heading, page, score, document id, chunk id. Read them and cite the filename in your answer.
 - "get": read one full knowledge document by \`id\`.
-- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename); optional \`space_id\` (from list_spaces — defaults to the effective space). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
+- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename); optional \`space_id\` (from list_spaces — defaults to the default space). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
 - "update": modify an existing item. Requires \`id\`; optional \`title\`, \`content\`. (Implemented as ingest-new-then-delete-old — a failed edit never destroys the original.)
 - "delete": remove a document permanently. Requires \`id\`.
 - "list": list saved knowledge documents (newest first). Optional \`space_id\` to list a specific space.
+
+Hosted files (permanent artifact storage):
 - "save_file": HOST a file in the persistent OnyxBase file store and get a public download link. Requires \`name\` + \`content\` (file text) or \`content_base64\` (binary); optional \`mime_type\`, \`label\`. Returns the fileId + a fresh link. Use for important generated artifacts that must outlive the sandbox.
 - "get_file": fetch a hosted file's metadata + a fresh download link. Requires \`file_id\`.
 - "list_files": list hosted files.

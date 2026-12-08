@@ -308,10 +308,11 @@ export class RecallClient {
 
   // ── agent surface (the PRD's five operations) ─────────────────────────
 
-  /** POST /api/recall/spaces — list reachable spaces (read-only projection). */
+  /** POST /api/recall/spaces — list reachable spaces (read-only projection).
+ *  Envelope-wrapped payloads are unwrapped first (see unwrapPayload). */
   async listSpaces(): Promise<RecallSpace[]> {
     const raw = await this.request("POST", "/api/recall/spaces");
-    const list = extractArray(raw, ["spaces", "results", "items", "data"]);
+    const list = extractArray(unwrapPayload(raw), ["spaces", "results", "items", "data"]);
     return list.map(parseSpace).filter((s): s is RecallSpace => s !== null);
   }
 
@@ -332,7 +333,7 @@ export class RecallClient {
         search_mode: input.search_mode ?? "hybrid",
       },
     });
-    const list = extractArray(raw, ["results", "chunks", "items", "data"]);
+    const list = extractArray(unwrapPayload(raw), ["results", "chunks", "items", "data"]);
     const seenIds = new Set<string>();
     const seenContent = new Set<string>();
     const chunks: RecallChunk[] = [];
@@ -352,7 +353,7 @@ export class RecallClient {
   /** GET /api/recall/documents?space=ID — list a space's documents. */
   async listDocuments(spaceId: string): Promise<RecallDocument[]> {
     const raw = await this.request("GET", "/api/recall/documents", { query: { space: spaceId } });
-    const list = extractArray(raw, ["documents", "results", "items", "data"]);
+    const list = extractArray(unwrapPayload(raw), ["documents", "results", "items", "data"]);
     return list
       .map((item): RecallDocument | null => {
         if (!item || typeof item !== "object") return null;
@@ -384,12 +385,17 @@ export class RecallClient {
     }
     const raw = await this.request("POST", "/api/recall/documents", {
       body: {
+        // BOTH documented spellings of the space reference — the search
+        // surface speaks snake_case (space_id), some ingest examples use
+        // camelCase (spaceId); sending both means a naming mismatch can
+        // never 400 a save.
         spaceId: input.spaceId,
+        space_id: input.spaceId,
         filename: (input.filename ?? "").trim() || undefined,
         text: input.text,
       },
     });
-    const parsed = parseDocumentObject(raw);
+    const parsed = parseDocumentObject(unwrapPayload(raw));
     if (!parsed) {
       throw new RecallError("MALFORMED_RESPONSE", "Recall's ingest response did not identify the new document.");
     }
@@ -404,9 +410,15 @@ export class RecallClient {
   // ── management surface (documented, same key) — bootstrap + detail ────
 
   /**
-   * POST /api/fusion/recall/spaces — create a space. Used ONLY to bootstrap
-   * the app's default KB space on first use (find-or-create is idempotent at
-   * the caller). Search mode "hybrid" per the PRD's retrieval preference.
+   * Create a space — TWO documented surfaces, tried in order (the
+   * 2026-12-08 live incident: on a fresh account the bootstrap create
+   * failed on the fusion surface alone and every save died with "no
+   * space available"; the agent surface is documented to create too):
+   *   1. AGENT surface     POST /api/recall/spaces {name, description?}
+   *   2. MANAGEMENT        POST /api/fusion/recall/spaces
+   *      {name, description?, searchMode, retrievalLimit?}
+   * Responses are parsed tolerantly (bare space, {space: …}, an
+   * envelope, or a list answer containing a space with our name).
    */
   async createSpace(input: {
     name: string;
@@ -414,6 +426,23 @@ export class RecallClient {
     searchMode?: "keyword" | "hybrid";
     retrievalLimit?: number;
   }): Promise<RecallSpace | null> {
+    // 1. Agent surface (documented "GET|POST /api/recall/spaces — list /
+    //    create knowledge spaces"). A structural failure here falls
+    //    through to the management surface before this create gives up.
+    try {
+      const raw = await this.request("POST", "/api/recall/spaces", {
+        body: {
+          name: input.name,
+          ...(input.description ? { description: input.description } : {}),
+        },
+      });
+      const space = parseCreatedSpace(raw, input.name);
+      if (space) return space;
+    } catch {
+      // The management surface gets its chance — a create must exhaust
+      // every documented route before reporting "no space available".
+    }
+    // 2. Management surface (create with options).
     const raw = await this.request("POST", "/api/fusion/recall/spaces", {
       body: {
         name: input.name,
@@ -422,22 +451,26 @@ export class RecallClient {
         ...(input.retrievalLimit ? { retrievalLimit: input.retrievalLimit } : {}),
       },
     });
-    const space = parseSpace(raw);
+    const space = parseCreatedSpace(raw, input.name);
     if (!space) {
-      throw new RecallError("MALFORMED_RESPONSE", "Recall's create-space response did not identify the new space.");
+      throw new RecallError(
+        "MALFORMED_RESPONSE",
+        "Recall's create-space response did not identify the new space (tried both the agent and the management surface).",
+      );
     }
     return space;
   }
 
   /**
-   * GET /api/fusion/recall/documents?id= — ONE document with its chunks
+   * POST /api/fusion/recall/documents?id= — ONE document with its chunks
    * (the documented detail view; the agent surface only lists metadata).
    */
   async getDocument(id: string): Promise<{ document: RecallDocument; chunks: RecallChunk[] } | null> {
     const raw = await this.request("GET", "/api/fusion/recall/documents", { query: { id } });
-    const doc = parseDocumentObject(raw);
+    const un = unwrapPayload(raw);
+    const doc = parseDocumentObject(un);
     if (!doc) return null;
-    const chunkList = extractArray(raw, ["chunks"]);
+    const chunkList = extractArray(un, ["chunks"]);
     const chunks = chunkList
       .map(parseChunk)
       .filter((c): c is RecallChunk => c !== null)
@@ -483,6 +516,53 @@ function parseSpace(raw: unknown): RecallSpace | null {
     searchMode: str(o.searchMode ?? o.search_mode ?? o.mode),
     documentCount: num(o.documentCount ?? o.document_count ?? o.documents ?? o.count),
   };
+}
+
+/** Peel wrapper envelopes some OnyxBase deployments put around recall
+ *  payloads ({success: true, data: X} / {ok: true, result: X}). An ERROR
+ *  body ({success: false | ok: false | error present}) is returned
+ *  untouched so the caller classifies it. Without this, an
+ *  envelope-wrapped space list parsed as EMPTY — the account looked like
+ *  it had no spaces and every save died with "no space available"
+ *  (2026-12-08 live incident). */
+function unwrapPayload(raw: unknown): unknown {
+  let cur: unknown = raw;
+  for (let depth = 0; depth < 3; depth++) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) return cur;
+    const o = cur as Record<string, unknown>;
+    if (o.success === false || o.ok === false || o.error !== undefined) return cur;
+    const inner = o.data ?? o.result;
+    if ((o.success === true || o.ok === true) && inner !== undefined) {
+      cur = inner;
+      continue;
+    }
+    return cur;
+  }
+  return cur;
+}
+
+/** Create-space response parsing — tolerant of every plausible shape: the
+ *  bare space, {space: …}, an envelope-wrapped space, or a LIST answer
+ *  (some deployments answer a create with the space list — pick the one
+ *  carrying our name, which also heals a raced duplicate create). */
+function parseCreatedSpace(raw: unknown, name: string): RecallSpace | null {
+  const un = unwrapPayload(raw);
+  const direct = parseSpace(un);
+  if (direct) return direct;
+  if (un && typeof un === "object" && !Array.isArray(un)) {
+    const o = un as Record<string, unknown>;
+    const wrapped = parseSpace(o.space ?? o.created ?? o.newSpace);
+    if (wrapped) return wrapped;
+    for (const key of ["spaces", "results", "items"]) {
+      if (Array.isArray(o[key])) {
+        for (const item of o[key] as unknown[]) {
+          const s = parseSpace(item);
+          if (s && s.name.toLowerCase() === name.toLowerCase()) return s;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function parseChunk(raw: unknown): RecallChunk | null {

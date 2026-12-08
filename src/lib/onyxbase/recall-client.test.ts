@@ -187,12 +187,17 @@ describe("RecallClient documents", () => {
     expect(docs[0]).toMatchObject({ id: "d1", filename: "notes.md", chunks: 4 });
   });
 
-  it("ingests a text document (POST {spaceId, filename, text})", async () => {
+  it("ingests a text document (POST {spaceId, space_id, filename, text} — both spellings)", async () => {
     mockFetch(() => jsonResponse({ id: "d9", filename: "Decision.md", chunks: 2 }));
     const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
     const doc = await c.ingestDocument({ spaceId: "sp_1", text: "Use pnpm.", filename: "Decision.md" });
     expect(calls[0].url.pathname).toBe("/api/recall/documents");
-    expect(calls[0].body).toEqual({ spaceId: "sp_1", filename: "Decision.md", text: "Use pnpm." });
+    expect(calls[0].body).toMatchObject({
+      spaceId: "sp_1",
+      space_id: "sp_1", // the search surface speaks snake_case — send both
+      filename: "Decision.md",
+      text: "Use pnpm.",
+    });
     expect(doc.id).toBe("d9");
   });
 
@@ -402,6 +407,66 @@ describe("kb-store — effective space + caching (PRD §7)", () => {
       filename: "Deploy notes.md",
       text: "Use pnpm.",
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// createSpace — TWO documented surfaces, tolerant parsing (the 2026-12-08
+// "no space available" live incident: a fresh account's bootstrap create
+// died on the management surface alone and every save failed).
+// ---------------------------------------------------------------------------
+
+describe("RecallClient.createSpace — surfaces + tolerant parsing", () => {
+  it("creates via the AGENT surface (POST /api/recall/spaces) when it answers", async () => {
+    mockFetch(() => jsonResponse({ id: "sp_new", name: "Research", searchMode: "hybrid" }));
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const space = await c.createSpace({ name: "Research" });
+    expect(space?.id).toBe("sp_new");
+    expect(calls).toHaveLength(1); // no management-surface fallback needed
+    expect(calls[0].url.pathname).toBe("/api/recall/spaces");
+    expect(calls[0].body).toMatchObject({ name: "Research" });
+  });
+
+  it("parses an envelope-wrapped create answer ({success, data})", async () => {
+    mockFetch(() => jsonResponse({ success: true, data: { id: "sp_x", name: "Research" } }));
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    expect((await c.createSpace({ name: "Research" }))?.id).toBe("sp_x");
+  });
+
+  it("parses a {space: …} wrapped create answer", async () => {
+    mockFetch(() => jsonResponse({ space: { id: "sp_y", name: "Research" } }));
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    expect((await c.createSpace({ name: "Research" }))?.id).toBe("sp_y");
+  });
+
+  it("picks the named space out of a LIST answer (a raced duplicate create)", async () => {
+    mockFetch(() =>
+      jsonResponse({ spaces: [{ id: "sp_other", name: "Onyx Agent" }, { id: "sp_mine", name: "Research" }] }),
+    );
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    expect((await c.createSpace({ name: "Research" }))?.id).toBe("sp_mine");
+  });
+
+  it("falls back to the MANAGEMENT surface when the agent surface rejects the create", async () => {
+    mockFetch((call) => {
+      if (call.url.pathname === "/api/recall/spaces") {
+        return jsonResponse({ error: "validation" }, { status: 400 });
+      }
+      return jsonResponse({ id: "sp_mgmt", name: "Research", searchMode: "hybrid" });
+    });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep });
+    const space = await c.createSpace({ name: "Research" });
+    expect(space?.id).toBe("sp_mgmt");
+    const fusion = calls.find((x) => x.url.pathname === "/api/fusion/recall/spaces");
+    expect(fusion).toBeDefined();
+    expect(fusion?.body).toMatchObject({ name: "Research", searchMode: "hybrid" });
+  });
+
+  it("an envelope-wrapped space LIST still lists (the invisible-spaces regression)", async () => {
+    mockFetch(() => jsonResponse({ success: true, data: { spaces: [{ id: "sp_1", name: "Docs" }] } }));
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const spaces = await c.listSpaces();
+    expect(spaces.map((s) => s.id)).toEqual(["sp_1"]);
   });
 });
 

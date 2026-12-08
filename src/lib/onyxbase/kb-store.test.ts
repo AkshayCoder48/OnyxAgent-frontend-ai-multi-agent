@@ -99,12 +99,10 @@ describe("resolveKBSpace — the failure-cache fix", () => {
   });
 
   it("a genuinely empty account caches 'no space' only briefly (30s, not 5 min)", async () => {
-    let lists = 0;
     let creates = 0;
     const c = clients("https://t3.test", (call) => {
       if (call.url.pathname === "/api/recall/spaces") {
-        lists++;
-        return jsonResponse({ spaces: [] });
+        return jsonResponse({ spaces: [] }); // list AND agent-create attempts
       }
       if (call.url.pathname === "/api/fusion/recall/spaces") {
         creates++;
@@ -114,8 +112,27 @@ describe("resolveKBSpace — the failure-cache fix", () => {
     });
     expect(await resolveKBSpace(c)).toBeNull();
     expect(await resolveKBSpace(c)).toBeNull(); // inside the 30s window
-    expect(lists).toBe(1); // the no-space cache held — no re-list
+    // The no-space cache held — exactly ONE list call (the body-less POST);
+    // the bootstrap's agent-surface create also POSTs the same path.
+    expect(
+      calls.filter((x) => x.url.pathname === "/api/recall/spaces" && x.body === undefined),
+    ).toHaveLength(1);
     expect(creates).toBe(1);
+  });
+
+  it("an envelope-wrapped space list still finds the space (the invisible-spaces regression)", async () => {
+    const c = clients("https://t8.test", () =>
+      jsonResponse({ success: true, data: { spaces: [{ id: "sp_agent", name: "Onyx Agent" }] } }),
+    );
+    expect((await resolveKBSpace(c))?.id).toBe("sp_agent");
+  });
+
+  it("kbSave's no-space error tells the MODEL to create_space (self-serve)", async () => {
+    const c = clients("https://t9.test", (call) => {
+      if (call.url.pathname === "/api/recall/spaces") return jsonResponse({ spaces: [] });
+      return jsonResponse({ oops: true }); // every create route unusable
+    });
+    await expect(kbSave(c, { title: "Note", content: "body" })).rejects.toThrow(/create_space/);
   });
 
   it("the effective space is cached ACROSS client instances (fresh client per tool call)", async () => {
@@ -157,10 +174,8 @@ describe("space-scoped operations", () => {
   });
 
   it("create_space creates the space, notifies, and invalidates the cache", async () => {
-    let lists = 0;
     const c = clients("https://t6.test", (call) => {
       if (call.url.pathname === "/api/recall/spaces") {
-        lists++;
         return jsonResponse({ spaces: [{ id: "sp_agent", name: "Onyx Agent" }] });
       }
       if (call.url.pathname === "/api/fusion/recall/spaces") {
@@ -171,9 +186,13 @@ describe("space-scoped operations", () => {
     expect((await resolveKBSpace(c))?.id).toBe("sp_agent");
     const space = await kbCreateSpace(c, { name: "Research", description: "Long-term work" });
     expect(space.id).toBe("sp_new");
-    // The cached resolution was dropped — the next call re-lists.
+    // The cached resolution was dropped — the next call re-lists (the
+    // create itself also POSTs /api/recall/spaces with a body, so count
+    // only the body-less LIST calls).
     await resolveKBSpace(c);
-    expect(lists).toBe(2);
+    expect(
+      calls.filter((x) => x.url.pathname === "/api/recall/spaces" && x.body === undefined),
+    ).toHaveLength(2);
   });
 });
 
