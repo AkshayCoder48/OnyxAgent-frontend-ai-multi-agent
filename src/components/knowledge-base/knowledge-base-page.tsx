@@ -52,6 +52,7 @@ import {
   kbSpaces,
   kbSearch,
   resolveKBClients,
+  subscribeKBChanged,
   type KBItemSummary,
   type KBClients,
   type KBSearchResult,
@@ -114,6 +115,11 @@ export function KnowledgeBasePage() {
     const t = setTimeout(() => setDebounced(query), 300);
     return () => clearTimeout(t);
   }, [query]);
+
+  // LIVE REFRESH: the AI's knowledge_base tool saves knowledge mid-chat
+  // and fires the KB change event — re-fetch immediately instead of
+  // showing stale data until the next manual refresh.
+  React.useEffect(() => subscribeKBChanged(refresh), [refresh]);
 
   // Resolve the OnyxBase clients once auth has settled (null = not configured).
   React.useEffect(() => {

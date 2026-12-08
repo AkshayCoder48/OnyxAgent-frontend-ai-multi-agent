@@ -58,6 +58,35 @@ export const KB_DEFAULT_SPACE_NAME = "Onyx Agent";
 /** Effective-space cache TTL — one resolution serves a browsing session. */
 const SPACE_CACHE_TTL_MS = 5 * 60_000;
 
+/** "Genuinely no space" TTL — much shorter than a success: a space created
+ *  elsewhere (OnyxBase dashboard, another tab) should appear quickly. */
+const NO_SPACE_CACHE_TTL_MS = 30_000;
+
+// ---------------------------------------------------------------------------
+// Change events — the AI tool and the UI share one refresh signal.
+// ---------------------------------------------------------------------------
+
+export const KB_CHANGED_EVENT = "onyxagent:kb-changed";
+
+/** Fire-and-forget: the KB changed (fired by EVERY store mutation —
+ *  including the AI's own knowledge_base saves mid-chat). Both UI surfaces
+ *  subscribe via subscribeKBChanged and re-fetch, so the list never shows
+ *  stale knowledge after the agent saved something in the background. */
+export function notifyKBChanged(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(new CustomEvent(KB_CHANGED_EVENT));
+  } catch {
+    // Events unavailable — callers fall back to their own refresh paths.
+  }
+}
+
+export function subscribeKBChanged(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  window.addEventListener(KB_CHANGED_EVENT, cb);
+  return () => window.removeEventListener(KB_CHANGED_EVENT, cb);
+}
+
 /** Request-level search cache TTL (PRD §7 — no duplicate searches). */
 const SEARCH_CACHE_TTL_MS = 30_000;
 
@@ -105,6 +134,9 @@ export interface KBClients {
   recall: RecallClient;
   files: OnyxBaseFiles;
   baseUrl: string;
+  /** The KB's owner — keys the cross-client space cache (resolveKBClients
+   *  fills it; optional so hand-built test pairs keep working). */
+  userId?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +159,7 @@ export async function resolveKBClients(userId: string): Promise<KBClients | null
       recall: new RecallClient({ apiKey: key, baseUrl }),
       files: new OnyxBaseFiles(key, baseUrl),
       baseUrl,
+      userId: uid,
     };
   } catch {
     return null;
@@ -137,51 +170,92 @@ export async function resolveKBClients(userId: string): Promise<KBClients | null
 // Effective space resolution (find-or-create, cached per client).
 // ---------------------------------------------------------------------------
 
-const spaceCache = new WeakMap<RecallClient, { at: number; space: RecallSpace | null }>();
+// Keyed by deployment + user (NOT by client instance — resolveKBClients
+// builds a fresh client per call, so an instance-keyed cache would never
+// hit and every single operation would re-list spaces: 3–4× the request
+// volume, 3–4× the failure surface).
+const spaceCache = new Map<string, { at: number; space: RecallSpace | null; noSpace: boolean }>();
+
+function spaceCacheKey(clients: KBClients): string {
+  return `${clients.baseUrl}|${clients.userId ?? "anon"}`;
+}
+
+/** Test hook: drop the cross-client space cache. */
+export function resetKBSpaceCacheForTests(): void {
+  spaceCache.clear();
+}
 
 /** The user's KB space: "Onyx Agent", else the first existing space, else
- *  a freshly created default (key auth only). Null = no space available —
- *  every caller degrades honestly (empty lists, "not configured" notes). */
+ *  a freshly created default (key auth only). Null = genuinely no space
+ *  (cached briefly — a space created elsewhere may appear).
+ *
+ *  RELIABILITY CONTRACT (the "every call will fail" fix): a TRANSIENT
+ *  failure (network / timeout / rate limit / 5xx) is NEVER cached and
+ *  THROWS — the caller reports the real reason and the NEXT call tries
+ *  again immediately. The old behavior cached a null for five full
+ *  minutes after one blip, which poisoned every KB call for that window:
+ *  one flaky moment read as "the whole Knowledge Base is gone". */
 export async function resolveKBSpace(
   clients: KBClients,
 ): Promise<RecallSpace | null> {
-  const cached = spaceCache.get(clients.recall);
-  if (cached && Date.now() - cached.at < SPACE_CACHE_TTL_MS) return cached.space;
-  let space: RecallSpace | null = null;
-  try {
-    const spaces = await clients.recall.listSpaces();
-    space =
-      spaces.find((s) => s.name === KB_DEFAULT_SPACE_NAME) ??
-      spaces[0] ??
-      null;
-    if (!space) {
-      // Bootstrap: create the default space via the documented management
-      // endpoint (same API key). A share token cannot create — degrade to
-      // "no space" (read-only credentials never write).
-      try {
-        space = await clients.recall.createSpace({
-          name: KB_DEFAULT_SPACE_NAME,
-          description: "Onyx Agent's workspace knowledge — saved by the user and the AI.",
-          searchMode: "hybrid",
-        });
-      } catch {
-        space = null;
-      }
-    }
-  } catch {
-    space = null;
+  const key = spaceCacheKey(clients);
+  const cached = spaceCache.get(key);
+  if (cached) {
+    if (cached.noSpace && Date.now() - cached.at < NO_SPACE_CACHE_TTL_MS) return null;
+    if (!cached.noSpace && Date.now() - cached.at < SPACE_CACHE_TTL_MS) return cached.space;
   }
-  spaceCache.set(clients.recall, { at: Date.now(), space });
+  // Transient failures THROW from here — never cached, never swallowed.
+  const spaces = await clients.recall.listSpaces();
+  let space: RecallSpace | null =
+    spaces.find((s) => s.name === KB_DEFAULT_SPACE_NAME) ?? spaces[0] ?? null;
+  if (!space) {
+    // Bootstrap: create the default space via the documented management
+    // endpoint (same API key). A share token cannot create — degrade to
+    // "no space" (read-only credentials never write), cached briefly.
+    try {
+      space = await clients.recall.createSpace({
+        name: KB_DEFAULT_SPACE_NAME,
+        description: "Onyx Agent's workspace knowledge — saved by the user and the AI.",
+        searchMode: "hybrid",
+      });
+    } catch {
+      space = null;
+    }
+    if (!space) {
+      spaceCache.set(key, { at: Date.now(), space: null, noSpace: true });
+      return null;
+    }
+  }
+  spaceCache.set(key, { at: Date.now(), space, noSpace: false });
   return space;
 }
 
-/** All reachable spaces (for pickers + the model's space discovery). */
+/** All reachable spaces (pickers + the model's space discovery). THROWS on
+ *  transient failures — the tool surfaces the real reason to the model,
+ *  and the page wraps this in allSettled; "down" must never read as
+ *  "empty" or the agent would answer without workspace knowledge. */
 export async function kbSpaces(clients: KBClients): Promise<RecallSpace[]> {
-  try {
-    return await clients.recall.listSpaces();
-  } catch {
-    return [];
-  }
+  return clients.recall.listSpaces();
+}
+
+/** Create a knowledge space (the documented management surface). The new
+ *  space is immediately usable for scoped saves/searches/lists. */
+export async function kbCreateSpace(
+  clients: KBClients,
+  input: { name: string; description?: string },
+): Promise<RecallSpace> {
+  const name = input.name.trim().slice(0, MAX_KB_TITLE_CHARS);
+  if (!name) throw new Error("A space name is required to create a knowledge space.");
+  const space = await clients.recall.createSpace({
+    name,
+    ...(input.description?.trim() ? { description: input.description.trim().slice(0, 400) } : {}),
+    searchMode: "hybrid",
+  });
+  if (!space) throw new Error("OnyxBase did not return the created space.");
+  // Drop any cached resolution so the new space is visible immediately.
+  spaceCache.delete(spaceCacheKey(clients));
+  notifyKBChanged();
+  return space;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,9 +277,15 @@ function toSummary(doc: RecallDocument): KBItemSummary {
   };
 }
 
-/** List the knowledge documents in the effective space (newest first). */
-export async function kbList(clients: KBClients): Promise<KBItemSummary[]> {
-  const space = await resolveKBSpace(clients);
+/** List the knowledge documents in the effective space (newest first) —
+ *  or in an explicit space (ids come from kbSpaces / list_spaces). */
+export async function kbList(
+  clients: KBClients,
+  opts?: { spaceId?: string },
+): Promise<KBItemSummary[]> {
+  const space = opts?.spaceId
+    ? ({ id: opts.spaceId } as RecallSpace)
+    : await resolveKBSpace(clients);
   if (!space) return [];
   const docs = await clients.recall.listDocuments(space.id);
   return docs
@@ -235,10 +315,11 @@ function ingestFilename(title: string): string {
   return /\.[a-z0-9]{1,10}$/i.test(clean) ? clean : `${clean}.md`;
 }
 
-/** Save NEW knowledge — ingests one text document into the effective space. */
+/** Save NEW knowledge — ingests one text document into the effective
+ *  space, or into an explicit space (ids from kbSpaces / list_spaces). */
 export async function kbSave(
   clients: KBClients,
-  input: { title: string; content: string },
+  input: { title: string; content: string; spaceId?: string },
 ): Promise<KBItemSummary> {
   const title = (input.title ?? "").trim();
   if (!title) throw new Error("A title is required to save knowledge.");
@@ -248,13 +329,16 @@ export async function kbSave(
       `Knowledge content exceeds the ${MAX_KB_CONTENT_CHARS.toLocaleString()}-character limit (got ${input.content.length.toLocaleString()}).`,
     );
   }
-  const space = await resolveKBSpace(clients);
+  const space = input.spaceId
+    ? ({ id: input.spaceId } as RecallSpace)
+    : await resolveKBSpace(clients);
   if (!space) throw new Error("No Recall knowledge space is available — create one on OnyxBase (Spaces) first.");
   const doc = await clients.recall.ingestDocument({
     spaceId: space.id,
     text: input.content,
     filename: ingestFilename(title),
   });
+  notifyKBChanged();
   return toSummary(doc);
 }
 
@@ -283,6 +367,7 @@ export async function kbUpdate(
 export async function kbDelete(clients: KBClients, id: string): Promise<void> {
   if (!id) return;
   await clients.recall.deleteDocument(id);
+  notifyKBChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +403,11 @@ export async function kbSearch(
 ): Promise<KBSearchResult[]> {
   const query = (opts.query ?? "").trim();
   if (!query) return [];
+  // Space resolution can now THROW on a transient failure — deliberately:
+  // the model must be able to tell "the KB is DOWN" (an honest error it can
+  // report and the user can fix) from "no knowledge matched" (answer
+  // without workspace context). Silently returning [] on a failure made
+  // the agent confidently answer as if the workspace had no knowledge.
   const space = opts.spaceId
     ? ({ id: opts.spaceId } as RecallSpace)
     : await resolveKBSpace(clients);

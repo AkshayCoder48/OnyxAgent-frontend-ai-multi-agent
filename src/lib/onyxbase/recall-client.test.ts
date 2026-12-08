@@ -10,9 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   RecallClient,
   RecallError,
+  resetRecallPacersForTests,
   type RecallSpace,
 } from "./recall-client";
-import { kbSave, kbSearch, resolveKBSpace, type KBClients } from "./kb-store";
+import { kbSave, kbSearch, resetKBSpaceCacheForTests, resolveKBSpace, type KBClients } from "./kb-store";
 
 // ---------------------------------------------------------------------------
 // Fetch mocking.
@@ -50,6 +51,8 @@ const realFetch = globalThis.fetch;
 
 beforeEach(() => {
   calls = [];
+  resetKBSpaceCacheForTests();
+  resetRecallPacersForTests();
 });
 
 afterEach(() => {

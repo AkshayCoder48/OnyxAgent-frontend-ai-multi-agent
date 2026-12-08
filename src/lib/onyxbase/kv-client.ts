@@ -108,11 +108,13 @@ export function resolveOnyxBaseUrl(stored?: string | null | undefined): string {
 const REQUEST_TIMEOUT_MS = 25_000;
 
 /**
- * Adaptive request pacer (token bucket).
+ * Adaptive request pacer (token bucket) — SHARED by the v1 KV client and
+ * the v2 Spaces client (v2-client.ts) so every OnyxBase request of one
+ * page stays inside one adaptive budget.
  *
  * OnyxBase's throughput ceiling is NOT fixed: live 2026-09-12 a burst of
  * 240 concurrent writes all returned 200 in ~12s (~1200/min), but during the
- *  2026-09-11 night incident the same API throttled with 429
+ * 2026-09-11 night incident the same API throttled with 429
  * "Rate limit exceeded (60 req/min)" storms. Fixed-rate assumptions are
  * therefore wrong in BOTH directions — hammering triggers storms, crawling
  * wastes hours.
@@ -123,7 +125,7 @@ const REQUEST_TIMEOUT_MS = 25_000;
  * All requests of one client share ONE pacer, so set/get/delete/list/whoami
  * stay inside the same budget.
  */
-class RatePacer {
+export class RatePacer {
   private ratePerSec: number;
   private readonly initialRatePerSec: number;
   private readonly minRatePerSec: number;

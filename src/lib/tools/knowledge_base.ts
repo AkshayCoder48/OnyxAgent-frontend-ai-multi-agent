@@ -24,8 +24,8 @@
 import { registerTool } from "./registry";
 import {
   resolveKBClients,
-  resolveKBSpace,
   kbSpaces,
+  kbCreateSpace,
   kbSave,
   kbGet,
   kbUpdate,
@@ -33,6 +33,7 @@ import {
   kbList,
   kbSearch,
   kbHostFile,
+  KB_DEFAULT_SPACE_NAME,
   MAX_KB_CONTENT_CHARS,
   MAX_KB_TITLE_CHARS,
   type KBSearchResult,
@@ -51,12 +52,13 @@ const KNOWLEDGE_BASE_DESCRIPTION = `The workspace Knowledge Base — persistent 
 
 Pass \`action\` plus only the fields that action needs:
 - "list_spaces": discover the available knowledge spaces (name + id + document count). Use this FIRST when a question might need a specific space; omitting space_id searches the default space.
+- "create_space": create a NEW knowledge space (organize knowledge by project/topic). Requires \`title\` (the space name); optional \`space_description\`. Returns the space id — use it as \`space_id\` on save/search/list.
 - "search": hybrid retrieval over a space. Requires \`query\`; optional \`space_id\` (from list_spaces), \`limit\` (default 10). Returns matching document chunks with citations — filename, heading, page, score, document id, chunk id. Read them and cite the filename in your answer.
 - "get": read one full knowledge document by \`id\`.
-- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
+- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename); optional \`space_id\` (from list_spaces — defaults to the effective space). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
 - "update": modify an existing item. Requires \`id\`; optional \`title\`, \`content\`. (Implemented as ingest-new-then-delete-old — a failed edit never destroys the original.)
 - "delete": remove a document permanently. Requires \`id\`.
-- "list": list saved knowledge documents (newest first).
+- "list": list saved knowledge documents (newest first). Optional \`space_id\` to list a specific space.
 - "save_file": HOST a file in the persistent OnyxBase file store and get a public download link. Requires \`name\` + \`content\` (file text) or \`content_base64\` (binary); optional \`mime_type\`, \`label\`. Returns the fileId + a fresh link. Use for important generated artifacts that must outlive the sandbox.
 - "get_file": fetch a hosted file's metadata + a fresh download link. Requires \`file_id\`.
 - "list_files": list hosted files.
@@ -101,6 +103,7 @@ registerTool(
         type: "string",
         enum: [
           "list_spaces",
+          "create_space",
           "search",
           "get",
           "save",
@@ -117,7 +120,11 @@ registerTool(
       query: { type: "string", description: "Search keywords or the question (action 'search')." },
       space_id: {
         type: "string",
-        description: "Knowledge space to search (from 'list_spaces'); omit for the default space.",
+        description: "Knowledge space (from 'list_spaces'): scopes 'search', 'save' and 'list'; omit for the default space.",
+      },
+      space_description: {
+        type: "string",
+        description: "Description for a new space (action 'create_space').",
       },
       id: { type: "string", description: "Knowledge document id (actions 'get', 'update', 'delete')." },
       title: {
@@ -155,7 +162,11 @@ registerTool(
       if (action === "list_spaces") {
         const spaces = await kbSpaces(clients);
         if (spaces.length === 0) return { action, count: 0, spaces: [], note: NO_SPACE };
-        const effective = await resolveKBSpace(clients);
+        // Compute the effective space from the list we ALREADY have — a
+        // second resolution here would be another listSpaces round-trip
+        // (resolveKBClients builds a fresh client per tool call).
+        const effective =
+          spaces.find((s) => s.name === KB_DEFAULT_SPACE_NAME) ?? spaces[0] ?? null;
         return {
           action,
           count: spaces.length,
@@ -166,6 +177,20 @@ registerTool(
                 effective?.id === s.id ? " · (default)" : ""
               }`,
           ),
+        };
+      }
+
+      // ---- action: create_space (organize knowledge by project/topic) ----
+      if (action === "create_space") {
+        if (!args.title) return { error: "title (the space name) is required for action 'create_space'" };
+        const space = await kbCreateSpace(clients, {
+          name: String(args.title),
+          ...(args.space_description ? { description: String(args.space_description) } : {}),
+        });
+        return {
+          action: "create_space",
+          space_id: space.id,
+          message: `Created knowledge space “${space.name}”. Pass space_id "${space.id}" on save/search/list to work inside it.`,
         };
       }
 
@@ -223,6 +248,7 @@ registerTool(
         const item = await kbSave(clients, {
           title: String(args.title),
           content: String(args.content),
+          ...(args.space_id ? { spaceId: String(args.space_id) } : {}),
         });
         return {
           action: "save",
@@ -254,7 +280,9 @@ registerTool(
 
       // ---- action: list ----
       if (action === "list") {
-        const items = await kbList(clients);
+        const items = await kbList(clients, {
+          ...(args.space_id ? { spaceId: String(args.space_id) } : {}),
+        });
         return {
           action: "list",
           count: items.length,

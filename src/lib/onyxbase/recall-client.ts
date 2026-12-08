@@ -34,7 +34,7 @@
  *     reaches the model).
  */
 
-import { resolveOnyxBaseUrl } from "./kv-client";
+import { RatePacer, resolveOnyxBaseUrl } from "./kv-client";
 import {
   classifyHttpStatus,
   classifyThrown,
@@ -119,6 +119,31 @@ export class RecallError extends Error {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+// ── Adaptive pacing (the anti-429-storm layer) ─────────────────────────────
+// OnyxBase throttles with 429 "rate limit exceeded" storms when a page fires
+// bursts (chat tool + panel + page + spaces + documents in quick
+// succession) — the same live behavior the KV client documented on
+// 2026-09-11/12 (see kv-client.ts). Every RecallClient sharing a base URL
+// shares ONE token-bucket pacer, so the WHOLE app stays inside a polite
+// budget: proactive 360/min (burst 6), halving on every 429 and honoring
+// the server's Retry-After, recovering after a run of clean responses.
+const pacersByBase = new Map<string, RatePacer>();
+
+function pacerFor(baseUrl: string): RatePacer {
+  let p = pacersByBase.get(baseUrl);
+  if (!p) {
+    p = new RatePacer();
+    if (pacersByBase.size > 16) pacersByBase.clear();
+    pacersByBase.set(baseUrl, p);
+  }
+  return p;
+}
+
+/** Test hook: drop the shared pacers (isolation between test cases). */
+export function resetRecallPacersForTests(): void {
+  pacersByBase.clear();
+}
+
 export class RecallClient {
   private readonly apiKey?: string;
   private readonly shareToken?: string;
@@ -167,6 +192,10 @@ export class RecallClient {
     try {
       return await withRetry(
         async () => {
+          // Paced BEFORE the fetch — the shared token bucket keeps every
+          // Recall call of this page inside a sustainable rate, so 429
+          // storms never start.
+          await pacerFor(this.baseUrl).acquire();
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), init?.timeoutMs ?? this.timeoutMs);
           try {
@@ -177,6 +206,19 @@ export class RecallClient {
               signal: controller.signal,
             });
             clearTimeout(timer);
+            // Feed the shared pacer: clean responses slowly recover the
+            // rate; a 429 halves it and honors the server's window BEFORE
+            // the retry ladder decides anything. Retry-After: 0 means
+            // "throttled but retry NOW" — no freeze in that case (the
+            // server's explicit instruction wins over our default 2s).
+            if (resp.ok) {
+              pacerFor(this.baseUrl).noteSuccess();
+            } else if (resp.status === 429) {
+              const raMs = parseRetryAfterMs(resp.headers.get("Retry-After"));
+              if (raMs == null || raMs > 0) {
+                pacerFor(this.baseUrl).noteThrottled(raMs != null ? raMs / 1000 : undefined);
+              }
+            }
             if (!resp.ok) {
               const err = await this.toRecallError(resp);
               if (err.status != null && (err.status >= 500 || err.status === 429)) {
