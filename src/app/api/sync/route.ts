@@ -98,6 +98,15 @@ function toUpdate(row: CachedRow): SyncUpdate {
 export async function GET(request: NextRequest) {
   try {
     await ensureCacheLoaded();
+    // SYNC TOKEN GATE (pre-launch audit 6.4 — cross-user data): the caller
+    // must present its per-install token; rows are namespaced by the
+    // token's hash, so a caller only ever sees its OWN conversations.
+    const token = request.headers.get("x-sync-token") ?? "";
+    if (token.length < 16) {
+      return NextResponse.json({ error: "Missing sync token." }, { status: 401 });
+    }
+    const tokenHash = await sha256Hex(token);
+    const prefix = `${tokenHash.slice(0, 16)}:`;
     const versionsParam = request.nextUrl.searchParams.get("versions") ?? "{}";
     let clientVersions: Record<string, number> = {};
     try {
@@ -116,8 +125,12 @@ export async function GET(request: NextRequest) {
 
     const updates: SyncUpdate[] = [];
     for (const row of cache.values()) {
-      if ((clientVersions[row.id] ?? -1) < row.version) {
-        updates.push(toUpdate(row));
+      if (!row.id.startsWith(prefix)) continue; // another user's namespace
+      const ownId = row.id.slice(prefix.length);
+      if ((clientVersions[ownId] ?? -1) < row.version) {
+        const update = toUpdate(row);
+        update.id = ownId;
+        updates.push(update);
       }
     }
 
@@ -129,6 +142,14 @@ export async function GET(request: NextRequest) {
     console.error("[/api/sync GET] failed:", error);
     return NextResponse.json({ error: "Cloud sync is unavailable right now." }, { status: 500 });
   }
+}
+
+/** SHA-256 hex digest (the sync token's namespace key). */
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 interface PushConversation {
@@ -166,6 +187,15 @@ export async function POST(request: NextRequest) {
 
   try {
     await ensureCacheLoaded();
+    // SYNC TOKEN GATE (audit 6.4): rows are stored under
+    // `<tokenHash-prefix>:<conversationId>` — one caller's data can never
+    // be read or overwritten by another.
+    const token = request.headers.get("x-sync-token") ?? "";
+    if (token.length < 16) {
+      return NextResponse.json({ error: "Missing sync token." }, { status: 401 });
+    }
+    const tokenHash = await sha256Hex(token);
+    const prefix = `${tokenHash.slice(0, 16)}:`;
     const acks: { id: string; version: number; updatedAt: string }[] = [];
 
     for (const raw of body.conversations as PushConversation[]) {
@@ -179,11 +209,12 @@ export async function POST(request: NextRequest) {
       const mode = raw.mode === "code" ? "code" : "agent";
       if (messages.length > 1_500_000) continue; // ~1.5 MB safety cap per row
 
-      const existing = cache.get(id);
+      const namespacedId = prefix + id;
+      const existing = cache.get(namespacedId);
       const nextVersion = (existing?.version ?? 0) + 1;
 
       const row = await db.cloudConversation.upsert({
-        where: { id },
+        where: { id: namespacedId },
         update: {
           title,
           group,
@@ -193,7 +224,7 @@ export async function POST(request: NextRequest) {
           deletedAt: deleted ? new Date() : null,
         },
         create: {
-          id,
+          id: namespacedId,
           title,
           group,
           separator,
@@ -208,12 +239,14 @@ export async function POST(request: NextRequest) {
         row.version === nextVersion
           ? row
           : await db.cloudConversation.update({
-              where: { id },
+              where: { id: namespacedId },
               data: { version: nextVersion },
             });
 
       const cached = toCached(saved);
-      cache.set(id, cached);
+      cache.set(namespacedId, cached);
+      // The ack carries the caller's OWN id — namespacing is invisible to
+      // the client.
       acks.push({ id, version: cached.version, updatedAt: cached.updatedAt.toISOString() });
     }
 

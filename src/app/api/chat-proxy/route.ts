@@ -209,6 +209,14 @@ export async function GET(
     );
   }
 
+  // RATE LIMIT (pre-launch audit 6.1): 60 relayed GETs per IP per minute —
+  // the proxy must never become a free scraping / amplification relay.
+  {
+    const { checkRateLimit, clientIpFrom, tooManyRequests } = await import("@/lib/rate-limit");
+    const rl = checkRateLimit(`chat-proxy-get:${clientIpFrom(request)}`, 60, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
+
   const forwardHeaders: Record<string, string> = {
     Accept: "application/json, text/plain, */*",
   };

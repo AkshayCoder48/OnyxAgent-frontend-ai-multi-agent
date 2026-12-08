@@ -231,6 +231,29 @@ export const authService = {
     await wipeUserData(userId);
     setVault(null);
     void evictAllE2BClients();
+    // COMPLETE WIPE (pre-launch audit 12.3): account deletion must also
+    // clear everything OUTSIDE Dexie — the browser's private filesystem
+    // (OPFS workspaces/uploads) and every auth/session artifact in web
+    // storage. Best-effort per surface; a failure in one never aborts the
+    // rest of the wipe.
+    try {
+      if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
+        const root = await navigator.storage.getDirectory();
+        for await (const name of root.keys()) {
+          await root.removeEntry(name, { recursive: true }).catch(() => undefined);
+        }
+      }
+    } catch {
+      // OPFS unavailable — nothing to wipe.
+    }
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.clear();
+        window.sessionStorage.clear();
+      }
+    } catch {
+      // storage blocked — nothing to wipe.
+    }
   },
 
   isVaultUnlocked,

@@ -623,10 +623,15 @@ describe("defaultPermissionFor (arg-aware sensitivity)", () => {
     expect(defaultPermissionFor("get_env_var", { name: "X" })).toBe("allowed");
   });
 
-  it("composio execution and e2b deletes are allowed by default (no-approvals directive)", () => {
-    expect(defaultPermissionFor("composio_execute_tool", { toolName: "SLACK_SEND_MESSAGE", args: {} })).toBe("allowed");
-    expect(defaultPermissionFor("delete_file", { path: "a.txt" })).toBe("allowed");
-    expect(defaultPermissionFor("delete_folder", { path: "d" })).toBe("allowed");
+  it("composio execution and e2b deletes require approval by default (pre-launch security audit override)", () => {
+    // The old no-approvals directive made every tool allowed; the
+    // pre-launch security audit (8.2) flipped the irreversible/external
+    // buckets — composio actions execute in third-party apps and
+    // delete_file/delete_folder are irreversible — to approval_required.
+    // Users can still loosen them via the global policy in Settings.
+    expect(defaultPermissionFor("composio_execute_tool", { toolName: "SLACK_SEND_MESSAGE", args: {} })).toBe("approval_required");
+    expect(defaultPermissionFor("delete_file", { path: "a.txt" })).toBe("approval_required");
+    expect(defaultPermissionFor("delete_folder", { path: "d" })).toBe("approval_required");
   });
 });
 

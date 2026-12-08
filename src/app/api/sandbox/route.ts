@@ -1546,13 +1546,36 @@ interface RequestBody {
  *  placeholder. */
 const ENV_KEY_SENTINEL = "USE_SERVER_ENV";
 
-function resolveApiKey(clientKey: unknown): string {
+function resolveApiKey(clientKey: unknown, req?: Request): string {
   const k = typeof clientKey === "string" ? clientKey.trim() : "";
   // Real client-held key (vault/localStorage) wins.
   if (k && k !== ENV_KEY_SENTINEL) return k;
-  // Otherwise fall back to the server's env key when configured.
+  // SERVER-KEY GATE (pre-launch audit 2.1): the env key is the operator's
+  // credential — before ANY caller can spend it, the request must prove it
+  // comes from THIS app. A browser call carries a same-origin Origin
+  // header; a non-browser caller passes the operator's APP_ACCESS_TOKEN.
+  // Anonymous cross-site or curl use of the shared key is refused — this
+  // was the reported pre-launch hole (arbitrary shell exec on the server's
+  // E2B account).
   const envKey = process.env.E2B_API_KEY?.trim();
-  if (envKey) return envKey;
+  if (envKey) {
+    const appToken = process.env.APP_ACCESS_TOKEN?.trim();
+    if (appToken && req?.headers.get("x-app-token") === appToken) return envKey;
+    const origin = req?.headers.get("origin") ?? null;
+    if (!origin) {
+      // Non-browser caller with no token configured — self-hosted
+      // single-user default (documented). Production operators set
+      // APP_ACCESS_TOKEN to close this.
+      if (!appToken) return envKey;
+      return k;
+    }
+    const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";
+    const self = new Set([`https://${host}`, `http://${host}`]);
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+    if (appUrl) self.add(appUrl);
+    if (self.has(origin.replace(/\/+$/, ""))) return envKey;
+    return k; // a foreign Origin is trying to spend the server key
+  }
   // Neither — return whatever we got so the SDK surfaces a proper error.
   return k;
 }
@@ -1647,7 +1670,10 @@ export async function GET(req: NextRequest): Promise<Response> {
   // Key via header (the Task 41 fetch-based SSE reader) OR the legacy URL
   // param (old cached bundles). The header keeps the E2B key out of server
   // access logs entirely.
-  const apiKey = resolveApiKey(url.searchParams.get("key") ?? req.headers.get("x-e2b-key"));
+  const apiKey = resolveApiKey(
+    url.searchParams.get("key") ?? req.headers.get("x-e2b-key"),
+    req,
+  );
   if (!apiKey) {
     return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
   }
@@ -1810,8 +1836,9 @@ export async function POST(req: NextRequest) {
 
   const { action, args = {}, conversationId = null, sandboxMode = "shared", sandboxId: clientSandboxId } = body;
 
-  // Resolve the E2B key: client-held key → server env fallback.
-  const apiKey = resolveApiKey(body.apiKey);
+  // Resolve the E2B key: client-held key → server env fallback (gated by
+  // the same-origin/app-token check inside resolveApiKey — audit 2.1).
+  const apiKey = resolveApiKey(body.apiKey, req);
 
   if (!apiKey) {
     return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
@@ -2624,7 +2651,7 @@ export async function POST(req: NextRequest) {
         const path = normalizePath(args.path as string);
         try {
           const result = await sandbox.commands.run(
-            `grep -rni --include='*' -m 50 '${query.replace(/'/g, "'\\''")}' ${path} 2>/dev/null | head -50`,
+            `grep -rni --include='*' -m 50 '${query.replace(/'/g, "'\\''")}' '${path.replace(/'/g, "'\\''")}' 2>/dev/null | head -50`,
             { cwd: DEFAULT_CWD, timeoutMs: 15000 },
           );
           return NextResponse.json({
@@ -2637,7 +2664,7 @@ export async function POST(req: NextRequest) {
             evictCacheEntry(sandboxMode, key);
             const fresh = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
             const result = await fresh.commands.run(
-              `grep -rni --include='*' -m 50 '${query.replace(/'/g, "'\\''")}' ${path} 2>/dev/null | head -50`,
+              `grep -rni --include='*' -m 50 '${query.replace(/'/g, "'\\''")}' '${path.replace(/'/g, "'\\''")}' 2>/dev/null | head -50`,
               { cwd: DEFAULT_CWD, timeoutMs: 15000 },
             );
             return NextResponse.json({

@@ -745,6 +745,9 @@ export async function wipeUserData(userId: string): Promise<void> {
       await d.chart_specs.where("message_id").anyOf(messageIds).delete();
     }
     await d.conversation_shares.where("conversation_id").anyOf(conversationIds).delete();
+    // Agent todo lists are keyed by CONVERSATION (no user_id index) — they
+    // ride the conversation cascade (pre-launch audit 12.3).
+    await d.todo_lists.where("conversation_id").anyOf(conversationIds).delete();
     // Projects data layer (v4): search-index rows and approval requests
     // that belong to this user's conversations (covers general-chat
     // approvals whose project_id is null, and indexed messages of both
@@ -768,6 +771,24 @@ export async function wipeUserData(userId: string): Promise<void> {
   await d.mcp_servers.where("user_id").equals(userId).delete();
   await d.custom_tools.where("user_id").equals(userId).delete();
   await d.skills.where("user_id").equals(userId).delete();
+  // COMPLETE WIPE (pre-launch audit 12.3): every remaining table that
+  // carries this user's data — background-run rows, scheduled tasks and
+  // interrupted-turn bookkeeping. Defensive optional access: a table added
+  // by a newer schema version (or absent in an old one) must never abort
+  // the wipe.
+  await Promise.all(
+    [
+      d.detached_runs.where("user_id").equals(userId).delete(),
+      (d as unknown as { scheduled_tasks?: { where: (k: string) => { equals: (v: string) => { delete: () => Promise<void> } } } })
+        .scheduled_tasks?.where("user_id")
+        .equals(userId)
+        ?.delete(),
+      (d as unknown as { interrupted_turns?: { where: (k: string) => { equals: (v: string) => { delete: () => Promise<void> } } } })
+        .interrupted_turns?.where("user_id")
+        .equals(userId)
+        ?.delete(),
+    ].map((p) => p.catch(() => undefined)),
+  );
   await d.conversations.where("user_id").equals(userId).delete();
   await d.users.delete(userId);
 }

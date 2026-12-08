@@ -453,6 +453,25 @@ export const useTerra = create<TerraState>()((set, get) => {
 
   /* ---------------- cloud sync ------------------------------------- */
 
+  /** PER-INSTALL SYNC TOKEN (pre-launch audit 6.4 — cross-user data): the
+   *  cloud store namespaces every row under this token's hash. Generated
+   *  once, kept in localStorage, sent on every sync call — the server
+   *  refuses calls without it and only ever returns rows from the SAME
+   *  namespace, so one user's synced conversations can never be read by
+   *  another. */
+  const syncTokenHeaders = (): Record<string, string> => {
+    try {
+      let token = window.localStorage.getItem("terra:sync-token");
+      if (!token) {
+        token = `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, "");
+        window.localStorage.setItem("terra:sync-token", token);
+      }
+      return { "x-sync-token": token };
+    } catch {
+      return {};
+    }
+  };
+
   const doPull = async (): Promise<void> => {
     const state = get();
     if (!state.booted) return;
@@ -461,7 +480,10 @@ export const useTerra = create<TerraState>()((set, get) => {
       const versions: Record<string, number> = {};
       for (const c of state.conversations) versions[c.id] = c.version;
       const query = encodeURIComponent(JSON.stringify(versions));
-      const response = await fetch(`/api/sync?versions=${query}`, { cache: "no-store" });
+      const response = await fetch(`/api/sync?versions=${query}`, {
+        cache: "no-store",
+        headers: syncTokenHeaders(),
+      });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = (await response.json()) as {
         updates?: {
@@ -580,7 +602,7 @@ export const useTerra = create<TerraState>()((set, get) => {
       ];
       const response = await fetch("/api/sync", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...syncTokenHeaders() },
         body: JSON.stringify({ conversations: payload }),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

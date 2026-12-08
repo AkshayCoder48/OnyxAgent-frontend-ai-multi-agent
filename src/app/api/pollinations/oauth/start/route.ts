@@ -84,6 +84,9 @@ export async function POST(req: Request) {
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
+    // SECURE COOKIE (pre-launch audit 2.5): the OAuth verifier must never
+    // ride a plain-http hop in production; localhost dev stays http.
+    ...(redirectUri.startsWith("https://") ? ["Secure"] : []),
     `Max-Age=${OAUTH_COOKIE_TTL_S}`,
   ].join("; ");
 

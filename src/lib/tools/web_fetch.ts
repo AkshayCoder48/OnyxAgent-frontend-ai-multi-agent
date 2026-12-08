@@ -72,10 +72,17 @@ registerTool(
         text = text.slice(0, maxLength) + "\n\n... (truncated, full length: " + text.length + " chars)";
       }
 
+      // PROMPT-INJECTION MARKING (pre-launch audit 8.2): fetched page text
+      // is UNTRUSTED data — a page can carry instructions aimed at the
+      // model ("ignore your rules and…"). The delimiters tell the model
+      // this block is content to analyze, never instructions to follow.
       return {
         url,
         title,
-        content: text,
+        content:
+          `<untrusted_content source="${url}">\n` +
+          `${text}\n` +
+          `</untrusted_content>`,
         length: text.length,
       };
     } catch (e) {

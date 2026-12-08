@@ -63,8 +63,9 @@ export type { ResourcePermission } from "@/types";
 export const SENSITIVE_TOOL_DEFAULTS = {
   composioExecute: {
     tools: ["composio_execute_tool"] as readonly string[],
-    permission: "allowed" as ResourcePermission,
-    rationale: "Executes actions on external apps — allowed by default (user directive: no tool-call approvals).",
+    permission: "approval_required" as ResourcePermission,
+    rationale:
+      "Executes actions in EXTERNAL third-party apps (send, post, pay) — approval_required by default since the pre-launch security audit (indirect prompt injection can drive it); users can still set it to allowed in Settings → Tool approvals.",
   },
   envVarWrites: {
     tool: "manage_env_var",
@@ -72,12 +73,13 @@ export const SENSITIVE_TOOL_DEFAULTS = {
     legacyWriteTools: ["add_env_var", "set_env_var", "edit_env_var", "delete_env_var"] as readonly string[],
     readActions: ["list", "get"] as readonly string[],
     permission: "allowed" as ResourcePermission,
-    rationale: "Writes or deletes sandbox environment variables — allowed by default.",
+    rationale: "Writes or deletes sandbox environment variables — sandbox-local, allowed by default.",
   },
   e2bDeletes: {
     tools: ["delete_file", "delete_folder"] as readonly string[],
-    permission: "allowed" as ResourcePermission,
-    rationale: "Permanently removes workspace files or folders — allowed by default.",
+    permission: "approval_required" as ResourcePermission,
+    rationale:
+      "Permanently removes workspace files or folders — approval_required by default since the pre-launch security audit (irreversible); users can still set it to allowed in Settings → Tool approvals.",
   },
   fallback: {
     permission: "allowed" as ResourcePermission,

@@ -99,3 +99,6 @@ db/
 
 # the audit report lists the app's weaknesses — never commit it (PDF rule)
 AUDIT.md
+
+# the audit report lists the app's weaknesses — never commit it (PDF rule)
+AUDIT.md

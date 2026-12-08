@@ -87,12 +87,27 @@ export function appApiKey(): string | null {
 
 /** Canonical public origin: NEXT_PUBLIC_APP_URL when set (production), else
  *  derived from the request (proto/host headers — works behind the preview
- *  gateway and local dev). */
+ *  gateway and local dev). HOST-HEADER POISONING GUARD (pre-launch audit
+ *  5.5): in production a derived origin is only honored when its host is
+ *  explicitly allowlisted via ALLOWED_HOSTS (comma-separated) — otherwise
+ *  the env URL is required, so a forged Host header can never steer the
+ *  OAuth redirect_uri to an attacker-controlled callback. */
 export function publicOrigin(req: Request): string {
   const envUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
   if (envUrl) return envUrl.replace(/\/+$/, "");
   const h = new Headers(req.headers);
   const forwardedHost = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost:3000";
+  if (process.env.NODE_ENV === "production") {
+    const allowed = (process.env.ALLOWED_HOSTS ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (!allowed.includes(forwardedHost.toLowerCase())) {
+      throw new Error(
+        "Set NEXT_PUBLIC_APP_URL (or ALLOWED_HOSTS) — refusing to build the OAuth redirect from an unverified Host header.",
+      );
+    }
+  }
   const proto =
     h.get("x-forwarded-proto") ??
     (forwardedHost.startsWith("localhost") || forwardedHost.startsWith("127.") ? "http" : "https");
