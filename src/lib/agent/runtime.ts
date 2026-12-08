@@ -3599,9 +3599,14 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         round -= 1; // the challenge re-enters this round number
         continue;
       }
-      // If the content is empty (e.g. aborted before any text arrived),
-      // use a minimal placeholder so the DB row isn't empty.
-      const finalContent = roundResult.content || (roundResult.aborted ? "" : "");
+      // If the content is empty, fall back to the LAST round that produced
+      // text (the disappearing-response fix): a completion-challenge round
+      // (or a provider quirk) can return empty content while EARLIER
+      // rounds already streamed the answer — the final save must persist
+      // that text, never an empty row that replaces the live message on
+      // rehydrate. Same rule the safety-ceiling path applies.
+      const finalContent =
+        roundResult.content || lastAssistantContent || (roundResult.aborted ? "" : "");
       // Use accumulated assistantParts (correct multi-round ordering) if
       // available, otherwise fall back to buildAssistantParts.
       const finalParts = assistantParts.length > 0

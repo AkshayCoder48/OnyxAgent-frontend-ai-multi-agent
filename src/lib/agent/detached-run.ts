@@ -46,6 +46,7 @@ import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
 import { clearDetachedActive, markDetachedActive } from "@/lib/agent/detached-active";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { notifyConversationsChanged } from "@/lib/chat-events";
+import { logInfo } from "@/lib/client-logger";
 
 // ---------------------------------------------------------------------------
 // Run config (what gets written to /home/user/.onyx/agent/run.json)
@@ -640,6 +641,18 @@ export interface AdoptDetachedRunInput {
    *  repainted the tail-less copy). The adoption loop drains the SSE
    *  bridge first, so the store is complete by the time this fires. */
   flushBeforeLand?: () => Promise<void>;
+  /** LIVE-STATE SOURCE (the "response replaced ~0.5s after it landed" fix):
+   *  reads the execution store's CURRENT streamed assistant message —
+   *  fresher than any Dexie round-trip (flushBeforeLand's write is
+   *  best-effort and can silently skip: a Dexie hiccup, an early store
+   *  flag settle). The landing treats it as an INDEPENDENT evidence
+   *  source so an empty row + an empty history fetch can never erase
+   *  what the user just watched stream. */
+  getLiveStreamedState?: () => {
+    content: string;
+    thinking: string;
+    parts: import("@/types").MessagePart[];
+  } | null;
 }
 
 /** One structured event from the runner's replay log (agent_events.jsonl),
@@ -1513,6 +1526,69 @@ export function assembleToolPartsFromEvents(
 /** Terminal landing shared by adoptDetachedRun: fetch the full history,
  *  convert the new slice, write it into the bubble (or append), settle the
  *  Dexie row + store + pause-exemption flag. */
+// ── STREAMED-EVIDENCE MERGE (the "response replaced ~0.5s after landing"
+//    fix) ──────────────────────────────────────────────────────────────────
+//
+// The landing's preserve-the-streamed-message rule used to read ONE source:
+// the bubble's Dexie row. That row is written by the throttled checkpointer
+// (~2.5s) and flushed once by flushBeforeLand — but that flush is
+// best-effort and can silently skip, and a FAST run can complete before the
+// FIRST throttled tick ever fired. An empty row + an empty/failed history
+// fetch then landed the no-response placeholder line over
+// a full answer the user had just watched stream. The fix: the execution
+// store (what the UI actually rendered) is an independent evidence source,
+// and the landing keeps the richest of each field.
+
+/** One source's snapshot of the streamed assistant message. */
+export interface StreamedEvidence {
+  content: string;
+  thinking: string;
+  parts: import("@/types").MessagePart[];
+}
+
+/** Field-wise keep-the-richest merge of the row's and the live store's
+ *  streamed state. All-empty inputs mean NO evidence → null (the honest
+ *  empty-response line stays reachable exactly then). Exported for the
+ *  landing-regression suite. */
+export function mergeStreamedEvidence(
+  row: StreamedEvidence | null,
+  live: StreamedEvidence | null,
+): StreamedEvidence | null {
+  const evidenceless = (e: StreamedEvidence) =>
+    !e.content.trim() && !e.thinking.trim() && e.parts.length === 0;
+  if (row && live) {
+    if (evidenceless(row) && evidenceless(live)) return null;
+    if (evidenceless(live)) return row;
+    if (evidenceless(row)) return live;
+    return {
+      content: live.content.length >= row.content.length ? live.content : row.content,
+      thinking: live.thinking.length >= row.thinking.length ? live.thinking : row.thinking,
+      parts: live.parts.length >= row.parts.length ? live.parts : row.parts,
+    };
+  }
+  const single = row ?? live;
+  if (!single || evidenceless(single)) return null;
+  return single;
+}
+
+/** Read the caller's live streamed state defensively — a throwing getter
+ *  must never break the landing. */
+function readLiveStreamedEvidence(
+  input: AdoptDetachedRunInput,
+): StreamedEvidence | null {
+  try {
+    const live = input.getLiveStreamedState?.();
+    if (!live) return null;
+    return {
+      content: (live.content ?? "").trim(),
+      thinking: (live.thinking ?? "").trim(),
+      parts: live.parts ?? [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function landDetachedRun(
   input: AdoptDetachedRunInput,
   row: DetachedRunRow,
@@ -1523,11 +1599,14 @@ async function landDetachedRun(
   let history: SandboxHistoryMessage[] = [];
   let sandboxTodos: unknown[] | null = null;
   if (client) {
-    // RETRY (the missing-final-message fix): a single transient failure —
-    // the sandbox pausing at the landing moment, a cold auto-resume, a
-    // proxy blip — must never conclude "the run finished without a final
-    // message". One retry after a short delay.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // RETRY (the missing-final-message fix): a transient failure — the
+    // sandbox pausing at the landing moment, a cold auto-resume, a proxy
+    // blip, or a COMPLETED run whose history read came back empty (the
+    // server-side file read failed — history: null on a 200) — must never
+    // conclude "the run finished without a final message". A completed run
+    // ALWAYS wrote chat_history.json before its terminal status, so an
+    // empty read is retried exactly like a throw.
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         if (row.exec_id) {
           // EXEC LANE: the execution's OWN persisted history (its own dir —
@@ -1542,9 +1621,10 @@ async function landDetachedRun(
           history = full.history ?? [];
           sandboxTodos = full.sandboxTodos;
         }
-        break;
+        if (history.length > 0 || finalStatus !== "completed" || attempt === 2) break;
+        await new Promise((r) => setTimeout(r, 700));
       } catch {
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 700));
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 700));
         // best-effort — land what we have
       }
     }
@@ -1636,7 +1716,13 @@ async function landDetachedRun(
   let streamedToolParts: MessagePart[] = [];
   let bubbleContent = "";
   let bubbleThinking = "";
+  // BEST-STATE EVIDENCE (the "~0.5s wipe"): row ∪ live-store, field-wise
+  // richest. The live store is INDEPENDENT of the flushBeforeLand
+  // round-trip — a failed/absent final checkpoint no longer empties the
+  // evidence and fires the no-response line.
+  let bestStreamed: StreamedEvidence | null = null;
   if (input.messageId) {
+    let rowEvidence: StreamedEvidence = { content: "", thinking: "", parts: [] };
     try {
       const { conversationService: cs } = await import("@/lib/services");
       const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
@@ -1644,24 +1730,30 @@ async function landDetachedRun(
       );
       const existingParts =
         ((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? []);
-      bubbleContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
-      bubbleThinking = (
-        (bubbleRow as { thinking?: string | null } | null)?.thinking ?? ""
-      ).trim();
+      const rowContent = ((bubbleRow as { content?: string } | null)?.content ?? "").trim();
       // The reasoning ALSO lives in thinking PARTS (the live stream's
       // shape) — a bubble can hold zero thinking-string and still carry
       // full reasoning blocks as parts (appendThinkingDelta writes those).
+      let rowThinking = (
+        (bubbleRow as { thinking?: string | null } | null)?.thinking ?? ""
+      ).trim();
       const partThinking = existingParts
         .filter((p) => p.type === "thinking")
         .map((p) => (p.content ?? "").trim())
         .join("");
-      if (partThinking.length > bubbleThinking.length) bubbleThinking = partThinking;
-      streamedToolParts = existingParts.filter((p) => p.type === "tool");
-      if (!hasAssistantText && (bubbleContent || existingParts.length > 0)) {
-        preserveExisting = true;
-      }
+      if (partThinking.length > rowThinking.length) rowThinking = partThinking;
+      rowEvidence = { content: rowContent, thinking: rowThinking, parts: existingParts };
     } catch {
-      // best-effort — fall through to the conversion
+      // best-effort — the live store below is an independent source
+    }
+    bestStreamed = mergeStreamedEvidence(rowEvidence, readLiveStreamedEvidence(input));
+    if (bestStreamed) {
+      bubbleContent = bestStreamed.content;
+      bubbleThinking = bestStreamed.thinking;
+      streamedToolParts = bestStreamed.parts.filter((p) => p.type === "tool");
+    }
+    if (!hasAssistantText && (bubbleContent || (bestStreamed?.parts.length ?? 0) > 0)) {
+      preserveExisting = true;
     }
   }
 
@@ -1799,6 +1891,23 @@ async function landDetachedRun(
     content = [...(content.trim() ? [content.trim()] : []), stopNote].join("\n\n");
   }
 
+  // STRUCTURED LANDING DIAGNOSTICS (PRD §8) — metadata only, never content.
+  logInfo("bg-run", finalStatus === "completed" ? "TASK_COMPLETED" : "TASK_FAILED", {
+    context: {
+      run_id: row.id,
+      conversation_id: input.conversationId,
+      user_id: input.userId,
+      status: finalStatus,
+      preserve_existing: preserveExisting,
+      has_history_text: hasAssistantText,
+      history_len: history.length,
+      live_content_len: bestStreamed?.content.length ?? 0,
+      content_len: content.length,
+      parts: parts.length,
+      exec_id: row.exec_id ?? "",
+    },
+  });
+
   // The tool calls the landing persists into the Dexie tool_calls table
   // (the FILES footer / tool history). In the preserve path they come from
   // the bubble's OWN streamed parts — the history conversion is empty by
@@ -1857,11 +1966,13 @@ async function landDetachedRun(
       if (preserveExisting) {
         // SETTLE IN PLACE (the never-wipe rule): the bubble's streamed
         // content, reasoning blocks and tool cards ARE the run's real final
-        // state — keep them exactly as they streamed. Only the streaming
-        // flag + the generation summary change; the failure flag honestly
-        // marks a backend-confirmed failure (no synthetic copy on top of
-        // real content).
-        await conversationService.updateMessage(input.messageId, {
+        // state. The row is written from the MERGED evidence (row ∪ live
+        // store): when the final checkpoint landed, this is a no-op rewrite
+        // of identical data; when flushBeforeLand silently skipped (the
+        // reported 0.5s wipe), it REPAIRS the stale row with the full
+        // streamed state instead of settling a truncated copy forever.
+        // The failure flag honestly marks a backend-confirmed failure.
+        const patch: Record<string, unknown> = {
           is_streaming: false,
           generation: {
             startedAt: row.started_at,
@@ -1870,7 +1981,13 @@ async function landDetachedRun(
             failed: finalStatus === "failed",
           },
           exec_summary: execSummary ?? undefined,
-        } as never);
+        };
+        if (bestStreamed) {
+          patch.content = bestStreamed.content;
+          patch.parts = bestStreamed.parts;
+          if (bestStreamed.thinking.trim()) patch.thinking = bestStreamed.thinking;
+        }
+        await conversationService.updateMessage(input.messageId, patch as never);
       } else {
         // LAND IN PLACE — rewrite the streaming placeholder bubble into the
         // finished message (tool parts + final text + thinking + generation

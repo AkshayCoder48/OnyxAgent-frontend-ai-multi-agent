@@ -971,6 +971,19 @@ export function useChat(options: UseChatOptions = {}) {
           execution.processor.flush();
           await checkpointStreamed.flushNow(bubbleId);
         },
+        // LIVE-STATE SOURCE (the 0.5s-wipe fix): the landing reads the
+        // in-memory streamed message directly — independent of the
+        // flushBeforeLand Dexie round-trip, which is best-effort.
+        getLiveStreamedState: () => {
+          const msgs = execution.store.getState().messages;
+          const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+          if (!mine) return null;
+          return {
+            content: mine.content ?? "",
+            thinking: mine.thinking ?? "",
+            parts: (mine.parts ?? []) as import("@/types").MessagePart[],
+          };
+        },
         onEvent: (ev) => {
           feed(ev);
           dispatchBridgeCall(ev);
@@ -1769,6 +1782,19 @@ export function useChat(options: UseChatOptions = {}) {
             execution.processor.flush();
             await checkpointStreamed.flushNow(bubble?.id ?? null);
           };
+          // LIVE-STATE SOURCE (the 0.5s-wipe fix) — same contract as the
+          // live send lane: the landing reads the replayed in-memory
+          // streamed message as independent landing evidence.
+          const getLiveStreamedState = () => {
+            const msgs = execution.store.getState().messages;
+            const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+            if (!mine) return null;
+            return {
+              content: mine.content ?? "",
+              thinking: mine.thinking ?? "",
+              parts: (mine.parts ?? []) as import("@/types").MessagePart[],
+            };
+          };
           // BROWSER BRIDGE on reattach: a bridged call the model made before
           // the refresh (an ask_user mid-question) replays through the SSE
           // stream — the executor's dedup skips answered calls, unanswered
@@ -1786,6 +1812,7 @@ export function useChat(options: UseChatOptions = {}) {
             conversationId: turnId,
             messageId: bubble?.id ?? null,
             sandboxId: liveRow?.sandbox_id ?? fallbackRef?.sandboxId ?? null,
+            getLiveStreamedState,
             // HUB-OWNED CANCELLATION — NOT the effect closure's `cancelled`
             // flag. On a cold reload the conversation store hydrates AFTER
             // this effect first ran; the dep flip fires the cleanup (which
