@@ -555,6 +555,11 @@ export function useWordTypewriter(
 
       // Re-attach jump-ahead: a huge LIVE backlog (missed the live stream)
       // skips ahead instantly — only the tail cascades.
+      //
+      // LIVE-INSTANT CONTRACT (real-time latency pass 2026-12-08): callers
+      // that pass `jumpTokens: 0` make this the DEFAULT live path — every
+      // arrived word reveals immediately and the fade is pure CSS, so the
+      // UI can never lag or dump the provider's real stream.
       if (backlog > jumpTokens && active) {
         const jumpTo = total - jumpTokens;
         let c = 0;

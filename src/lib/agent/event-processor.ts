@@ -59,15 +59,17 @@ function scheduleSearchIndexingFor(conversationId: string | null): void {
  * handler — see the preserved comments.
  */
 
-/** STREAM-START GATE: one-time visual pause before a response begins
- *  visibly streaming — the request itself is never delayed. (Timeline PRD
- *  speed pass: 300ms → 120ms — “a bit faster, lower delay”.) */
 /** How long after the FIRST replayed event the live edge is declared —
  * the SSE bridge forwards the whole historical backlog in one connect burst
  * (the server's first poll), after which events arrive as they happen. */
 const HYDRATION_LIVE_EDGE_MS = 1800;
 
-const STREAM_START_DELAY_MS = 120;
+/** STREAM-START GATE: a hold before the FIRST flush of a message. Was
+ *  120ms (a deliberate visual pause) — 0ms since the 2026-12-08
+ *  real-time latency pass: the first visible text must appear the
+ *  moment it arrives ("artificial buffering: 0ms"). The gate mechanism
+ *  itself stays so flush() semantics are unchanged. */
+const STREAM_START_DELAY_MS = 0;
 
 export interface AgentEventProcessorOptions {
   /** The execution's headless chat store — the message-state target. */

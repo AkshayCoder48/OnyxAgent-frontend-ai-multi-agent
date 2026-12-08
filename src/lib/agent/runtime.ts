@@ -66,6 +66,7 @@ import {
 } from "@/lib/utils/retry";
 import { promptKb } from "@/lib/agent/tool-digest";
 import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wait";
+import { TurnPerf } from "@/lib/agent/turn-perf";
 import { conversationService, settingsService } from "@/lib/services";
 import { mergeSandboxEnvVars } from "./sandbox-env";
 import { clearSkipWait, getSkipWaitRace } from "@/lib/agent/skip-wait";
@@ -2084,7 +2085,11 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // subsequent text deltas onto the wrong message. With generation_id, the
   // stale event is silently dropped.
   const generationId = opts.generationId ?? nanoid();
-  const emit = wrapEmitWithGenerationId(opts.emit, generationId);
+  // LATENCY INSTRUMENTATION (Real-Time Performance PRD §9): observes the
+  // emit stream (first tokens, tool counts, completion) without altering
+  // events. No-op unless the user opted in via localStorage "onyx:perf".
+  const perf = new TurnPerf();
+  const emit = perf.instrumented(wrapEmitWithGenerationId(opts.emit, generationId));
 
   // Lazily load the user's decrypted E2B sandbox API key + env-var dict
   // from the settings service. The runtime is the single source of truth
@@ -2552,6 +2557,7 @@ ${genuiThemePromptBlock(readChatTheme())}`;
     `[agent] system prompt: ${promptKb(enhancedSystemPrompt)}KB ` +
       `(tools=${registeredTools.length}, digest=${enhancedSystemPrompt.includes("## TOOL DIGEST") ? "injected" : "MISSING"})`,
   );
+  perf.markContextReady();
 
   // CONTEXT WINDOW MANAGEMENT — the Onyx Context Manager (Infinite Context
   // PRD §3–§14): history is no longer a crude fixed slice. The FULL text
@@ -2932,6 +2938,14 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       .catch(() => undefined);
   };
 
+  // ROUND-BOUNDARY CHECKPOINT CHAIN (latency pass 2026-12-08): the
+  // per-round Dexie checkpoint writes are ORDERED but never awaited by
+  // the loop — the next provider round starts the moment tools finish,
+  // not after IndexedDB settles. The final save below remains the
+  // awaited authority; each chained write upserts the SAME stable row, so
+  // crash-recovery still shows every completed round.
+  let checkpointChain: Promise<void> = Promise.resolve();
+
   while (round < ROUND_HARD_CEILING) {
     round += 1;
     roundStartTimes[round] = Date.now();
@@ -3004,6 +3018,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
 
     let roundResult: RoundResult;
     const roundAttemptStart = Date.now();
+    perf.roundStart();
     try {
       roundResult = await streamRound({
         messages,
@@ -3025,6 +3040,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           latencyMs: Date.now() - roundAttemptStart,
         });
       }
+      perf.roundEnd();
     } catch (err) {
       // USER STOP ≠ ERROR (AbortError fix): the Stop button aborts the
       // fetch mid-read; Chrome rejects the pending read with
@@ -3613,6 +3629,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // so a turn interrupted mid-stream (tab closed / refreshed) never
       // produces a second assistant row for the same execution — the final
       // save simply settles the existing checkpoint.
+      //
+      // DRAIN THE CHAIN FIRST (latency pass 2026-12-08): the round-boundary
+      // checkpoints are fire-and-forget — wait for any still-pending write
+      // so it can never land AFTER this authoritative settle and flip the
+      // row back to isStreaming.
+      await checkpointChain;
       const savedMessage = await conversationService.saveAgentCheckpoint(
         conversationId,
         opts.userId,
@@ -4406,24 +4428,33 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     // reload shows every completed round (reasoning, tool calls, results)
     // instead of losing the whole turn; the final save settles the same
     // row. Cheap upsert: only runs once per ROUND, not per delta.
-    try {
-      await conversationService.saveAgentCheckpoint(
-        conversationId,
-        opts.userId,
-        assistantMessageId,
-        {
-          content: lastAssistantContent || roundResult.textBeforeTools || "",
-          thinking: lastAssistantThinking || undefined,
-          reasoning: lastAssistantReasoning || undefined,
-          parts: assistantParts,
-          toolCalls: allToolCalls,
-          modelName: lastServedModel,
-          isStreaming: true,
-        },
-      );
-    } catch {
-      // Non-fatal — the next checkpoint or the final save retries.
-    }
+    //
+    // NON-BLOCKING (latency pass 2026-12-08): chained onto
+    // `checkpointChain` — strictly ordered (a slower round-N write can
+    // never overwrite round-N+1's newer snapshot) but NOT awaited, so the
+    // next provider round starts immediately instead of behind an
+    // IndexedDB write.
+    checkpointChain = checkpointChain
+      .then(() =>
+        conversationService.saveAgentCheckpoint(
+          conversationId,
+          opts.userId,
+          assistantMessageId,
+          {
+            content: lastAssistantContent || roundResult.textBeforeTools || "",
+            thinking: lastAssistantThinking || undefined,
+            reasoning: lastAssistantReasoning || undefined,
+            parts: assistantParts,
+            toolCalls: allToolCalls,
+            modelName: lastServedModel,
+            isStreaming: true,
+          },
+        ),
+      )
+      .then(() => undefined)
+      .catch(() => {
+        // Non-fatal — the next checkpoint or the final save retries.
+      });
 
     // Loop back for the next round.
   }

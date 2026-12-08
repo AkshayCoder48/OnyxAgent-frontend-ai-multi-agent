@@ -268,7 +268,17 @@ function TextBubble({
   const { text: revealedText, animating, fadeMs } = useWordTypewriter(
     text,
     Boolean(isStreaming),
-    { identityKey },
+    {
+      identityKey,
+      // REAL-TIME LATENCY PASS (2026-12-08): live text reveals INSTANTLY —
+      // initialDelayMs 0 (no hold) + jumpTokens 0 (every arrived word
+      // reveals immediately; the engine only supplies the per-word CSS
+      // fade, never pacing). The old defaults (180ms hold + 55–260ms per
+      // word + a 32-word jump-ahead) masked the provider's real stream
+      // and made fast answers land as one pre-generated dump.
+      initialDelayMs: 0,
+      jumpTokens: 0,
+    },
   );
 
   // STREAM GRACE: keep the streaming render ~620ms past the reveal so the

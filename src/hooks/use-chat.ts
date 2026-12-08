@@ -452,6 +452,30 @@ export function useChat(options: UseChatOptions = {}) {
        *  re-aim the turn at another conversation. */
       convId?: string | null,
     ): Promise<AgentTurnOptions | null> => {
+      // PARALLEL PREP (real-time latency pass 2026-12-08): settings + the
+      // project-context package are INDEPENDENT of provider resolution —
+      // kick both off NOW (the dynamic imports + Dexie reads overlap the
+      // provider/key work instead of extending the time-to-first-token
+      // sequentially). Both are awaited at their original points below;
+      // neither can reject before that (the awaits attach in the same
+      // tick), so no unhandled-rejection window opens.
+      const settingsPromise = settingsService.get(userId);
+      const contextPromise = (async () => {
+        try {
+          const { buildProjectContextPackage } = await import("@/lib/projects/context-package");
+          const { useProjectsStore } = await import("@/lib/projects/store");
+          const activeProjectId = useProjectsStore.getState().activeProjectId;
+          return await buildProjectContextPackage(
+            convId ?? null,
+            message,
+            activeProjectId ? { projectId: activeProjectId } : {},
+          );
+        } catch {
+          // best-effort — the base system prompt still ships
+          return null;
+        }
+      })();
+
       // Provider resolution — the SAME shared contract as subagents
       // (resolveApiConfig), via
       // lib/agent/provider-resolution (endpoint-migration PRD §2/§8):
@@ -505,39 +529,46 @@ export function useChat(options: UseChatOptions = {}) {
       // per-round routing lives in the foreground runtime, runtime.ts).
       let routerCandidates: RouterCandidate[] | null = null;
       if (providerOverrideId === AUTO_ROUTER_PROVIDER_ID) {
-        const candidates: RouterCandidate[] = [];
-        for (const row of providers) {
-          // ACTIVE rows only — listUsableProviders returns active + inactive
-          // (the guard's contract); routing stays on providers the user
-          // hasn't disabled.
-          if (!row.is_active) continue;
-          const firstModel = row.models?.[0];
-          if (!firstModel || !row.api_key_encrypted) continue;
-          try {
-            const apiKey = await aiProviderService.getDecryptedApiKey(row.id);
-            if (!apiKey) continue;
-            candidates.push({
-              key: row.id,
-              model: firstModel,
-              label: row.name,
-              provider: {
-                baseUrl: row.base_url,
-                apiKey,
-                model: firstModel,
-                modelType: row.model_type,
-                toolsEnabled: row.tools_enabled,
-                noPrefix: (row as { no_prefix?: boolean }).no_prefix ?? false,
-                thinkingEnabled:
-                  (row as { thinking_enabled?: boolean }).thinking_enabled ?? false,
-                disabledParams:
-                  (row as { disabled_params?: string[] }).disabled_params ?? [],
-              },
-            });
-          } catch {
-            // Key decryption failed for THIS provider — skip it; its
-            // siblings still route.
-          }
-        }
+        // PARALLEL KEY DECRYPTION (latency pass): one IndexedDB+crypto
+        // read per candidate, all at once — the old sequential loop paid
+        // their latencies additively before the first provider request.
+        const candidates: RouterCandidate[] = (
+          await Promise.all(
+            providers.map(async (row): Promise<RouterCandidate | null> => {
+              // ACTIVE rows only — listUsableProviders returns active +
+              // inactive (the guard's contract); routing stays on
+              // providers the user hasn't disabled.
+              if (!row.is_active) return null;
+              const firstModel = row.models?.[0];
+              if (!firstModel || !row.api_key_encrypted) return null;
+              try {
+                const apiKey = await aiProviderService.getDecryptedApiKey(row.id);
+                if (!apiKey) return null;
+                return {
+                  key: row.id,
+                  model: firstModel,
+                  label: row.name,
+                  provider: {
+                    baseUrl: row.base_url,
+                    apiKey,
+                    model: firstModel,
+                    modelType: row.model_type,
+                    toolsEnabled: row.tools_enabled,
+                    noPrefix: (row as { no_prefix?: boolean }).no_prefix ?? false,
+                    thinkingEnabled:
+                      (row as { thinking_enabled?: boolean }).thinking_enabled ?? false,
+                    disabledParams:
+                      (row as { disabled_params?: string[] }).disabled_params ?? [],
+                  },
+                };
+              } catch {
+                // Key decryption failed for THIS provider — skip it; its
+                // siblings still route.
+                return null;
+              }
+            }),
+          )
+        ).filter((c): c is RouterCandidate => c !== null);
         if (candidates.length > 1) routerCandidates = candidates;
       }
 
@@ -614,8 +645,9 @@ export function useChat(options: UseChatOptions = {}) {
         };
       }
 
-      // Load user settings (system prompt, auto-approve, etc.)
-      const settings = await settingsService.get(userId);
+      // Load user settings (system prompt, auto-approve, etc.) — kicked off
+      // in parallel with provider resolution above; awaiting now is free.
+      const settings = await settingsPromise;
 
       // System prompt: user override (if enabled) → Onyx AI framework prompt
       // (Onyx AI is the only framework — no selection anymore).
@@ -634,23 +666,12 @@ export function useChat(options: UseChatOptions = {}) {
       // Best-effort: a retrieval failure must never block the turn. The
       // projectId hint covers the FIRST turn of a brand-new project chat
       // (its conversation row is created mid-turn, after this point).
+      // (Latency pass: the import+build ran in PARALLEL with provider
+      // resolution — see settingsPromise above.)
       let finalSystemPrompt = systemPrompt;
-      try {
-        const { buildProjectContextPackage } = await import(
-          "@/lib/projects/context-package"
-        );
-        const { useProjectsStore } = await import("@/lib/projects/store");
-        const activeProjectId = useProjectsStore.getState().activeProjectId;
-        const contextPackage = await buildProjectContextPackage(
-          convId ?? null,
-          message,
-          activeProjectId ? { projectId: activeProjectId } : {},
-        );
-        if (contextPackage) {
-          finalSystemPrompt = `${systemPrompt}\n\n${contextPackage}`;
-        }
-      } catch {
-        // best-effort — the base system prompt still ships
+      const contextPackage = await contextPromise;
+      if (contextPackage) {
+        finalSystemPrompt = `${systemPrompt}\n\n${contextPackage}`;
       }
 
       return {

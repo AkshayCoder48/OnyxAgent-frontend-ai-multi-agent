@@ -78,6 +78,28 @@ function toConfig(row: {
 // two meta-tools. Individual MCP tools are NEVER registered as LLM schemas.
 // ---------------------------------------------------------------------------
 
+/** Per-server discovery connect timeout (real-time latency pass
+ *  2026-12-08): a hung MCP endpoint must never stall the turn's FIRST
+ *  provider request — the old unbounded connect could block round 1
+ *  indefinitely. 5s is generous for a tool-catalog handshake; a timed-out
+ *  server reports its error and its tools stay unavailable THIS turn
+ *  (discovery retries next turn). */
+const MCP_CONNECT_TIMEOUT_MS = 5_000;
+
+/** client.connect() raced against the timeout — the losing side's timer is
+ *  always cleared, so a fast connect never leaks a pending rejection. */
+function connectWithTimeout(client: MCPClient, ms: number): Promise<MCPTool[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    client.connect(),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`connection timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 export async function loadMCPTools(userId: string): Promise<MCPDiscoveryResult[]> {
   // Reset the catalog each turn — stale servers/tools disappear, newly added
   // ones appear (the meta-tools stay registered; they read the catalog live).
@@ -104,7 +126,7 @@ export async function loadMCPTools(userId: string): Promise<MCPDiscoveryResult[]
         headers: server.headers,
       });
       try {
-        const tools = await client.connect();
+        const tools = await connectWithTimeout(client, MCP_CONNECT_TIMEOUT_MS);
         client.disconnect();
         catalog.set(server.name, { server, tools });
         return { server, tools };
