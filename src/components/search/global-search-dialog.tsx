@@ -47,6 +47,7 @@ import {
 } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { useAuthStore, useConversationStore } from "@/stores";
+import { scrollToMessageInActiveWindow } from "@/components/chat/message-window-registry";
 import { useConversations } from "@/hooks";
 import { useActiveProject } from "@/lib/projects/store";
 import {
@@ -86,17 +87,32 @@ export const useGlobalSearchStore = create<GlobalSearchDialogState>((set) => ({
 // ---------------------------------------------------------------------------
 
 /**
- * Scroll the chat thread to a message and briefly highlight it. Polls for
- * the `msg-<id>` element (the thread mounts progressively — older rows are
- * admitted in idle chunks), so it works right after a conversation switch.
- * Reduced-motion users get an instant scroll, no flash. Exported for the
- * project drawer's message hits.
+ * Scroll the chat thread to a message and briefly highlight it. FIRST
+ * routes through the message-window-registry: a virtualized list only
+ * mounts the viewport's window of rows, so the target row usually is not
+ * in the DOM yet — the active virtualizer force-mounts it, scrolls to it
+ * and reports success. The legacy DOM poll remains as the fallback (no
+ * list mounted / jsdom). Reduced-motion users get an instant scroll, no
+ * flash. Exported for the project drawer's message hits.
  */
 export async function revealMessageAnchor(
   messageId: string,
   opts: { timeoutMs?: number } = {},
 ): Promise<boolean> {
   if (typeof document === "undefined") return false;
+  // 1. The virtualized list (when mounted) mounts + scrolls to the row.
+  try {
+    const steered = await scrollToMessageInActiveWindow(messageId);
+    if (steered) {
+      const el = document.getElementById(`msg-${messageId}`);
+      if (el) flashAnchor(el);
+      return true;
+    }
+  } catch {
+    // fall through to the legacy poll
+  }
+  // 2. Legacy: poll for `#msg-<id>` (progressive admission is gone; keep
+  //    the poll for non-virtualized / test environments).
   const timeout = opts.timeoutMs ?? 8000;
   const startedAt = Date.now();
   const el = await new Promise<HTMLElement | null>((resolve) => {
@@ -113,6 +129,15 @@ export async function revealMessageAnchor(
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+  flashAnchor(el);
+  return true;
+}
+
+/** The brief highlight pulse on a revealed anchor row. */
+function flashAnchor(el: HTMLElement): void {
+  const reduced =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (!reduced && typeof el.animate === "function") {
     el.animate(
       [
@@ -122,7 +147,6 @@ export async function revealMessageAnchor(
       { duration: 1600, easing: "ease-out" },
     );
   }
-  return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,10 @@ import { MessageItem } from "./message-item";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
 import { SelectionToolbar } from "@/components/assistant-ui/elements";
 import { useQuoteStore } from "@/stores";
+import {
+  registerMessageWindowController,
+} from "./message-window-registry";
+import { useMessageVirtualizer } from "./message-virtualizer";
 
 interface MessageListProps {
   messages: ChatMessage[];
@@ -119,74 +123,37 @@ function hasResearchPart(message: ChatMessage): boolean {
   );
 }
 
-// ── PROGRESSIVE THREAD MOUNT (tap-lag fix) ─────────────────────────────
-// Opening a long conversation used to mount EVERY message in ONE React
-// commit — an 80-message thread measured a 517ms main-thread long task just
-// for the initial paint (markdown parse + syntax highlighting + tool cards;
-// multi-SECOND on low-end mobile), which made every button tap feel frozen
-// right after switching chats. The list now mounts the newest WINDOW
-// instantly and admits older rows above it in idle-time chunks — the
-// expensive parse work is spread across frames the user is already reading,
-// never blocking the first paint or an in-flight tap.
-const MOUNT_WINDOW_INITIAL = 12;
-const MOUNT_CHUNK = 10;
-
-/** requestIdleCallback with a Safari-safe fallback. */
-function scheduleIdle(cb: () => void): () => void {
-  if (typeof window !== "undefined" && "requestIdleCallback" in window) {
-    const id = window.requestIdleCallback(cb, { timeout: 400 });
-    return () => window.cancelIdleCallback(id);
-  }
-  const t = setTimeout(cb, 32);
-  return () => clearTimeout(t);
-}
-
-function useProgressiveMount(
-  messages: ChatMessage[],
-): { visibleCount: number; total: number } {
-  const total = messages.length;
-  // Reset keyed on the thread's FIRST message id — a conversation switch (or
-  // clear) changes it, while streaming appends/mutations keep it stable.
-  const firstId = messages[0]?.id ?? "";
-  const [state, setState] = React.useState<{ firstId: string; count: number }>(() => ({
-    firstId,
-    count: MOUNT_WINDOW_INITIAL,
-  }));
-  // RENDER-TIME RESET (React's "adjust state when a prop changes" pattern):
-  // resetting in an effect would let the FIRST commit of a new thread run
-  // with the PREVIOUS thread's mounted count — a switch 80→80 mounted all 80
-  // rows of the new conversation in one blocking commit (the exact jank this
-  // hook exists to remove). The render-time setState re-renders before the
-  // commit, so the new thread's first paint is always just the window.
-  if (state.firstId !== firstId) {
-    setState({ firstId, count: MOUNT_WINDOW_INITIAL });
-  }
-  const mountedCount = state.firstId === firstId ? state.count : MOUNT_WINDOW_INITIAL;
-  // Short threads mount whole — no progressive machinery at all.
-  const visibleCount =
-    total <= MOUNT_WINDOW_INITIAL + MOUNT_CHUNK ? total : Math.min(mountedCount, total);
-  // Admit older rows in idle chunks until the whole thread is mounted.
-  React.useEffect(() => {
-    if (visibleCount >= total) return;
-    return scheduleIdle(() => {
-      setState((s) =>
-        s.firstId !== firstId
-          ? s
-          : { firstId: s.firstId, count: Math.min(s.count + MOUNT_CHUNK, total) },
-      );
-    });
-  }, [visibleCount, total, firstId]);
-  return { visibleCount, total };
-}
+// ── MESSAGE VIRTUALIZATION (the large-conversation architectural fix,
+// 2026-12-09) ────────────────────────────────────────────────────────────
+// The controlled experiment (scripts/perf) proved the UI-wide lag is a
+// direct function of MOUNTED MESSAGE COUNT: every row stayed permanently
+// mounted (~300 DOM nodes each), so at N=1000 the sidebar took 709ms to
+// open, idle FPS fell to 14, and single main-thread freezes hit 1.4s; at
+// N=2500+ the progressive-mount never even finished. The list now renders
+// ONLY the measured viewport window (useMessageVirtualizer) between two
+// pixel spacers that keep the scrollbar exact — DOM, memory and per-store-
+// update cost become O(viewport) and stop growing with conversation
+// length. Everything below is preserved: streaming auto-follow (the
+// scroll controller reads scrollHeight, kept truthful by the spacers),
+// entrance animations for live messages, date separators, message
+// grouping, the inline todo panel, msg-<id> anchors, and search-jump (the
+// window is steered through the message-window-registry). In jsdom/SSR —
+// where no scroll parent or viewport can be measured — the virtualizer
+// falls back to rendering ALL rows (the pre-virtualization behavior), so
+// tests and non-DOM environments are unaffected.
 
 export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage }: MessageListProps) {
   const groupPositions = useGroupPositions(messages);
   const setQuote = useQuoteStore((s) => s.setQuote);
-  // PROGRESSIVE MOUNT: the newest `visibleCount` rows render fully; older
-  // rows (above the initial viewport) render cheap skeletons until idle
-  // chunks admit them. Keeps the open-a-long-chat commit under a frame.
-  const { visibleCount } = useProgressiveMount(messages);
-  const hiddenCount = messages.length - visibleCount;
+  // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
+  // mounts, between exact pixel spacers (see message-virtualizer.ts).
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const { start, end, topPad, bottomPad, scrollToMessage, measureRef } =
+    useMessageVirtualizer(listRef, messages);
+  React.useEffect(() => {
+    registerMessageWindowController({ scrollToMessage });
+    return () => registerMessageWindowController(null);
+  }, [scrollToMessage]);
 
   // ENTRANCE-ANIMATION GATE (perf PRD): hydrated history must not replay
   // entrance animations — a 100-message thread used to mount with 100
@@ -215,32 +182,27 @@ export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserM
   }, [messages]);
 
   const visibleMessages = React.useMemo(
-    () => messages.slice(hiddenCount),
-    [messages, hiddenCount],
+    () => messages.slice(start, end + 1),
+    [messages, start, end],
   );
 
   return (
-    <div className="space-y-0">
+    <div className="space-y-0" ref={listRef}>
       {/* QUOTE SELECTION TOOLBAR (assistant-ui "Quote" element): one
           instance for the whole transcript — it portals to body and appears
           above any text selected inside an assistant message
           ([data-quoteable]). Quoting carries the text into the composer. */}
       <SelectionToolbar onQuote={setQuote} />
-      {hiddenCount > 0 &&
-        // Skeletons for not-yet-admitted historical rows: fixed estimated
-        // height + content-visibility — they cost nothing to keep, and the
-        // idle chunks replace them with real content within a second or two.
-        Array.from({ length: hiddenCount }, (_, i) => (
-          <div
-            key={`skeleton-${messages[i]?.id ?? i}`}
-            className="mb-row-cv"
-            style={{ minHeight: 96 }}
-            aria-hidden="true"
-          />
-        ))}
+      {topPad > 0 && (
+        // Exact-height spacer for the unmounted rows ABOVE the window —
+        // keeps the scrollbar position + scrollHeight truthful so the
+        // auto-follow controller and the Jump pill keep working.
+        <div style={{ height: topPad }} aria-hidden="true" />
+      )}
       {visibleMessages.map((message, index) => {
+        const absIndex = start + index;
         const groupPos = groupPositions.get(message.id);
-        const prev = visibleMessages[index - 1];
+        const prev = visibleMessages[index - 1] ?? messages[absIndex - 1];
         const animate = shouldAnimate(message);
 
         return (
@@ -249,15 +211,16 @@ export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserM
           // a turn never remounts the message subtree — GenUI cards keep
           // their DOM identity and iframes don't reload at completion.
           //
-          // `.mb-row-cv` (content-visibility: auto): the browser skips
-          // layout + paint for offscreen rows — long threads only pay for
-          // the visible window (+ scroll anchoring). `auto` intrinsic-size
-          // lets Chrome remember each row's real height after first paint.
-          //
           // `msg-<id>` DOM anchor (Task 2-b): the global search dialog + the
           // project drawer's message hits scroll to + briefly highlight the
-          // exact message via this id (revealMessageAnchor).
-          <div key={message.renderKey ?? message.id} id={`msg-${message.id}`} className="mb-row-cv">
+          // exact message via this id (revealMessageAnchor — which now routes
+          // through the message-window-registry so the virtualized window
+          // force-mounts the target row first).
+          <div
+            key={message.renderKey ?? message.id}
+            id={`msg-${message.id}`}
+            ref={(el) => measureRef(absIndex, el)}
+          >
             {isNewDay(prev, message) && (
               <DateSeparator date={new Date(message.timestamp)} />
             )}
@@ -276,6 +239,10 @@ export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserM
           </div>
         );
       })}
+      {bottomPad > 0 && (
+        // Exact-height spacer for the unmounted rows BELOW the window.
+        <div style={{ height: bottomPad }} aria-hidden="true" />
+      )}
     </div>
   );
 }
