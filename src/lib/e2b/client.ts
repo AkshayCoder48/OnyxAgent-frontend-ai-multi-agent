@@ -278,6 +278,10 @@ export class E2BClient {
     args: Record<string, unknown> = {},
     timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
   ): Promise<T> {
+    // Net-log t0 (network diagnostics — one noteNet push per request, see
+    // lib/e2b/net-log.ts; the console command `__onyxNetStats()` answers
+    // "which endpoint is pumping traffic").
+    const netT0 = Date.now();
     const doCall = async (
       sandboxId: string | null,
       forceFresh = false,
@@ -420,6 +424,17 @@ export class E2BClient {
       }
     }
 
+    // Network diagnostics: bytes are the transport's Content-Length (0 when
+    // the platform omits it — unknown, not zero). Never stringifies bodies.
+    // Noted on success AND error responses (failures/retries are exactly
+    // what the diagnostics exist to surface).
+    try {
+      const { noteNet } = await import("@/lib/e2b/net-log");
+      noteNet(action, Date.now() - netT0, res.status, Number(res.headers.get("content-length") ?? 0));
+    } catch {
+      /* diagnostics must never affect the request */
+    }
+
     if (!res.ok) {
       const msg =
         (data as { error?: string })?.error ?? `HTTP ${res.status}`;
@@ -469,6 +484,52 @@ export class E2BClient {
   async listFiles(path = "/home/user"): Promise<E2BFile[]> {
     const r = await this.call<{ items: E2BFile[] }>("list_files", { path });
     return r.items ?? [];
+  }
+
+  /** Hashed workspace walk — [{path, size, sha256}] computed INSIDE the
+   *  sandbox (native sha256sum; only the small hash list crosses the wire).
+   *  The incremental cloud-sync push compares these against the committed
+   *  manifest and fetches bytes ONLY for changed files — the old push
+   *  re-read every file through the browser (multi-MB base64 transfers per
+   *  push; the reported ~5 MB/s background traffic during long sessions). */
+  async walkFilesHashed(): Promise<Array<{ path: string; size: number; sha256: string }>> {
+    const r = await this.call<{ files?: Array<{ path: string; size?: number; sha256?: string }> }>(
+      "walk_files_hashed",
+    );
+    return (r.files ?? [])
+      .filter((f) => typeof f.sha256 === "string")
+      .map((f) => ({ path: f.path, size: f.size ?? 0, sha256: f.sha256 as string }));
+  }
+
+  /** Stream a file (or a folder as a server-built zip / tar.gz) down as ONE
+   *  binary response — GET /api/sandbox?download=1. Replaces the per-file
+   *  base64 waterfall + the synchronous main-thread zip of the old folder
+   *  download (which froze every animation and swallowed read errors into a
+   *  bogus "Folder is empty" toast). Throws with the server's message on
+   *  failure so the UI can show the real reason. */
+  async downloadBlob(path: string, asFolderArchive: boolean): Promise<Blob> {
+    const params = new URLSearchParams({
+      download: "1",
+      path,
+      ...(asFolderArchive ? { zip: "1" } : {}),
+    });
+    if (this.conversationId) params.set("conversationId", this.conversationId);
+    params.set("mode", this.mode);
+    if (this.sandboxId) params.set("sandboxId", this.sandboxId);
+    const res = await fetch(`${API_ENDPOINT}?${params.toString()}`, {
+      headers: { "x-e2b-key": this.apiKey }, // key out of URLs/logs
+    });
+    if (!res.ok) {
+      let message = `Download failed (HTTP ${res.status})`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) message = body.error;
+      } catch {
+        /* non-JSON error body — keep the HTTP line */
+      }
+      throw new Error(message);
+    }
+    return res.blob();
   }
 
   async readFile(path: string): Promise<string> {

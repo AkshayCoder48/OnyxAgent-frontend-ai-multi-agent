@@ -325,24 +325,27 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     setSearch("");
   };
 
+  const saveBlob = (blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleDownloadFile = async (entry: WorkspaceEntry) => {
     if (entry.type !== "file") return;
     if (!client) return;
     const fullPath = currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
     try {
-      // Use readFileBytes (returns Blob) not readFile (returns string) —
-      // readFile decodes as UTF-8, which corrupts binary files
-      // (e.g. 0xFF → EF BF BD, inflating 102KB → 184KB + breaking the file).
-      const blob = await client.readFileBytes(fullPath);
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      // ONE streamed binary request (GET ?download=1) — no base64 JSON, no
+      // atob per-byte decode loop, no serverless body-limit failures on
+      // large files (the old read_file path).
+      const blob = await client.downloadBlob(fullPath, false);
+      saveBlob(blob, entry.name);
     } catch (e) {
       toast.error("Download failed", {
         description: e instanceof Error ? e.message : "Unknown error",
@@ -355,50 +358,21 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     if (!client) return;
     const fullPath = currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
     try {
-      // Walk the sandbox recursively and zip the contents.
-      // Read files as bytes (Blob → arrayBuffer) to preserve binary data.
-      const { zipSync } = await import("fflate");
-      const files: Record<string, Uint8Array> = {};
-      const walk = async (dirPath: string, relPrefix: string) => {
-        let entries: E2BFile[];
-        try {
-          entries = await client.listFiles(dirPath);
-        } catch {
-          return;
-        }
-        for (const e of entries) {
-          const isDir = e.type !== "file";
-          const entryName = e.path.split("/").filter(Boolean).pop() ?? e.path;
-          if (isDir) {
-            await walk(e.path, relPrefix ? `${relPrefix}/${entryName}` : entryName);
-          } else {
-            try {
-              const blob = await client.readFileBytes(e.path);
-              if (!blob) continue;
-              const buf = new Uint8Array(await blob.arrayBuffer());
-              const rel = relPrefix ? `${relPrefix}/${entryName}` : entryName;
-              files[rel] = buf;
-            } catch {
-              // skip files that can't be read
-            }
-          }
-        }
-      };
-      await walk(fullPath, "");
-      if (Object.keys(files).length === 0) {
-        toast.error("Download failed", { description: "Folder is empty" });
-        return;
-      }
-      const zipped = zipSync(files);
-      const blob = new Blob([zipped], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${entry.name}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      // SERVER-SIDE ARCHIVE (the broken folder-download fix, 2026-12-09):
+      // the zip builds INSIDE the sandbox (native zip, tar.gz fallback) and
+      // streams back as ONE binary response. The old implementation walked
+      // the tree with per-directory listFiles + PER-FILE HTTP reads
+      // (base64-in-JSON — a waterfall of round-trips that failed on large
+      // files and swallowed every error into a bogus "Folder is empty"
+      // toast) and then zipped synchronously on the MAIN THREAD — a
+      // multi-second freeze of every animation, modal and button while big
+      // workspaces zipped. Nested structure, empty dirs and special
+      // characters in names are now preserved by the archiver itself.
+      const blob = await client.downloadBlob(fullPath, true);
+      const name = blob.type === "application/gzip"
+        ? `${entry.name}.tar.gz`
+        : `${entry.name}.zip`;
+      saveBlob(blob, name);
     } catch (e) {
       toast.error("Download failed", {
         description: e instanceof Error ? e.message : "Unknown error",

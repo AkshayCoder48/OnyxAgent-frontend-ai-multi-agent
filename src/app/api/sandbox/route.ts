@@ -188,6 +188,21 @@ function relFromHome(p: string): string {
   return p;
 }
 
+/**
+ * DIRECTORIES NEVER HASH-WALKED in the sandbox (walk_files_hashed): the huge
+ * regenerable trees the cloud-sync ignore rules exclude anyway (see
+ * src/lib/onyxbase/ignore.ts — the client re-applies the exact rules; this
+ * list only keeps the native `find` from grinding through node_modules).
+ * Shell-safe names only (no spaces — they go straight into a find -name).
+ */
+const WALK_HASH_PRUNE_DIRS = [
+  "node_modules", ".git", ".next", ".nuxt", ".output", ".svelte-kit",
+  ".turbo", ".vercel", ".cache", ".parcel-cache", ".mypy_cache",
+  ".pytest_cache", ".ruff_cache", "dist", "build", "out", "coverage",
+  "tmp", "temp", ".tmp", "__pycache__", ".venv", "venv", "env", ".idea",
+  ".gradle", "target", ".terraform",
+] as const;
+
 interface CacheEntry {
   sandbox: Sandbox;
   /** API key used to create this sandbox. Stored separately because the
@@ -1663,6 +1678,107 @@ export async function GET(req: NextRequest): Promise<Response> {
     }
   }
 
+  // ── BINARY FILE / FOLDER DOWNLOAD (the broken-download fix, 2026-12-09) ──
+  // GET /api/sandbox?download=1&path=<rel>&zip=1&key=…&conversationId=…&mode=…
+  // The old client-side folder download walked the sandbox PER FILE (one
+  // HTTP round-trip each, base64-in-JSON), zipped SYNCHRONOUSLY on the main
+  // thread (multi-second freeze of every animation/modal/button) and
+  // swallowed every per-file error into a "Folder is empty" toast. The zip
+  // now builds INSIDE the sandbox (native zip, tar.gz fallback) and streams
+  // back as ONE binary response — no waterfall, no base64, no zipSync, no
+  // atob loops, and nested structure + special characters preserved by the
+  // archiver itself.
+  if (url.searchParams.get("download") === "1") {
+    const apiKeyDl = resolveApiKey(
+      url.searchParams.get("key") ?? req.headers.get("x-e2b-key"),
+      req,
+    );
+    if (!apiKeyDl) {
+      return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
+    }
+    const dlPathRaw = url.searchParams.get("path") ?? "";
+    const dlZip = url.searchParams.get("zip") === "1";
+    if (!dlPathRaw.trim()) {
+      return NextResponse.json({ error: "Missing path" }, { status: 400 });
+    }
+    // RELATIVE paths only — normalizePath would accept "/etc/passwd".
+    const dlPath = dlPathRaw.replace(/\.\./g, "").replace(/^\/+/, "").replace(/\/+/g, "/");
+    const absPath = `/home/user/${dlPath}`;
+    const sandboxDl = await resolveExistingSandbox(
+      apiKeyDl,
+      url.searchParams.get("conversationId") ?? null,
+      url.searchParams.get("mode") === "separate" ? "separate" : "shared",
+      url.searchParams.get("sandboxId"),
+    );
+    if (!sandboxDl) {
+      return NextResponse.json({ error: "Sandbox not found" }, { status: 404 });
+    }
+    const DOWNLOAD_MAX_BYTES = 250 * 1024 * 1024; // hard ceiling — 413 above it
+    const baseName = (dlPath.split("/").filter(Boolean).pop() ?? "download")
+      .replace(/[^\w.\- ]+/g, "_")
+      .slice(0, 80) || "download";
+    try {
+      let bytes: Uint8Array;
+      let filename: string;
+      let contentType: string;
+      if (dlZip) {
+        // Try native zip first; fall back to tar.gz when zip is unavailable.
+        // Both archive from INSIDE the folder (cwd = the folder) so the zip
+        // root is the folder's CONTENTS — matching the old client walk's
+        // layout (relative paths inside the folder).
+        const archive = await sandboxDl.commands.run(
+          `cd ${JSON.stringify(absPath)} && rm -rf /tmp/onyx_dl.zip /tmp/onyx_dl.tar.gz && ` +
+            `(command -v zip >/dev/null 2>&1 && zip -r -q /tmp/onyx_dl.zip . && printf 'zip') || ` +
+            `(tar -czf /tmp/onyx_dl.tar.gz . && printf 'tar')`,
+          { cwd: DEFAULT_CWD, timeoutMs: 180_000 },
+        );
+        const which = (archive.stdout ?? "").trim();
+        if (which === "zip") {
+          bytes = await sandboxDl.files.read("/tmp/onyx_dl.zip", { format: "bytes" });
+          filename = `${baseName}.zip`;
+          contentType = "application/zip";
+        } else if (which === "tar") {
+          bytes = await sandboxDl.files.read("/tmp/onyx_dl.tar.gz", { format: "bytes" });
+          filename = `${baseName}.tar.gz`;
+          contentType = "application/gzip";
+        } else {
+          return NextResponse.json(
+            { error: `Could not archive "${dlPath}" (the folder may not exist).` },
+            { status: 404 },
+          );
+        }
+        // Best-effort cleanup of the temp archive (fire-and-forget).
+        void sandboxDl.commands
+          .run("rm -rf /tmp/onyx_dl.zip /tmp/onyx_dl.tar.gz", { cwd: DEFAULT_CWD, timeoutMs: 15_000 })
+          .catch(() => undefined);
+      } else {
+        bytes = await sandboxDl.files.read(absPath, { format: "bytes" });
+        filename = baseName;
+        contentType = "application/octet-stream";
+      }
+      if (bytes.length > DOWNLOAD_MAX_BYTES) {
+        return NextResponse.json(
+          { error: `Too large to download (${(bytes.length / 1048576).toFixed(1)} MB — the limit is 250 MB).` },
+          { status: 413 },
+        );
+      }
+      return new Response(new Uint8Array(bytes), {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(bytes.length),
+          "Content-Disposition": `attachment; filename="${filename.replace(/"/g, "")}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (err) {
+      return NextResponse.json(
+        { error: err instanceof Error ? err.message : "Download failed" },
+        { status: 500 },
+      );
+    }
+  }
+
   if (url.searchParams.get("stream") !== "1") {
     return NextResponse.json({ hasEnvKey: !!process.env.E2B_API_KEY?.trim() });
   }
@@ -2524,6 +2640,54 @@ export async function POST(req: NextRequest) {
       // These are TRANSPORT actions only — the OnyxBase API key never comes
       // near this route; all KV traffic happens in the browser.
       // ─────────────────────────────────────────────────────────────────────
+
+      case "walk_files_hashed": {
+        // SANDBOX-SIDE HASHED WALK (the 5 MB/s fix, 2026-12-09): push_workspace
+        // used to re-read EVERY file's bytes through the browser (batched
+        // base64 JSON) just to SHA-256 them and decide nothing changed — a
+        // multi-MB transfer per push, with the model instructed to push after
+        // every file-modifying task. The hash comparison now happens against
+        // hashes computed INSIDE the sandbox (native sha256sum — nothing but
+        // the small hash list crosses the wire); the browser only fetches
+        // bytes for files that actually changed. The client re-applies its
+        // own exact ignore rules on top, so pruning here is a SPEED filter
+        // (skip the huge regenerable trees), not the correctness filter.
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const PRUNE = WALK_HASH_PRUNE_DIRS.map((d) => `-name ${d}`).join(" -o ");
+        const cmd =
+          `cd /home/user && ` +
+          `find . \\( ${PRUNE} \\) -prune -o -type f -print0 2>/dev/null | xargs -0 -r sha256sum 2>/dev/null; ` +
+          `printf '__SIZES__\\n'; ` +
+          `find . \\( ${PRUNE} \\) -prune -o -type f -printf '%s\\t%p\\n' 2>/dev/null`;
+        const run = await sandbox.commands.run(cmd, {
+          cwd: DEFAULT_CWD,
+          timeoutMs: 120_000,
+        });
+        const out = run.stdout ?? "";
+        const [hashPart, sizePart] = out.split("__SIZES__");
+        const files: Array<{ path: string; size: number; sha256: string }> = [];
+        // sha256sum lines: "<hash>  ./rel/path" (paths may contain spaces —
+        // split on the FIRST double space, never globally).
+        for (const line of (hashPart ?? "").split("\n")) {
+          if (!line.trim()) continue;
+          const sep = line.indexOf("  ");
+          if (sep <= 0) continue;
+          const sha256 = line.slice(0, sep).trim();
+          const path = line.slice(sep + 2).trim().replace(/^\.\//, "");
+          if (/^[a-f0-9]{64}$/.test(sha256) && path) files.push({ path, size: 0, sha256 });
+        }
+        const sizes = new Map<string, number>();
+        for (const line of (sizePart ?? "").split("\n")) {
+          if (!line.trim()) continue;
+          const tab = line.indexOf("\t");
+          if (tab <= 0) continue;
+          const size = Number(line.slice(0, tab));
+          const path = line.slice(tab + 1).trim().replace(/^\.\//, "");
+          if (Number.isFinite(size)) sizes.set(path, size);
+        }
+        for (const f of files) f.size = sizes.get(f.path) ?? 0;
+        return NextResponse.json({ sandboxId: sandbox.sandboxId, ok: true, files });
+      }
 
       case "walk_files": {
         // Recursive enumeration of the workspace with sizes. One SDK call

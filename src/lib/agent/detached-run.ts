@@ -851,6 +851,10 @@ export function openAgentEventStream(
   const open = async () => {
     if (closed) return;
     try {
+      // Network diagnostics: every (re)open of the live event stream is
+      // noted — a reconnect storm shows up instantly in __onyxNetStats().
+      const { noteNet } = await import("@/lib/e2b/net-log");
+      noteNet("sse_open", 0, 0, 0);
       const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;
@@ -1038,6 +1042,10 @@ export function openExecEventStream(
   const open = async () => {
     if (closed) return;
     try {
+      // Network diagnostics: every (re)open of the live event stream is
+      // noted — a reconnect storm shows up instantly in __onyxNetStats().
+      const { noteNet } = await import("@/lib/e2b/net-log");
+      noteNet("sse_open", 0, 0, 0);
       const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;

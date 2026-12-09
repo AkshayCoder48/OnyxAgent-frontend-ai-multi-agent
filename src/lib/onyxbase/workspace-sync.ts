@@ -818,12 +818,26 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
   /** Stable timestamp stamped into every fm record for version ordering. */
   const pushStamp = new Date().toISOString();
 
-  // 1. Validate E2B workspace availability (PRD §13).
+  // 1. Validate E2B workspace availability (PRD §13). The hashed walk is
+  //    FIRST (the ~5 MB/s background-traffic fix, 2026-12-09): sha256sum
+  //    runs INSIDE the sandbox, so only the small hash list crosses the
+  //    wire — the push then fetches bytes ONLY for files that actually
+  //    changed. The old path re-read every file through the browser (batched
+  //    base64 JSON) on EVERY push just to decide nothing changed, and the
+  //    model pushed after every file-modifying task — multi-MB transfers
+  //    hammering the main thread (base64ToBytes per file) for hours.
+  //    Back-compat: if the hashed action is unavailable (stale route /
+  //    transient error), fall back to the unhashed walk — every file is then
+  //    fetched once and hashed in-browser (the old behavior, still correct).
   stage("checking", "Checking workspace…");
-  let listing: Array<{ path: string; size: number }>;
+  let listing: Array<{ path: string; size: number; sha256?: string }>;
   try {
     if (!e2b) throw new Error("E2B client unavailable");
-    listing = await e2b.walkFiles();
+    try {
+      listing = await e2b.walkFilesHashed();
+    } catch {
+      listing = await e2b.walkFiles();
+    }
   } catch (e) {
     base.errors.push({
       code: "E2B_UNAVAILABLE",
@@ -833,8 +847,10 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
     return base;
   }
 
-  // 2. Apply ignore rules + 50 MB rule (PRD §9-10).
-  const files: Array<{ path: string; size: number }> = [];
+  // 2. Apply ignore rules + 50 MB rule (PRD §9-10). The listing's sha256
+  //    (when the hashed walk produced it) rides along so step 4 can split
+  //    changed from unchanged files.
+  const files: Array<{ path: string; size: number; sha256?: string }> = [];
   let totalBytes = 0;
   for (const f of listing) {
     const p = f.path.replace(/^\/+/, "");
@@ -847,7 +863,7 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
       skipped.push({ path: p, reason: "file_too_large" });
       continue;
     }
-    files.push({ path: p, size: f.size });
+    files.push({ path: p, size: f.size, sha256: f.sha256 });
     totalBytes += f.size;
   }
   if (totalBytes > MAX_TOTAL_BYTES) {
@@ -902,11 +918,29 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
     return base;
   }
 
-  // 4. Read file bytes in E2B batches → hash → stage changed chunks.
+  // 4. Split by sandbox-computed hash — unchanged files reuse their
+  //    committed records with ZERO bytes crossing the wire; only changed or
+  //    new files (and fallback-walk files without a sandbox hash) are
+  //    fetched in E2B batches → gzip → stage changed chunks.
   const newMeta: WorkspaceFileMeta[] = [];
   let uploadedBytes = 0;
   let unchangedFiles = 0;
   const pendingWrites: Array<{ key: string; value: string }> = [];
+  const changedFiles: Array<{ path: string; size: number; sha256?: string }> = [];
+  for (const f of files) {
+    const prev = oldFilesByPath.get(f.path);
+    if (
+      f.sha256 &&
+      prev &&
+      prev.sha256 === f.sha256 &&
+      prev.size === f.size
+    ) {
+      newMeta.push({ ...prev });
+      unchangedFiles++;
+      continue;
+    }
+    changedFiles.push(f);
+  }
 
   // fileId needs sha256(path) — precompute for all files first (fast).
   const pathIds = new Map<string, string>();
@@ -915,14 +949,14 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
   }
 
   let idx = 0;
-  while (idx < files.length) {
+  while (idx < changedFiles.length) {
     if (opts.signal?.aborted) break;
     // Accumulate a size-capped batch (≤ E2B_BATCH_FILES files and
     // ≤ ~2 MB cumulative so the JSON response stays under body limits).
     const batch: Array<{ path: string; size: number }> = [];
     let batchBytes = 0;
-    while (idx < files.length && batch.length < E2B_BATCH_FILES) {
-      const f = files[idx];
+    while (idx < changedFiles.length && batch.length < E2B_BATCH_FILES) {
+      const f = changedFiles[idx];
       if (!f) break;
       if (batchBytes + f.size > E2B_BATCH_BYTES && batch.length > 0) break;
       batch.push(f);
@@ -952,6 +986,8 @@ export async function pushWorkspace(opts: SyncOptions): Promise<PushResult> {
         const digest = await sha256Hex(bytes);
         const fileId = pathIds.get(f.path) ?? "unknown";
         const prev = oldFilesByPath.get(f.path);
+        // Fallback-walk files carry no sandbox hash — the in-browser digest
+        // still lets an unchanged one reuse its committed record (no upload).
         const same = prev && prev.sha256 === digest && prev.size === f.size;
 
         if (same) {
