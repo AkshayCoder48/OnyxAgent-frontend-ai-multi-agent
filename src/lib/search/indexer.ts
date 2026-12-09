@@ -528,6 +528,16 @@ function scheduleIdle(cb: () => void): void {
  * Debounced (trailing, 2.5s) re-index of a conversation, then a best-effort
  * embedding pass — called from the event-processor's turn-end hooks.
  * NEVER throws, never blocks: all work is background + swallowed.
+ *
+ * O(CONVERSATION): loads every message + every index row of the
+ * conversation and stripMarkdown()s each. Correct size for a TURN END
+ * (the final save — a bounded, user-visible pause point), but NEVER for
+ * streaming checkpoints: a 5,000-message conversation re-index is
+ * ~300 MB of row materialization + stripMarkdown × 5000 on the MAIN
+ * THREAD — and checkpoints fire every 2.5s while streaming, which
+ * permanently saturated the main thread (the "extreme lag while a long
+ * conversation streams" root cause #2, 2026-12-09). Checkpoint callers
+ * use scheduleMessageIndexing (O(1) single-message upsert) instead.
  */
 export function scheduleSearchIndexing(conversationId: string | null | undefined): void {
   if (!conversationId) return;
@@ -547,5 +557,48 @@ export function scheduleSearchIndexing(conversationId: string | null | undefined
           });
       });
     }, INDEX_DEBOUNCE_MS),
+  );
+}
+
+// Per-MESSAGE debounce timers (checkpoint indexing). Keyed by message id —
+// coalesces the 2.5s checkpoint cadence on one row into one upsert.
+const messageIndexTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const MESSAGE_INDEX_DEBOUNCE_MS = 2500;
+
+/**
+ * Debounced (trailing, 2.5s) SINGLE-MESSAGE index upsert — the streaming
+ * checkpoint path (saveAgentCheckpoint fires every 2.5s while a turn is
+ * live). O(1): reads one message row, one index row, one put — never
+ * touches the rest of the conversation. The turn-end hook still runs the
+ * full-conversation re-index (scheduleSearchIndexing), so deletions,
+ * title changes and edits stay covered there.
+ * NEVER throws, never blocks: all work is idle-time + swallowed.
+ */
+export function scheduleMessageIndexing(messageId: string | null | undefined): void {
+  if (!messageId) return;
+  const prev = messageIndexTimers.get(messageId);
+  if (prev) clearTimeout(prev);
+  messageIndexTimers.set(
+    messageId,
+    setTimeout(() => {
+      messageIndexTimers.delete(messageId);
+      scheduleIdle(() => {
+        void (async () => {
+          const row = (await db.messages.get(messageId).catch(() => undefined)) as
+            | IndexableMessage
+            | undefined;
+          if (!row) {
+            // The message was deleted mid-stream — drop its index row.
+            await removeMessageFromIndex(messageId).catch(() => undefined);
+            return;
+          }
+          await indexMessage(row);
+        })().catch((err) => {
+          logWarn("search", `indexing message ${messageId} failed`, {
+            context: { error: err instanceof Error ? err.message : String(err) },
+          });
+        });
+      });
+    }, MESSAGE_INDEX_DEBOUNCE_MS),
   );
 }

@@ -40,6 +40,7 @@ import { ONYXBASE_LEGACY_BASE_URLS, ONYXBASE_WORKSPACE_ID } from "@/lib/onyxbase
 import {
   removeConversationFromIndex,
   removeMessageFromIndex,
+  scheduleMessageIndexing,
   scheduleSearchIndexing,
   updateConversationTitleCache,
 } from "@/lib/search/indexer";
@@ -721,9 +722,14 @@ export const conversationService = {
     };
     await db.messages.put(row);
     await bumpConversationTimestamp(conversationId);
-    // Search index: debounced fire-and-forget re-index (checkpoints save
-    // frequently mid-stream — the 2.5s trailing debounce coalesces them).
-    scheduleSearchIndexing(conversationId);
+    // Search index: O(1) SINGLE-MESSAGE upsert for the checkpointed row.
+    // (Root cause #2 of the long-conversation lag, 2026-12-09: this used
+    // to fire the FULL-CONVERSATION re-index on every 2.5s streaming
+    // checkpoint — at 5,000 messages that materialized ~300 MB of rows +
+    // stripMarkdown × 5000 on the main thread, every 2.5s, permanently
+    // saturating it while a turn streamed. The turn-end hook still runs
+    // the full re-index, so deletions/edits/title changes stay covered.)
+    scheduleMessageIndexing(messageId);
     // Replace tool-call rows wholesale (checkpoints rewrite the full set).
     await db.tool_calls.where("message_id").equals(messageId).delete();
     if (input.toolCalls && input.toolCalls.length > 0) {

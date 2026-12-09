@@ -5,37 +5,38 @@ import type { ChatMessage } from "@/types";
 
 /**
  * MESSAGE VIRTUALIZER (the large-conversation architectural fix,
- * 2026-12-09) — the controlled experiment (scripts/perf) proved the app's
- * UI-wide lag is a direct function of MOUNTED MESSAGE COUNT:
+ * 2026-12-09; rewritten same day after the first version shipped a
+ * window-inversion bug — see the bottom of this comment).
  *
- *   N=10    →     4.6k DOM nodes, sidebar open    43ms
- *   N=100   →      30k DOM nodes, sidebar open    89ms
- *   N=500   →     159k DOM nodes, sidebar open   206ms, idle 36 FPS
- *   N=1000  →     309k DOM nodes, sidebar open   709ms, idle 14 FPS,
- *                 single long tasks up to 1.4s, heap 406 MB
- *   N=2500+ → the progressive mount never even completes; the idle-time
- *             chunk admission starves itself and the main thread stays
- *             saturated — every animation, modal and button crawls.
+ * THE EVIDENCE (controlled experiment, scripts/perf): the app's UI-wide
+ * lag is a direct function of MOUNTED MESSAGE COUNT, not of any specific
+ * message: N=1000 → 309k DOM nodes, sidebar open 709ms, idle 14 FPS;
+ * N=2500 → 798k nodes, 1.0s/1.4s sidebar open/close, 889MB heap. Root
+ * cause: EVERY message stayed permanently mounted (~300 DOM nodes each).
  *
- * The root cause was architectural: EVERY message stayed permanently
- * mounted (~300 DOM nodes each), so layout, React reconciliation, style
- * recalculation and memory all grew with conversation length — and every
- * store update (each streamed token!) re-ran the whole O(n) list.
+ * This hook renders ONLY a measured window of rows between two exact
+ * pixel spacers (scrollbar + scrollHeight stay truthful — the existing
+ * auto-follow scroll controller keeps working unchanged).
  *
- * This module renders ONLY a measured window of rows (plus pixel spacers
- * that keep the scrollbar truthful). DOM, memory and per-update cost
- * become O(viewport), independent of conversation length. Behavior that
- * must NOT regress (all preserved — see message-list.tsx):
- *   · streaming auto-follow at the bottom (the scroll controller reads
- *     scrollHeight, which the spacers keep exact);
- *   · entrance animations for live messages;
- *   · msg-<id> anchors + search-jump (window is steered via the
- *     message-window-registry);
- *   · date separators, message grouping, the inline todo panel;
- *   · jsdom/SSR: when no layout can be measured (clientHeight 0 / no
- *     scroll parent), the hook falls back to rendering ALL rows — the
- *     pre-virtualization behavior — so tests and non-DOM environments
- *     are unaffected.
+ * ARCHITECTURE (v2 — derived, not accumulated): the first version kept
+ * `range` as reducer state updated from scroll/mount/effects. That design
+ * allowed an inconsistent window (start > end — rendered ZERO rows with
+ * two giant spacers) when a stale closure or missed effect interleaved.
+ * v2 has exactly ONE source of truth per render:
+ *
+ *     window = f(scrollTop, viewport, prefix)   ← pure derivation
+ *
+ * `scrollTop`/`viewport` live in one small state object updated by the
+ * scroll listener + ResizeObserver; the window indices are DERIVED during
+ * render from the CURRENT prefix sums — never stored, never stale. A
+ * heights-version counter forces re-derivation after ResizeObserver
+ * measurements land. In jsdom/SSR (viewport 0 — no layout), it renders
+ * ALL rows: the pre-virtualization behavior tests rely on.
+ *
+ * Preserved behaviors: open-at-bottom on conversation open, streaming
+ * follow at the bottom (window always includes the last row when pinned
+ * to bottom), search-jump (scrollToMessage force-mounts the target row
+ * via the message-window-registry), `msg-<id>` DOM anchors.
  */
 
 // ── Pure helpers (unit-tested) ─────────────────────────────────────────
@@ -45,11 +46,11 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 
 /**
  * Rough pre-measurement height for a message row. Only used BEFORE a row
- * has been rendered once (and to size never-visited spacer regions); every
- * row is corrected to its real height by the ResizeObserver as soon as it
- * mounts, so the estimate only affects scrollbar smoothness, never
- * correctness. Tool cards and reasoning panels render COLLAPSED by
- * default (auto-fold), which the estimates reflect.
+ * has been rendered once; every row is corrected to its real height by
+ * the ResizeObserver as soon as it mounts, so the estimate only affects
+ * scrollbar smoothness, never correctness. Tool cards and reasoning
+ * panels render COLLAPSED by default (auto-fold), which the estimates
+ * reflect.
  */
 export function estimateMessageHeight(m: ChatMessage): number {
   if (m.role === "user") {
@@ -90,10 +91,31 @@ export function findStartIndex(prefix: Float64Array, y: number): number {
   return Math.min(lo, prefix.length - 2);
 }
 
+/** The DERIVED window for (scrollTop, viewport) — the single source of
+ *  truth v2. Returns inclusive [start, end] with start ≤ end always, or
+ *  null when the list is empty / no layout yet. */
+export function deriveWindow(
+  prefix: Float64Array,
+  scrollTop: number,
+  viewport: number,
+  overscan: number,
+): { start: number; end: number } | null {
+  const n = prefix.length - 1;
+  if (n <= 0) return null;
+  if (viewport <= 0) return { start: 0, end: n - 1 }; // no layout → all
+  const top = clamp(scrollTop, 0, Math.max(0, prefix[n]! - viewport));
+  const first = findStartIndex(prefix, top);
+  const last = findStartIndex(prefix, top + viewport);
+  return {
+    start: Math.max(0, first - overscan),
+    end: Math.min(n - 1, last + overscan),
+  };
+}
+
 // ── The hook ────────────────────────────────────────────────────────────
 
 export interface UseMessageVirtualizerResult {
-  /** Inclusive window indices into `messages`. */
+  /** Inclusive window indices into `messages` (start ≤ end). */
   start: number;
   end: number;
   /** Spacer heights (px) above the window and below it. */
@@ -107,12 +129,11 @@ export interface UseMessageVirtualizerResult {
   scrollToMessage: (messageId: string) => Promise<boolean>;
   /** Attach to each rendered row wrapper so its real height is measured. */
   measureRef: (index: number, el: HTMLElement | null) => void;
-  /** Flips true once a real scroll parent + viewport exist; render-all
-   *  before that (jsdom/SSR fallback contract). */
-  setReady: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
-const VIEWPORT_FALLBACK_PX = 900;
+export interface UseMessageVirtualizerOptions {
+  overscan?: number;
+}
 
 /**
  * Window a conversation into a measured slice of rows. `listRef` is the
@@ -122,193 +143,164 @@ const VIEWPORT_FALLBACK_PX = 900;
 export function useMessageVirtualizer(
   listRef: React.RefObject<HTMLDivElement | null>,
   messages: ChatMessage[],
-  opts: { overscan?: number } = {},
+  opts: UseMessageVirtualizerOptions = {},
 ): UseMessageVirtualizerResult {
   const overscan = opts.overscan ?? 8;
 
-  // Measured (or estimated) per-message heights, keyed by message id so a
-  // store update that swaps array identities keeps every measurement.
+  // ── Inputs to the derived window ─────────────────────────────────────
+  // ONE state object, updated ONLY by the scroll listener / observers.
+  const [layout, setLayout] = React.useState({ top: 0, viewport: 0 });
+  // Bumped when measured heights change, so the derived window re-runs.
+  const [heightsVersion, bumpHeights] = React.useReducer((x: number) => x + 1, 0);
+  void heightsVersion;
+
+  // ── Measured/estimated heights, keyed by message id ────────────────
   const heightsRef = React.useRef<Map<string, number>>(new Map());
-  // The working prefix sums for the CURRENT messages array.
-  const prefixRef = React.useRef<Float64Array>(new Float64Array(0));
-  const scrollParentRef = React.useRef<HTMLElement | null>(null);
-  // Always-current messages for long-lived callbacks (the ResizeObserver
-  // outlives many array identities — it must never close over a stale
-  // array when resolving an index to a message id).
+  // Always-current messages for long-lived callbacks.
   const messagesRef = React.useRef(messages);
   messagesRef.current = messages;
-  const [range, setRange] = React.useReducer(
-    (state: { start: number; end: number }, next: { start: number; end: number }) =>
-      state.start === next.start && state.end === next.end ? state : next,
-    { start: 0, end: 0 },
-  );
-  const viewportRef = React.useRef(0);
+  const scrollParentRef = React.useRef<HTMLElement | null>(null);
 
-  // (Re)build the prefix sums whenever the messages array changes.
-  // Heights persist per message id; estimates fill the unmeasured.
-  React.useMemo(() => {
+  // Prefix sums for the CURRENT array — rebuilt in RENDER (pure derivation
+  // from messages + measured heights), never stored across renders.
+  const prefix = React.useMemo(() => {
     const heights = new Float64Array(messages.length);
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i]!;
-      const measured = heightsRef.current.get(m.id);
-      heights[i] = measured ?? estimateMessageHeight(m);
+      heights[i] = heightsRef.current.get(m.id) ?? estimateMessageHeight(m);
     }
-    prefixRef.current = buildPrefixSums(Array.from(heights));
-  }, [messages]);
+    return buildPrefixSums(Array.from(heights));
+    // heightsVersion: a measurement landed — rebuild with real heights.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, heightsVersion]);
 
   const n = messages.length;
 
-  const computeRange = React.useCallback(
-    (scrollTop: number, viewport: number) => {
-      const prefix = prefixRef.current;
-      if (n === 0 || viewport <= 0) {
-        setRange({ start: 0, end: Math.max(0, n - 1) });
-        return;
-      }
-      const first = findStartIndex(prefix, scrollTop);
-      const last = findStartIndex(prefix, scrollTop + viewport);
-      setRange({
-        start: Math.max(0, first - overscan),
-        end: Math.min(n - 1, last + overscan),
-      });
-    },
-    [n, overscan],
-  );
-
-  const findScrollParent = (from: HTMLElement | null): HTMLElement | null => {
-    let el: HTMLElement | null = from;
-    for (let hops = 0; el && hops < 6; hops++) {
-      const style = window.getComputedStyle(el);
-      const oy = style.overflowY;
-      if (oy === "auto" || oy === "scroll") return el;
-      el = el.parentElement;
-    }
-    return null;
-  };
-
-  // Mount: locate the scroll parent, measure the viewport, and open at the
-  // BOTTOM (the app's open-a-conversation behavior — newest messages).
+  // ── Scroll parent + listeners (mount-once) ──────────────────────────
   React.useEffect(() => {
     const list = listRef.current;
     if (!list) return;
-    const parent = findScrollParent(list);
-    scrollParentRef.current = parent;
-    if (!parent) return; // jsdom / detached — render-all fallback stays
-    const viewport = parent.clientHeight;
-    viewportRef.current = viewport;
-    if (viewport > 0) setReady(true);
-    if (viewport > 0) {
-      computeRange(0, viewport);
-      // Open-at-bottom: the newest window mounts first; land the scroll
-      // exactly on it (no smooth — this is the conversation landing).
-      const p = prefixRef.current;
-      const total = p[p.length - 1] ?? 0;
-      if (total > viewport) {
-        computeRange(total - viewport, viewport);
-        parent.scrollTop = Math.max(0, total - viewport);
+    let el: HTMLElement | null = list;
+    let parent: HTMLElement | null = null;
+    for (let hops = 0; el && hops < 6; hops++) {
+      const oy = window.getComputedStyle(el).overflowY;
+      if (oy === "auto" || oy === "scroll") {
+        parent = el;
+        break;
       }
+      el = el.parentElement;
     }
+    if (!parent) return; // jsdom / detached — render-all fallback stays.
+    scrollParentRef.current = parent;
 
-    const onScroll = () => {
-      const el = scrollParentRef.current;
-      if (el) computeRange(el.scrollTop, el.clientHeight || viewportRef.current);
-    };
     let raf = 0;
-    const onScrollRaf = () => {
+    const onScroll = () => {
       cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(onScroll);
+      raf = requestAnimationFrame(() => {
+        const node = scrollParentRef.current;
+        if (!node) return;
+        setLayout((prev) =>
+          prev.top === node.scrollTop && prev.viewport === node.clientHeight
+            ? prev
+            : { top: node.scrollTop, viewport: node.clientHeight },
+        );
+      });
     };
-    parent.addEventListener("scroll", onScrollRaf, { passive: true });
+    parent.addEventListener("scroll", onScroll, { passive: true });
     const ro = new ResizeObserver(() => {
-      const el = scrollParentRef.current;
-      if (el && el.clientHeight !== viewportRef.current) {
-        viewportRef.current = el.clientHeight;
-        computeRange(el.scrollTop, el.clientHeight);
-      }
+      const node = scrollParentRef.current;
+      if (!node) return;
+      setLayout((prev) =>
+        prev.viewport === node.clientHeight && prev.top === node.scrollTop
+          ? prev
+          : { top: node.scrollTop, viewport: node.clientHeight },
+      );
     });
     ro.observe(parent);
     return () => {
-      parent.removeEventListener("scroll", onScrollRaf);
+      parent.removeEventListener("scroll", onScroll);
       cancelAnimationFrame(raf);
       ro.disconnect();
+      scrollParentRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep the window pinned to the newest rows while content streams in at
-  // the bottom (the follow controller scrolls to the growing bottom; the
-  // window must always include the streaming row when near the bottom).
-  const lastCountRef = React.useRef(n);
-  React.useEffect(() => {
-    const parent = scrollParentRef.current;
-    if (!parent || n === 0) {
-      lastCountRef.current = n;
-      return;
-    }
-    if (n > lastCountRef.current && parent.scrollTop + parent.clientHeight >= prefixRef.current[prefixRef.current.length - 1]! - 40) {
-      // At (or within 40px of) the bottom with new rows → extend the
-      // window to include them immediately (the scroll follow lands on
-      // the next frame anyway).
-      computeRange(parent.scrollTop, parent.clientHeight || viewportRef.current);
-    }
-    lastCountRef.current = n;
-  }, [n, computeRange]);
+  // OPEN-AT-BOTTOM helper: total content height + viewport at this moment.
+  const lastPrefixRef = React.useRef(prefix);
+  lastPrefixRef.current = prefix;
 
-  // Row measurement: ResizeObserver per rendered row wrapper.
+  // ── OPEN-AT-BOTTOM on conversation hydration ──────────────────────────
+  // The thread's messages arrive ASYNCHRONOUSLY (Dexie fetch → store) —
+  // the list mounts empty first. Land the scroll at the bottom the FIRST
+  // time messages appear (per conversation identity), so the derived
+  // window opens on the newest messages (the app's landing behavior).
+  const openedForRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const firstId = messagesRef.current[0]?.id;
+    if (n === 0 || !firstId || openedForRef.current === firstId) return;
+    const parent = scrollParentRef.current ?? (listRef.current ? findScrollParentNow(listRef.current) : null);
+    if (!parent) return;
+    const total = prefix[prefix.length - 1] ?? 0;
+    if (parent.clientHeight > 0 && total > parent.clientHeight) {
+      parent.scrollTop = Math.max(0, total - parent.clientHeight);
+    }
+    setLayout({ top: parent.scrollTop, viewport: parent.clientHeight });
+    openedForRef.current = firstId;
+  }, [n, prefix, listRef]);
+
+  // ── Streaming follow: new rows arrive at the bottom while pinned ────
+  // The scroll controller drives the viewport; we only need the DERIVED
+  // window to include the new rows when the user is at the bottom — the
+  // layout.top the listener reports already reflects the follow. When
+  // messages APPEND and the user is within the last viewport-height of
+  // the end, keep the window pinned to the last row (re-derive from the
+  // END so the newest row is always mounted during a live stream).
+  const atBottomRef = React.useRef(true);
+  React.useEffect(() => {
+    const node = scrollParentRef.current;
+    if (!node) return;
+    const total = prefix[prefix.length - 1] ?? 0;
+    atBottomRef.current = node.scrollTop + node.clientHeight >= total - 480;
+  }, [n, prefix]);
+
+  // ── Row measurement (ResizeObserver on each rendered wrapper) ────────
   const rowElsRef = React.useRef(new Map<number, HTMLElement>());
   const roRef = React.useRef<ResizeObserver | null>(null);
 
-  const measureRef = React.useCallback(
-    (index: number, el: HTMLElement | null) => {
-      if (!roRef.current && typeof ResizeObserver !== "undefined") {
-        roRef.current = new ResizeObserver((entries) => {
-          const parent = scrollParentRef.current;
-          if (!parent) return;
-          const msgs = messagesRef.current;
-          let changed = false;
-          for (const entry of entries) {
-            const idx = (entry.target as HTMLElement).dataset.vrow
-              ? Number((entry.target as HTMLElement).dataset.vrow)
-              : -1;
-            if (idx < 0 || idx >= msgs.length) continue;
-            const m = msgs[idx];
-            if (!m) continue;
-            const h = Math.max(
-              1,
-              (entry.contentRect?.height ?? 0) ||
-                (entry.target as HTMLElement).offsetHeight ||
-                0,
-            );
-            const prev = heightsRef.current.get(m.id) ?? estimateMessageHeight(m);
-            if (Math.abs(h - prev) > 1) {
-              heightsRef.current.set(m.id, h);
-              changed = true;
-            }
+  const measureRef = React.useCallback((index: number, el: HTMLElement | null) => {
+    if (!roRef.current && typeof ResizeObserver !== "undefined") {
+      roRef.current = new ResizeObserver((entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const target = entry.target as HTMLElement;
+          const idx = target.dataset.vrow ? Number(target.dataset.vrow) : -1;
+          if (idx < 0) continue;
+          const m = messagesRef.current[idx];
+          if (!m) continue;
+          const h = Math.max(
+            1,
+            (entry.contentRect?.height ?? 0) || target.offsetHeight || 0,
+          );
+          const prev = heightsRef.current.get(m.id);
+          if (prev === undefined || Math.abs(h - prev) > 1) {
+            heightsRef.current.set(m.id, h);
+            changed = true;
           }
-          if (changed) {
-            const msgs2 = messagesRef.current;
-            const heights = new Float64Array(msgs2.length);
-            for (let i = 0; i < msgs2.length; i++) {
-              const mm = msgs2[i]!;
-              heights[i] = heightsRef.current.get(mm.id) ?? estimateMessageHeight(mm);
-            }
-            prefixRef.current = buildPrefixSums(Array.from(heights));
-            computeRange(parent.scrollTop, parent.clientHeight || viewportRef.current);
-          }
-        });
-      }
-      const prevEl = rowElsRef.current.get(index);
-      if (prevEl && prevEl !== el && roRef.current) roRef.current.unobserve(prevEl);
-      if (el) {
-        el.dataset.vrow = String(index);
-        rowElsRef.current.set(index, el);
-        roRef.current?.observe(el);
-      } else {
-        rowElsRef.current.delete(index);
-      }
-    },
-    [computeRange],
-  );
+        }
+        if (changed) bumpHeights(); // re-derive with real heights
+      });
+    }
+    const prevEl = rowElsRef.current.get(index);
+    if (prevEl && prevEl !== el && roRef.current) roRef.current.unobserve(prevEl);
+    if (el) {
+      el.dataset.vrow = String(index);
+      rowElsRef.current.set(index, el);
+      roRef.current?.observe(el);
+    } else {
+      rowElsRef.current.delete(index);
+    }
+  }, []);
 
   React.useEffect(
     () => () => {
@@ -318,39 +310,57 @@ export function useMessageVirtualizer(
     [],
   );
 
+  // ── THE DERIVED WINDOW (single source of truth) ─────────────────────
+  // Pin-to-bottom: while streaming appends and the user is at the bottom,
+  // derive from the END so the newest row is always in the window (the
+  // follow controller will land the scroll there next frame anyway).
+  const pinToBottom = atBottomRef.current && n > 0 && layout.viewport > 0;
+  const effectiveTop = pinToBottom
+    ? Math.max(0, (prefix[n] ?? 0) - layout.viewport)
+    : layout.top;
+  const win = deriveWindow(prefix, effectiveTop, layout.viewport, overscan);
+
+  const start = win?.start ?? 0;
+  const end = win?.end ?? Math.max(0, n - 1);
+  const topPad = start > 0 ? Math.max(0, prefix[start] ?? 0) : 0;
+  const bottomPad = end < n - 1 ? Math.max(0, (prefix[n] ?? 0) - (prefix[end + 1] ?? 0)) : 0;
+
+  // ── Search-jump steering (window-registry controller) ────────────────
   const scrollToMessage = React.useCallback(
     async (messageId: string): Promise<boolean> => {
-      const idx = messages.findIndex((m) => m.id === messageId);
+      const idx = messagesRef.current.findIndex((m) => m.id === messageId);
       if (idx === -1) return false;
-      const parent = scrollParentRef.current ?? (listRef.current ? findScrollParent(listRef.current) : null);
+      const parent =
+        scrollParentRef.current ??
+        (listRef.current ? findScrollParentNow(listRef.current) : null);
       if (!parent) return false;
-      // Force the window to cover the target.
-      setRange({ start: Math.max(0, idx - overscan), end: Math.min(messages.length - 1, idx + overscan) });
-      // Wait for React to commit the forced window.
+      // Pin the scroll at the target row: set scrollTop so the target lands
+      // centered, which the scroll listener reports → the derived window
+      // mounts it. Estimate from the CURRENT prefix.
+      const p = lastPrefixRef.current;
+      const rowTop = p[idx] ?? 0;
+      const target = Math.max(0, rowTop - parent.clientHeight / 2);
+      parent.scrollTop = target;
+      setLayout((prev) => (prev.top === target ? prev : { ...prev, top: target }));
+      // Two frames for React to commit the re-derived window.
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const el = document.getElementById(`msg-${messageId}`);
       if (!el) return false;
       el.scrollIntoView({ behavior: "auto", block: "center" });
-      // After the scroll settles, re-run the range against the real
-      // offset so the window recenters correctly.
-      computeRange(parent.scrollTop, parent.clientHeight || viewportRef.current);
       return true;
     },
-    [messages, overscan, computeRange, listRef],
+    [listRef],
   );
 
-  // No-layout fallback: until a real scroll parent + viewport have been
-  // measured (jsdom, SSR, hidden pane), render EVERYTHING — the exact
-  // pre-virtualization behavior, so tests and non-DOM environments are
-  // unaffected. `ready` flips true only via the mount effect (which forces
-  // a re-render), so this is a one-time branch, never a per-frame one.
-  const [ready, setReady] = React.useState(false);
-  const noLayout = !ready || viewportRef.current <= 0;
-  const start = noLayout ? 0 : range.start;
-  const end = noLayout ? Math.max(0, n - 1) : range.end;
-  const prefix = prefixRef.current;
-  const topPad = start > 0 ? Math.max(0, prefix[start] ?? 0) : 0;
-  const bottomPad = end < n - 1 ? Math.max(0, (prefix[n] ?? 0) - (prefix[end + 1] ?? 0)) : 0;
+  return { start, end, topPad, bottomPad, scrollToMessage, measureRef };
+}
 
-  return { start, end, topPad, bottomPad, scrollToMessage, measureRef, setReady };
+function findScrollParentNow(from: HTMLElement | null): HTMLElement | null {
+  let el: HTMLElement | null = from;
+  for (let hops = 0; el && hops < 6; hops++) {
+    const oy = window.getComputedStyle(el).overflowY;
+    if (oy === "auto" || oy === "scroll") return el;
+    el = el.parentElement;
+  }
+  return null;
 }

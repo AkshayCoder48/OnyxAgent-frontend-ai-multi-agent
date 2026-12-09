@@ -21,6 +21,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   buildPrefixSums,
+  deriveWindow,
   estimateMessageHeight,
   findStartIndex,
 } from "@/components/chat/message-virtualizer";
@@ -116,9 +117,28 @@ describe("virtualizer wiring", () => {
 
   it("the virtualizer keeps an explicit no-layout render-all fallback (jsdom/SSR contract)", () => {
     const VIRT = read("src/components/chat/message-virtualizer.ts");
-    expect(VIRT).toContain("noLayout");
-    expect(VIRT).toContain("setReady");
+    // v2: the window is DERIVED per render from (scrollTop, viewport,
+    // prefix) — one source of truth, no accumulated range state that can
+    // go inconsistent (v1 shipped an inverted window: zero rows + two
+    // giant spacers). viewport 0 (no layout) derives to the full list.
+    expect(VIRT).toContain("deriveWindow");
+    expect(VIRT).toContain("viewport <= 0"); // no-layout → all rows
     // Height measurements persist per message ID across array identity swaps.
     expect(VIRT).toContain("heightsRef");
+  });
+
+  it("deriveWindow returns the full list when there is no layout (viewport 0)", () => {
+    const p = buildPrefixSums([100, 200, 50]);
+    expect(deriveWindow(p, 0, 0, 8)).toEqual({ start: 0, end: 2 });
+  });
+
+  it("deriveWindow always yields start ≤ end — never an inverted window", () => {
+    const p = buildPrefixSums(Array.from({ length: 500 }, () => 137));
+    for (let top = -100; top < 500 * 137 + 100; top += 531) {
+      const w = deriveWindow(p, top, 400, 8)!;
+      expect(w.start).toBeLessThanOrEqual(w.end);
+      expect(w.start).toBeGreaterThanOrEqual(0);
+      expect(w.end).toBeLessThan(500);
+    }
   });
 });
