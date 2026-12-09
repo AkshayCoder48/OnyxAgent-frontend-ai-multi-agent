@@ -79,13 +79,22 @@ describe("live placeholder + refresh protection (the 'response not showing' fix)
   });
 
   it("refreshConversationRows NEVER clobbers a live streaming row with its stale Dexie checkpoint", () => {
+    // The merge now lives in chat-row-refresh.ts (mergeRefreshedRows) so the
+    // protection rule is unit-testable — refreshConversationRows must wire
+    // it in, and the protection must remain CONDITIONAL on the DB row still
+    // streaming (a SETTLED row is canonical and always wins — the
+    // overnight-revert fix; see overnight-recovery.test.ts).
     const fnStart = USE_CHAT.indexOf("async function refreshConversationRows");
     expect(fnStart).toBeGreaterThan(-1);
     const fn = USE_CHAT.slice(fnStart, USE_CHAT.indexOf("/** Rewrite ONE message row", fnStart));
     expect(fn).toContain("LIVE-TIMELINE PROTECTION");
-    expect(fn).toMatch(/m\.isStreaming && \(m\.parts\?\.length \?\? 0\) > 0/);
+    expect(fn).toContain("mergeRefreshedRows({");
+    const merge = read("src/lib/agent/chat-row-refresh.ts");
+    expect(merge).toMatch(/m\.isStreaming && \(m\.parts\?\.length \?\? 0\) > 0/);
+    // The protection only applies while the DB row is STILL streaming.
+    expect(merge).toContain("args.dbStillStreaming.has(mapped.id)");
     // A live row whose Dexie checkpoint has not landed yet is kept visible.
-    expect(fn).toContain("!presentIds.has(m.id)");
+    expect(merge).toContain("!presentIds.has(m.id)");
   });
 
   it("the adoption poll fetches fast (2s cadence, sub-second first poll)", () => {

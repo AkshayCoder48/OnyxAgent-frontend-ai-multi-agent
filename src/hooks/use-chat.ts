@@ -35,6 +35,7 @@ import {
   recordProofEvent,
   recordProofStatus,
 } from "@/lib/agent/execution-proof";
+import { mergeRefreshedRows, RefreshSequence } from "@/lib/agent/chat-row-refresh";
 
 /** A message the user typed while the agent was busy. Held outside the chat
  *  history until the drainer ships it. */
@@ -104,28 +105,29 @@ async function waitForAuthUser(timeoutMs: number): Promise<string | null> {
 /** Rewrite the conversation's rows into the chat store — the live progress
  *  + landing refresh for detached runs (only when the user is viewing the
  *  conversation). */
+// STALE-RESPONSE GUARD (the overnight-revert fix, 2026-12-09): a refresh
+// whose DB read STARTED before a landing (or any newer refresh) can
+// resolve AFTER it — an unversioned apply would repaint the pre-landing
+// snapshot over the landed state. Only the newest-INITIATED refresh for a
+// conversation may paint; the losers drop their snapshots on the floor.
+const rowRefreshSeq = new RefreshSequence();
+
 async function refreshConversationRows(conversationId: string, userId: string): Promise<void> {
+  const ticket = rowRefreshSeq.begin(conversationId);
   try {
     const refreshed = await conversationService.getMessages(conversationId, userId);
     const { conversationMessageToChatMessage } = await import("@/lib/conversation-to-chat");
     if (
       (useConversationStore.getState().currentConversationId ?? null) === conversationId
     ) {
-      // LIVE-TIMELINE PROTECTION (the "response not showing" fix): a
-      // streaming row's parts live in THIS store (the processor owns
-      // them; Dexie only receives throttled checkpoints every couple of
-      // seconds). Replacing a live row with its stale Dexie copy blanked
-      // the streamed timeline mid-run — the bubble fell back to the empty
-      // placeholder while the real response was streaming. Keep the
-      // store's live version for every row that is streaming WITH parts.
-      const liveRows = useChatStore.getState().messages;
-      const liveProtected = new Map(
-        liveRows
-          .filter((m) => m.isStreaming && (m.parts?.length ?? 0) > 0)
-          .map((m) => [m.id, m] as const),
-      );
-      const next = refreshed.map((row) => {
-        const mapped = conversationMessageToChatMessage({
+      if (!rowRefreshSeq.isCurrent(conversationId, ticket)) {
+        // A newer refresh was initiated before this response resolved —
+        // this snapshot is STALE by definition; applying it could revert
+        // the paint to pre-landing data (the reported overnight revert).
+        return;
+      }
+      const mapped = refreshed.map((row) =>
+        conversationMessageToChatMessage({
           id: row.id,
           conversation_id: row.conversation_id,
           role: row.role,
@@ -142,15 +144,25 @@ async function refreshConversationRows(conversationId: string, userId: string): 
             | null
             | undefined,
           generation: (row as { generation?: ChatMessage["generation"] }).generation,
-        });
-        return liveProtected.get(mapped.id) ?? mapped;
+        }),
+      );
+      // LIVE-TIMELINE PROTECTION, MADE CONDITIONAL ON THE DB (the
+      // protection-freeze half of the overnight revert): the store's live
+      // copy of a row is only kept while the DB row itself is STILL
+      // streaming — the processor genuinely owns mid-stream state then.
+      // Once a row is settled, the DB record is terminal and canonical: a
+      // stale isStreaming store copy can never resurrect itself over the
+      // landed final state (mergeRefreshedRows encodes the rule).
+      const dbStillStreaming = new Set(
+        refreshed
+          .filter((row) => (row as { is_streaming?: boolean }).is_streaming === true)
+          .map((row) => row.id),
+      );
+      const next = mergeRefreshedRows({
+        mapped,
+        dbStillStreaming,
+        liveRows: useChatStore.getState().messages,
       });
-      // A live row whose Dexie checkpoint has not landed yet must not be
-      // dropped from the list by the refresh either — keep it visible.
-      const presentIds = new Set(next.map((m) => m.id));
-      for (const m of liveProtected.values()) {
-        if (!presentIds.has(m.id)) next.push(m);
-      }
       useChatStore.setState({ messages: next });
     }
   } catch {
@@ -1671,11 +1683,30 @@ export function useChat(options: UseChatOptions = {}) {
         let fallbackRef: import("@/lib/agent/detached-run").BgStreamRef | null = null;
         if (!liveRow) {
           const ref = readStreamRef(turnId);
-          if (
-            ref?.sandboxId &&
-            Date.now() - ref.updatedAt < 30 * 60_000 // BG_STREAM_REF_MAX_AGE_MS
-          ) {
+          const fresh =
+            !!ref?.sandboxId &&
+            Date.now() - ref.updatedAt < 30 * 60_000; // BG_STREAM_REF_MAX_AGE_MS
+          // ALREADY-LANDED GUARD (the double-completion fix, 2026-12-09):
+          // the settled row means that run's landing ALREADY happened —
+          // its result_message_id is on the row and the landing cleared
+          // the ref. A ref that nonetheless survived (written by the
+          // event stream during a prior session's replay) and points at
+          // the SAME run must not re-adopt it: the second landing appends
+          // a DUPLICATE completed message (the reported "it showed
+          // another completed progress — double completion"). Ref-based
+          // adoption stays reserved for a run this row doesn't know (a
+          // newer dispatch whose row write failed). The landed pointer is
+          // dropped for good.
+          const refPointsAtLandedRun = !!row && (!ref?.runId || ref.runId === row.id);
+          if (fresh && !refPointsAtLandedRun) {
             fallbackRef = ref;
+          } else if (ref && refPointsAtLandedRun) {
+            try {
+              const { clearStreamRef } = await import("@/lib/agent/detached-run");
+              clearStreamRef(turnId);
+            } catch {
+              // best-effort — a stale pointer can never adopt again anyway
+            }
           }
         }
         if (liveRow || fallbackRef) {

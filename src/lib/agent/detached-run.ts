@@ -1177,8 +1177,19 @@ export async function adoptDetachedRun(
     const ref = input.fallbackRef ?? null;
     const refFresh =
       !!ref?.sandboxId && Date.now() - ref.updatedAt < BG_STREAM_REF_MAX_AGE_MS;
-    if (!refFresh) {
-      return { status: "completed", cancelled: false };
+    // ALREADY-LANDED GUARD (idempotent finalization — the double-
+    // completion fix, 2026-12-09): the row on file is SETTLED, which means
+    // this run's landing already happened (result_message_id recorded; the
+    // landing clears the ref). A ref that nonetheless points at the SAME
+    // run must NOT re-adopt it — the second landing would rewrite the
+    // bubble or, with the bubble already settled, APPEND a duplicate
+    // completed message. Ref-based adoption stays reserved for a run the
+    // row does not know at all (no row, or a DIFFERENT newer run id).
+    const refPointsAtLandedRun = !!row && (!ref?.runId || ref.runId === row.id);
+    if (!refFresh || refPointsAtLandedRun) {
+      const landedStatus =
+        row?.status === "failed" ? "failed" : row?.status === "stopped" ? "stopped" : "completed";
+      return { status: landedStatus, cancelled: false };
     }
     const now = Date.now();
     row = {
