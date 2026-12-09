@@ -41,6 +41,21 @@ interface ConversationState {
   setLoading: (loading: boolean) => void;
   setError: (error: string | null) => void;
   reset: () => void;
+
+  // ── WINDOWED HYDRATION (large-conversation perf) ─────────────────────────
+  /** True when the DB holds messages OLDER than the hydrated window — set
+   *  by the loader (tail fetch) when the fetched count equals the window
+   *  cap or an explicit oldest-row probe says older rows exist. Drives
+   *  the "Load earlier messages" button. Cleared on every select/attach. */
+  hasOlderMessages: boolean;
+  /** In-flight guard for the backfill button (disables it while loading). */
+  isLoadingEarlier: boolean;
+  /** Prepend older messages (guarded like setMessagesFor) — the backfill
+   *  action from getMessagesBefore lands here. */
+  prependMessagesFor: (id: string, messages: ConversationMessage[], hasOlder: boolean) => void;
+  /** Mark the window as exhausted (no older rows) — hides the button. */
+  setHasOlderMessages: (hasOlder: boolean) => void;
+  setLoadingEarlier: (loading: boolean) => void;
 }
 
 /**
@@ -66,7 +81,9 @@ const initialState = {
   currentMessages: [] as ConversationMessage[],
   hydratedConversationId: null as string | null,
   isLoading: false,
-  error: null,
+  error: null as string | null,
+  hasOlderMessages: false,
+  isLoadingEarlier: false,
 };
 
 export const useConversationStore = create<ConversationState>((set) => ({
@@ -101,6 +118,9 @@ export const useConversationStore = create<ConversationState>((set) => ({
         // the loading lifecycle (sets true before fetch, false after).
         isLoading: opts?.loading ?? state.isLoading,
         error: null,
+        // Windowed-hydration bookkeeping resets with the window itself.
+        hasOlderMessages: false,
+        isLoadingEarlier: false,
       };
     }),
 
@@ -117,6 +137,9 @@ export const useConversationStore = create<ConversationState>((set) => ({
         currentMessages: [],
         hydratedConversationId: id,
         error: null,
+        // A freshly-created conversation never has older rows.
+        hasOlderMessages: false,
+        isLoadingEarlier: false,
       };
     }),
 
@@ -137,6 +160,28 @@ export const useConversationStore = create<ConversationState>((set) => ({
     set((state) => ({
       currentMessages: [...(state.currentMessages || []), message],
     })),
+
+  // ── WINDOWED HYDRATION (large-conversation perf) ─────────────────────────
+  prependMessagesFor: (id, messages, hasOlder) =>
+    set((state) => {
+      // Stale backfill — the user switched away before this resolved.
+      if (state.currentConversationId !== id || state.hydratedConversationId !== id) {
+        return state;
+      }
+      // Dedup by id: the boundary row can arrive in both the old window's
+      // head and the backfill's tail under a same-created_at race.
+      const existing = new Set(state.currentMessages.map((m) => m.id));
+      const fresh = messages.filter((m) => !existing.has(m.id));
+      return {
+        currentMessages: [...fresh, ...state.currentMessages],
+        hasOlderMessages: hasOlder,
+        isLoadingEarlier: false,
+      };
+    }),
+
+  setHasOlderMessages: (hasOlder) => set({ hasOlderMessages: hasOlder }),
+
+  setLoadingEarlier: (loading) => set({ isLoadingEarlier: loading }),
 
   setLoading: (loading) => set({ isLoading: loading }),
 

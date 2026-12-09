@@ -36,6 +36,7 @@ import {
   recordProofStatus,
 } from "@/lib/agent/execution-proof";
 import { mergeRefreshedRows, RefreshSequence } from "@/lib/agent/chat-row-refresh";
+import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
 
 /** A message the user typed while the agent was busy. Held outside the chat
  *  history until the drainer ships it. */
@@ -115,7 +116,15 @@ const rowRefreshSeq = new RefreshSequence();
 async function refreshConversationRows(conversationId: string, userId: string): Promise<void> {
   const ticket = rowRefreshSeq.begin(conversationId);
   try {
-    const refreshed = await conversationService.getMessages(conversationId, userId);
+    // WINDOWED REFRESH: same tail window the open path hydrates — the
+    // landing repaint only ever concerns the conversation's newest rows
+    // (a 5,000-message conversation used to fully re-materialize here on
+    // every detached-run landing).
+    const refreshed = await conversationService.getMessagesTail(
+      conversationId,
+      CONVERSATION_WINDOW_SIZE,
+      userId,
+    );
     const { conversationMessageToChatMessage } = await import("@/lib/conversation-to-chat");
     if (
       (useConversationStore.getState().currentConversationId ?? null) === conversationId
@@ -815,7 +824,10 @@ export function useChat(options: UseChatOptions = {}) {
       let userRowId: string | null =
         typeof opts.reuseUserMessageId === "string" ? opts.reuseUserMessageId : null;
       try {
-        const rows = await conversationService.getMessages(convId, userId);
+        // WINDOWED FETCH: buildDetachedSeedRows slices the last
+        // SEED_MAX_MESSAGES (30) rows anyway — fetching more than a small
+        // tail here wasted a full sort + joins per send on large chats.
+        const rows = await conversationService.getMessagesTail(convId, 60, userId);
         const { buildDetachedSeedRows } = await import("@/lib/agent/detached-run");
         const seedRows = buildDetachedSeedRows(rows, {
           reuseUserMessageId: userRowId,

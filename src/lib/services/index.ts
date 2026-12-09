@@ -18,12 +18,13 @@
  */
 
 import { nanoid } from "nanoid";
+import Dexie from "dexie";
 import { logError, logInfo } from "@/lib/client-logger";
 // The PURE leaf of the shared AI client layer — no cycle: provider-url has
 // zero imports (provider-resolution, which depends on this module, re-exports
 // it for the agent layer).
 import { chatCompletionsUrl } from "@/lib/agent/provider-url";
-import { db, getDB, wipeUserData, type AIProviderRow, type ConversationRow, type ToolCallRow, type UserSettingsRow } from "@/lib/db";
+import { db, getDB, wipeUserData, type AIProviderRow, type ConversationRow, type MessageRow, type ToolCallRow, type UserSettingsRow } from "@/lib/db";
 import {
   createVault,
   unlockVault,
@@ -472,11 +473,11 @@ export const conversationService = {
     }
   },
 
-  async getMessages(conversationId: string, userId?: string): Promise<ConversationMessage[]> {
-    const rows = await db.messages
-      .where("conversation_id")
-      .equals(conversationId)
-      .sortBy("created_at");
+  /** Shared row→ConversationMessage hydration: joins tool calls, ratings and
+   *  file rows for the GIVEN rows only. Both the full fetch and the windowed
+   *  tail fetch (getMessagesTail) come through here — one hydration code
+   *  path, two fetch shapes. */
+  async hydrateMessageRows(rows: MessageRow[], userId?: string): Promise<ConversationMessage[]> {
     // Load tool calls AND ratings for all these messages in one query each.
     // Rating hydration: `user_rating` (the caller's own 👍/👎, so the selected
     // thumb is restored on reload) + `rating_count` (likes/dislikes).
@@ -559,6 +560,76 @@ export const conversationService = {
         })),
       } as ConversationMessage;
     });
+  },
+
+  async getMessages(conversationId: string, userId?: string): Promise<ConversationMessage[]> {
+    const rows = await db.messages
+      .where("conversation_id")
+      .equals(conversationId)
+      .sortBy("created_at");
+    return this.hydrateMessageRows(rows, userId);
+  },
+
+  /** WINDOWED HYDRATION (large-conversation perf): fetch ONLY the newest
+   *  `limit` messages of a conversation via the [conversation_id+created_at]
+   *  compound index (Dexie v13), newest-first, then hydrate just those rows
+   *  and return them OLDEST-first (the paint order). The full-array
+   *  `getMessages` materialization was the load-path root cause of the
+   *  "large chats are janky" reports: a 5,000-message conversation paid a
+   *  full-table sort + N-id joins + N conversions + a full store paint on
+   *  EVERY open, while the runtime itself only ever consumes the last ~80
+   *  messages of history. Callers that genuinely need every row (export,
+   *  search indexing, full-DB wipes) keep using getMessages. */
+  async getMessagesTail(
+    conversationId: string,
+    limit: number,
+    userId?: string,
+  ): Promise<ConversationMessage[]> {
+    if (limit <= 0) return [];
+    const newestFirst = await db.messages
+      .where("[conversation_id+created_at]")
+      .between([conversationId, Dexie.minKey], [conversationId, Dexie.maxKey])
+      .reverse()
+      .limit(limit)
+      .toArray();
+    const rows = newestFirst.slice().reverse(); // oldest-first paint order
+    return this.hydrateMessageRows(rows, userId);
+  },
+
+  /** Oldest message row of a conversation (null when empty) — used by the
+   *  "load earlier messages" backfill UI to detect whether older history
+   *  exists beyond the hydrated window, WITHOUT fetching any of it. */
+  async getOldestMessageCreatedAt(conversationId: string): Promise<string | null> {
+    const first = await db.messages
+      .where("[conversation_id+created_at]")
+      .between([conversationId, Dexie.minKey], [conversationId, Dexie.maxKey])
+      .first();
+    return (first as { created_at?: string } | undefined)?.created_at ?? null;
+  },
+
+  /** WINDOWED BACKFILL: the `limit` rows STRICTLY OLDER than `beforeCreatedAt`
+   *  (the current window's oldest boundary), oldest-first paint order. Used
+   *  by the "Load earlier messages" button to extend the hydrated window
+   *  upward. The returned rows are the NEWEST slice of the older range (the
+   *  rows immediately below the boundary), so consecutive backfills walk
+   *  downward through history contiguously. */
+  async getMessagesBefore(
+    conversationId: string,
+    beforeCreatedAt: string,
+    limit: number,
+    userId?: string,
+  ): Promise<ConversationMessage[]> {
+    if (limit <= 0) return [];
+    // Reverse range scan (newest-first) bounded by the boundary…
+    const newestFirst = await db.messages
+      .where("[conversation_id+created_at]")
+      .between([conversationId, Dexie.minKey], [conversationId, beforeCreatedAt], true, false)
+      .reverse()
+      .limit(limit)
+      .toArray();
+    // …then restore oldest-first paint order.
+    const rows = newestFirst.slice().reverse();
+    return this.hydrateMessageRows(rows, userId);
   },
 
   async addMessage(

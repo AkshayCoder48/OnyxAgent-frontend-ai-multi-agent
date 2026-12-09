@@ -645,6 +645,20 @@ export class AppDatabase extends Dexie {
         }
       }
     });
+
+    // Version 13 — LARGE-CONVERSATION WINDOWED HYDRATION: a compound
+    // [conversation_id+created_at] index on `messages` so the newest-N
+    // tail of a conversation can be fetched with .reverse().limit(N)
+    // WITHOUT the full-table where(conversation_id).sortBy(created_at)
+    // materialization. The old load path fetched and hydrated EVERY row of
+    // a conversation on every open — a 5,000-message chat paid a full sort,
+    // 3 × N-id joins, N conversions and a full store paint just to show the
+    // screen, while the runtime itself only ever consumes the last ~80
+    // messages of history. Consumers: services.getMessagesTail /
+    // getMessagesBefore / getOldestMessageCreatedAt.
+    this.version(13).stores({
+      messages: "&id, conversation_id, created_at, [conversation_id+created_at]",
+    });
   }
 }
 

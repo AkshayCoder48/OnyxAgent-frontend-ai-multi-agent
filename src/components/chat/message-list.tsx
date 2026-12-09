@@ -22,6 +22,14 @@ interface MessageListProps {
   onEditUserMessage?: (userMessageId: string, newContent: string) => void;
   /** Delete a message and everything after it (persists immediately). */
   onDeleteFromMessage?: (messageId: string) => void;
+  /** WINDOWED HYDRATION: invoked by the "Load earlier messages" button —
+   *  backfills another window's worth of rows above the current head. */
+  onLoadEarlier?: () => void;
+  /** True when the DB holds rows older than the hydrated window (drives
+   *  the button's visibility; false hides it entirely). */
+  hasOlderMessages?: boolean;
+  /** Backfill in-flight flag (disables the button while loading). */
+  isLoadingEarlier?: boolean;
 }
 
 /**
@@ -142,7 +150,7 @@ function hasResearchPart(message: ChatMessage): boolean {
 // falls back to rendering ALL rows (the pre-virtualization behavior), so
 // tests and non-DOM environments are unaffected.
 
-export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage }: MessageListProps) {
+export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
   const groupPositions = useGroupPositions(messages);
   const setQuote = useQuoteStore((s) => s.setQuote);
   // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
@@ -193,6 +201,23 @@ export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserM
           above any text selected inside an assistant message
           ([data-quoteable]). Quoting carries the text into the composer. */}
       <SelectionToolbar onQuote={setQuote} />
+      {hasOlderMessages && onLoadEarlier && (
+        // WINDOWED HYDRATION: the thread opens as the newest ~300-row
+        // window only; this backfills older history on demand instead of
+        // materializing the whole conversation on open. Renders ABOVE the
+        // topPad spacer so it is reachable when the window is scrolled to
+        // the very top of the hydrated slice.
+        <div className="flex justify-center py-3">
+          <button
+            type="button"
+            onClick={onLoadEarlier}
+            disabled={isLoadingEarlier}
+            className="rounded-full border border-foreground/10 bg-foreground/[0.03] px-4 py-1.5 text-xs font-medium text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground/80 disabled:opacity-50"
+          >
+            {isLoadingEarlier ? "Loading earlier messages…" : "Load earlier messages"}
+          </button>
+        </div>
+      )}
       {topPad > 0 && (
         // Exact-height spacer for the unmounted rows ABOVE the window —
         // keeps the scrollbar position + scrollHeight truthful so the

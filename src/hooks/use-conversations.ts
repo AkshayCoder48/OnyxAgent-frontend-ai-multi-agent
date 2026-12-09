@@ -12,6 +12,13 @@ import { useConversationStore, useChatStore } from "@/stores";
 import { startNewChatSession } from "@/lib/chat/new-chat";
 import type { Conversation } from "@/types";
 
+/** NEWEST-N HYDRATION WINDOW (large-conversation perf): how many messages
+ *  a conversation open hydrates from Dexie. Older rows are backfilled on
+ *  demand by the "Load earlier messages" button — see message-list. Sized
+ *  generously above the runtime's own 80-message context window so the
+ *  visible tail is always fully hydrated. */
+export const CONVERSATION_WINDOW_SIZE = 300;
+
 const PAGE_SIZE = 30;
 
 /** Projects data layer — page size for project/general scoped fetches
@@ -167,10 +174,17 @@ export function useConversations() {
       setUrlParam("id", id);
       setError(null);
       try {
-        // Pass the user id so rating hydration (`user_rating`) prefers the
-        // signed-in user's own 👍/👎 rows when rebuilding the thread.
-        const msgs = await conversationService.getMessages(
+        // WINDOWED HYDRATION (large-conversation perf): fetch only the
+        // newest WINDOW messages via the [conversation_id+created_at]
+        // compound index. A 5,000-message conversation used to pay a
+        // full-table sort + 3 × N-id joins + N conversions here on EVERY
+        // open — the "large chats are janky" root cause. The runtime
+        // itself only ever consumes the last ~80 messages, so this window
+        // loses nothing the model sees. Older history: the "Load earlier
+        // messages" button in the message list backfills upward.
+        const msgs = await conversationService.getMessagesTail(
           id,
+          CONVERSATION_WINDOW_SIZE,
           useAuthStore.getState().user?.id,
         );
         // Guard against a superseded request resolving after a newer select.
@@ -199,6 +213,13 @@ export function useConversations() {
           }
         }
         setMessagesFor(id, msgs);
+        // WINDOWED HYDRATION: when the fetch returned a FULL window there are
+        // (almost surely) older rows beyond it — arm the "Load earlier
+        // messages" backfill. A short-count fetch is the whole conversation.
+        const st = useConversationStore.getState();
+        if (st.currentConversationId === id) {
+          st.setHasOlderMessages(msgs.length >= CONVERSATION_WINDOW_SIZE);
+        }
       } catch (err) {
         // Ignore aborted/superseded requests — they're expected on rapid switch.
         if (
@@ -222,6 +243,34 @@ export function useConversations() {
     },
     [clearMessages, setMessagesFor, setLoading, setError, queryClient],
   );
+
+  // ── "LOAD EARLIER" BACKFILL (windowed hydration, large-conversation
+  // perf): extends the hydrated window upward by another window's worth of
+  // rows. Fires from the button the message list renders when
+  // hasOlderMessages is armed. Cheap by construction: the compound-index
+  // range scan reads ONLY the limit rows strictly older than the current
+  // window's oldest boundary — never the full array.
+  const loadEarlierMessages = useCallback(async () => {
+    const st = useConversationStore.getState();
+    const id = st.currentConversationId;
+    const boundary = st.currentMessages[0]?.created_at;
+    if (!id || !boundary || st.isLoadingEarlier) return;
+    st.setLoadingEarlier(true);
+    try {
+      const older = await conversationService.getMessagesBefore(
+        id,
+        boundary,
+        CONVERSATION_WINDOW_SIZE,
+        useAuthStore.getState().user?.id,
+      );
+      const st2 = useConversationStore.getState();
+      // Switched away mid-fetch — drop the backfill on the floor.
+      if (st2.currentConversationId !== id) return;
+      st2.prependMessagesFor(id, older, older.length >= CONVERSATION_WINDOW_SIZE);
+    } catch {
+      useConversationStore.getState().setLoadingEarlier(false);
+    }
+  }, []);
 
   // Tracks whether the URL-driven auto-hydration has already run for this
   // page load (PRD §18). On mount, `currentConversationId` is pre-hydrated
@@ -483,6 +532,8 @@ export function useConversations() {
     hasMore: hasMoreRef.current,
     createConversation,
     selectConversation: loadConversationMessages,
+    // "Load earlier messages" backfill (windowed hydration — see above).
+    loadEarlierMessages,
     archiveConversation,
     unarchiveConversation,
     deleteConversation,

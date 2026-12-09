@@ -261,8 +261,10 @@ describe("Dexie v3 → v4 upgrade", () => {
     // current version. v12 prunes the retired chat-branch rows
     // (message-simplification: the DB IS the active conversation); v11
     // added interrupted_turns. v11 adds interrupted_turns (background-execution
-    // PRD — the interrupted-turn handoff store).
-    expect(app.verno).toBe(12);
+    // PRD — the interrupted-turn handoff store). v13 adds the
+    // [conversation_id+created_at] compound index on messages (windowed
+    // hydration — the large-conversation perf fix).
+    expect(app.verno).toBe(13);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");

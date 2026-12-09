@@ -35,6 +35,13 @@
  */
 
 import { nanoid } from "nanoid";
+
+/** HISTORY FETCH WINDOW (large-conversation perf): how many newest messages
+ *  the send path fetches from Dexie. DEFAULT_MAX_HISTORY (80, below) caps
+ *  what actually reaches the request; this window just needs to comfortably
+ *  cover it (plus compaction headroom). A 5,000-message conversation used
+ *  to fully materialize here per send just to slice off 80 rows. */
+const RUNTIME_HISTORY_FETCH = 120;
 import {
   parseToolCallArguments,
   wireSafeArguments,
@@ -2220,7 +2227,15 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   //    siblings that could leak into the model's context. Regenerate/edit
   //    turns deleted the stale tail BEFORE this point, so the list is
   //    exactly the current conversation.
-  let history = await conversationService.getMessages(conversationId);
+  //    WINDOWED FETCH (large-conversation perf): the request builder caps
+  //    history at DEFAULT_MAX_HISTORY=80 anyway (below), so only the newest
+  //    RUNTIME_HISTORY_FETCH messages are fetched — a 5,000-message
+  //    conversation used to pay a full sort + 3 joins + N conversions on
+  //    EVERY send just to discard 98% of the rows moments later.
+  let history = await conversationService.getMessagesTail(
+    conversationId,
+    RUNTIME_HISTORY_FETCH,
+  );
 
   // 2.5 HOT-LOAD DYNAMIC TOOLS BEFORE THE TOOLS SNAPSHOT. Custom tools
   // (IndexedDB) and MCP servers (session catalog + the mcp_search_tools /

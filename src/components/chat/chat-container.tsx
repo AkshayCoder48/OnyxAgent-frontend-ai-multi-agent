@@ -358,7 +358,12 @@ export function ChatContainer(
   const isConversationLoading = useConversationStore((s) => s.isLoading);
   const replaceAllMessages = useChatStore((s) => s.replaceAllMessages);
   const restorePersisted = useChatStore((s) => s.restorePersisted);
-  const { fetchConversations, selectConversation } = useConversations();
+  const { fetchConversations, selectConversation, loadEarlierMessages } = useConversations();
+  // Windowed-hydration backfill flags (drive the "Load earlier messages"
+  // button in the thread; subscribed here in ChatContainer and passed to
+  // ChatUI as props so ChatUI itself stays store-narrow).
+  const hasOlderMessages = useConversationStore((s) => s.hasOlderMessages);
+  const isLoadingEarlier = useConversationStore((s) => s.isLoadingEarlier);
   const router = useRouter();
   const prevConversationIdRef = useRef<string | null | undefined>(undefined);
 
@@ -693,8 +698,17 @@ export function ChatContainer(
     void (async () => {
       try {
         const { conversationService } = await import("@/lib/services");
+        const { CONVERSATION_WINDOW_SIZE } = await import("@/hooks/use-conversations");
         const userId = useAuthStore.getState().user?.id;
-        const msgs = await conversationService.getMessages(id, userId);
+        // Windowed refresh (large-conversation perf): same tail window the
+        // sidebar select hydrates — never the full array. This mount
+        // refresh fires on every ChatContainer mount, so the old full
+        // fetch re-materialized the whole conversation per round-trip.
+        const msgs = await conversationService.getMessagesTail(
+          id,
+          CONVERSATION_WINDOW_SIZE,
+          userId,
+        );
         if (cancelled) return;
         const st = useConversationStore.getState();
         // setMessagesFor drops the result unless this conversation is still
@@ -878,6 +892,9 @@ export function ChatContainer(
       onDeleteFromMessage={handleDeleteFromMessage}
       rateLimitStatus={rateLimitStatus}
       conversationId={currentConversationId}
+      onLoadEarlier={loadEarlierMessages}
+      hasOlderMessages={hasOlderMessages}
+      isLoadingEarlier={isLoadingEarlier}
     />
   );
 }
@@ -925,10 +942,18 @@ interface ChatUIProps {
   onDeleteFromMessage?: (messageId: string) => void;
   /** Rate-limit backoff note (PRD §7) — shown instead of a dead-looking turn. */
   rateLimitStatus?: string | null;
+  /** WINDOWED HYDRATION: "Load earlier messages" backfill handler + its
+   *  visibility/loading flags (passed through to MessageList). */
+  onLoadEarlier?: () => void;
+  hasOlderMessages?: boolean;
+  isLoadingEarlier?: boolean;
 }
 
 function ChatUI({
   messages,
+  onLoadEarlier,
+  hasOlderMessages,
+  isLoadingEarlier,
   isConnected,
   isProcessing,
   isLoadingConversation,
@@ -1040,6 +1065,9 @@ function ChatUI({
                 onRegenerate={onRegenerate}
                 onEditUserMessage={onEditUserMessage}
                 onDeleteFromMessage={onDeleteFromMessage}
+                onLoadEarlier={onLoadEarlier}
+                hasOlderMessages={hasOlderMessages}
+                isLoadingEarlier={isLoadingEarlier}
               />
             </div>
           )}
