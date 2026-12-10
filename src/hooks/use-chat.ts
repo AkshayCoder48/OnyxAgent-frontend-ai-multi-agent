@@ -1722,7 +1722,11 @@ export function useChat(options: UseChatOptions = {}) {
           }
         }
         if (liveRow || fallbackRef) {
-          const rows = await conversationService.getMessages(turnId, userId);
+          // WINDOWED FETCH: the orphan scan only needs the newest streaming
+          // assistant row — any live checkpoint bubble sits inside the tail.
+          // A full-thread fetch here re-materialized the whole conversation
+          // on every reattach check (app-lag on large chats).
+          const rows = await conversationService.getMessagesTail(turnId, 60, userId);
           const streamingRows = rows.filter(
             (r) =>
               r.role === "assistant" &&

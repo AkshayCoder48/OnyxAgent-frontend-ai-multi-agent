@@ -37,6 +37,7 @@
  */
 
 import { nanoid } from "nanoid";
+import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
 import type { AgentStatusResponse, SandboxHistoryMessage } from "@/lib/e2b/client";
 import { getE2BClient } from "@/lib/e2b/client";
 import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
@@ -1744,7 +1745,7 @@ async function landDetachedRun(
     let rowEvidence: StreamedEvidence = { content: "", thinking: "", parts: [] };
     try {
       const { conversationService: cs } = await import("@/lib/services");
-      const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
+      const bubbleRow = (await cs.getMessagesTail(input.conversationId, 60, input.userId)).find(
         (r) => r.id === input.messageId,
       );
       const existingParts =
@@ -1935,7 +1936,7 @@ async function landDetachedRun(
   if (preserveExisting) {
     try {
       const { conversationService: cs } = await import("@/lib/services");
-      const bubbleRow = (await cs.getMessages(input.conversationId, input.userId)).find(
+      const bubbleRow = (await cs.getMessagesTail(input.conversationId, 60, input.userId)).find(
         (r) => r.id === input.messageId,
       );
       toolCallsToPersist = (((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? [])
@@ -2082,7 +2083,13 @@ async function landDetachedRun(
       const { conversationMessageToChatMessage } = await import("@/lib/conversation-to-chat");
       if (input.messageId) {
         // In-place landing — reload the rows so the rewritten bubble shows.
-        const refreshed = await conversationService.getMessages(input.conversationId, input.userId);
+        // WINDOWED FETCH: repaint the newest window, not the whole thread —
+        // this store write is what the UI re-renders from.
+        const refreshed = await conversationService.getMessagesTail(
+          input.conversationId,
+          CONVERSATION_WINDOW_SIZE,
+          input.userId,
+        );
         useChatStore.setState({
           messages: refreshed.map((r) =>
             conversationMessageToChatMessage({
