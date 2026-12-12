@@ -45,6 +45,14 @@ import {
   scheduleSearchIndexing,
   updateConversationTitleCache,
 } from "@/lib/search/indexer";
+// PAYLOAD HYGIENE (P0 2026-12-12): clamp persisted payload strings at the
+// write boundary so a heavy tool result can never blow up the row the
+// 300-row windowed hydration later materializes. See payload-clamp.ts.
+import {
+  clampParts,
+  clampString,
+  clampValue,
+} from "@/lib/services/payload-clamp";
 // Lazy-load the E2B sandbox client . The class lives at
 // `@/lib/e2b/client` for back-compat with the existing import paths; it
 // now talks to E2B's REST API instead of the old proxy.
@@ -527,9 +535,13 @@ export const conversationService = {
       const ownRow = myRatings.find((r) => r.user_id === userId) ?? myRatings[0];
       return {
         ...m,
-        thinking: m.thinking ?? null,
-        reasoning: m.reasoning ?? null,
-        parts: m.parts, // keep persisted parts (JSON array)
+        // PAYLOAD HYGIENE (hydration side): legacy fat rows written before
+        // the persist-time clamp still sit in users' DBs — clamp them at
+        // read time so one bad row can never freeze the hydration paint.
+        content: clampString(m.content),
+        thinking: clampString(m.thinking) ?? null,
+        reasoning: clampString(m.reasoning) ?? null,
+        parts: Array.isArray(m.parts) ? clampParts(m.parts) : m.parts, // keep persisted parts (JSON array)
         user_rating: ownRow ? ownRow.rating : null,
         rating_count: {
           likes: myRatings.filter((r) => r.rating === RatingValue.LIKE).length,
@@ -551,8 +563,10 @@ export const conversationService = {
           message_id: t.message_id,
           tool_call_id: t.tool_call_id,
           tool_name: t.tool_name,
-          args: t.args,
-          result: t.result,
+          // PAYLOAD HYGIENE (hydration side): same 32KB clamp on the
+          // legacy-row join results as the persist side.
+          args: clampValue(t.args),
+          result: clampString(t.result as string | null),
           status: t.status as ConversationToolCallStatus,
           started_at: t.started_at,
           completed_at: t.completed_at,
@@ -642,24 +656,26 @@ export const conversationService = {
     await assertConversationExists(conversationId);
     const id = nanoid();
     const ts = nowISO();
-    // Persist message row.
+    // Persist message row. (Clamped fields are cast to the row's declared
+    // types — the clamp returns the same shape for in-bound values.)
     const messageRow = {
       id,
       conversation_id: conversationId,
       role: input.role,
-      content: input.content,
+      // PAYLOAD HYGIENE: clamp the fat fields at the write boundary.
+      content: clampString(input.content),
       created_at: ts,
       model_name: input.modelName,
       tokens_used: input.tokensUsed,
       tool_calls: [],
       files: [],
-      thinking: input.thinking ?? null,
-      reasoning: input.reasoning ?? null,
-      parts: input.parts ?? null,
+      thinking: clampString(input.thinking) ?? null,
+      reasoning: clampString(input.reasoning) ?? null,
+      parts: input.parts ? clampParts(input.parts) : null,
       generation: input.generation ?? null,
       // CHAT BRANCHES fork linkage (absent on legacy rows).
 
-    };
+    } as unknown as MessageRow;
     await db.messages.add(messageRow);
     await bumpConversationTimestamp(conversationId);
     // Update last-message preview on the conversation. Upload tags are
@@ -675,9 +691,11 @@ export const conversationService = {
         message_id: id,
         tool_call_id: tc.id,
         tool_name: tc.name,
-        args: tc.args,
-        result:
+        // PAYLOAD HYGIENE: args + result clamped at 32KB each.
+        args: clampValue(tc.args) as Record<string, unknown>,
+        result: clampString(
           typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result ?? null),
+        ) as string,
         status: (tc.status ?? "completed") === "error" ? "failed" : "completed",
         started_at: ts,
         completed_at: ts,
@@ -724,7 +742,22 @@ export const conversationService = {
     try {
       const existing = await db.messages.get(messageId);
       if (!existing) return;
-      const row = { ...existing, ...patch } as typeof existing;
+      // PAYLOAD HYGIENE: clamp any fat fields riding a raw patch (the
+      // streaming landing path patches content/parts wholesale).
+      const safePatch: Record<string, unknown> = { ...patch };
+      if (typeof safePatch.content === "string") {
+        safePatch.content = clampString(safePatch.content as string);
+      }
+      if (typeof safePatch.thinking === "string") {
+        safePatch.thinking = clampString(safePatch.thinking as string);
+      }
+      if (typeof safePatch.reasoning === "string") {
+        safePatch.reasoning = clampString(safePatch.reasoning as string);
+      }
+      if (Array.isArray(safePatch.parts)) {
+        safePatch.parts = clampParts(safePatch.parts as unknown[]);
+      }
+      const row = { ...existing, ...safePatch } as typeof existing;
       await db.messages.put(row);
       const conversationId = (existing as { conversation_id?: string }).conversation_id;
       if (conversationId) {
@@ -776,21 +809,24 @@ export const conversationService = {
       id: messageId,
       conversation_id: conversationId,
       role: "assistant" as const,
-      content: input.content,
+      // PAYLOAD HYGIENE: clamp fat fields — checkpoints run every 2.5s, so
+      // an unclamped 256KB tool result inside parts would rewrite a giant
+      // row (plus its tool_calls) over and over during a single stream.
+      content: clampString(input.content),
       created_at: existing?.created_at ?? ts,
       model_name: input.modelName,
       tokens_used: input.tokensUsed,
       tool_calls: [],
       files: [],
-      thinking: input.thinking ?? null,
-      reasoning: input.reasoning ?? null,
-      parts: input.parts ?? null,
+      thinking: clampString(input.thinking) ?? null,
+      reasoning: clampString(input.reasoning) ?? null,
+      parts: input.parts ? clampParts(input.parts) : null,
       /** "Worked {time}" panel summary — persists with the settled row. */
       generation: input.generation ?? null,
       /** Extra (non-indexed) property — marks an interrupted turn after a
        *  refresh. The final save omits it. */
       is_streaming: input.isStreaming ?? true,
-    };
+    } as unknown as MessageRow;
     await db.messages.put(row);
     await bumpConversationTimestamp(conversationId);
     // Search index: O(1) SINGLE-MESSAGE upsert for the checkpointed row.
@@ -809,9 +845,11 @@ export const conversationService = {
         message_id: messageId,
         tool_call_id: tc.id,
         tool_name: tc.name,
-        args: tc.args,
-        result:
+        // PAYLOAD HYGIENE: clamped at the write boundary (see addMessage).
+        args: clampValue(tc.args) as Record<string, unknown>,
+        result: clampString(
           typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result ?? null),
+        ) as string,
         status: (tc.status ?? "completed") === "error" ? "failed" : "completed",
         started_at: ts,
         completed_at: ts,
