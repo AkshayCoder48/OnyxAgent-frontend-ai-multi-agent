@@ -1722,17 +1722,60 @@ export async function GET(req: NextRequest): Promise<Response> {
       let filename: string;
       let contentType: string;
       if (dlZip) {
-        // Try native zip first; fall back to tar.gz when zip is unavailable.
-        // Both archive from INSIDE the folder (cwd = the folder) so the zip
-        // root is the folder's CONTENTS — matching the old client walk's
-        // layout (relative paths inside the folder).
-        const archive = await sandboxDl.commands.run(
-          `cd ${JSON.stringify(absPath)} && rm -rf /tmp/onyx_dl.zip /tmp/onyx_dl.tar.gz && ` +
-            `(command -v zip >/dev/null 2>&1 && zip -r -q /tmp/onyx_dl.zip . && printf 'zip') || ` +
-            `(tar -czf /tmp/onyx_dl.tar.gz . && printf 'tar')`,
-          { cwd: DEFAULT_CWD, timeoutMs: 180_000 },
-        );
-        const which = (archive.stdout ?? "").trim();
+        // Archive from INSIDE the folder (cwd = the folder) so the root is
+        // the folder's CONTENTS — matching the old client walk's layout.
+        // Hardened 2026-12-13 after "Folder download errored with exit
+        // status 2" — the previous one-liner had two failure modes:
+        //   1. An unreadable member (root-owned file from a sudo'd agent
+        //      step, chmod 000) made zip fail AND tar abort with "Cannot
+        //      open: Permission denied" → exit 2 → envd surfaces the raw Go
+        //      message "exit status 2" in the download toast. tar now gets
+        //      --ignore-failed-read (unreadable members are SKIPPED with a
+        //      warning) and exit ≤ 1 is tolerated (GNU tar exits 1 for
+        //      "file changed as we read it"); a non-empty archive is still
+        //      required.
+        //   2. A vanished folder (sandbox rotated between panel load and
+        //      click) failed `cd`, fell through `||` into tar, and archived
+        //      the WHOLE workspace (cwd) as the "folder". `cd … || exit 42`
+        //      now guards it.
+        // Marker protocol: stdout's last line is "zip" or "tar"; exit 42 =
+        // folder gone; exit 43 = archive failed (real stderr in the 500).
+        let archive: { stdout?: string };
+        try {
+          archive = await sandboxDl.commands.run(
+            `cd ${JSON.stringify(absPath)} || exit 42; rm -rf /tmp/onyx_dl.zip /tmp/onyx_dl.tar.gz && ` +
+              `(command -v zip >/dev/null 2>&1 && zip -r -q /tmp/onyx_dl.zip . && printf 'zip') || ` +
+              `{ tar -czf /tmp/onyx_dl.tar.gz --ignore-failed-read .; rc=$?; ` +
+              `if [ "$rc" -le 1 ] && [ -s /tmp/onyx_dl.tar.gz ]; then printf 'tar'; else exit 43; fi; }`,
+            { cwd: DEFAULT_CWD, timeoutMs: 180_000 },
+          );
+        } catch (runErr) {
+          const info = commandExitInfo(runErr);
+          if (info?.exitCode === 42) {
+            return NextResponse.json(
+              {
+                error: `Folder not found: "${dlPath}" — the sandbox may have been rotated. Refresh the Files panel and retry.`,
+              },
+              { status: 404 },
+            );
+          }
+          // Real stderr (why zip/tar failed), not envd's "exit status 2".
+          const detail = (info?.stderr ?? "").trim().split("\n").slice(-3).join(" | ");
+          return NextResponse.json(
+            {
+              error: `Archiving "${dlPath}" failed${info ? ` (exit ${info.exitCode})` : ""}${
+                detail ? `: ${detail}` : `: ${runErr instanceof Error ? runErr.message : String(runErr)}`
+              }`,
+            },
+            { status: 500 },
+          );
+        }
+        const which =
+          (archive.stdout ?? "")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .pop() ?? "";
         if (which === "zip") {
           bytes = await sandboxDl.files.read("/tmp/onyx_dl.zip", { format: "bytes" });
           filename = `${baseName}.zip`;

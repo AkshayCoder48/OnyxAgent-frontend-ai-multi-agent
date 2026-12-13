@@ -198,7 +198,19 @@ describe("wiring — downloads + tool cadence", () => {
     const ROUTE = read("src/app/api/sandbox/route.ts");
     expect(ROUTE).toContain(`url.searchParams.get("download") === "1"`);
     expect(ROUTE).toContain("zip -r -q /tmp/onyx_dl.zip .");
-    expect(ROUTE).toContain("tar -czf /tmp/onyx_dl.tar.gz .");
+    expect(ROUTE).toContain("tar -czf /tmp/onyx_dl.tar.gz");
+    // Hardened 2026-12-13 ("exit status 2" report): unreadable members are
+    // SKIPPED, not fatal — tar gets --ignore-failed-read and exit ≤ 1 is
+    // tolerated (GNU tar exits 1 for "file changed as we read it").
+    expect(ROUTE).toContain("--ignore-failed-read");
+    expect(ROUTE).toMatch(/\[ "\$rc" -le 1 \]/);
+    // A vanished folder must NOT fall through into archiving the cwd —
+    // `cd … || exit 42` guards it and the route maps 42 to a clean 404.
+    expect(ROUTE).toContain("|| exit 42;");
+    expect(ROUTE).toMatch(/exitCode === 42/);
+    // The marker is the LAST non-empty stdout line (zip prints "Nothing to
+    // do!"-style noise on stdout for empty folders before the tar fallback).
+    expect(ROUTE).toMatch(/split\("\\n"\)[\s\S]{0,80}filter\(Boolean\)[\s\S]{0,40}pop\(\)/);
     // Path traversal is neutralized before the sandbox join.
     expect(ROUTE).toContain('dlPathRaw.replace(/\\.\\./g, "")');
     expect(ROUTE).toContain("Content-Disposition");

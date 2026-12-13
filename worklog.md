@@ -1349,3 +1349,24 @@ VERIFICATION (all green):
 - Key hygiene: the key exists ONLY in /tmp/e2b_key.txt + Bash env; redacted the one worklog occurrence; git-tracked files grepped clean.
 
 Note for the user: the refresh-lane fixes from the previous push (30b44c4) + this user_id fix are all in main. The live test can be re-run any time with: E2B_LIVE=1 E2B_API_KEY=<key> bun run vitest run src/lib/agent/detached-refresh.live.e2e.test.ts
+
+---
+Task ID: 38
+Agent: main (Z.ai Code)
+Task: User report — "Folder download is errored with exit status 2 in web app repo" (downloading a folder from the AI's file system in the Files panel).
+
+Work Log:
+- TRACED the live path: file-sidebar ⋮→ Download (dir) → E2BClient.downloadBlob(path, true) → GET /api/sandbox?download=1&zip=1 → the server-side folder archiver. (Verified against the DEPLOYED bundle — pulled onyx-agent-…-wine.vercel.app chunks and matched them to origin/main; the sandbox clone was 10 commits stale and had the OLD client-side zipSync code, which was a red herring until git fetch revealed downloadBlob.)
+- ROOT CAUSE: the GET branch builds the archive by `commands.run("cd <dir> && … zip -r … || tar -czf …")` in the sandbox. E2B SDK v2 THROWS CommandExitError on any non-zero exit, and envd surfaces the raw Go exec message — so when tar dies, the toast shows exactly "exit status 2". Reproduced with dash (the sandbox /bin/sh): a folder containing an unreadable member (root-owned file from a sudo'd agent step, chmod 000) → zip fails (Permission denied) → tar aborts with "Cannot open: Permission denied … Exiting with failure status" → GNU tar exit 2 → "exit status 2".
+- SECOND BUG found on the way (silent, worse): when `cd` fails — folder vanished via sandbox rotation between panel load and click — the `&& / ||` precedence lets execution fall through to tar in the CWD, archiving the WHOLE /home/user workspace and serving it named as the folder.
+- FIX (route.ts download branch, marker protocol):
+  · `cd <dir> || exit 42; …` — a vanished folder is a clean marker, not the wrong-directory archive; the route maps exit 42 → 404 "Folder not found — the sandbox may have been rotated. Refresh the Files panel and retry."
+  · tar fallback gets `--ignore-failed-read` (unreadable members are SKIPPED with a warning instead of killing the archive) and exit ≤ 1 tolerance (GNU tar exits 1 for "file changed as we read it"); a non-empty archive (`[ -s ]`) is still required → exit 43 only for genuinely broken archives.
+  · Marker = LAST non-empty stdout line (zip prints "Nothing to do!" noise on stdout for empty folders before the tar fallback; the old exact-match `which` would have 404'd a valid download).
+  · The catch now uses commandExitInfo: real stderr tail in the 500 ("Archiving X failed (exit N): tar: … Permission denied"), never envd's bare "exit status 2".
+- Behavior after: unreadable member → tar.gz of everything else (exit 0); empty folder → valid near-empty tar.gz; missing folder → actionable 404; both bugs covered.
+
+VERIFICATION (all green):
+- Shell matrix (scripts kept in this sandbox; dash = the sandbox's /bin/sh): normal → "zip" rc0; folder with spaces → "zip" rc0; unreadable member → "tar" rc0 (locked.txt skipped, fine.txt kept); empty folder → "tar" rc0; missing folder → rc42; tar archive content inspected (locked absent, fine present).
+- bunx tsc --noEmit: 132 src/ errors BEFORE == AFTER (git-stash baseline diff identical; zero new; all in untouched files, e.g. line 1587 pre-existing).
+- vitest: 1430 passed | 1 skipped (env-gated live file) across 116 files — includes the updated wiring test asserting --ignore-failed-read, `|| exit 42`, the 42→404 mapping, and last-line marker parsing.
