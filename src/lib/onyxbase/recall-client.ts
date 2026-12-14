@@ -76,6 +76,8 @@ export interface RecallDocument {
   filename?: string | null;
   size?: number | null;
   chunks?: number | null;
+  text?: string | null;
+  spaceId?: string | null;
   updatedAt?: string | null;
   createdAt?: string | null;
   [k: string]: unknown;
@@ -281,9 +283,26 @@ export class RecallClient {
     let code = "";
     let message = "";
     try {
-      const body = (await resp.json()) as { error?: string; code?: string; message?: string };
-      code = String(body.code ?? body.error ?? "");
-      message = String(body.message ?? body.error ?? "");
+      const body = (await resp.json()) as Record<string, unknown>;
+      const extractText = (v: unknown): string => {
+        if (typeof v === "string") return v.trim();
+        if (v && typeof v === "object") {
+          const rec = v as Record<string, unknown>;
+          if (typeof rec.message === "string") return rec.message.trim();
+          if (typeof rec.error === "string") return rec.error.trim();
+          if (typeof rec.code === "string") return rec.code.trim();
+        }
+        return "";
+      };
+      const extractCode = (v: unknown): string => {
+        if (typeof v === "string") return v.trim();
+        if (v && typeof v === "object" && typeof (v as Record<string, unknown>).code === "string") {
+          return String((v as Record<string, unknown>).code).trim();
+        }
+        return "";
+      };
+      code = extractCode(body.code) || extractCode(body.error);
+      message = extractText(body.message) || extractText(body.detail) || extractText(body.error);
     } catch {
       /* non-JSON error body */
     }
@@ -308,10 +327,24 @@ export class RecallClient {
 
   // ── agent surface (the PRD's five operations) ─────────────────────────
 
-  /** POST /api/recall/spaces — list reachable spaces (read-only projection).
- *  Envelope-wrapped payloads are unwrapped first (see unwrapPayload). */
+  /** GET /api/recall/spaces — list reachable spaces (read-only projection).
+   *  Falls back to management GET or legacy POST on 404/405.
+   *  Envelope-wrapped payloads are unwrapped first (see unwrapPayload). */
   async listSpaces(): Promise<RecallSpace[]> {
-    const raw = await this.request("POST", "/api/recall/spaces");
+    let raw: unknown;
+    try {
+      raw = await this.request("GET", "/api/recall/spaces");
+    } catch (e) {
+      if (e instanceof RecallError && (e.status === 404 || e.status === 405)) {
+        try {
+          raw = await this.request("GET", "/api/fusion/recall/spaces");
+        } catch {
+          raw = await this.request("POST", "/api/recall/spaces");
+        }
+      } else {
+        throw e;
+      }
+    }
     const list = extractArray(unwrapPayload(raw), ["spaces", "results", "items", "data"]);
     return list.map(parseSpace).filter((s): s is RecallSpace => s !== null);
   }
@@ -352,13 +385,26 @@ export class RecallClient {
 
   /** GET /api/recall/documents?space=ID — list a space's documents. */
   async listDocuments(spaceId: string): Promise<RecallDocument[]> {
-    const raw = await this.request("GET", "/api/recall/documents", { query: { space: spaceId } });
+    let raw: unknown;
+    try {
+      raw = await this.request("GET", "/api/recall/documents", { query: { space: spaceId } });
+    } catch (e) {
+      if (e instanceof RecallError && (e.status === 400 || e.status === 404 || e.status === 422)) {
+        try {
+          raw = await this.request("GET", "/api/recall/documents", { query: { space_id: spaceId } });
+        } catch {
+          raw = await this.request("GET", "/api/fusion/recall/documents", { query: { spaceId } });
+        }
+      } else {
+        throw e;
+      }
+    }
     const list = extractArray(unwrapPayload(raw), ["documents", "results", "items", "data"]);
     return list
       .map((item): RecallDocument | null => {
         if (!item || typeof item !== "object") return null;
         const doc = item as Record<string, unknown>;
-        const id = str(doc.id ?? doc.document_id ?? doc.doc_id);
+        const id = str(doc.id ?? doc.document_id ?? doc.doc_id ?? doc.documentId ?? doc.docId);
         if (!id) return null;
         return {
           id,
@@ -366,6 +412,8 @@ export class RecallClient {
           filename: str(doc.filename) ?? null,
           size: num(doc.size),
           chunks: num(doc.chunks ?? doc.chunk_count),
+          text: str(doc.text ?? doc.content) ?? null,
+          spaceId: str(doc.space_id ?? doc.spaceId) ?? null,
           updatedAt: str(doc.updated_at ?? doc.updatedAt) ?? null,
           createdAt: str(doc.created_at ?? doc.createdAt) ?? null,
           ...doc,
@@ -395,11 +443,26 @@ export class RecallClient {
         text: input.text,
       },
     });
-    const parsed = parseDocumentObject(unwrapPayload(raw));
-    if (!parsed) {
-      throw new RecallError("MALFORMED_RESPONSE", "Recall's ingest response did not identify the new document.");
+    const unwrapped = unwrapPayload(raw);
+    const parsed = parseDocumentObject(unwrapped);
+    if (parsed) return parsed;
+
+    // Async/ack-only ingest envelope (HTTP 200/201 with {success: true} / no id):
+    // query the space's documents so a persisted doc never surfaces as a false failure.
+    const rawObj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+    if (rawObj && rawObj.success !== false && rawObj.ok !== false && !rawObj.error) {
+      try {
+        const docs = await this.listDocuments(input.spaceId);
+        const targetName = (input.filename ?? "").trim().toLowerCase();
+        const match = targetName
+          ? docs.find((d) => (d.filename ?? d.name ?? "").trim().toLowerCase() === targetName)
+          : docs[0];
+        if (match) return match;
+      } catch {
+        /* fall through to MALFORMED_RESPONSE */
+      }
     }
-    return parsed;
+    throw new RecallError("MALFORMED_RESPONSE", "Recall's ingest response did not identify the new document.");
   }
 
   /** DELETE /api/recall/documents?id=ID — delete a document (key auth). */
@@ -462,15 +525,30 @@ export class RecallClient {
   }
 
   /**
-   * POST /api/fusion/recall/documents?id= — ONE document with its chunks
-   * (the documented detail view; the agent surface only lists metadata).
+   * GET /api/fusion/recall/documents?id= — ONE document with its chunks
+   * (falls back to /api/recall/documents?id= on 404/405).
    */
   async getDocument(id: string): Promise<{ document: RecallDocument; chunks: RecallChunk[] } | null> {
-    const raw = await this.request("GET", "/api/fusion/recall/documents", { query: { id } });
+    let raw: unknown;
+    try {
+      raw = await this.request("GET", "/api/fusion/recall/documents", { query: { id } });
+    } catch (e) {
+      if (e instanceof RecallError && (e.status === 404 || e.status === 405)) {
+        raw = await this.request("GET", "/api/recall/documents", { query: { id } });
+      } else {
+        throw e;
+      }
+    }
     const un = unwrapPayload(raw);
     const doc = parseDocumentObject(un);
     if (!doc) return null;
-    const chunkList = extractArray(un, ["chunks"]);
+    let chunkList = extractArray(un, ["chunks", "results", "items"]);
+    if (chunkList.length === 0 && un && typeof un === "object") {
+      const nestedDoc = (un as Record<string, unknown>).document ?? (un as Record<string, unknown>).doc;
+      if (nestedDoc && typeof nestedDoc === "object") {
+        chunkList = extractArray(nestedDoc, ["chunks", "results", "items"]);
+      }
+    }
     const chunks = chunkList
       .map(parseChunk)
       .filter((c): c is RecallChunk => c !== null)
@@ -530,9 +608,24 @@ function unwrapPayload(raw: unknown): unknown {
   for (let depth = 0; depth < 3; depth++) {
     if (!cur || typeof cur !== "object" || Array.isArray(cur)) return cur;
     const o = cur as Record<string, unknown>;
-    if (o.success === false || o.ok === false || o.error !== undefined) return cur;
+    if (
+      o.success === false ||
+      o.ok === false ||
+      (o.error !== undefined && o.error !== null && o.error !== false && o.error !== "")
+    ) {
+      return cur;
+    }
     const inner = o.data ?? o.result;
-    if ((o.success === true || o.ok === true) && inner !== undefined) {
+    const isImplicitWrapper =
+      !("id" in o) &&
+      !("spaces" in o) &&
+      !("results" in o) &&
+      !("documents" in o) &&
+      !("chunks" in o) &&
+      inner !== undefined &&
+      typeof inner === "object" &&
+      inner !== null;
+    if (((o.success === true || o.ok === true) && inner !== undefined) || isImplicitWrapper) {
       cur = inner;
       continue;
     }
@@ -568,7 +661,16 @@ function parseCreatedSpace(raw: unknown, name: string): RecallSpace | null {
 function parseChunk(raw: unknown): RecallChunk | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
-  const content = typeof o.content === "string" ? o.content : "";
+  const content =
+    typeof o.content === "string"
+      ? o.content
+      : typeof o.text === "string"
+        ? o.text
+        : typeof o.chunk_text === "string"
+          ? o.chunk_text
+          : typeof o.body === "string"
+            ? o.body
+            : "";
   if (!content) return null;
   const score = num(o.score);
   return {
@@ -584,11 +686,11 @@ function parseChunk(raw: unknown): RecallChunk | null {
 
 function parseDocumentObject(raw: unknown): RecallDocument | null {
   if (!raw || typeof raw !== "object") return null;
-  const doc =
-    ("document" in raw && (raw as Record<string, unknown>).document) || raw;
+  const r = raw as Record<string, unknown>;
+  const doc = r.document ?? r.doc ?? r.created ?? r.ingested ?? r.file ?? raw;
   if (!doc || typeof doc !== "object") return null;
   const o = doc as Record<string, unknown>;
-  const id = str(o.id ?? o.document_id ?? o.doc_id);
+  const id = str(o.id ?? o.document_id ?? o.doc_id ?? o.documentId ?? o.docId);
   if (!id) return null;
   return {
     id,
@@ -596,6 +698,8 @@ function parseDocumentObject(raw: unknown): RecallDocument | null {
     filename: str(o.filename) ?? str(o.name),
     size: num(o.size),
     chunks: num(o.chunks ?? o.chunk_count),
+    text: str(o.text ?? o.content) ?? null,
+    spaceId: str(o.space_id ?? o.spaceId) ?? null,
     updatedAt: str(o.updated_at ?? o.updatedAt) ?? null,
     createdAt: str(o.created_at ?? o.createdAt) ?? null,
   };

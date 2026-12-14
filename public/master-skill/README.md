@@ -8,6 +8,6 @@ sandbox at startup — extracted to `/home/user/skills/` with
 official skills except claude-api), scrapegraphai/just-scrape,
 affaan-m/ecc, api-anything, silk-design, everything-ai, addhumanity,
 threejs-game-skills (9 game skills merged into 1 game+web-dev skill),
-and the user's uploaded Skills.zip. 55 skills total.
+and the user's uploaded Skills.zip. 56 skills total.
 
 Version 2026.10.18-0844 · sha256 64c481c70446cecc…

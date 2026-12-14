@@ -30,7 +30,6 @@ import { friendlyStep } from "@/lib/agent-friendly-steps";
 import { toolDisplayName } from "@/lib/tool-display-names";
 import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
-import { OrbCursor } from "@/components/assistant-ui/elements";
 import { TodoPreview, parseTodoResult } from "./todo-preview";
 import { ToolDurationBadge } from "./tool-duration";
 import { ChartMessage, parseChartResult } from "./chart-message";
@@ -252,7 +251,7 @@ function LiveWritePreview({
         className="scrollbar-thin max-h-40 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground/85"
       >
         {tail}
-        <OrbCursor variant="C2" size={11} />
+        <span className="ml-0.5 inline-block h-3 w-1.5 align-middle animate-pulse rounded-xs bg-primary/70" aria-hidden />
       </pre>
     </div>
   );
@@ -1581,7 +1580,7 @@ function StreamingArgsDisplay({ args }: { args: string }) {
       className="scrollbar-thin max-h-48 overflow-auto border border-foreground/10 bg-background/60 rounded-lg p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"
     >
       <StreamLines text={args.slice(-2000)} />
-      <OrbCursor variant="C2" size={12} />
+      <span className="ml-0.5 inline-block h-3 w-1.5 align-middle animate-pulse rounded-xs bg-primary/70" aria-hidden />
     </pre>
   );
 }

@@ -130,6 +130,7 @@ function ReasoningPanel({
     return (
       <ThinkingIndicator
         label={isThinking ? "Thinking" : "Reasoning"}
+        showOrb={false}
         className="mb-2"
       />
     );
@@ -152,6 +153,7 @@ function ReasoningPanel({
           isStreaming ? (
             <ThinkingIndicator
               label={isThinking ? "Thinking" : "Reasoning"}
+              showOrb={false}
               className="min-w-0"
             />
           ) : undefined
@@ -211,7 +213,7 @@ function AgentStatusLine({ message }: { message: ChatMessage }) {
       role="status"
       aria-live="polite"
     >
-      <ThinkingIndicator label={caption} className="min-w-0" />
+      <ThinkingIndicator label={caption} showOrb={false} className="min-w-0" />
     </div>
   );
 }
@@ -1416,7 +1418,7 @@ export const MessageItem = React.memo(function MessageItem({
             for (const tc of legacyToolCalls) {
               legacyActivity.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
             }
-            const showLegacyBar = legacyToolCalls.length > 0;
+            const showLegacyBar = legacyActivity.length > 0;
             return (
               <>
                 {showLegacyBar ? (
@@ -1463,7 +1465,7 @@ export const MessageItem = React.memo(function MessageItem({
                       onEditUserMessage?.(message.id, text);
                     }}
                   />
-                ) : message.content && (!showLegacyBar || !isTurnLive) ? (
+                ) : message.content && (!showLegacyBar || legacyToolCalls.length === 0 || !isTurnLive) ? (
                   <TextBubble
                     text={message.content}
                     showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
@@ -1501,17 +1503,20 @@ export const MessageItem = React.memo(function MessageItem({
             .filter((it): it is Extract<FlowItem, { kind: "tool" }> => it.kind === "tool")
             .map((it) => it.toolCall);
 
-          // Show the collapsible ActivityBar whenever tool calls ran.
-          // Tool-less thinking turns render their thinking bar directly above
-          // the answer (with keepOpenOnDone) so completed thinking blocks never
-          // stay hidden inside a collapsed bar after cut/stop or refresh.
-          const showBar = toolCallsForBar.length > 0;
+          // Show the single collapsible/enlargeable ActivityBar whenever ANY
+          // working/thinking/tooling activity exists — consolidates thinking
+          // runs and tool calls into one clean collapsible container instead of
+          // loose Thinking blocks scattered across the chat.
+          const showBar = activityItems.length > 0;
 
           // The bar's own children:
           // - While a tool turn is still live (streaming / hydrating / running
           //   tools), keep ALL items (including intermediate narration emitted
           //   after a tool before the next tool starts) INSIDE the bar so
           //   narration text NEVER leaks into chat while the bar is collapsed.
+          // - When no tools ran yet (`toolCallsForBar.length === 0`) and
+          //   answer text is already streaming after thinking, let the trailing
+          //   text stream outside below the bar.
           // - Once the turn settles (!isTurnLive), everything up to the last
           //   non-text activity item lives in the bar, and only the genuine
           //   final answer after the last activity renders below the bar.
@@ -1522,14 +1527,15 @@ export const MessageItem = React.memo(function MessageItem({
             }
             return last;
           })();
+          const keepLiveTailInBar = isTurnLive && toolCallsForBar.length > 0;
           const barChildrenItems = !showBar
             ? []
-            : isTurnLive
+            : keepLiveTailInBar
               ? items
               : items.slice(0, activityEndIdx + 1);
           const answerItems = !showBar
             ? items
-            : isTurnLive
+            : keepLiveTailInBar
               ? []
               : activityEndIdx < 0
                 ? items

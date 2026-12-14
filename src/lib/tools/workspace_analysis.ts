@@ -126,7 +126,7 @@ registerTool(
 - files: recursive file listing (paths, sizes, types)
 - key_files: contents of README, package.json, tsconfig, Dockerfiles, .env files
 - skills: the user's app-installed skills
-- master_skill_library: the index of the 55-skill MASTER LIBRARY that ships with OnyxAgent — it is ALREADY in the sandbox at /home/user/skills/ (no install needed): pick skills BY NAME from the index, then read_file /home/user/skills/<name>/SKILL.md before applying one
+- master_skill_library: the index of the ${MASTER_SKILLS_COUNT}-skill MASTER LIBRARY that ships with OnyxAgent — it is ALREADY in the sandbox at /home/user/skills/ (no install needed): pick skills BY NAME from the index, then read_file /home/user/skills/<name>/SKILL.md before applying one
 - skill_marketplace: the LIVE skill directory BEYOND the built-in library (SkillsMP — hundreds of skills, the same one Settings → Skills renders). Browse/search it with manage_skill action "search_marketplace"; install with action "install_from_marketplace" (by slug)
 - mcp_market: curated MCPMarket catalog (see manage_mcp action "market" for details)
 - mcp_servers: configured MCP servers

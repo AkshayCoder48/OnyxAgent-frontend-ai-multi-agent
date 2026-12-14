@@ -203,7 +203,10 @@ registerTool(
       // ---- action: search (hybrid retrieval with citations) ----
       if (action === "search") {
         if (!args.query) return { error: "query is required for action 'search'" };
-        const spaceId = args.space_id ? String(args.space_id) : undefined;
+        const spaceId =
+          typeof args.space_id === "string" && args.space_id.trim()
+            ? args.space_id.trim()
+            : undefined;
         const results = await kbSearch(clients, {
           query: String(args.query),
           limit: (args.limit as number | undefined) ?? undefined,
@@ -251,10 +254,14 @@ registerTool(
         if (!args.title || !args.content) {
           return { error: "title and content are required for action 'save'" };
         }
+        const saveSpaceId =
+          typeof args.space_id === "string" && args.space_id.trim()
+            ? args.space_id.trim()
+            : undefined;
         const item = await kbSave(clients, {
           title: String(args.title),
           content: String(args.content),
-          ...(args.space_id ? { spaceId: String(args.space_id) } : {}),
+          ...(saveSpaceId ? { spaceId: saveSpaceId } : {}),
         });
         return {
           action: "save",
@@ -286,8 +293,12 @@ registerTool(
 
       // ---- action: list ----
       if (action === "list") {
+        const listSpaceId =
+          typeof args.space_id === "string" && args.space_id.trim()
+            ? args.space_id.trim()
+            : undefined;
         const items = await kbList(clients, {
-          ...(args.space_id ? { spaceId: String(args.space_id) } : {}),
+          ...(listSpaceId ? { spaceId: listSpaceId } : {}),
         });
         return {
           action: "list",

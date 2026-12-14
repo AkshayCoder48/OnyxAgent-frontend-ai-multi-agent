@@ -94,7 +94,7 @@ export function GenUICreationGate({
                 "mb-fade-out-blur pointer-events-none absolute inset-x-0 top-0 z-10",
           )}
         >
-          <ThinkingIndicator label={`Creating ${phrase}…`} />
+          <ThinkingIndicator label={`Creating ${phrase}…`} showOrb={false} />
         </div>
       ) : null}
     </div>

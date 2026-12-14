@@ -1863,11 +1863,22 @@ export function useChat(options: UseChatOptions = {}) {
           // ones re-execute here (the card re-renders) and the SAME run
           // resumes with the answer in context.
           const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
+          let reattachAiKey: string | null = null;
+          try {
+            const providers = await listUsableProviders(userId);
+            const active = providers.find((p) => p.is_active) ?? providers[0];
+            if (active) {
+              reattachAiKey = (await aiProviderService.getDecryptedApiKey(active.id)) ?? null;
+            }
+          } catch {
+            // bridge-dispatch will also lazily retry if needed
+          }
           const bridgeDispatch = makeBridgeDispatcher({
             userId,
             conversationId: turnId,
             sandboxId: liveRow?.sandbox_id ?? fallbackRef?.sandboxId ?? null,
             processor: execution.processor,
+            aiApiKey: reattachAiKey,
           });
           const result = await adoptDetachedRun({
             userId,

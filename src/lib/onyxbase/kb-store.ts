@@ -293,18 +293,66 @@ export async function kbList(
     .sort((a, b) => ((a.updatedAt ?? a.createdAt ?? "") < (b.updatedAt ?? b.createdAt ?? "") ? 1 : -1));
 }
 
-/** Read one full item — the document's chunks joined back to text. */
+/** Read one full item — the document's chunks joined back to text.
+ *  Falls back to inline document text or Recall search chunk reconstruction
+ *  when the detail endpoint omits chunks for an indexed document. */
 export async function kbGet(clients: KBClients, id: string): Promise<KBItem | null> {
   if (!id) return null;
   const got = await clients.recall.getDocument(id);
   if (!got) return null;
-  const content = got.chunks.map((c) => c.content).join("\n\n").trim();
+  let chunks = got.chunks;
+  let content = chunks.map((c) => c.content).join("\n\n").trim();
+
+  if (!content && typeof got.document.text === "string" && got.document.text.trim()) {
+    content = got.document.text.trim();
+  }
+
+  if (!content) {
+    const queryHint = (got.document.filename ?? got.document.name ?? id).trim();
+    const candidateSpaces: string[] = [];
+    if (got.document.spaceId) candidateSpaces.push(got.document.spaceId);
+    try {
+      const def = await resolveKBSpace(clients);
+      if (def?.id && !candidateSpaces.includes(def.id)) candidateSpaces.push(def.id);
+    } catch {
+      /* continue */
+    }
+    if (candidateSpaces.length === 0) {
+      try {
+        const allSpaces = await clients.recall.listSpaces();
+        for (const s of allSpaces.slice(0, 5)) {
+          if (s.id && !candidateSpaces.includes(s.id)) candidateSpaces.push(s.id);
+        }
+      } catch {
+        /* best-effort fallback */
+      }
+    }
+    for (const sid of candidateSpaces) {
+      try {
+        const hits = await clients.recall.search({
+          space_id: sid,
+          query: queryHint || " ",
+          limit: 50,
+          search_mode: "keyword",
+        });
+        const matched = hits.filter((c) => c.document_id === id);
+        if (matched.length > 0) {
+          chunks = matched.sort((a, b) => (a.chunk_id < b.chunk_id ? -1 : 1));
+          content = chunks.map((c) => c.content).join("\n\n").trim();
+          break;
+        }
+      } catch {
+        /* try next space */
+      }
+    }
+  }
+
   return {
     id: got.document.id,
     title: docTitle(got.document),
     content,
     size: content.length,
-    chunks: got.chunks.length,
+    chunks: chunks.length > 0 ? chunks.length : content ? 1 : 0,
     createdAt: got.document.createdAt ?? null,
     updatedAt: got.document.updatedAt ?? null,
   };

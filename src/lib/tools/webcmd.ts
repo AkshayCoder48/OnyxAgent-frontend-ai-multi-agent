@@ -4,8 +4,8 @@
 //
 // OnyxAgent ships two browser paths with different homes:
 //
-//   use_browser  → the sandbox browser INSIDE the user's E2B sandbox (cloud, needs
-//                  an E2B API key) — the default interactive surface.
+//   cloak-browser skill → the sandbox browser INSIDE the user's E2B sandbox (cloud,
+//                         needs an E2B API key, run via run_python/run_terminal).
 //   webcmd       → the stealth browser on THIS host via the webcmd daemon: no E2B
 //                  key required, persistent cookie PROFILES across turns,
 //                  explicit SESSIONS (independent browser windows), Playwright-

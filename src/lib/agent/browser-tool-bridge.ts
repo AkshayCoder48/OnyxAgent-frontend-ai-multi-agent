@@ -124,6 +124,7 @@ export interface BrowserToolCall {
   e2bApiKey: string;
   /** The run's sandbox — the write-back MUST land there. */
   sandboxId: string;
+  execId?: string;
   runId?: string;
   conversationId: string;
   userId: string;
@@ -131,8 +132,10 @@ export interface BrowserToolCall {
   aiApiKey?: string | null;
   /** Tool call id from the model. NOTE: some gateways (kilo-auto and
    *  friends) reuse ids like "call_0_0" across rounds — the id is NOT
-   *  unique per call, which is why the dedup key uses eventSeq. */
+   *  unique per call, which is why the dedup key uses eventSeq/bridgeToken. */
   callId: string;
+  /** Runner-issued unique bridge token (scoped by exec/run + seq + callId). */
+  bridgeToken?: string;
   name: string;
   args: Record<string, unknown>;
   /** The browser_tool_call EVENT's seq — unique + monotonic per run, used
@@ -143,12 +146,21 @@ export interface BrowserToolCall {
   signal?: AbortSignal;
 }
 
-function bridgeDoneKey(call: { runId?: string; sandboxId: string; callId: string; name: string; eventSeq?: number }): string {
-  // Prefer the EVENT SEQ (unique per run — gateways reuse tool-call ids like
-  // "call_0_0" across rounds, so runId+callId alone collides and wrongly
-  // skipped later calls). Fallback for seq-less events: id + name.
-  const scope = call.runId ?? call.sandboxId;
+function bridgeDoneKey(call: {
+  execId?: string;
+  runId?: string;
+  sandboxId: string;
+  callId: string;
+  name: string;
+  eventSeq?: number;
+  bridgeToken?: string;
+}): string {
+  // Prefer execId / runId scope + EVENT SEQ (unique per run — gateways reuse
+  // tool-call ids like "call_0_0" across rounds). Fall back to bridgeToken
+  // or id+name for seq-less events.
+  const scope = call.execId || call.runId || call.sandboxId;
   if (typeof call.eventSeq === "number") return scope + ":s" + call.eventSeq;
+  if (call.bridgeToken) return scope + ":t:" + call.bridgeToken;
   return scope + ":" + call.callId + ":" + call.name;
 }
 
@@ -191,17 +203,19 @@ function markBridgeDone(key: string): void {
 
 /** Derive the SAME bridge file token the sandbox runner uses — the ack
  * file the runner polls for MUST land at the exact path it expects. */
-function bridgeToken(call: { callId: string; name: string }): string {
-  // NOTE: mirrors the runner exactly — `callId || name` fallback, then the
-  // charset scrub + 80-char cap. A mismatch would make the runner's ack
-  // poll miss the file and fast-fail a healthy call.
+function bridgeToken(call: { callId: string; name: string; bridgeToken?: string }): string {
+  if (call.bridgeToken && typeof call.bridgeToken === "string") {
+    return call.bridgeToken.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120) || "call";
+  }
+  // NOTE: mirrors legacy runners — `callId || name` fallback, then the
+  // charset scrub + 80-char cap.
   return (
     String(call.callId || call.name).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "call"
   );
 }
 
 /** Write a file into the run's sandbox through /api/sandbox write_file
- * (the same transport the result write-back uses). */
+ * (with bounded transient retries so cold/5xx hiccups don't drop ack/results). */
 async function writeSandboxFile(
   e2bApiKey: string,
   sandboxId: string,
@@ -209,21 +223,35 @@ async function writeSandboxFile(
   sandboxPath: string,
   content: string,
 ): Promise<void> {
-  const res = await fetch("/api/sandbox", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiKey: e2bApiKey,
-      conversationId,
-      sandboxId,
-      action: "write_file",
-      args: { path: sandboxPath, content },
-    }),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error("Bridge write-back failed (HTTP " + res.status + "): " + text.slice(0, 200));
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch("/api/sandbox", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: e2bApiKey,
+          conversationId,
+          sandboxId,
+          action: "write_file",
+          args: { path: sandboxPath, content },
+        }),
+      });
+      if (res.ok) return;
+      const text = await res.text().catch(() => "");
+      const err = new Error("Bridge write-back failed (HTTP " + res.status + "): " + text.slice(0, 200));
+      if (res.status !== 408 && res.status !== 429 && res.status < 500) {
+        throw err;
+      }
+      lastErr = err;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    }
   }
+  throw lastErr ?? new Error("Bridge write-back failed");
 }
 
 /** Write the bridge result file into the run's sandbox (same path the
@@ -234,15 +262,14 @@ async function writeBridgeResult(
   e2bApiKey: string,
   sandboxId: string,
   conversationId: string,
-  callId: string,
-  name: string,
+  call: { callId: string; name: string; bridgeToken?: string },
   payload: { ok: true; result: unknown } | { ok: false; error: string },
 ): Promise<void> {
   await writeSandboxFile(
     e2bApiKey,
     sandboxId,
     conversationId,
-    ".onyx/bridge/" + bridgeToken({ callId, name }) + ".res.json",
+    ".onyx/bridge/" + bridgeToken(call) + ".res.json",
     JSON.stringify(payload),
   );
 }
@@ -289,7 +316,7 @@ export async function handleBrowserToolCall(call: BrowserToolCall): Promise<void
   if (isBridgeDone(dedupKey)) return; // replay after reload — already handled
 
   const writeBack = (payload: { ok: true; result: unknown } | { ok: false; error: string }) =>
-    writeBridgeResult(call.e2bApiKey, call.sandboxId, call.conversationId, call.callId, call.name, payload);
+    writeBridgeResult(call.e2bApiKey, call.sandboxId, call.conversationId, call, payload);
 
   const tool = getTool(call.name);
   if (!tool) {

@@ -13,7 +13,7 @@ import {
   resetRecallPacersForTests,
   type RecallSpace,
 } from "./recall-client";
-import { kbSave, kbSearch, resetKBSpaceCacheForTests, resolveKBSpace, type KBClients } from "./kb-store";
+import { kbGet, kbSave, kbSearch, resetKBSpaceCacheForTests, resolveKBSpace, type KBClients } from "./kb-store";
 
 // ---------------------------------------------------------------------------
 // Fetch mocking.
@@ -72,7 +72,7 @@ describe("RecallClient — the official API contract", () => {
     const c = new RecallClient({ apiKey: "kv_live_test", baseUrl: BASE });
     await c.listSpaces();
     expect(calls[0].headers.Authorization).toBe("Bearer kv_live_test");
-    expect(calls[0].method).toBe("POST");
+    expect(calls[0].method).toBe("GET");
     expect(calls[0].url.pathname).toBe("/api/recall/spaces");
   });
 
@@ -100,6 +100,21 @@ describe("RecallClient — the official API contract", () => {
     mockFetch(() => new Response("<html>gateway error</html>", { status: 200 }));
     const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
     await expect(c.listSpaces()).rejects.toMatchObject({ code: "MALFORMED_RESPONSE" });
+  });
+
+  it("falls back cleanly when GET /api/recall/spaces returns 405/404", async () => {
+    mockFetch((call) => {
+      if (call.method === "GET" && call.url.pathname === "/api/recall/spaces") {
+        return jsonResponse({ error: "method_not_allowed" }, { status: 405 });
+      }
+      if (call.method === "GET" && call.url.pathname === "/api/fusion/recall/spaces") {
+        return jsonResponse({ success: true, data: { spaces: [{ id: "sp_fb", name: "Fallback" }] }, error: null });
+      }
+      return jsonResponse({ spaces: [] });
+    });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE, retrySleep: noSleep });
+    const spaces = await c.listSpaces();
+    expect(spaces.map((s) => s.id)).toEqual(["sp_fb"]);
   });
 });
 
@@ -229,6 +244,90 @@ describe("RecallClient documents", () => {
     expect(calls[0].url.pathname).toBe("/api/fusion/recall/documents");
     expect(calls[0].url.searchParams.get("id")).toBe("d1");
     expect(got?.chunks.map((x) => x.chunk_id)).toEqual(["c1", "c2"]);
+  });
+
+  it("unwraps {success:true, data:{document:{...}}, error:null} on ingest without throwing", async () => {
+    mockFetch(() =>
+      jsonResponse({
+        success: true,
+        data: { document: { documentId: "d_env", filename: "probe.md", chunks: 1 } },
+        error: null,
+      }),
+    );
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const doc = await c.ingestDocument({ spaceId: "sp_1", text: "Hello", filename: "probe.md" });
+    expect(doc.id).toBe("d_env");
+    expect(doc.filename).toBe("probe.md");
+  });
+
+  it("recovers ingested document id via listDocuments when 2xx envelope omits id", async () => {
+    mockFetch((call) => {
+      if (call.method === "POST" && call.url.pathname === "/api/recall/documents") {
+        return jsonResponse({ success: true, data: { accepted: true }, error: null });
+      }
+      if (call.method === "GET" && call.url.pathname === "/api/recall/documents") {
+        return jsonResponse({
+          documents: [{ id: "d_listed", filename: "probe.md", chunks: 2 }],
+        });
+      }
+      return jsonResponse({});
+    });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const doc = await c.ingestDocument({ spaceId: "sp_1", text: "Hello", filename: "probe.md" });
+    expect(doc.id).toBe("d_listed");
+    expect(doc.chunks).toBe(2);
+  });
+
+  it("falls back to /api/recall/documents?id= and reads nested document.chunks", async () => {
+    mockFetch((call) => {
+      if (call.url.pathname === "/api/fusion/recall/documents") {
+        return jsonResponse({ error: "not_found" }, { status: 404 });
+      }
+      return jsonResponse({
+        success: true,
+        data: {
+          document: {
+            id: "d_nested",
+            filename: "nested.md",
+            chunks: [
+              { chunk_id: "c1", text: "Alpha section" },
+              { chunk_id: "c2", chunk_text: "Beta section" },
+            ],
+          },
+        },
+        error: null,
+      });
+    });
+    const c = new RecallClient({ apiKey: "k", baseUrl: BASE });
+    const got = await c.getDocument("d_nested");
+    expect(got?.chunks.map((c) => c.content)).toEqual(["Alpha section", "Beta section"]);
+  });
+
+  it("kbGet reconstructs content via Recall search when getDocument returns 0 chunks", async () => {
+    const clients = fakeClients((call) => {
+      if (call.url.pathname === "/api/fusion/recall/documents") {
+        return jsonResponse({
+          document: { id: "d_empty", filename: "audit.md", spaceId: "sp_agent" },
+          chunks: [],
+        });
+      }
+      if (call.url.pathname === "/api/recall/search") {
+        return jsonResponse({
+          results: [
+            { document_id: "d_empty", filename: "audit.md", content: "Chunk one", chunk_id: "c1", score: 0.9 },
+            { document_id: "d_other", filename: "other.md", content: "Ignore me", chunk_id: "c9", score: 0.95 },
+            { document_id: "d_empty", filename: "audit.md", content: "Chunk two", chunk_id: "c2", score: 0.8 },
+          ],
+        });
+      }
+      return jsonResponse({ spaces: [{ id: "sp_agent", name: "Onyx Agent" }] });
+    });
+    const doc = await kbGet(clients, "d_empty");
+    expect(doc).not.toBeNull();
+    expect(doc?.content).toContain("Chunk one");
+    expect(doc?.content).toContain("Chunk two");
+    expect(doc?.content).not.toContain("Ignore me");
+    expect(doc?.chunks).toBe(2);
   });
 });
 

@@ -90,12 +90,25 @@ export function effectiveToolName(
   return action ?? name;
 }
 
+const MEMORY_SHORTHAND_VERBS = new Set(["save", "search", "list", "delete", "update", "pin"]);
+
 /** Extract + validate the action of an umbrella call (or null). */
 function umbrellaActionOf(umbrella: string, args: unknown): string | null {
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  const action = (args as Record<string, unknown>).action;
+  const rec = args as Record<string, unknown>;
+  const action = rec.action;
   if (typeof action !== "string" || !action) return null;
-  return UMBRELLA_ACTIONS.get(umbrella)?.has(action) ? action : null;
+  if (UMBRELLA_ACTIONS.get(umbrella)?.has(action)) return action;
+  if (umbrella === "memory" && MEMORY_SHORTHAND_VERBS.has(action)) {
+    const useProject =
+      rec.scope === "project" ||
+      action === "update" ||
+      action === "pin" ||
+      rec.memory_id !== undefined ||
+      rec.pinned !== undefined;
+    return useProject ? "project_memory" : "manage_memory";
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -124,13 +137,26 @@ export function resolveEffectiveToolCall<T>(toolCall: T): T {
   if (typeof name !== "string" || !UMBRELLA_ACTIONS.has(name)) return toolCall;
   const action = umbrellaActionOf(name, tc.args);
   if (!action) return toolCall;
-  const args =
+  const raw =
     tc.args && typeof tc.args === "object" && !Array.isArray(tc.args)
-      ? Object.fromEntries(
-          Object.entries(tc.args as Record<string, unknown>).filter(
-            ([k]) => k !== "action",
-          ),
-        )
+      ? (tc.args as Record<string, unknown>)
       : {};
+  const rawOp =
+    (typeof raw.operation === "string" && raw.operation.trim()) ||
+    (typeof raw.sub_action === "string" && raw.sub_action.trim()) ||
+    (typeof raw.subaction === "string" && raw.subaction.trim()) ||
+    (typeof raw.op === "string" && raw.op.trim()) ||
+    "";
+  const subOp =
+    rawOp ||
+    (name === "memory" && typeof raw.action === "string" && MEMORY_SHORTHAND_VERBS.has(raw.action)
+      ? raw.action
+      : "");
+  const args = Object.fromEntries(
+    Object.entries(raw).filter(
+      ([k]) => k !== "action" && k !== "operation" && k !== "sub_action" && k !== "subaction" && k !== "op" && k !== "scope",
+    ),
+  );
+  if (subOp) args.action = subOp;
   return { ...(toolCall as object), name: action, args } as T;
 }

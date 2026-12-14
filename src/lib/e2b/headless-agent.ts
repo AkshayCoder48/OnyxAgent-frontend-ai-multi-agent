@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 11;
+export const HEADLESS_RUNNER_VERSION = 12;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -155,6 +155,7 @@ import concurrent.futures
 import json
 import os
 import re as _re
+import shutil
 import subprocess
 import sys
 import threading
@@ -282,15 +283,18 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace the FIRST occurrence of old_text with new_text in a file. Errors when old_text is not found.",
+            "description": "Replace text inside a workspace file. Supports find/replace (with replace_all, default true) or old_text/new_text (first occurrence). Errors when target text is not found.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative path."},
-                    "old_text": {"type": "string", "description": "Exact text to find."},
-                    "new_text": {"type": "string", "description": "Replacement text."},
+                    "old_text": {"type": "string", "description": "Exact text to find (legacy alias for find)."},
+                    "new_text": {"type": "string", "description": "Replacement text (legacy alias for replace)."},
+                    "find": {"type": "string", "description": "Exact substring to find."},
+                    "replace": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {"type": "boolean", "description": "Replace all occurrences when using find/replace (default true)."},
                 },
-                "required": ["path", "old_text", "new_text"],
+                "required": ["path"],
             },
         },
     },
@@ -563,7 +567,7 @@ def emit_event(etype, data=None):
     }
     if EXEC_ID:
         entry["exec_id"] = EXEC_ID
-    else:
+    if RUN_ID:
         entry["run_id"] = RUN_ID
     if data is not None:
         entry["data"] = data
@@ -903,6 +907,13 @@ def tool_create_file(args):
     content = args.get("content")
     if content is None:
         content = ""
+    overwrite = args.get("overwrite")
+    if overwrite is False and os.path.isfile(path):
+        try:
+            if os.path.getsize(path) > 0:
+                return "error: file already exists: %s. Use write_file or set overwrite=true." % os.path.relpath(path, HOME)
+        except OSError:
+            pass
     os.makedirs(os.path.dirname(path) or HOME, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(str(content))
@@ -919,19 +930,30 @@ def tool_edit_file(args):
     path = safe_path(args.get("path"))
     if not os.path.isfile(path):
         return "error: file not found: " + os.path.relpath(path, HOME)
-    old_text = str(args.get("old_text") or "")
-    new_text = str(args.get("new_text") or "")
-    if not old_text:
-        return "error: old_text is empty"
+    uses_find = "find" in args and args.get("find") is not None
+    needle = str(args.get("find") if uses_find else (args.get("old_text") or ""))
+    replacement = str(args.get("replace") if ("replace" in args and args.get("replace") is not None) else (args.get("new_text") or ""))
+    if not needle:
+        return "error: find/old_text is empty"
+    replace_all = args.get("replace_all")
+    if replace_all is None:
+        replace_all = bool(uses_find)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         content = f.read()
-    idx = content.find(old_text)
-    if idx < 0:
-        return "error: old_text not found in " + os.path.relpath(path, HOME)
-    content = content[:idx] + new_text + content[idx + len(old_text):]
+    if replace_all:
+        count = content.count(needle)
+        if count == 0:
+            return "error: substring not found in " + os.path.relpath(path, HOME)
+        content = content.replace(needle, replacement)
+    else:
+        idx = content.find(needle)
+        if idx < 0:
+            return "error: old_text not found in " + os.path.relpath(path, HOME)
+        content = content[:idx] + replacement + content[idx + len(needle):]
+        count = 1
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return "edited " + os.path.relpath(path, HOME)
+    return "edited %s (%d replacement(s))" % (os.path.relpath(path, HOME), count)
 
 def tool_list_folder(args):
     path = safe_path(args.get("path") or ".")
@@ -954,6 +976,188 @@ def tool_list_folder(args):
     if not entries:
         return "(empty folder)"
     return truncate("\n".join(entries), TOOL_RESULT_MAX_CHARS)
+
+def tool_read_file_section(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: path is required for read_file_section"
+    path = safe_path(raw_path)
+    if not os.path.isfile(path):
+        return "error: file not found: " + os.path.relpath(path, HOME)
+    try:
+        start_line = int(args.get("start_line") if args.get("start_line") is not None else (args.get("start") or 0))
+    except (TypeError, ValueError):
+        start_line = 0
+    start_line = max(0, start_line)
+    end_raw = args.get("end_line") if args.get("end_line") is not None else args.get("end")
+    end_line = None
+    if end_raw is not None:
+        try:
+            end_line = int(end_raw)
+        except (TypeError, ValueError):
+            end_line = None
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.read().split("\n")
+    total_lines = len(lines)
+    clamped_start = min(start_line, total_lines)
+    clamped_end = total_lines if end_line is None else min(max(end_line, clamped_start), total_lines)
+    section = truncate("\n".join(lines[clamped_start:clamped_end]), READ_CHUNK_CHARS)
+    return json.dumps({
+        "content": section,
+        "start_line": clamped_start,
+        "end_line": clamped_end,
+        "total_lines": total_lines,
+        "has_more": clamped_end < total_lines,
+        "path": os.path.relpath(path, HOME),
+    }, ensure_ascii=False)
+
+def tool_delete_file(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: path is required for delete_file"
+    path = safe_path(raw_path)
+    if path == HOME:
+        return "error: refusing to delete workspace root"
+    if not os.path.exists(path):
+        return "error: path not found: " + os.path.relpath(path, HOME)
+    if os.path.isdir(path):
+        if args.get("recursive"):
+            shutil.rmtree(path)
+        else:
+            return "error: path is a directory (pass recursive=true or use delete_folder): " + os.path.relpath(path, HOME)
+    else:
+        os.remove(path)
+    return json.dumps({"deleted": True, "path": os.path.relpath(path, HOME)}, ensure_ascii=False)
+
+def tool_create_folder(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: path is required for create_folder"
+    path = safe_path(raw_path)
+    os.makedirs(path, exist_ok=True)
+    return json.dumps({"created": True, "path": os.path.relpath(path, HOME)}, ensure_ascii=False)
+
+def tool_delete_folder(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: path is required for delete_folder"
+    path = safe_path(raw_path)
+    if path == HOME:
+        return "error: refusing to delete workspace root"
+    if not os.path.exists(path):
+        return "error: folder not found: " + os.path.relpath(path, HOME)
+    if not os.path.isdir(path):
+        os.remove(path)
+    else:
+        shutil.rmtree(path)
+    return json.dumps({"deleted": True, "path": os.path.relpath(path, HOME)}, ensure_ascii=False)
+
+def tool_move_file(args):
+    raw_src = str(args.get("source") or args.get("path") or "").strip()
+    raw_dst = str(args.get("destination") or args.get("dest") or args.get("new_path") or "").strip()
+    if not raw_src or not raw_dst:
+        return "error: source and destination are required for move_file"
+    src = safe_path(raw_src)
+    dst = safe_path(raw_dst)
+    if not os.path.exists(src):
+        return "error: source not found: " + os.path.relpath(src, HOME)
+    if src != dst:
+        os.makedirs(os.path.dirname(dst) or HOME, exist_ok=True)
+        shutil.move(src, dst)
+    return json.dumps({
+        "moved": True,
+        "source": os.path.relpath(src, HOME),
+        "destination": os.path.relpath(dst, HOME),
+    }, ensure_ascii=False)
+
+def tool_rename_file(args):
+    raw_src = str(args.get("source") or args.get("path") or "").strip()
+    new_name = str(args.get("new_name") or args.get("destination") or "").strip()
+    if not raw_src or not new_name:
+        return "error: path and new_name/destination are required for rename_file"
+    if "/" not in new_name and not args.get("destination"):
+        src_rel = os.path.relpath(safe_path(raw_src), HOME)
+        parent = os.path.dirname(src_rel)
+        dest = (parent + "/" + new_name) if parent else new_name
+    else:
+        dest = new_name
+    return tool_move_file({"source": raw_src, "destination": dest})
+
+def tool_verify_path(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: verify_path requires 'path'"
+    create_dirs = True if args.get("create_dirs") is None else bool(args.get("create_dirs"))
+    path = safe_path(raw_path)
+    rel = "." if path == HOME else os.path.relpath(path, HOME)
+    if os.path.isdir(path):
+        return json.dumps({"exists": True, "type": "directory", "created_dirs": [], "path": rel}, ensure_ascii=False)
+    if os.path.isfile(path):
+        return json.dumps({"exists": True, "type": "file", "created_dirs": [], "path": rel}, ensure_ascii=False)
+    last_seg = os.path.basename(rel.rstrip("/"))
+    want_dir = raw_path.endswith("/") or "." not in last_seg
+    created_dirs = []
+    if want_dir:
+        if not create_dirs:
+            return json.dumps({"exists": False, "type": "directory", "created_dirs": [], "path": rel,
+                               "error": "Directory does not exist and create_dirs is false: " + rel}, ensure_ascii=False)
+        os.makedirs(path, exist_ok=True)
+        created_dirs.append(rel)
+        return json.dumps({"exists": True, "type": "directory", "created_dirs": created_dirs, "path": rel}, ensure_ascii=False)
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        if not create_dirs:
+            return json.dumps({"exists": False, "type": "file", "created_dirs": [], "path": rel,
+                               "error": "File does not exist and create_dirs is false: " + rel}, ensure_ascii=False)
+        os.makedirs(parent, exist_ok=True)
+        created_dirs.append(os.path.relpath(parent, HOME))
+    if not create_dirs:
+        return json.dumps({"exists": False, "type": "file", "created_dirs": [], "path": rel,
+                           "error": "File does not exist and create_dirs is false: " + rel}, ensure_ascii=False)
+    with open(path, "a", encoding="utf-8"):
+        pass
+    return json.dumps({"exists": True, "type": "file", "created_dirs": created_dirs, "path": rel}, ensure_ascii=False)
+
+def tool_create_file_chunk(args):
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "error: create_file_chunk requires 'path'"
+    path = safe_path(raw_path)
+    rel = os.path.relpath(path, HOME)
+    if path == HOME or os.path.isdir(path) or raw_path.endswith("/"):
+        return "error: create_file_chunk target is a directory: " + rel
+    content = args.get("content")
+    if content is None and isinstance(args.get("chunk"), str):
+        content = args.get("chunk")
+    content = "" if content is None else str(content)
+    mode_raw = str(args.get("mode") or "append").strip().lower()
+    mode = "create" if mode_raw in ("create", "overwrite", "write", "new") else "append"
+    try:
+        chunk_index = int(args.get("chunk_index") or 0)
+    except (TypeError, ValueError):
+        chunk_index = 0
+    if not content and not (mode == "create" and chunk_index == 0):
+        return "error: create_file_chunk requires non-empty 'content'"
+    parent = os.path.dirname(path)
+    created_dirs = []
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+        created_dirs.append(os.path.relpath(parent, HOME))
+    should_overwrite = (mode == "create" and chunk_index == 0)
+    with open(path, "w" if should_overwrite else "a", encoding="utf-8") as f:
+        f.write(content)
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        after = f.read()
+    verified = (after == content) if should_overwrite else after.endswith(content)
+    return json.dumps({
+        "path": rel,
+        "chunk_index": chunk_index,
+        "total_chunks": args.get("total_chunks"),
+        "bytes_written": len(content.encode("utf-8")),
+        "file_size": len(after.encode("utf-8")),
+        "created_dirs": created_dirs,
+        "verified": verified,
+    }, ensure_ascii=False)
 
 def load_todos():
     data = read_json(TODOS_PATH, None)
@@ -1155,10 +1359,36 @@ def tool_web_fetch(args):
 BRIDGE_DIR = HOME + "/.onyx/bridge"
 BRIDGE_DEFAULT_TIMEOUT = 240   # seconds — bridge tool result deadline
 BRIDGE_TIMEOUTS = {"ask_user": 900}  # an interactive question waits longest
-BRIDGE_ACK_FASTFAIL = 25      # no ack in 25s → nobody is listening
+BRIDGE_ACK_FASTFAIL = 40      # no ack in 40s → nobody is listening
 
-def _bridge_token(call_id, name):
-    tok = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(call_id or name))[:80]
+def cleanup_stale_bridge_files(max_age_seconds=900):
+    """Remove leftover bridge .req/.ack/.res files older than max_age_seconds."""
+    try:
+        if not os.path.isdir(BRIDGE_DIR):
+            return
+        cutoff = now() - max_age_seconds
+        for fname in os.listdir(BRIDGE_DIR):
+            if not (fname.endswith(".req.json") or fname.endswith(".ack.json") or fname.endswith(".res.json")):
+                continue
+            fpath = os.path.join(BRIDGE_DIR, fname)
+            try:
+                if os.path.getmtime(fpath) < cutoff:
+                    os.remove(fpath)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+def _bridge_token(call_id, name, scope_seq=None):
+    prefix = str(EXEC_ID or RUN_ID or "").strip()
+    parts = []
+    if prefix:
+        parts.append(prefix[-20:])
+    if scope_seq is not None:
+        parts.append("s%s" % scope_seq)
+    parts.append(str(call_id or name or "call"))
+    raw = "_".join(parts)
+    tok = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in raw)[:120]
     return tok or "call"
 
 # The parsed run config — module-level so native handlers (web_search)
@@ -1203,16 +1433,29 @@ def load_bridge_tools(cfg):
 
 def tool_bridge(name, call_args, call_id):
     os.makedirs(BRIDGE_DIR, exist_ok=True)
-    token = _bridge_token(call_id, name)
+    cleanup_stale_bridge_files(900)
+    token = _bridge_token(call_id, name, EVENT_SEQ + 1)
     req_path = os.path.join(BRIDGE_DIR, token + ".req.json")
     res_path = os.path.join(BRIDGE_DIR, token + ".res.json")
     ack_path = os.path.join(BRIDGE_DIR, token + ".ack.json")
     started = now()
     deadline = started + BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)
     try:
-        write_json(req_path, {"call_id": call_id, "name": name, "args": call_args,
-                              "at": int(started * 1000)})
-        emit_event("browser_tool_call", {"call_id": call_id, "name": name, "args": call_args})
+        write_json(req_path, {
+            "call_id": call_id,
+            "name": name,
+            "args": call_args,
+            "bridge_token": token,
+            "exec_id": EXEC_ID,
+            "run_id": RUN_ID,
+            "at": int(started * 1000),
+        })
+        emit_event("browser_tool_call", {
+            "call_id": call_id,
+            "name": name,
+            "args": call_args,
+            "bridge_token": token,
+        })
         acked = os.path.exists(ack_path)
         while True:
             if cancel_requested():
@@ -1227,17 +1470,18 @@ def tool_bridge(name, call_args, call_id):
                 return "error: unreadable bridge result for " + name
             t = now()
             if t >= deadline:
-                return ("error: the browser bridge timed out after %ds with no result — no open"
-                        " app session answered this call. Open the app and retry, or continue"
-                        " with another approach."
-                        % int(BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)))
+                return ((
+                    "error: the browser bridge timed out after %ds after acking (the browser tab received the call but did not write a result back). Retry or continue with another approach."
+                    if acked else
+                    "error: the browser bridge timed out after %ds with no result — no open app session answered this call. Open the app and retry, or continue with another approach."
+                ) % int(BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)))
             if not acked:
                 acked = os.path.exists(ack_path)
                 if not acked and t - started >= BRIDGE_ACK_FASTFAIL:
                     return ("error: no connected app session answered within %ds — this tool"
                             " executes in your open app session. Open the app and retry, or"
                             " continue with another approach." % BRIDGE_ACK_FASTFAIL)
-            time.sleep(2)
+            time.sleep(0.5 if (t - started) < 10 else 1.5)
     finally:
         for path in (req_path, res_path, ack_path):
             try:
@@ -1255,6 +1499,22 @@ TOOL_HANDLERS = {
     "manage_todo": tool_manage_todo,
     "web_search": tool_web_search,
     "web_fetch": tool_web_fetch,
+}
+
+SANDBOX_FILE_HANDLERS = {
+    "list_folder": tool_list_folder,
+    "read_file": tool_read_file,
+    "read_file_section": tool_read_file_section,
+    "create_file": tool_create_file,
+    "write_file": tool_create_file,
+    "edit_file": tool_edit_file,
+    "delete_file": tool_delete_file,
+    "delete_folder": tool_delete_folder,
+    "create_folder": tool_create_folder,
+    "move_file": tool_move_file,
+    "rename_file": tool_rename_file,
+    "verify_path": tool_verify_path,
+    "create_file_chunk": tool_create_file_chunk,
 }
 
 # BOUNDED DISPATCH (V2 continuation fix — PRD "never leave the agent
@@ -1863,6 +2123,7 @@ def main():
     STARTED_AT = now()
     # v8: per-execution isolation (no-op for legacy runs without exec_id).
     configure_paths(cfg)
+    cleanup_stale_bridge_files(900)
     set_meta_state("starting", "starting")
     write_meta("starting", stage="starting", prompt_preview=str(cfg.get("prompt") or "")[:160],
                exec_type=str(cfg.get("exec_type") or "background"),
@@ -2031,6 +2292,34 @@ def main():
                 call_args = None
 
             handler = TOOL_HANDLERS.get(name)
+            native_name = name
+            effective_args = call_args
+            if isinstance(call_args, dict):
+                if name == "files":
+                    sub = str(call_args.get("action") or "").strip()
+                    if sub in SANDBOX_FILE_HANDLERS:
+                        native_name = sub
+                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                        handler = SANDBOX_FILE_HANDLERS[sub]
+                elif name == "web":
+                    sub = str(call_args.get("action") or "").strip()
+                    if sub == "web_fetch":
+                        native_name = "web_fetch"
+                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                        handler = tool_web_fetch
+                    elif sub == "web_search" and str((RUN_CONFIG or {}).get("app_url") or "").strip():
+                        native_name = "web_search"
+                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                        handler = tool_web_search
+                elif name == "code_exec":
+                    sub = str(call_args.get("action") or "").strip()
+                    if sub == "run_terminal" and not call_args.get("background"):
+                        native_name = "run_terminal"
+                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                        handler = tool_run_terminal
+                elif handler is None and name in SANDBOX_FILE_HANDLERS:
+                    handler = SANDBOX_FILE_HANDLERS[name]
+
             emit_event("tool.started", {
                 "call_id": call_id,
                 "name": name,
@@ -2050,7 +2339,9 @@ def main():
             args_ok = True
             args_issue = None
             if call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
-                args_ok, args_issue = _validate_tool_args(name, call_args)
+                schema_target = native_name if (handler is not None and native_name in _TOOL_SCHEMAS) else name
+                args_for_validation = effective_args if schema_target == native_name else call_args
+                args_ok, args_issue = _validate_tool_args(schema_target, args_for_validation)
             if not args_ok:
                 invalid = {
                     "error": {
@@ -2067,6 +2358,55 @@ def main():
             elif handler is None and name not in BRIDGE_TOOL_NAMES:
                 result = "error: unknown tool: " + name
                 dispatched = False
+            elif handler is not None:
+                # RETRY BUDGET (Tool-Execution PRD Issue 3): gate literal
+                # repetition of a failing call BEFORE dispatch.
+                verdict, budget_msg = retry_budget.check(
+                    name, call_args if isinstance(call_args, dict) else {})
+                if verdict == "block":
+                    blocked = {
+                        "error": {
+                            "code": "REPETITION_BLOCKED",
+                            "tool": name,
+                            "message": budget_msg,
+                            "blocked": True,
+                        }
+                    }
+                    result = json.dumps(blocked, ensure_ascii=False)
+                    dispatched = False
+                else:
+                    # DISPATCH CONFIRMED (PRD §4): this event fires immediately
+                    # before the handler runs — a tool card may only claim
+                    # "executing" from this moment on, and tool.result carries
+                    # the measured duration of the REAL execution.
+                    dispatched = True
+                    emit_event("tool.dispatched", {
+                        "tool_execution_id": tool_execution_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "dispatch_confirmed": True,
+                    })
+                    try:
+                        deadline = _tool_deadline_seconds(effective_args)
+                        result = TOOL_DISPATCH_POOL.submit(
+                            handler, effective_args if isinstance(effective_args, dict) else {}).result(timeout=deadline)
+                    except concurrent.futures.TimeoutError:
+                        result = "error: tool timed out after %ds" % (
+                            _tool_deadline_seconds(effective_args))
+                        mark_progress()
+                    except Exception as exc:
+                        result = "error: " + str(exc)
+                    # Budget bookkeeping: a failure in this class escalates
+                    # the next identical call; a success resets it. The
+                    # advice note rides the result the model actually sees.
+                    if str(result).startswith("error:") or _result_is_error(result):
+                        retry_budget.record_failure(
+                            name, call_args if isinstance(call_args, dict) else {})
+                        if verdict == "advise" and budget_msg:
+                            result = str(result) + "\n\n" + budget_msg
+                    else:
+                        retry_budget.record_success(
+                            name, call_args if isinstance(call_args, dict) else {})
             elif name in BRIDGE_TOOL_NAMES:
                 # BROWSER BRIDGE: the call executes in the user's open app
                 # session (the REAL registry handler — approvals and
@@ -2102,55 +2442,6 @@ def main():
                             name, call_args if isinstance(call_args, dict) else {}, call_id)
                     except Exception as exc:
                         result = "error: " + str(exc)
-                    if str(result).startswith("error:") or _result_is_error(result):
-                        retry_budget.record_failure(
-                            name, call_args if isinstance(call_args, dict) else {})
-                        if verdict == "advise" and budget_msg:
-                            result = str(result) + "\n\n" + budget_msg
-                    else:
-                        retry_budget.record_success(
-                            name, call_args if isinstance(call_args, dict) else {})
-            else:
-                # RETRY BUDGET (Tool-Execution PRD Issue 3): gate literal
-                # repetition of a failing call BEFORE dispatch.
-                verdict, budget_msg = retry_budget.check(
-                    name, call_args if isinstance(call_args, dict) else {})
-                if verdict == "block":
-                    blocked = {
-                        "error": {
-                            "code": "REPETITION_BLOCKED",
-                            "tool": name,
-                            "message": budget_msg,
-                            "blocked": True,
-                        }
-                    }
-                    result = json.dumps(blocked, ensure_ascii=False)
-                    dispatched = False
-                else:
-                    # DISPATCH CONFIRMED (PRD §4): this event fires immediately
-                    # before the handler runs — a tool card may only claim
-                    # "executing" from this moment on, and tool.result carries
-                    # the measured duration of the REAL execution.
-                    dispatched = True
-                    emit_event("tool.dispatched", {
-                        "tool_execution_id": tool_execution_id,
-                        "call_id": call_id,
-                        "name": name,
-                        "dispatch_confirmed": True,
-                    })
-                    try:
-                        deadline = _tool_deadline_seconds(call_args)
-                        result = TOOL_DISPATCH_POOL.submit(
-                            handler, call_args).result(timeout=deadline)
-                    except concurrent.futures.TimeoutError:
-                        result = "error: tool timed out after %ds" % (
-                            _tool_deadline_seconds(call_args))
-                        mark_progress()
-                    except Exception as exc:
-                        result = "error: " + str(exc)
-                    # Budget bookkeeping: a failure in this class escalates
-                    # the next identical call; a success resets it. The
-                    # advice note rides the result the model actually sees.
                     if str(result).startswith("error:") or _result_is_error(result):
                         retry_budget.record_failure(
                             name, call_args if isinstance(call_args, dict) else {})

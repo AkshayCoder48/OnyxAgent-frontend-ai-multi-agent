@@ -87,7 +87,7 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
     description: `Scheduled AGENT tasks — full agent runs (tools + workspace + reasoning) on a durable schedule that keeps firing while the app is closed. ONE tool, ONE \`action\` parameter:
 - "schedule_agent_task" (name, instructions, schedule_type, time/weekdays/day_of_month/interval_minutes/at/cron_expression, timezone, misfire_policy) — create a real scheduled agent task with its own dedicated chat; results land there with an execution-history record.
 - "list_scheduled_tasks" () — the tasks + schedule, timezone, next run, last state.
-- "control_scheduled_task" (action: pause|resume|run_now|delete, task_id) — pause/resume/run-now/delete.`,
+- "remove_scheduled_task" (task_id) — cancel/remove a scheduled task.`,
   },
   integrations: {
     category: "integrations",
@@ -101,14 +101,15 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
   chats: {
     category: "chats",
     description: `Recall past conversations. ONE tool, ONE \`action\` parameter:
-- "manage_chats" (action: "list"|"read", …) — list conversations ("what did we talk about?") and read transcripts.
+- "manage_chats" (operation: "list"|"read", …) — list conversations ("what did we talk about?") and read transcripts.
 - "read_chat" (…) — inspect any chat's CURRENT output — a subagent's live reply or a transcript.`,
   },
   memory: {
     category: "memory",
-    description: `Durable memory. ONE tool, ONE \`action\` parameter:
-- "manage_memory" (action: "save"|"search"|"list"|"delete", …) — persistent facts about the USER (preferences, decisions) that survive across conversations.
-- "project_memory" (action: "save"|"list"|"update"|"delete"|"pin", …) — the CURRENT project's durable facts. Project chats only.`,
+    description: `Durable memory. Pass \`action\` + \`operation\` (or shorthand \`action\` directly):
+- action="manage_memory" with operation="save"|"search"|"list"|"delete" — persistent facts about the USER (preferences, decisions) that survive across conversations.
+- action="project_memory" with operation="save"|"list"|"update"|"delete"|"pin" — the CURRENT project's durable facts (project chats only).
+Shorthand: \`save\`, \`search\`, \`list\`, \`delete\`, \`update\`, or \`pin\` may also be passed directly as \`action\` (pass \`scope: "project"\` to target project memory for save/list/delete).`,
   },
   todos: {
     category: "planning",
@@ -142,9 +143,16 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
 // Registration + hiding.
 // ---------------------------------------------------------------------------
 
+const MEMORY_SHORTHAND_VERBS = new Set(["save", "search", "list", "delete", "update", "pin"]);
+
 for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
   const spec = SPECS[umbrella];
   if (!spec) continue; // every umbrella must have a spec — type-enforced, runtime-guarded
+
+  const actionChoices =
+    umbrella === "memory"
+      ? [...actions, ...MEMORY_SHORTHAND_VERBS]
+      : [...actions];
 
   registerTool(
     umbrella,
@@ -154,8 +162,13 @@ for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
       properties: {
         action: {
           type: "string",
-          enum: [...actions],
-          description: `The exact operation to run. One of: ${actions.join(", ")}.`,
+          enum: actionChoices,
+          description: `The exact operation to run. One of: ${actionChoices.join(", ")}.`,
+        },
+        operation: {
+          type: "string",
+          description:
+            "Sub-operation when the target granular tool takes its own `action` (e.g. 'save', 'search', 'list', 'delete', 'update', 'pin', 'create', 'read').",
         },
       },
       required: ["action"],
@@ -164,31 +177,63 @@ for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
       additionalProperties: true,
     },
     async (args, ctx) => {
-      const action = typeof args.action === "string" ? args.action : "";
-      if (!action || !actions.includes(action)) {
+      const rawArgs = args as Record<string, unknown>;
+      const rawAction = typeof rawArgs.action === "string" ? rawArgs.action.trim() : "";
+      const rawOp =
+        (typeof rawArgs.operation === "string" && rawArgs.operation.trim()) ||
+        (typeof rawArgs.sub_action === "string" && rawArgs.sub_action.trim()) ||
+        (typeof rawArgs.subaction === "string" && rawArgs.subaction.trim()) ||
+        (typeof rawArgs.op === "string" && rawArgs.op.trim()) ||
+        "";
+
+      let targetAction = rawAction;
+      let forwardedSubAction = rawOp;
+
+      if (umbrella === "memory" && MEMORY_SHORTHAND_VERBS.has(rawAction)) {
+        const useProject =
+          rawArgs.scope === "project" ||
+          rawAction === "update" ||
+          rawAction === "pin" ||
+          rawArgs.memory_id !== undefined ||
+          rawArgs.pinned !== undefined;
+        targetAction = useProject ? "project_memory" : "manage_memory";
+        forwardedSubAction = rawAction;
+      }
+
+      if (!targetAction || !actions.includes(targetAction)) {
         return {
-          error: `Unknown or missing action '${action}' for ${umbrella}.`,
-          valid_actions: actions,
-          fix: `Call ${umbrella} with action set to one of: ${actions.join(", ")}, passing that operation's parameters alongside.`,
+          error: `Unknown or missing action '${rawAction}' for ${umbrella}.`,
+          valid_actions: actionChoices,
+          fix: `Call ${umbrella} with action set to one of: ${actionChoices.join(", ")}, passing that operation's parameters alongside.`,
         };
       }
-      const target = getTool(action);
+      const target = getTool(targetAction);
       if (!target) {
         return {
-          error: `Action '${action}' is not available right now.`,
+          error: `Action '${targetAction}' is not available right now.`,
           fix: `It may need configuration (e.g. an MCP server or integration connection) — check with the matching discovery action, or tell the user honestly.`,
         };
       }
-      // Strip `action` FIRST — the payload below is what the handler sees.
-      const { action: _drop, ...rest } = args as Record<string, unknown>;
-      // REQUIRED-FIELD PRE-VALIDATION (user report 2026-11-25, the
-      // query_subagent DELIVERY_FAILED crash): handlers historically read
-      // their fields as `args.x as string` and trusted the model to send
-      // them — when a required field was omitted, the handler crashed deep
-      // in its own pipeline (`undefined.slice`, `undefined.toLowerCase`)
-      // instead of erroring cleanly. The tool's OWN schema is the source of
-      // truth: enforce its `required` list BEFORE the handler runs, with an
-      // actionable message naming the missing fields.
+      // Strip wrapper routing fields FIRST — the payload below is what the handler sees.
+      const {
+        action: _dropAction,
+        operation: _dropOp,
+        sub_action: _dropSubAction,
+        subaction: _dropSubaction,
+        op: _dropShortOp,
+        scope: _dropScope,
+        ...rest
+      } = rawArgs;
+
+      // Promote `operation` (or memory shorthand verb) onto `rest.action` ONLY when
+      // the target granular tool declares an `action` property in its schema.
+      const targetProps =
+        (target.parameters as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+      if (forwardedSubAction && "action" in targetProps) {
+        rest.action = forwardedSubAction;
+      }
+
+      // REQUIRED-FIELD PRE-VALIDATION
       const schema = target.parameters as { required?: unknown } | undefined;
       const required = Array.isArray(schema?.required)
         ? (schema!.required as unknown[]).filter((f): f is string => typeof f === "string")
@@ -199,8 +244,8 @@ for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
         );
         if (missing.length) {
           return {
-            error: `Missing required field${missing.length > 1 ? "s" : ""} for '${action}': ${missing.join(", ")}.`,
-            fix: `Call ${umbrella} with action '${action}' and provide: ${required.join(", ")}.`,
+            error: `Missing required field${missing.length > 1 ? "s" : ""} for '${targetAction}': ${missing.join(", ")}.`,
+            fix: `Call ${umbrella} with action '${targetAction}' and provide: ${required.join(", ")}.`,
           };
         }
       }

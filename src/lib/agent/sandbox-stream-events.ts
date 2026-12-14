@@ -20,6 +20,7 @@ export interface SandboxStreamEvent {
   i: number;
   type: string;
   ts: number;
+  exec_id?: string;
   run_id?: string;
   data?: Record<string, unknown> | null;
 }
