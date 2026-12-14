@@ -5,6 +5,9 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { CHAT_IMPORT_ACCEPT, importChatFileToDb } from "@/lib/import/chat-import";
 import { useConversations } from "@/hooks";
 import { useAuthStore } from "@/stores";
 import { Button, Skeleton } from "@/components/ui";
@@ -29,6 +32,7 @@ import {
   SquarePen,
   TextSearch,
   Trash2,
+  Upload,
 } from "lucide-react";
 import type { Conversation } from "@/types";
 import {
@@ -404,8 +408,52 @@ const ConversationList = memo(function ConversationList({
   const [shareConversationId, setShareConversationId] = useState<string | null>(null);
   const [exportConversationId, setExportConversationId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [importingChat, setImportingChat] = useState(false);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const queryClient = useQueryClient();
   // SEMANTIC SEARCH (Task 2-b): opens the global message-content search dialog.
   const openGlobalSearch = useGlobalSearchStore((s) => s.openDialog);
+
+  const handleImportChatFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      e.target.value = "";
+      if (files.length === 0) return;
+      const userId = useAuthStore.getState().user?.id;
+      if (!userId) {
+        toast.error("Sign in to import chats.");
+        return;
+      }
+      setImportingChat(true);
+      try {
+        let totalConvs = 0;
+        let totalMsgs = 0;
+        let firstId: string | null = null;
+        for (const file of files) {
+          const res = await importChatFileToDb(file, userId);
+          totalConvs += res.conversationsImported;
+          totalMsgs += res.messagesImported;
+          if (!firstId && res.firstConversationId) firstId = res.firstConversationId;
+        }
+        await queryClient.invalidateQueries();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event(CONVERSATIONS_CHANGED_EVENT));
+        }
+        toast.success(
+          `Imported ${totalConvs} chat${totalConvs === 1 ? "" : "s"} (${totalMsgs} message${totalMsgs === 1 ? "" : "s"}).`,
+        );
+        if (firstId) {
+          onSelect(firstId);
+          onNavigate?.();
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not import chat file.");
+      } finally {
+        setImportingChat(false);
+      }
+    },
+    [onSelect, onNavigate, queryClient],
+  );
 
   // (The `= []` destructuring default already guarantees a stable empty
   // array when the prop is undefined — no per-render fallback allocation,
@@ -459,21 +507,39 @@ const ConversationList = memo(function ConversationList({
 
   return (
     <>
-      {/* Full-width terracotta "New conversation" button with ⌘N hint. */}
-      <div className="px-3 pt-3 pb-2">
+      {/* Terracotta "New conversation" button + compact "Import chat" button. */}
+      <div className="flex items-center gap-1.5 px-3 pt-3 pb-2">
         <button
           type="button"
           onClick={handleNewChat}
-          className="bg-primary text-primary-foreground hover:bg-brand-hover flex h-10 w-full items-center justify-between gap-2 rounded-xl px-3.5 text-sm font-medium shadow-sm transition-colors"
+          className="bg-primary text-primary-foreground hover:bg-brand-hover flex h-10 min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-3.5 text-sm font-medium shadow-sm transition-colors"
         >
-          <span className="inline-flex items-center gap-2">
+          <span className="inline-flex min-w-0 items-center gap-2 truncate">
             <SquarePen className="h-4 w-4 shrink-0" />
-            {t("newChat")}
+            <span className="truncate">{t("newChat")}</span>
           </span>
-          <kbd className="text-primary-foreground/70 font-mono text-[10px] tracking-wider">
+          <kbd className="text-primary-foreground/70 shrink-0 font-mono text-[10px] tracking-wider">
             ⌘N
           </kbd>
         </button>
+        <button
+          type="button"
+          disabled={importingChat}
+          onClick={() => importInputRef.current?.click()}
+          title="Import chat (MD, PDF, DOCX, TXT, JSON)"
+          aria-label="Import chat from MD, PDF, DOCX, or JSON"
+          className="border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors disabled:opacity-50"
+        >
+          <Upload className="h-4 w-4" aria-hidden />
+        </button>
+        <input
+          ref={importInputRef}
+          type="file"
+          multiple
+          accept={CHAT_IMPORT_ACCEPT}
+          onChange={handleImportChatFile}
+          className="hidden"
+        />
       </div>
 
       {/* LIVE EXECUTIONS (spec §13): every running agent execution — they

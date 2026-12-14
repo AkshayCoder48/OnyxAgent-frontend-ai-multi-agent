@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useRef } from "react";
+import { useActivityBarStore } from "@/stores/activity-bar-store";
+import { useVirtualList } from "./list-virtualizer";
 import { Check, ChevronRight, CircleAlert } from "lucide-react";
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
@@ -162,13 +164,13 @@ function VirtualizedActivityItems({
   renderItemAt: (index: number) => React.ReactNode;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
-  const { start, end, topPad, bottomPad, measureRef } = useVirtualList({
+  const { start, end, topPad, bottomPad, getRowRef } = useVirtualList({
     count: itemCount,
     getKey: getItemKey,
     containerRef: listRef,
     estimatedItemHeight: 42,
-    overscan: 6,
-    minVirtualizeCount: 20,
+    overscan: 3,
+    minVirtualizeCount: 8,
     ownScrollContainer: false,
   });
 
@@ -179,7 +181,7 @@ function VirtualizedActivityItems({
       rows.push(
         <div
           key={key}
-          ref={(el) => measureRef(i, el)}
+          ref={getRowRef(i)}
           style={{ contain: "layout style" }}
         >
           {renderItemAt(i)}
@@ -189,7 +191,7 @@ function VirtualizedActivityItems({
   }
 
   return (
-    <div ref={listRef} className="mb-stagger space-y-0 pt-0.5">
+    <div ref={listRef} className="space-y-0 pt-0.5">
       {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
       {rows}
       {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
@@ -255,9 +257,14 @@ export const ActivityBar = React.memo(function ActivityBar({
     return `${durationLabel ? `Worked ${durationLabel}` : "Finished"}${toolLabel}`;
   }, [live, message, toolUnitCount]);
 
-  // COLLAPSE-ON-START: the timeline starts FOLDED — only the user's click
-  // opens it (except interactive approval cards which must never hide).
-  const [open, setOpen] = useState(false);
+  // SINGLE-OPEN ACCORDION: enlarging one work process automatically collapses
+  // any previously enlarged work process in the chat so at most one heavy list
+  // is open at a time. Selector returns a boolean so toggling ONLY re-renders
+  // the closing bar and the opening bar (zero re-renders on all other messages).
+  const open = useActivityBarStore((s) => s.openMessageId === message.id);
+  const toggleOpen = useCallback(() => {
+    useActivityBarStore.getState().toggle(message.id);
+  }, [message.id]);
 
   const approvalGated = toolCalls.some(
     (tc) => tc.status === "awaiting_approval",
@@ -266,17 +273,17 @@ export const ActivityBar = React.memo(function ActivityBar({
   const failed = !live && (message.generation?.failed || message.generation?.stopped || false);
 
   return (
-    <div className="activity-bar step-card-in w-full">
+    <div className={cn("activity-bar w-full", live && "step-card-in")}>
       <div
         role="button"
         tabIndex={0}
         aria-expanded={panelOpen}
         aria-label={`Activity — ${summary}`}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleOpen}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            setOpen((v) => !v);
+            toggleOpen();
           }
         }}
         className="mb-press flex min-h-8 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
@@ -318,6 +325,7 @@ export const ActivityBar = React.memo(function ActivityBar({
       <CollapsePanel
         open={panelOpen}
         unmountWhenClosed
+        instant
         renderContent={() =>
           renderItemAt && getItemKey && typeof itemCount === "number" ? (
             <VirtualizedActivityItems
@@ -326,7 +334,7 @@ export const ActivityBar = React.memo(function ActivityBar({
               renderItemAt={renderItemAt}
             />
           ) : (
-            <div className="mb-stagger space-y-0 pt-0.5">{children}</div>
+            <div className="space-y-0 pt-0.5">{children}</div>
           )
         }
       />

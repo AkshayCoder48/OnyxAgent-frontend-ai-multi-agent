@@ -74,24 +74,37 @@ export function CollapsePanel({
   children,
   renderContent,
   unmountWhenClosed = false,
+  instant = false,
   className,
 }: {
   open: boolean;
   children?: React.ReactNode;
   renderContent?: () => React.ReactNode;
   unmountWhenClosed?: boolean;
+  /** Skip grid-template-rows height animation to prevent multi-frame layout
+   *  reflows & ResizeObserver storms when expanding heavy virtualized lists. */
+  instant?: boolean;
   className?: string;
 }) {
   const [mounted, setMounted] = React.useState(open);
   React.useEffect(() => {
-    if (!unmountWhenClosed) return;
+    if (instant || !unmountWhenClosed) return;
     if (open) {
       setMounted(true);
       return;
     }
     const t = window.setTimeout(() => setMounted(false), 260);
     return () => window.clearTimeout(t);
-  }, [open, unmountWhenClosed]);
+  }, [open, unmountWhenClosed, instant]);
+
+  if (instant) {
+    if (!open) return null;
+    return (
+      <div className={cn("min-w-0", className)} data-open="true" style={{ contain: "layout style" }}>
+        {renderContent ? renderContent() : children}
+      </div>
+    );
+  }
 
   const shouldRender = !unmountWhenClosed || open || mounted;
 

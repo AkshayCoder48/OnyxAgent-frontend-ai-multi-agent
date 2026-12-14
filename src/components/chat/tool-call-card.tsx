@@ -309,7 +309,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
   // `files {action:"read_file", path}` renders EXACTLY like a granular
   // `read_file` call — every name-matching flag, verb and spec parser below
   // sees the resolved call. Non-umbrella calls pass through by reference.
-  const toolCall = resolveEffectiveToolCall(rawToolCall);
+  const toolCall = useMemo(() => resolveEffectiveToolCall(rawToolCall), [rawToolCall]);
   const isRunning =
     toolCall.status === "running" || toolCall.status === "pending";
   const isError = toolCall.status === "error";
@@ -467,7 +467,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
   const [detailsOpen, setDetailsOpen] = useState(false);
 
   return (
-    <div data-slot="tool-call" className="step-card-in min-w-0 max-w-full">
+    <div data-slot="tool-call" className={cn(isRunning && "step-card-in", "min-w-0 max-w-full")}>
       {/* The row — icon + friendly sentence + status. The WHOLE row toggles
           the details (no chevron, no separate button). A div with
           role="button" (NOT a native <button>): keeps full a11y while the
@@ -623,6 +623,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
       <CollapsePanel
         open={detailsOpen}
         unmountWhenClosed
+        instant
         renderContent={() => (
           <div className="px-1.5 pb-2 sm:px-2">
             {runPythonAnswer && (
@@ -670,7 +671,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
 function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps) {
   // UMBRELLA RESOLUTION (tool consolidation) — same contract as in
   // SimpleToolCallCard: specialized renderers key on the granular name.
-  const toolCall = resolveEffectiveToolCall(rawToolCall);
+  const toolCall = useMemo(() => resolveEffectiveToolCall(rawToolCall), [rawToolCall]);
   // Collapsed by default — the bar acts as the toggle. `showRaw` swaps the
   // formatted view for args + raw output (the </> button). Charts are the
   // exception: they're only useful when visible, so expand them by default.
@@ -686,10 +687,8 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   const isAnyDDGSearch =
     isDDGWebSearch || isDDGImageSearch || isDDGVideoSearch;
 
-  const [expanded, setExpanded] = useState(
+  const [expanded, setExpanded] = useState(() =>
     toolCall.name === "ask_user" ||
-      // media_generation — the generated media / balance card is the
-      // payload; expand the disclosure when it lands.
       (toolCall.name === "media_generation" && toolCall.status === "completed") ||
       (toolCall.name === "create_chart" &&
         toolCall.status === "completed" &&
@@ -699,10 +698,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
         toolCall.status === "completed" &&
         parseFileDownloadResult(toolCall.result) !== null) ||
       isAnyDDGSearch ||
-      // web_fetch: no auto-expand — the LIVE page preview lives INSIDE the
-      // disclosure (visible only after the user enlarges the tool call), so
-      // the card rests collapsed like every other tool.
-      // edit_file: the CodeDiff is the payload — expand when it landed.
       (toolCall.name === "edit_file" &&
         toolCall.status === "completed" &&
         deriveEditDiff(toolCall) !== null),
@@ -1150,7 +1145,8 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     <div
       data-slot="tool-call"
       className={cn(
-        "step-card-in min-w-0 max-w-full overflow-visible",
+        isRunning && "step-card-in",
+        "min-w-0 max-w-full overflow-visible",
         isError && "rounded-lg",
       )}
     >
@@ -1278,6 +1274,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
       <CollapsePanel
         open={expanded}
         unmountWhenClosed
+        instant
         renderContent={() => (
           <div className="px-1.5 pt-0.5 pb-2 sm:px-2">
           {/* DETAILS HEADER (Task 24 spec: tool name · status · duration,

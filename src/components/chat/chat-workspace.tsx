@@ -1,6 +1,10 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { CHAT_IMPORT_ACCEPT, importChatFileToDb } from "@/lib/import/chat-import";
+import { useActivityBarStore } from "@/stores/activity-bar-store";
 import { ChatContainer, ConversationSidebar } from "@/components/chat";
 import { ExportDialog } from "@/components/export/export-dialog";
 import { FileSidebar } from "@/components/chat/file-sidebar";
@@ -28,6 +32,7 @@ import {
   Check,
   EllipsisVertical,
   FileDown,
+  FileUp,
   FolderOpen,
   LibraryBig,
   ListTree,
@@ -151,6 +156,46 @@ export function ChatWorkspace() {
   const conversationTitle =
     conversations.find((c) => c.id === currentConversationId)?.title ?? null;
 
+  // Collapse any enlarged ActivityBar when switching conversations so the new
+  // chat always opens cleanly folded.
+  useEffect(() => {
+    useActivityBarStore.getState().closeAll();
+  }, [currentConversationId]);
+
+  const handleImportChat = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      e.target.value = "";
+      if (files.length === 0) return;
+      const userId = useAuthStore.getState().user?.id;
+      if (!userId) {
+        toast.error("Sign in to import chats.");
+        return;
+      }
+      try {
+        let totalConvs = 0;
+        let totalMsgs = 0;
+        let firstId: string | null = null;
+        for (const file of files) {
+          const res = await importChatFileToDb(file, userId);
+          totalConvs += res.conversationsImported;
+          totalMsgs += res.messagesImported;
+          if (!firstId && res.firstConversationId) firstId = res.firstConversationId;
+        }
+        await queryClient.invalidateQueries();
+        toast.success(
+          `Imported ${totalConvs} chat${totalConvs === 1 ? "" : "s"} (${totalMsgs} message${totalMsgs === 1 ? "" : "s"}).`,
+        );
+        if (firstId) {
+          void selectConversation(firstId);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not import chat file.");
+      }
+    },
+    [queryClient, selectConversation],
+  );
+
   // GLOBAL ⌘N / Ctrl+N — "New conversation" (the sidebar button and the
   // command palette both advertise the shortcut). Mounts with the chat
   // workspace only, so it never fires over dashboards or settings.
@@ -184,6 +229,8 @@ export function ChatWorkspace() {
 
   // Export conversation dialog (PRD §12) — opened from the chat top bar.
   const [exportOpen, setExportOpen] = useState(false);
+  const importChatInputRef = useRef<HTMLInputElement>(null);
+  const queryClient = useQueryClient();
 
   // ── LEGACY GUARD ────────────────────────────────────────────────────────
   // OnyxCode (Code Mode) is gone. If the store still points at a legacy
@@ -421,6 +468,14 @@ export function ChatWorkspace() {
                     <span className="flex-1">Export conversation</span>
                   </DropdownMenuItem>
                 )}
+                {/* Import chat from Markdown, PDF, DOCX, TXT, or JSON. */}
+                <DropdownMenuItem
+                  onClick={() => importChatInputRef.current?.click()}
+                  className="gap-2.5"
+                >
+                  <FileUp className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1">Import chat (MD / PDF / DOCX)</span>
+                </DropdownMenuItem>
                 {/* Knowledge Base — the workspace's persistent knowledge. */}
                 <DropdownMenuItem
                   onClick={() => toggleSidePanel("knowledge")}
@@ -574,6 +629,16 @@ export function ChatWorkspace() {
           timestamps, tool dispatch keys) from the execution-proof store.
           Self-gates to NODE_ENV=development; renders nothing in prod. */}
       <ExecutionProofPanel />
+
+      {/* Hidden multi-format chat file picker (top-bar ⋮ Import chat). */}
+      <input
+        ref={importChatInputRef}
+        type="file"
+        multiple
+        accept={CHAT_IMPORT_ACCEPT}
+        onChange={handleImportChat}
+        className="hidden"
+      />
 
       {/* Export conversation dialog (top-bar entry point). */}
       <ExportDialog

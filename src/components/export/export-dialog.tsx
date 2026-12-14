@@ -51,6 +51,7 @@ import {
   collectExportPreview,
   type ExportPreviewInfo,
 } from "@/lib/export/collect";
+import { buildMarkdownExport, exportTitle } from "@/lib/export/markdown";
 import { DEFAULT_EXPORT_OPTIONS } from "@/lib/export/types";
 import type { ExportFormat, ExportLayout, ExportOptions } from "@/lib/export/types";
 
@@ -200,6 +201,25 @@ export function ExportDialog({
       });
 
       if (!res.ok) {
+        if (format === "md") {
+          setPhase("downloading");
+          const mdText = buildMarkdownExport(payload.conversation, layout, payload.options);
+          const blob = new Blob([mdText], { type: "text/markdown;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          const safeTitle = exportTitle(payload.conversation, payload.options)
+            .replace(/[^a-zA-Z0-9._ -]+/g, "_")
+            .trim() || "conversation";
+          anchor.download = `${safeTitle}.md`;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          URL.revokeObjectURL(url);
+          toast.success("Exported as Markdown");
+          onOpenChange(false);
+          return;
+        }
         let message = `Export failed (HTTP ${res.status})`;
         try {
           const data = (await res.json()) as { error?: string };

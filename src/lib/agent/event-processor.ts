@@ -124,6 +124,7 @@ export class AgentEventProcessor {
   // ── STREAMING BUFFERS (render batching — see original comments) ───────
   private textDeltaBuffer = "";
   private textDeltaTimer: ReturnType<typeof setTimeout> | null = null;
+  private textDeltaHoldbackTimer: ReturnType<typeof setTimeout> | null = null;
   private textAt: number | null = null;
   private thinkingBuffer = "";
   private thinkingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -208,10 +209,10 @@ export class AgentEventProcessor {
       this.hydrationTimer = null;
     }
     this.hydrating = false;
-    for (const t of [this.textDeltaTimer, this.thinkingTimer, this.reasoningTimer, this.toolArgTimer, this.toolOutputTimer]) {
+    for (const t of [this.textDeltaTimer, this.textDeltaHoldbackTimer, this.thinkingTimer, this.reasoningTimer, this.toolArgTimer, this.toolOutputTimer]) {
       if (t) clearTimeout(t);
     }
-    this.textDeltaTimer = this.thinkingTimer = this.reasoningTimer = this.toolArgTimer = this.toolOutputTimer = null;
+    this.textDeltaTimer = this.textDeltaHoldbackTimer = this.thinkingTimer = this.reasoningTimer = this.toolArgTimer = this.toolOutputTimer = null;
   }
 
   // ── GATE HELPERS ────────────────────────────────────────────────────────
@@ -242,6 +243,7 @@ export class AgentEventProcessor {
    *  tool-output buffers are untouched. */
   private flushTextBuffers(): void {
     if (this.textDeltaTimer) { clearTimeout(this.textDeltaTimer); this.textDeltaTimer = null; }
+    if (this.textDeltaHoldbackTimer) { clearTimeout(this.textDeltaHoldbackTimer); this.textDeltaHoldbackTimer = null; }
     if (this.textDeltaBuffer && this.currentMessageId) {
       // §8 second pass: a marker split across SSE chunks is only whole in
       // the accumulated buffer.
@@ -757,8 +759,13 @@ export class AgentEventProcessor {
             this.eventSeq += 1;
             if (!this.textDeltaBuffer) this.textAt = typeof d.ts === "number" ? d.ts : Date.now();
             this.textDeltaBuffer += content;
+            if (this.textDeltaHoldbackTimer) {
+              clearTimeout(this.textDeltaHoldbackTimer);
+              this.textDeltaHoldbackTimer = null;
+            }
             if (!this.textDeltaTimer) {
               this.textDeltaTimer = setTimeout(() => {
+                this.textDeltaTimer = null;
                 if (this.textDeltaBuffer && this.currentMessageId) {
                   // §8 cadence pass: drop whole markers + hold back a
                   // trailing marker PREFIX (a marker split across chunks
@@ -769,11 +776,27 @@ export class AgentEventProcessor {
                     this.store.getState().appendTextDelta(this.currentMessageId, safe, this.activeRound, this.textAt ?? undefined);
                   }
                   this.textDeltaBuffer = this.textDeltaBuffer.slice(safeEnd);
-                  if (!this.textDeltaBuffer) this.textAt = null;
+                  if (!this.textDeltaBuffer) {
+                    this.textAt = null;
+                  } else if (!this.textDeltaHoldbackTimer) {
+                    // Never leave a held-back trailing prefix stranded when the
+                    // stream pauses before a tool call: flush after 120ms if no
+                    // follow-up text token completes a marker.
+                    this.textDeltaHoldbackTimer = setTimeout(() => {
+                      this.textDeltaHoldbackTimer = null;
+                      if (this.textDeltaBuffer && this.currentMessageId) {
+                        const tail = stripInternalMarkers(this.textDeltaBuffer);
+                        if (tail) {
+                          this.store.getState().appendTextDelta(this.currentMessageId, tail, this.activeRound, this.textAt ?? undefined);
+                        }
+                        this.textDeltaBuffer = "";
+                        this.textAt = null;
+                      }
+                    }, 120);
+                  }
                   this.openStreamGate();
                 }
-                this.textDeltaTimer = null;
-              }, this.gateDelayFor(32)); // ~120ms start-gate, then 32ms (~30fps) — Runtime PRD §25: 20–60ms UI batch; 1ms caused ~1000 store writes/sec (the lag root cause)
+              }, this.gateDelayFor(32)); // ~120ms start-gate, then 32ms (~30fps)
             }
           }
         }
@@ -866,6 +889,12 @@ export class AgentEventProcessor {
       case "tool_call_delta": {
         if (!isFromActiveGeneration()) break;
         if (this.currentMessageId) {
+          // Flush any pending text/thinking/reasoning immediately as soon as
+          // tool-call argument streaming starts so prose never freezes mid-sentence
+          // while waiting for the finalized tool_call payload.
+          if (this.textDeltaBuffer || this.thinkingBuffer || this.reasoningBuffer) {
+            this.flushTextBuffers();
+          }
           const data = wsEvent.data as {
             tool_calls?: Array<{
               index: number;
@@ -1170,10 +1199,10 @@ export class AgentEventProcessor {
         // re-sent) and rewind everything the failed attempt already
         // flushed — partial text, thinking/reasoning, pre-emit tool
         // placeholders — so the retry can never duplicate content.
-        for (const t of [this.textDeltaTimer, this.thinkingTimer, this.reasoningTimer]) {
+        for (const t of [this.textDeltaTimer, this.textDeltaHoldbackTimer, this.thinkingTimer, this.reasoningTimer]) {
           if (t) clearTimeout(t);
         }
-        this.textDeltaTimer = this.thinkingTimer = this.reasoningTimer = null;
+        this.textDeltaTimer = this.textDeltaHoldbackTimer = this.thinkingTimer = this.reasoningTimer = null;
         this.textDeltaBuffer = "";
         this.textAt = null;
         this.thinkingBuffer = "";

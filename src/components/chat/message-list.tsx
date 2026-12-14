@@ -156,7 +156,7 @@ export const MessageList = React.memo(function MessageList({ messages, onTodoDis
   // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
   // mounts, between exact pixel spacers (see message-virtualizer.ts).
   const listRef = React.useRef<HTMLDivElement>(null);
-  const { start, end, topPad, bottomPad, scrollToMessage, measureRef } =
+  const { start, end, topPad, bottomPad, scrollToMessage, getRowRef } =
     useMessageVirtualizer(listRef, messages);
   React.useEffect(() => {
     registerMessageWindowController({ scrollToMessage });
@@ -244,7 +244,7 @@ export const MessageList = React.memo(function MessageList({ messages, onTodoDis
           <div
             key={message.renderKey ?? message.id}
             id={`msg-${message.id}`}
-            ref={(el) => measureRef(absIndex, el)}
+            ref={getRowRef(absIndex)}
           >
             {isNewDay(prev, message) && (
               <DateSeparator date={new Date(message.timestamp)} />

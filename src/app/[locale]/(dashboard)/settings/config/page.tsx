@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  FileUp,
   Loader2,
   Pencil,
   Plus,
@@ -16,6 +17,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import {
@@ -978,69 +980,32 @@ function ProviderEditor({
 // IndexedDB conversations/settings/skills) as a JSON file.
 function DataManagementSection() {
   const { user } = useAuth();
+  const queryClient = useQueryClient();
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importingChat, setImportingChat] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const chatImportInputRef = useRef<HTMLInputElement>(null);
 
   const handleExport = async () => {
     if (!user) return;
     setExporting(true);
     try {
-      const { db } = await import("@/lib/db");
-      const opfs = await import("@/lib/storage/opfs");
-
-      // Collect all IndexedDB tables for this user.
-      const data: Record<string, unknown> = {
-        exportedAt: new Date().toISOString(),
-        userId: user.id,
-        conversations: [],
-        messages: [],
-        aiProviders: [],
-        userSettings: [],
-        skills: [],
-        files: [],
-      };
-
-      try { data.conversations = await db.conversations.where("user_id").equals(user.id).toArray(); } catch {}
-      try { data.messages = await db.messages.where("conversation_id").anyOf(
-        (data.conversations as Array<{ id: string }>).map((c) => c.id)
-      ).toArray(); } catch {}
-      try { data.aiProviders = await db.ai_providers.where("user_id").equals(user.id).toArray(); } catch {}
-      try { data.userSettings = await db.user_settings.where("user_id").equals(user.id).toArray(); } catch {}
-      try { data.skills = await db.skills.where("user_id").equals(user.id).toArray(); } catch {}
-      try { data.files = await db.chat_files.where("user_id").equals(user.id).toArray(); } catch {}
-
-      // Collect all OPFS workspace files.
-      const opfsFiles: Array<{ path: string; content: string }> = [];
-      try {
-        const dir = await opfs.ensurePath(user.id, "workspace");
-        const walked = await opfs.walkFiles(dir);
-        for (const f of walked) {
-          try {
-            const file = await f.handle.getFile();
-            // No size limit — back up all files
-            if (true) {
-              const text = await file.text();
-              opfsFiles.push({ path: f.path, content: text });
-            }
-          } catch {}
-        }
-      } catch {}
-      data.opfsFiles = opfsFiles;
-
-      // Download as JSON.
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const { exportAllLocalData } = await import("@/lib/import/chat-import");
+      const { blob, filename, stats } = await exportAllLocalData(user.id);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `agent-chat-export-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      toast.success("Data exported successfully");
+      toast.success(
+        `Exported ${stats.conversations} chat${stats.conversations === 1 ? "" : "s"}, ${stats.messages} messages, and ${stats.opfsFiles} workspace file${stats.opfsFiles === 1 ? "" : "s"}.`,
+      );
     } catch (err) {
-      toast.error(`Export failed: ${err instanceof Error ? err.message : "Unknown"}`);
+      toast.error(`Export failed: ${err instanceof Error ? err.message : "Unknown error"}`);
     } finally {
       setExporting(false);
     }
@@ -1052,60 +1017,47 @@ function DataManagementSection() {
     e.target.value = "";
     setImporting(true);
     try {
-      const text = await file.text();
-      const data = JSON.parse(text);
-
-      const { db } = await import("@/lib/db");
-      const { writeFileAtPath, ensurePath } = await import("@/lib/storage/opfs");
-
-      // Import conversations.
-      if (Array.isArray(data.conversations)) {
-        for (const conv of data.conversations) {
-          try { await db.conversations.put(conv); } catch {}
-        }
+      const { importChatFileToDb } = await import("@/lib/import/chat-import");
+      const res = await importChatFileToDb(file, user.id);
+      await queryClient.invalidateQueries();
+      if (res.isFullBackup) {
+        toast.success(
+          `Backup restored: ${res.conversationsImported} chat${res.conversationsImported === 1 ? "" : "s"} and ${res.messagesImported} messages imported.`,
+        );
+      } else {
+        toast.success(
+          `Imported ${res.conversationsImported} chat${res.conversationsImported === 1 ? "" : "s"} (${res.messagesImported} messages).`,
+        );
       }
-      // Import messages.
-      if (Array.isArray(data.messages)) {
-        for (const msg of data.messages) {
-          try { await db.messages.put(msg); } catch {}
-        }
-      }
-      // Import AI providers.
-      if (Array.isArray(data.aiProviders)) {
-        for (const p of data.aiProviders) {
-          try { await db.ai_providers.put(p); } catch {}
-        }
-      }
-      // Import user settings.
-      if (Array.isArray(data.userSettings)) {
-        for (const s of data.userSettings) {
-          try { await db.user_settings.put(s); } catch {}
-        }
-      }
-      // Import skills.
-      if (Array.isArray(data.skills)) {
-        for (const s of data.skills) {
-          try { await db.skills.put(s); } catch {}
-        }
-      }
-      // Import OPFS files.
-      if (Array.isArray(data.opfsFiles)) {
-        for (const f of data.opfsFiles) {
-          try {
-            const parts = f.path.split("/");
-            const filename = parts.pop() || "file";
-            const subdir = parts.join("/");
-            await ensurePath(user.id, `workspace/${subdir}`);
-            await writeFileAtPath(`users/${user.id}/workspace/${subdir}`, filename, f.content);
-          } catch {}
-        }
-      }
-
-      toast.success("Data imported successfully. Refresh the page to see imported data.");
     } catch (err) {
-      toast.error(`Import failed: ${err instanceof Error ? err.message : "Invalid JSON file"}`);
+      toast.error(`Import failed: ${err instanceof Error ? err.message : "Invalid file"}`);
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleImportChat = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0 || !user) return;
+    e.target.value = "";
+    setImportingChat(true);
+    try {
+      const { importChatFileToDb } = await import("@/lib/import/chat-import");
+      let totalConvs = 0;
+      let totalMsgs = 0;
+      for (const file of files) {
+        const res = await importChatFileToDb(file, user.id);
+        totalConvs += res.conversationsImported;
+        totalMsgs += res.messagesImported;
+      }
+      await queryClient.invalidateQueries();
+      toast.success(
+        `Imported ${totalConvs} chat${totalConvs === 1 ? "" : "s"} (${totalMsgs} message${totalMsgs === 1 ? "" : "s"}).`,
+      );
+    } catch (err) {
+      toast.error(`Chat import failed: ${err instanceof Error ? err.message : "Unsupported file"}`);
+    } finally {
+      setImportingChat(false);
     }
   };
 
@@ -1120,19 +1072,31 @@ function DataManagementSection() {
           {importing ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <Upload className="h-4 w-4 mr-1.5" />}
           Import data
         </Button>
+        <Button size="sm" variant="outline" onClick={() => chatImportInputRef.current?.click()} disabled={importingChat}>
+          {importingChat ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <FileUp className="h-4 w-4 mr-1.5" />}
+          Import chat (MD / PDF / DOCX)
+        </Button>
         <input
           ref={fileInputRef}
           type="file"
-          accept="application/json,.json"
+          accept=".json,.md,.markdown,.pdf,.docx,.txt,application/json,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
           onChange={handleImport}
+          className="hidden"
+        />
+        <input
+          ref={chatImportInputRef}
+          type="file"
+          multiple
+          accept=".md,.markdown,.pdf,.docx,.txt,.json,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,application/json"
+          onChange={handleImportChat}
           className="hidden"
         />
       </div>
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <AlertTriangle className="h-3.5 w-3.5" />
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
         <span>
-          Export downloads all your data (conversations, files, settings, skills) as a JSON file.
-          Import restores from a previously exported file. All files are included in exports (no size limit).
+          Export downloads all your data (conversations, tool calls, files, settings, skills) as a JSON backup.
+          Import restores JSON backups or imports chats directly from Markdown (.md), PDF (.pdf), Word (.docx), or text files.
         </span>
       </div>
     </div>

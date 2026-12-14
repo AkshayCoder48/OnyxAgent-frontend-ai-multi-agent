@@ -1008,13 +1008,28 @@ function ChatUI({
   useEffect(() => {
     const el = composerUnderlayRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    let raf = 0;
+    let lastHeight = -1;
     const sync = () => {
-      el.parentElement?.style.setProperty("--chat-underlay-h", `${el.offsetHeight}px`);
+      const h = el.offsetHeight;
+      if (h === lastHeight) return;
+      lastHeight = h;
+      el.parentElement?.style.setProperty("--chat-underlay-h", `${h}px`);
+    };
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        sync();
+      });
     };
     sync();
-    const ro = new ResizeObserver(sync);
+    const ro = new ResizeObserver(schedule);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
   }, []);
   return (
     <div className="flex h-full w-full">

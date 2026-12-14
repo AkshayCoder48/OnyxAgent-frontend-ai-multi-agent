@@ -84,7 +84,7 @@ export const TimelineSidebar = React.memo(function TimelineSidebar({
     [isSimple, brandable],
   );
 
-  const { start, end, topPad, bottomPad, measureRef } = useVirtualList({
+  const { start, end, topPad, bottomPad, getRowRef } = useVirtualList({
     count: totalCount,
     getKey: getStepKey,
     containerRef: scrollRef,
@@ -229,7 +229,7 @@ export const TimelineSidebar = React.memo(function TimelineSidebar({
               return (
                 <div
                   key={key}
-                  ref={(el) => measureRef(index, el)}
+                  ref={getRowRef(index)}
                   className="flex min-h-6 items-baseline gap-2 py-0.5 text-sm [contain:layout_style]"
                 >
                   {isLiveRow ? (
@@ -275,7 +275,7 @@ export const TimelineSidebar = React.memo(function TimelineSidebar({
               return (
                 <div
                   key={key}
-                  ref={(el) => measureRef(index, el)}
+                  ref={getRowRef(index)}
                   className="flex items-center gap-2 py-0.5 text-sm [contain:layout_style]"
                 >
                   {tc && isComposioToolName(tc.name) ? (

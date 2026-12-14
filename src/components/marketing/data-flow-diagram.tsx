@@ -91,13 +91,22 @@ export function DataFlowDiagram() {
       });
     };
 
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        recalc();
+      });
+    };
     recalc();
-    const ro = new ResizeObserver(recalc);
+    const ro = new ResizeObserver(schedule);
     if (containerRef.current) ro.observe(containerRef.current);
-    window.addEventListener("resize", recalc);
+    window.addEventListener("resize", schedule);
     return () => {
+      if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
-      window.removeEventListener("resize", recalc);
+      window.removeEventListener("resize", schedule);
     };
   }, []);
 

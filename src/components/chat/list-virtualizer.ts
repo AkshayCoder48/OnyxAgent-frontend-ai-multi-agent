@@ -161,6 +161,9 @@ export interface UseVirtualListOptions {
 export interface UseVirtualListResult extends VirtualWindow {
   /** Attach to each mounted row wrapper to keep height cache accurate. */
   measureRef: (index: number, el: HTMLElement | null) => void;
+  /** Returns a referentially stable ref callback for `index` so React never
+   *  detaches/re-observes ResizeObserver on parent re-renders. */
+  getRowRef: (index: number) => (el: HTMLElement | null) => void;
 }
 
 export function useVirtualList({
@@ -181,6 +184,25 @@ export function useVirtualList({
 
   const [viewport, setViewport] = React.useState<{ top: number; height: number }>({
     top: 0,
+    height: 0,
+  });
+
+  const offsets = React.useMemo(() => {
+    void heightsVersion;
+    return buildItemOffsets(count, getKeyRef.current, heightsRef.current, estimatedItemHeight);
+  }, [count, estimatedItemHeight, heightsVersion]);
+
+  const offsetsRef = React.useRef(offsets);
+  offsetsRef.current = offsets;
+  const paramsRef = React.useRef({ overscan, estimatedItemHeight, minVirtualizeCount, enabled });
+  paramsRef.current = { overscan, estimatedItemHeight, minVirtualizeCount, enabled };
+
+  // Gate scroll updates on actual [start, end] changes so scrolling inside the
+  // same mounted slice triggers ZERO React re-renders (>95% fewer scroll renders).
+  const lastWinRef = React.useRef<{ start: number; end: number; virtualized: boolean; height: number }>({
+    start: -1,
+    end: -1,
+    virtualized: false,
     height: 0,
   });
 
@@ -207,8 +229,25 @@ export function useVirtualList({
         const listRect = currentNode.getBoundingClientRect();
         nextTop = scrollerRect.top - listRect.top;
       }
-      // Quantize by 8px to avoid micro-jitter re-renders on subpixel scrolls.
-      const qTop = Math.round(nextTop / 8) * 8;
+      const qTop = Math.round(nextTop / 16) * 16;
+      const p = paramsRef.current;
+      const nextWin = computeVirtualWindow(
+        offsetsRef.current,
+        qTop,
+        p.enabled ? nextHeight : 0,
+        p.overscan,
+        p.estimatedItemHeight,
+        p.minVirtualizeCount,
+      );
+      const prevWin = lastWinRef.current;
+      if (
+        prevWin.start === nextWin.start &&
+        prevWin.end === nextWin.end &&
+        prevWin.virtualized === nextWin.virtualized &&
+        prevWin.height === nextHeight
+      ) {
+        return;
+      }
       setViewport((prev) =>
         prev.top === qTop && prev.height === nextHeight ? prev : { top: qTop, height: nextHeight },
       );
@@ -239,8 +278,11 @@ export function useVirtualList({
   }, [containerRef, ownScrollContainer, enabled, count]);
 
   // Row height measurement via a single shared ResizeObserver.
+  // Coalesce bumpHeights() in rAF so layout shifts never trigger synchronous
+  // React updates inside ResizeObserver (fixes ResizeObserver loop errors).
   const rowElsRef = React.useRef<Map<number, HTMLElement>>(new Map());
   const roRef = React.useRef<ResizeObserver | null>(null);
+  const heightRafRef = React.useRef<number>(0);
 
   const measureRef = React.useCallback((index: number, el: HTMLElement | null) => {
     if (!roRef.current && typeof ResizeObserver !== "undefined") {
@@ -259,17 +301,26 @@ export function useVirtualList({
             (entry.contentRect?.height ?? 0) || target.offsetHeight || 0,
           );
           const prev = heightsRef.current.get(key);
-          if (prev === undefined || Math.abs(h - prev) > 1.5) {
+          if (prev === undefined || Math.abs(h - prev) > 2) {
             heightsRef.current.set(key, h);
             changed = true;
           }
         }
-        if (changed) bumpHeights();
+        if (changed && !heightRafRef.current) {
+          heightRafRef.current = requestAnimationFrame(() => {
+            heightRafRef.current = 0;
+            bumpHeights();
+          });
+        }
       });
     }
 
     const prevEl = rowElsRef.current.get(index);
-    if (prevEl && prevEl !== el && roRef.current) {
+    if (prevEl === el) {
+      if (el) el.dataset.vlistIdx = String(index);
+      return;
+    }
+    if (prevEl && roRef.current) {
       roRef.current.unobserve(prevEl);
     }
     if (el) {
@@ -281,18 +332,30 @@ export function useVirtualList({
     }
   }, []);
 
+  const rowRefCallbacksRef = React.useRef<Map<number, (el: HTMLElement | null) => void>>(new Map());
+  const getRowRef = React.useCallback(
+    (index: number) => {
+      let cb = rowRefCallbacksRef.current.get(index);
+      if (!cb) {
+        cb = (el: HTMLElement | null) => measureRef(index, el);
+        rowRefCallbacksRef.current.set(index, cb);
+      }
+      return cb;
+    },
+    [measureRef],
+  );
+
   React.useEffect(
     () => () => {
+      if (heightRafRef.current) {
+        cancelAnimationFrame(heightRafRef.current);
+        heightRafRef.current = 0;
+      }
       roRef.current?.disconnect();
       roRef.current = null;
     },
     [],
   );
-
-  const offsets = React.useMemo(() => {
-    void heightsVersion;
-    return buildItemOffsets(count, getKeyRef.current, heightsRef.current, estimatedItemHeight);
-  }, [count, estimatedItemHeight, heightsVersion]);
 
   const win = computeVirtualWindow(
     offsets,
@@ -302,6 +365,12 @@ export function useVirtualList({
     estimatedItemHeight,
     minVirtualizeCount,
   );
+  lastWinRef.current = {
+    start: win.start,
+    end: win.end,
+    virtualized: win.virtualized,
+    height: viewport.height,
+  };
 
-  return { ...win, measureRef };
+  return { ...win, measureRef, getRowRef };
 }

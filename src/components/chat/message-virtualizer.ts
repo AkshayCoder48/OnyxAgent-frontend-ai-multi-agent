@@ -136,6 +136,9 @@ export interface UseMessageVirtualizerResult {
   scrollToMessage: (messageId: string) => Promise<boolean>;
   /** Attach to each rendered row wrapper so its real height is measured. */
   measureRef: (index: number, el: HTMLElement | null) => void;
+  /** Returns a referentially stable ref callback for `index` so React never
+   *  detaches/re-observes ResizeObserver on parent re-renders. */
+  getRowRef: (index: number) => (el: HTMLElement | null) => void;
 }
 
 export interface UseMessageVirtualizerOptions {
@@ -201,32 +204,60 @@ export function useMessageVirtualizer(
     scrollParentRef.current = parent;
 
     let raf = 0;
+    let resizeRaf = 0;
+    const syncScroll = () => {
+      const node = scrollParentRef.current;
+      if (!node) return;
+      const nextTop = node.scrollTop;
+      const nextViewport = node.clientHeight;
+      const pfx = lastPrefixRef.current;
+      const total = pfx[pfx.length - 1] ?? 0;
+      const nextAtBottom = nextTop + nextViewport >= total - 480;
+      const prevWin = lastWinRef.current;
+      const nextWin = deriveWindow(pfx, nextTop, nextViewport, overscan);
+      const nextStart = nextWin?.start ?? 0;
+      const nextEnd = nextWin?.end ?? Math.max(-1, pfx.length - 2);
+      if (
+        prevWin.viewport === nextViewport &&
+        prevWin.atBottom === nextAtBottom &&
+        prevWin.start === nextStart &&
+        prevWin.end === nextEnd
+      ) {
+        return;
+      }
+      atBottomRef.current = nextAtBottom;
+      setLayout((prev) =>
+        prev.top === nextTop && prev.viewport === nextViewport
+          ? prev
+          : { top: nextTop, viewport: nextViewport },
+      );
+    };
     const onScroll = () => {
-      cancelAnimationFrame(raf);
+      if (raf) return;
       raf = requestAnimationFrame(() => {
-        const node = scrollParentRef.current;
-        if (!node) return;
-        setLayout((prev) =>
-          prev.top === node.scrollTop && prev.viewport === node.clientHeight
-            ? prev
-            : { top: node.scrollTop, viewport: node.clientHeight },
-        );
+        raf = 0;
+        syncScroll();
       });
     };
     parent.addEventListener("scroll", onScroll, { passive: true });
     const ro = new ResizeObserver(() => {
-      const node = scrollParentRef.current;
-      if (!node) return;
-      setLayout((prev) =>
-        prev.viewport === node.clientHeight && prev.top === node.scrollTop
-          ? prev
-          : { top: node.scrollTop, viewport: node.clientHeight },
-      );
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        const node = scrollParentRef.current;
+        if (!node) return;
+        setLayout((prev) =>
+          prev.viewport === node.clientHeight && prev.top === node.scrollTop
+            ? prev
+            : { top: node.scrollTop, viewport: node.clientHeight },
+        );
+      });
     });
     ro.observe(parent);
     return () => {
       parent.removeEventListener("scroll", onScroll);
-      cancelAnimationFrame(raf);
+      if (raf) cancelAnimationFrame(raf);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       ro.disconnect();
       scrollParentRef.current = null;
     };
@@ -272,8 +303,16 @@ export function useMessageVirtualizer(
   }, [n, prefix]);
 
   // ── Row measurement (ResizeObserver on each rendered wrapper) ────────
+  // Coalesce bumpHeights() in rAF to eliminate ResizeObserver loop errors.
   const rowElsRef = React.useRef(new Map<number, HTMLElement>());
   const roRef = React.useRef<ResizeObserver | null>(null);
+  const heightRafRef = React.useRef<number>(0);
+  const lastWinRef = React.useRef<{ start: number; end: number; viewport: number; atBottom: boolean }>({
+    start: -1,
+    end: -1,
+    viewport: 0,
+    atBottom: true,
+  });
 
   const measureRef = React.useCallback((index: number, el: HTMLElement | null) => {
     if (!roRef.current && typeof ResizeObserver !== "undefined") {
@@ -290,16 +329,25 @@ export function useMessageVirtualizer(
             (entry.contentRect?.height ?? 0) || target.offsetHeight || 0,
           );
           const prev = heightsRef.current.get(m.id);
-          if (prev === undefined || Math.abs(h - prev) > 1) {
+          if (prev === undefined || Math.abs(h - prev) > 2) {
             heightsRef.current.set(m.id, h);
             changed = true;
           }
         }
-        if (changed) bumpHeights(); // re-derive with real heights
+        if (changed && !heightRafRef.current) {
+          heightRafRef.current = requestAnimationFrame(() => {
+            heightRafRef.current = 0;
+            bumpHeights(); // re-derive with real heights outside RO pass
+          });
+        }
       });
     }
     const prevEl = rowElsRef.current.get(index);
-    if (prevEl && prevEl !== el && roRef.current) roRef.current.unobserve(prevEl);
+    if (prevEl === el) {
+      if (el) el.dataset.vrow = String(index);
+      return;
+    }
+    if (prevEl && roRef.current) roRef.current.unobserve(prevEl);
     if (el) {
       el.dataset.vrow = String(index);
       rowElsRef.current.set(index, el);
@@ -309,8 +357,25 @@ export function useMessageVirtualizer(
     }
   }, []);
 
+  const rowRefCallbacksRef = React.useRef<Map<number, (el: HTMLElement | null) => void>>(new Map());
+  const getRowRef = React.useCallback(
+    (index: number) => {
+      let cb = rowRefCallbacksRef.current.get(index);
+      if (!cb) {
+        cb = (el: HTMLElement | null) => measureRef(index, el);
+        rowRefCallbacksRef.current.set(index, cb);
+      }
+      return cb;
+    },
+    [measureRef],
+  );
+
   React.useEffect(
     () => () => {
+      if (heightRafRef.current) {
+        cancelAnimationFrame(heightRafRef.current);
+        heightRafRef.current = 0;
+      }
       roRef.current?.disconnect();
       roRef.current = null;
     },
@@ -359,7 +424,14 @@ export function useMessageVirtualizer(
     [listRef],
   );
 
-  return { start, end, topPad, bottomPad, scrollToMessage, measureRef };
+  lastWinRef.current = {
+    start,
+    end,
+    viewport: layout.viewport,
+    atBottom: atBottomRef.current,
+  };
+
+  return { start, end, topPad, bottomPad, scrollToMessage, measureRef, getRowRef };
 }
 
 function findScrollParentNow(from: HTMLElement | null): HTMLElement | null {

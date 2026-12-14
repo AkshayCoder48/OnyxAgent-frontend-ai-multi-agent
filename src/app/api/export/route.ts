@@ -70,13 +70,26 @@ interface PdfMakeServer {
   virtualfs: PdfMakeVirtualFs;
 }
 
-const pdfmake = pdfmakeModule as unknown as PdfMakeServer;
+const pdfmake = ((pdfmakeModule as unknown as { default?: PdfMakeServer })?.default ??
+  pdfmakeModule) as unknown as PdfMakeServer;
 
 let pdfFontsReady = false;
 function ensurePdfFonts(): void {
   if (pdfFontsReady) return;
-  for (const [name, data] of Object.entries(vfsFonts)) {
-    pdfmake.virtualfs.writeFileSync(name, data, "base64");
+  const rawVfsContainer = vfsFonts as unknown as {
+    default?: Record<string, unknown> & { pdfMake?: { vfs?: Record<string, unknown> } };
+    pdfMake?: { vfs?: Record<string, unknown> };
+  };
+  const resolvedVfs: Record<string, unknown> =
+    rawVfsContainer?.pdfMake?.vfs ??
+    rawVfsContainer?.default?.pdfMake?.vfs ??
+    (rawVfsContainer?.default && typeof rawVfsContainer.default === "object"
+      ? rawVfsContainer.default
+      : (vfsFonts as unknown as Record<string, unknown>));
+  for (const [name, data] of Object.entries(resolvedVfs ?? {})) {
+    if (typeof data === "string" && data.length > 0) {
+      pdfmake.virtualfs.writeFileSync(name, data, "base64");
+    }
   }
   pdfmake.addFonts({
     Roboto: {

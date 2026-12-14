@@ -490,6 +490,25 @@ export function useWordTypewriter(
 
   const everAnimatedRef = React.useRef(animate || seed.ever);
   const [everAnimated, setEverAnimated] = React.useState(animate || seed.ever);
+  // LIVE-INSTANT FAST PATH: when callers request zero hold & zero backlog lag
+  // (jumpTokens === 0 && initialDelayMs === 0, e.g. TextBubble), reveal every
+  // arrived token immediately with zero polling lag and zero slow-drip stall
+  // when a tool call arrives mid-turn.
+  const instantLive = jumpTokens === 0 && initialDelayMs === 0;
+
+  React.useEffect(() => {
+    if (!instantLive) return;
+    if (active && !everAnimatedRef.current) {
+      everAnimatedRef.current = true;
+      setEverAnimated(true);
+    }
+    const tok = tokenizeWords(target, chunk);
+    tokRef.current = { tokens: tok, covered: target.length };
+    nTokRef.current = tok.length;
+    charsRef.current = target.length;
+    writeCache(identityKey ? `w:${identityKey}` : undefined, tok.length);
+    setRevealChars(target.length);
+  }, [instantLive, active, target, chunk, identityKey]);
 
   // ── The chained-fade engine ────────────────────────────────────────────
   // A self-rescheduling timeout: each step reveals one fade unit (a word,
@@ -497,7 +516,7 @@ export function useWordTypewriter(
   // the next step exactly `D` ms out — when THIS word's fade completes —
   // so the next word's fade starts the moment the previous one ends.
   React.useEffect(() => {
-    if (reducedMotion) return;
+    if (reducedMotion || instantLive) return;
     if (active) {
       if (!everAnimatedRef.current) {
         everAnimatedRef.current = true;
@@ -575,7 +594,10 @@ export function useWordTypewriter(
       const budget = active ? lagBudgetMs : finishLagMs;
       const min = active ? minFadeMs : finishMinMs;
       const max = active ? maxFadeMs : finishMaxMs;
-      const d = Math.max(min, Math.min(max, Math.round(budget / backlog)));
+      const d =
+        backlog > 0
+          ? Math.max(min, Math.min(max, Math.round(budget / backlog)))
+          : min;
 
       // Advance ONE fade unit: pure-whitespace tokens ride along free —
       // invisible separators never consume a fade slot.
@@ -631,6 +653,7 @@ export function useWordTypewriter(
     chunk,
     jumpTokens,
     identityKey,
+    instantLive,
   ]);
 
   // ── Never-streamed pass-through (hydrated history) ─────────────────────
@@ -648,12 +671,12 @@ export function useWordTypewriter(
     setRevealChars((prev) => (prev >= target.length ? prev : target.length));
   }, [animate, target, chunk]);
 
-  const n = Math.min(revealChars, target.length);
-  const text = animate || everAnimated ? target.slice(0, n) : target;
+  const n = instantLive ? target.length : Math.min(revealChars, target.length);
+  const text = instantLive ? target : animate || everAnimated ? target.slice(0, n) : target;
 
   // Words are still fading in while live, or while a settle catch-up
   // (including a resumed relocation) drains the backlog.
-  const finishingBacklog = everAnimated && n < target.length;
+  const finishingBacklog = !instantLive && everAnimated && n < target.length;
   const animating = !reducedMotion && everAnimated && (animate || finishingBacklog);
 
   return { text, animating, fadeMs };
