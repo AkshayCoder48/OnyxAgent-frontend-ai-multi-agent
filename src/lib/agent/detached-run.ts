@@ -1654,14 +1654,18 @@ export function assembleToolPartsFromEvents(
     });
   }
   const parts: MessagePart[] = [];
+  const seenIds = new Set<string>();
   for (const ev of events) {
     if (!ev || ev.type !== "tool.started") continue;
     const d = ev.data as { call_id?: unknown; name?: unknown; args?: unknown } | undefined;
     const id = typeof d?.call_id === "string" ? d.call_id : "";
-    const res = id ? results.get(id) : undefined;
-    if (!id || !res) continue;
-    const startedAt = normalizeTsMs(ev.ts) ?? res.ts ?? Date.now();
-    const endedAt = res.ts !== null && res.ts >= startedAt ? res.ts : startedAt;
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const res = results.get(id);
+    const startedAt = normalizeTsMs(ev.ts) ?? res?.ts ?? Date.now();
+    const endedAt = res
+      ? (res.ts !== null && res.ts >= startedAt ? res.ts : startedAt)
+      : startedAt;
     const toolCall: ToolCall = {
       id,
       name: typeof d?.name === "string" ? d.name : "unknown",
@@ -1669,12 +1673,36 @@ export function assembleToolPartsFromEvents(
         d && typeof d.args === "object" && d.args !== null
           ? (d.args as Record<string, unknown>)
           : {},
-      result: res.text,
-      status: res.isError ? "error" : "completed",
+      result: res ? res.text : "Interrupted before result",
+      status: res ? (res.isError ? "error" : "completed") : "error",
       startedAt,
       endedAt,
     };
     parts.push({ id: `part_${nanoid(8)}`, type: "tool", toolCall });
+  }
+  // Preserve orphan tool.result entries whose tool.started was missing
+  for (const ev of events) {
+    if (!ev || ev.type !== "tool.result") continue;
+    const d = ev.data as { call_id?: unknown; name?: unknown } | undefined;
+    const id = typeof d?.call_id === "string" ? d.call_id : "";
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const res = results.get(id);
+    if (!res) continue;
+    const stamp = res.ts ?? Date.now();
+    parts.push({
+      id: `part_${nanoid(8)}`,
+      type: "tool",
+      toolCall: {
+        id,
+        name: typeof d?.name === "string" ? d.name : "tool",
+        args: {},
+        result: res.text,
+        status: res.isError ? "error" : "completed",
+        startedAt: stamp,
+        endedAt: stamp,
+      },
+    });
   }
   return parts;
 }
@@ -1747,6 +1775,7 @@ export function assembleChronologicalPartsFromEvents(
     roundText = "";
   };
 
+  const seenToolIds = new Set<string>();
   for (const ev of events) {
     if (!ev) continue;
     const evTs = normalizeTsMs(ev.ts);
@@ -1805,10 +1834,13 @@ export function assembleChronologicalPartsFromEvents(
       roundHadTool = true;
       const d = ev.data as { call_id?: unknown; name?: unknown; args?: unknown } | undefined;
       const id = typeof d?.call_id === "string" ? d.call_id : "";
-      const res = id ? toolResults.get(id) : undefined;
-      if (!id || !res) continue;
-      const startedAt = evTs ?? res.ts ?? Date.now();
-      const endedAt = res.ts !== null && res.ts >= startedAt ? res.ts : startedAt;
+      if (!id || seenToolIds.has(id)) continue;
+      seenToolIds.add(id);
+      const res = toolResults.get(id);
+      const startedAt = evTs ?? res?.ts ?? Date.now();
+      const endedAt = res
+        ? (res.ts !== null && res.ts >= startedAt ? res.ts : startedAt)
+        : startedAt;
       const toolCall: ToolCall = {
         id,
         name: typeof d?.name === "string" ? d.name : "unknown",
@@ -1816,13 +1848,37 @@ export function assembleChronologicalPartsFromEvents(
           d && typeof d.args === "object" && d.args !== null
             ? (d.args as Record<string, unknown>)
             : {},
-        result: res.text,
-        status: res.isError ? "error" : "completed",
+        result: res ? res.text : "Interrupted before result",
+        status: res ? (res.isError ? "error" : "completed") : "error",
         startedAt,
         endedAt,
       };
       parts.push({ id: `part_${nanoid(8)}`, type: "tool", toolCall });
     }
+  }
+
+  for (const ev of events) {
+    if (!ev || ev.type !== "tool.result") continue;
+    const d = ev.data as { call_id?: unknown; name?: unknown } | undefined;
+    const id = typeof d?.call_id === "string" ? d.call_id : "";
+    if (!id || seenToolIds.has(id)) continue;
+    seenToolIds.add(id);
+    const res = toolResults.get(id);
+    if (!res) continue;
+    const stamp = res.ts ?? Date.now();
+    parts.push({
+      id: `part_${nanoid(8)}`,
+      type: "tool",
+      toolCall: {
+        id,
+        name: typeof d?.name === "string" ? d.name : "tool",
+        args: {},
+        result: res.text,
+        status: res.isError ? "error" : "completed",
+        startedAt: stamp,
+        endedAt: stamp,
+      },
+    });
   }
 
   flushThinking(null);
@@ -2010,7 +2066,7 @@ async function landDetachedRun(
   let eventToolResults = 0;
   let eventToolParts: MessagePart[] = [];
   let eventChronoParts: MessagePart[] = [];
-  if (!hasAssistantText && fetchedEvents.length > 0) {
+  if (fetchedEvents.length > 0) {
     const assembled = assembleChronologicalPartsFromEvents(fetchedEvents);
     eventText = assembled.finalText.trim();
     eventThinking = assembled.thinking.trim();
@@ -2068,6 +2124,32 @@ async function landDetachedRun(
       bubbleContent = bestStreamed.content;
       bubbleThinking = bestStreamed.thinking;
       streamedToolParts = bestStreamed.parts.filter((p) => p.type === "tool");
+      // Tool-call preservation guard: if the streamed/checkpointed parts lost
+      // tool cards that exist in the durable event log, recover them before
+      // any trailing answer text so tool calls never disappear after refresh/cut.
+      if (streamedToolParts.length < eventToolParts.length) {
+        const existingToolIds = new Set(
+          streamedToolParts.map((p) => p.toolCall?.id).filter((id): id is string => Boolean(id)),
+        );
+        const missingToolParts = eventToolParts.filter(
+          (p) => p.toolCall?.id && !existingToolIds.has(p.toolCall.id),
+        );
+        if (missingToolParts.length > 0) {
+          const lastIdx = bestStreamed.parts.length - 1;
+          const hasTrailingText = lastIdx >= 0 && bestStreamed.parts[lastIdx]?.type === "text";
+          bestStreamed = {
+            ...bestStreamed,
+            parts: hasTrailingText
+              ? [
+                  ...bestStreamed.parts.slice(0, lastIdx),
+                  ...missingToolParts,
+                  bestStreamed.parts[lastIdx]!,
+                ]
+              : [...bestStreamed.parts, ...missingToolParts],
+          };
+          streamedToolParts = bestStreamed.parts.filter((p) => p.type === "tool");
+        }
+      }
     }
     if (!hasAssistantText && (bubbleContent || (bestStreamed?.parts.length ?? 0) > 0)) {
       preserveExisting = true;
@@ -2100,6 +2182,45 @@ async function landDetachedRun(
   let content = converted.content;
   let parts: MessagePart[] = converted.parts;
   let thinking = converted.thinking;
+
+  // TOOL RECOVERY WHEN HISTORY HAS TEXT: if chat_history.json flattened or
+  // omitted tool calls (WIRE_SANITIZE, seed_count drift, cut mid-tool), the
+  // durable event log still holds every tool.started/tool.result in order.
+  if (hasAssistantText && !preserveExisting && eventToolParts.length > converted.toolCalls.length) {
+    const eventHasTools = eventChronoParts.some((p) => p.type === "tool");
+    if (eventHasTools) {
+      const recovered = [...eventChronoParts];
+      const trimmedContent = content.trim();
+      const lastIdx = recovered.length - 1;
+      if (trimmedContent) {
+        if (lastIdx >= 0 && recovered[lastIdx]?.type === "text") {
+          if (trimmedContent.length >= (recovered[lastIdx]!.content ?? "").length) {
+            recovered[lastIdx] = { ...recovered[lastIdx]!, content: trimmedContent };
+          }
+        } else {
+          recovered.push({ id: `part_${nanoid(8)}`, type: "text", content: trimmedContent });
+        }
+      }
+      parts = recovered;
+      if (!thinking.trim() && eventThinking) thinking = eventThinking;
+    } else {
+      const existingToolIds = new Set(
+        parts
+          .filter((p) => p.type === "tool" && p.toolCall?.id)
+          .map((p) => p.toolCall!.id),
+      );
+      const missingTools = eventToolParts.filter(
+        (p) => p.toolCall?.id && !existingToolIds.has(p.toolCall.id),
+      );
+      if (missingTools.length > 0) {
+        const lastIdx = parts.length - 1;
+        const hasTrailingText = lastIdx >= 0 && parts[lastIdx]?.type === "text";
+        parts = hasTrailingText
+          ? [...parts.slice(0, lastIdx), ...missingTools, parts[lastIdx]!]
+          : [...parts, ...missingTools];
+      }
+    }
+  }
 
   // EVENT-LOG ASSEMBLY — UNGATED (the "empty response replaced the real
   // one" fix): the history fetch can fail WHOLESALE (converted empty) or
@@ -2226,22 +2347,32 @@ async function landDetachedRun(
   });
 
   // The tool calls the landing persists into the Dexie tool_calls table
-  // (the FILES footer / tool history). In the preserve path they come from
-  // the bubble's OWN streamed parts — the history conversion is empty by
-  // definition there.
+  // (the FILES footer / tool history). Prefer the richest evidence across
+  // bestStreamed (row ∪ live-store ∪ event recovery), converted, and events.
   let toolCallsToPersist = converted.toolCalls;
   if (preserveExisting) {
-    try {
-      const { conversationService: cs } = await import("@/lib/services");
-      const bubbleRow = (await cs.getMessagesTail(input.conversationId, 60, input.userId)).find(
-        (r) => r.id === input.messageId,
-      );
-      toolCallsToPersist = (((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? [])
+    const fromBest = (bestStreamed?.parts ?? [])
+      .filter((p) => p.type === "tool" && p.toolCall)
+      .map((p) => (p as { toolCall: ToolCall }).toolCall);
+    if (fromBest.length > 0) {
+      toolCallsToPersist = fromBest;
+    } else if (eventToolParts.length > 0) {
+      toolCallsToPersist = eventToolParts
         .filter((p) => p.type === "tool" && p.toolCall)
-        .map((p) => (p as { toolCall: ToolCall }).toolCall));
-    } catch {
-      // best-effort — no tool rows on the preserve path
-      toolCallsToPersist = [];
+        .map((p) => (p as { toolCall: ToolCall }).toolCall);
+    } else {
+      try {
+        const { conversationService: cs } = await import("@/lib/services");
+        const bubbleRow = (await cs.getMessagesTail(input.conversationId, 60, input.userId)).find(
+          (r) => r.id === input.messageId,
+        );
+        toolCallsToPersist = (((bubbleRow as { parts?: MessagePart[] | null } | null)?.parts ?? [])
+          .filter((p) => p.type === "tool" && p.toolCall)
+          .map((p) => (p as { toolCall: ToolCall }).toolCall));
+      } catch {
+        // best-effort — no tool rows on the preserve path
+        toolCallsToPersist = [];
+      }
     }
   } else {
     // The landed PARTS are the authority: the event-log assembly can carry
@@ -2349,10 +2480,11 @@ async function landDetachedRun(
         if (thinking && thinking.trim()) patch.thinking = thinking;
         await conversationService.updateMessage(input.messageId, patch as never);
       }
-      // Tool-call rows (Dexie tool_calls table) — same shape addMessage
-      // writes, so the FILES footer / tool history keep working.
+      // Tool-call rows (Dexie tool_calls table) — replace prior checkpoint
+      // rows cleanly so no stale pending/running rows or duplicates survive.
       if (toolCallsToPersist.length > 0) {
         const db = getDB();
+        await db.tool_calls.where("message_id").equals(input.messageId!).delete();
         await db.tool_calls.bulkAdd(
           toolCallsToPersist.map((tc) => ({
             id: nanoid(),
@@ -2376,7 +2508,7 @@ async function landDetachedRun(
         content,
         parts,
         thinking: (thinking && thinking.trim()) || undefined,
-        toolCalls: converted.toolCalls.map((tc) => ({
+        toolCalls: toolCallsToPersist.map((tc) => ({
           id: tc.id,
           name: tc.name,
           args: tc.args,
@@ -2427,6 +2559,8 @@ async function landDetachedRun(
                 | null
                 | undefined,
               generation: (r as { generation?: ChatMessage["generation"] }).generation,
+              is_streaming: (r as { is_streaming?: boolean }).is_streaming,
+              exec_summary: (r as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
             }),
           ),
         });

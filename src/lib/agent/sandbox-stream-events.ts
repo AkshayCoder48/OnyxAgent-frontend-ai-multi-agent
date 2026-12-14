@@ -33,8 +33,10 @@ export type MappedProcessorEvent =
         round: number;
         generation_id: string;
         model?: string;
+        ts?: number;
       };
     }
+  | { type: "round_retry"; data: Record<string, unknown> }
   | { type: "text_delta"; data: { index: number; content: string; ts: number } }
   | {
       type: "thinking_delta";
@@ -68,14 +70,20 @@ export function mapSandboxStreamEvent(
       const model = typeof ev.data?.model === "string" ? ev.data.model : undefined;
       return {
         type: "model_request_start",
-        data: { round: 1, generation_id: generationId, ...(model ? { model } : {}) },
+        data: { round: 1, generation_id: generationId, ts: ev.ts, ...(model ? { model } : {}) },
       };
     }
     case "round.started": {
       const round = Number(ev.data?.round ?? 1) || 1;
       return {
         type: "model_request_start",
-        data: { round, generation_id: generationId },
+        data: { round, generation_id: generationId, ts: ev.ts },
+      };
+    }
+    case "provider.request_retry": {
+      return {
+        type: "round_retry",
+        data: {},
       };
     }
     case "response.delta": {

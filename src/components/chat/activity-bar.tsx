@@ -66,6 +66,13 @@ export function buildFlowItems(
   parts: readonly import("@/types/chat").MessagePart[],
 ): FlowItem[] {
   const items: FlowItem[] = [];
+  const closeTrailingThinking = () => {
+    const prev = items[items.length - 1];
+    if (prev && prev.kind === "thinking" && prev.open) {
+      prev.open = false;
+      if (prev.endedAt === undefined) prev.endedAt = prev.startedAt;
+    }
+  };
   for (const p of parts) {
     if ((p.type === "thinking" || p.type === "reasoning") && p.content) {
       const last = items[items.length - 1];
@@ -83,6 +90,7 @@ export function buildFlowItems(
         }
         continue;
       }
+      closeTrailingThinking();
       items.push({
         kind: "thinking",
         partId: p.id,
@@ -93,8 +101,10 @@ export function buildFlowItems(
         endedAt: p.reasoningEndedAt,
       });
     } else if (p.type === "tool" && p.toolCall) {
+      closeTrailingThinking();
       items.push({ kind: "tool", partId: p.id, toolCall: p.toolCall });
     } else if (p.type === "text" && p.content) {
+      closeTrailingThinking();
       items.push({ kind: "text", partId: p.id, text: p.content });
     }
   }

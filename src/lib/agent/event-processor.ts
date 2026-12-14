@@ -181,6 +181,63 @@ export class AgentEventProcessor {
    *  — the landing then owns the final state. */
   private hydrating = false;
   private hydrationTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True between adoptStreamingMessage(..., { hydrate: true }) and the
+   *  arrival of the first replayed event from the event log. Keeps the
+   *  checkpointed state rendered during reconnect/cold-start, then atomically
+   *  resets it before replaying from event 1 so replayed Round 1..N parts
+   *  never append after preserved late-round checkpoint parts. */
+  private pendingReplayReset = false;
+
+  private clearPendingDeltaBuffers(): void {
+    for (const t of [
+      this.textDeltaTimer,
+      this.textDeltaHoldbackTimer,
+      this.thinkingTimer,
+      this.reasoningTimer,
+      this.toolArgTimer,
+      this.toolOutputTimer,
+    ]) {
+      if (t) clearTimeout(t);
+    }
+    this.textDeltaTimer =
+      this.textDeltaHoldbackTimer =
+      this.thinkingTimer =
+      this.reasoningTimer =
+      this.toolArgTimer =
+      this.toolOutputTimer =
+        null;
+    this.textDeltaBuffer = "";
+    this.textAt = null;
+    this.thinkingBuffer = "";
+    this.thinkingAt = null;
+    this.reasoningBuffer = "";
+    this.reasoningAt = null;
+    this.toolArgBuffer.clear();
+    this.toolOutputBuffer.clear();
+  }
+
+  private applyPendingReplayReset(roundHint?: number): void {
+    if (!this.pendingReplayReset) return;
+    this.pendingReplayReset = false;
+    this.clearPendingDeltaBuffers();
+    this.preemitPartIds = [];
+    if (typeof roundHint === "number" && roundHint >= 1) {
+      this.activeRound = Math.floor(roundHint);
+    } else {
+      this.activeRound = 1;
+    }
+    const mid = this.currentMessageId;
+    if (!mid) return;
+    this.store.getState().updateMessage(mid, (m) => ({
+      ...m,
+      content: "",
+      parts: [],
+      thinking: "",
+      reasoning: "",
+      toolCalls: [],
+      generation: undefined,
+    }));
+  }
 
   private exitHydration(settled: boolean): void {
     if (this.hydrationTimer !== null) {
@@ -189,6 +246,7 @@ export class AgentEventProcessor {
     }
     if (!this.hydrating) return;
     this.hydrating = false;
+    this.pendingReplayReset = false;
     const mid = this.currentMessageId;
     if (!mid) return;
     if (!this.store.getState().messages.some((m) => m.id === mid)) return;
@@ -209,10 +267,8 @@ export class AgentEventProcessor {
       this.hydrationTimer = null;
     }
     this.hydrating = false;
-    for (const t of [this.textDeltaTimer, this.textDeltaHoldbackTimer, this.thinkingTimer, this.reasoningTimer, this.toolArgTimer, this.toolOutputTimer]) {
-      if (t) clearTimeout(t);
-    }
-    this.textDeltaTimer = this.textDeltaHoldbackTimer = this.thinkingTimer = this.reasoningTimer = this.toolArgTimer = this.toolOutputTimer = null;
+    this.pendingReplayReset = false;
+    this.clearPendingDeltaBuffers();
   }
 
   // ── GATE HELPERS ────────────────────────────────────────────────────────
@@ -368,6 +424,8 @@ export class AgentEventProcessor {
       this.hydrationTimer = null;
     }
     this.hydrating = opts?.hydrate === true;
+    this.pendingReplayReset = opts?.hydrate === true;
+    this.activeRound = 1;
     this.currentMessageId = messageId;
     this.currentMessageGeneration = generationId;
     if (generationId) this.activeGenerationId = generationId;
@@ -516,6 +574,7 @@ export class AgentEventProcessor {
   /** Mark the streaming message's tool calls as stopped + finalize. Called
    *  by the hub's stop() — mirrors the old stopGeneration store mutations. */
   markStoppedByUser(): void {
+    this.pendingReplayReset = false;
     this.exitHydration(true);
     if (this.currentMessageId) {
       const msgId = this.currentMessageId;
@@ -712,21 +771,26 @@ export class AgentEventProcessor {
         if (eventGenId && activeGenId && eventGenId !== activeGenId) {
           break; // stale event from a previous generation
         }
-        const isFirstRequestOfGeneration = !activeGenId || activeGenId !== eventGenId;
-        if (eventGenId && !activeGenId) {
-          this.activeGenerationId = eventGenId;
-        }
         const eventRoundRaw = (wsEvent.data as { round?: unknown }).round;
         const eventRound =
           typeof eventRoundRaw === "number" && eventRoundRaw >= 1 ? Math.floor(eventRoundRaw) : null;
-        if (isFirstRequestOfGeneration && this.currentMessageGeneration !== this.activeGenerationId) {
+        this.applyPendingReplayReset(eventRound ?? 1);
+        const isNewGeneration =
+          this.currentMessageId === null ||
+          (Boolean(eventGenId) && (!activeGenId || activeGenId !== eventGenId));
+        if (eventGenId && !activeGenId) {
+          this.activeGenerationId = eventGenId;
+        }
+        if (isNewGeneration && this.currentMessageGeneration !== this.activeGenerationId) {
           this.activeRound = eventRound ?? 1;
-        } else if (!isFirstRequestOfGeneration) {
+        } else if (!isNewGeneration) {
           const roundChanged = eventRound !== null ? eventRound !== this.activeRound : true;
           if (roundChanged) {
             this.flush();
             const at = (wsEvent.data as { ts?: number }).ts;
-            this.endActiveRound(this.activeRound, typeof at === "number" ? at : undefined);
+            const endStamp = typeof at === "number" ? at : undefined;
+            this.endActiveReasoning(this.activeRound, endStamp);
+            this.endActiveRound(this.activeRound, endStamp);
             this.activeRound = eventRound ?? this.activeRound + 1;
           }
         }
@@ -748,6 +812,7 @@ export class AgentEventProcessor {
 
       case "text_delta": {
         if (!isFromActiveGeneration()) break;
+        this.applyPendingReplayReset();
         if (this.currentMessageId) {
           const d = wsEvent.data as { index: number; content: string; ts?: number };
           // §8 PARSER-LAYER GUARD: whole-chunk internal lifecycle markers
@@ -805,6 +870,7 @@ export class AgentEventProcessor {
 
       case "thinking_delta": {
         if (!isFromActiveGeneration()) break;
+        this.applyPendingReplayReset();
         if (this.currentMessageId) {
           const d = wsEvent.data as { index: number; content: string; ts?: number };
           if (d.content) {
@@ -828,6 +894,7 @@ export class AgentEventProcessor {
 
       case "reasoning_delta": {
         if (!isFromActiveGeneration()) break;
+        this.applyPendingReplayReset();
         if (this.currentMessageId) {
           const d = wsEvent.data as { index: number; content: string; ts?: number };
           if (d.content) {
@@ -985,6 +1052,7 @@ export class AgentEventProcessor {
 
       case "tool_call": {
         if (!isFromActiveGeneration()) break;
+        this.applyPendingReplayReset();
 
         if (!this.currentMessageId) break;
         const data = wsEvent.data as {
@@ -1230,17 +1298,26 @@ export class AgentEventProcessor {
 
       case "final_result": {
         if (!isFromActiveGeneration()) break;
+        this.pendingReplayReset = false;
         this.flush();
-        this.endActiveRound(this.activeRound);
+        const endTs = this.lastEventTs ?? Date.now();
+        this.endActiveReasoning(this.activeRound, endTs);
+        this.endActiveRound(this.activeRound, endTs);
         if (this.currentMessageId) {
           const { output } = wsEvent.data as { output: string };
           const fr = this.store.getState().messages.find((m) => m.id === this.currentMessageId);
           if (output && fr && !fr.content && this.currentMessageId) {
-            this.store.getState().appendTextDelta(this.currentMessageId, output, this.activeRound);
+            this.store.getState().appendTextDelta(this.currentMessageId, output, this.activeRound, endTs);
           }
           this.store.getState().updateMessage(this.currentMessageId, (msg) => ({
             ...msg,
             isStreaming: false,
+            isHydrating: false,
+            parts: msg.parts?.map((p) =>
+              (p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined
+                ? { ...p, reasoningEndedAt: endTs }
+                : p,
+            ),
           }));
         }
         this.store.getState().setProcessing(false);
@@ -1250,6 +1327,7 @@ export class AgentEventProcessor {
 
       case "error": {
         if (!isFromActiveGeneration()) break;
+        this.pendingReplayReset = false;
         this.store.getState().setRateLimitStatus(null);
         this.flush();
         // HONEST DURATIONS: same as `complete` — the runner's last `ts`
@@ -1424,6 +1502,7 @@ export class AgentEventProcessor {
       case "complete": {
         this.store.getState().setRateLimitStatus(null);
         if (!isFromActiveGeneration()) break;
+        this.pendingReplayReset = false;
         this.flush();
         // HONEST DURATIONS: end the round at the runner's last wall-clock
         // stamp when the stream carried one (bg replay) — not at receive

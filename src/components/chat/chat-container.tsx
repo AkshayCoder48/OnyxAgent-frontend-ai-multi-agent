@@ -667,6 +667,8 @@ export const ChatContainer = memo(function ChatContainer(
           | null
           | undefined,
         generation: (msg as { generation?: ChatMessage["generation"] }).generation,
+        is_streaming: (msg as { is_streaming?: boolean }).is_streaming,
+        exec_summary: (msg as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
       });
       painted.push(chatMsg);
     });

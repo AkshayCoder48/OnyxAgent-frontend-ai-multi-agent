@@ -223,39 +223,40 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       return { messages } as Partial<S>;
     });
 
+  const settleOpenReasoning = (
+    parts: MessagePart[],
+    settledAt: number,
+    maxRound?: number,
+  ): { parts: MessagePart[]; changed: boolean } => {
+    let changed = false;
+    const next = parts.map((p) => {
+      if (
+        (p.type === "thinking" || p.type === "reasoning") &&
+        p.reasoningEndedAt === undefined &&
+        (maxRound === undefined || (p.round ?? 0) <= maxRound)
+      ) {
+        changed = true;
+        return { ...p, reasoningEndedAt: settledAt };
+      }
+      return p;
+    });
+    return { parts: changed ? next : parts, changed };
+  };
+
   const appendTextDelta = (messageId: string, text: string, round?: number, at?: number) =>
     set((state: S) => {
       const idx = state.messages.findIndex((m) => m.id === messageId);
       if (idx === -1) return {} as Partial<S>;
 
       const msg = state.messages[idx]!;
-      const parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
+      let parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
       // REASONING SETTLEMENT: text arriving after reasoning means the
-      // model finished thinking — stamp reasoningEndedAt so the panel
-      // flips to "Thought for Ns" + auto-collapses right now (not when the
-      // round ends). Only parts of the SAME round + not yet stamped.
-      // `at` is the event's origin timestamp (runner wall-clock for
-      // background turns) so the duration reflects WHEN the model
-      // switched from thinking to answering.
+      // model finished thinking — stamp reasoningEndedAt on ALL unstamped
+      // reasoning parts up to this round so no previous round stays pulsing.
       if (parts.length > 0) {
         const roundKey = round ?? 0;
-        let reasoningSettled = false;
-        const stamped = parts.map((p) => {
-          if (
-            !reasoningSettled &&
-            (p.type === "thinking" || p.type === "reasoning") &&
-            p.reasoningEndedAt === undefined
-          ) {
-            // Only settle reasoning of the SAME round (or legacy parts with
-            // no round stamp — treat as this round).
-            if ((p.round ?? 0) === roundKey) {
-              reasoningSettled = true;
-              return { ...p, reasoningEndedAt: at ?? Date.now() };
-            }
-          }
-          return p;
-        });
-        if (reasoningSettled) parts.splice(0, parts.length, ...stamped);
+        const settled = settleOpenReasoning(parts, at ?? Date.now(), roundKey);
+        if (settled.changed) parts = [...settled.parts];
       }
       // ── CHRONOLOGICAL TEXT (timeline PRD §20/§23/§25) ─────────────────
       // Text chunks merge ONLY into a TRAILING same-round text part (the
@@ -287,7 +288,7 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       if (idx === -1) return {} as Partial<S>;
 
       const msg = state.messages[idx]!;
-      const parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
+      let parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
       // ROUND-AWARE MERGE: append to the last thinking part ONLY when it
       // belongs to the SAME agent round. A new round (model_request_start
       // after tool calls) creates a NEW thinking part — reasoning from
@@ -306,6 +307,8 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
           content: (lastThink!.content ?? "") + text,
         };
       } else {
+        const settled = settleOpenReasoning(parts, at ?? Date.now());
+        if (settled.changed) parts = [...settled.parts];
         parts.push({
           id: newPartId(),
           type: "thinking" as const,
@@ -330,7 +333,7 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       if (idx === -1) return {} as Partial<S>;
 
       const msg = state.messages[idx]!;
-      const parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
+      let parts: MessagePart[] = msg.parts ? [...msg.parts] : [];
       // ROUND-AWARE MERGE — same rule as thinking: only merge within the
       // SAME round; a new round creates a new reasoning part (PRD §9–10).
       const lastReasonIdx = parts.reduce(
@@ -345,6 +348,8 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
           content: (lastReason!.content ?? "") + text,
         };
       } else {
+        const settled = settleOpenReasoning(parts, at ?? Date.now());
+        if (settled.changed) parts = [...settled.parts];
         parts.push({
           id: newPartId(),
           type: "reasoning" as const,
@@ -374,16 +379,10 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       const msg = state.messages[idx]!;
       const messages = [...state.messages];
       // REASONING SETTLEMENT: a tool call arriving after reasoning means the
-      // model finished thinking — stamp reasoningEndedAt on the same round's
-      // unstamped thinking/reasoning parts so the panel settles instantly.
+      // model finished thinking — stamp reasoningEndedAt on all unstamped
+      // thinking/reasoning parts up to this round so prior panels settle immediately.
       const roundKey = round ?? 0;
-      const baseParts = (msg.parts ?? []).map((p) =>
-        (p.type === "thinking" || p.type === "reasoning") &&
-        p.reasoningEndedAt === undefined &&
-        (p.round ?? 0) === roundKey
-          ? { ...p, reasoningEndedAt: at ?? Date.now() }
-          : p,
-      );
+      const baseParts = settleOpenReasoning(msg.parts ?? [], at ?? Date.now(), roundKey).parts;
       messages[idx] = {
         ...msg,
         parts: [
@@ -439,22 +438,11 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       const msg = state.messages[idx]!;
       if (!msg.parts) return {} as Partial<S>;
       const at = endedAt ?? Date.now();
-      let changed = false;
-      const parts = msg.parts.map((p) => {
-        if (
-          (p.type === "thinking" || p.type === "reasoning") &&
-          p.reasoningEndedAt === undefined &&
-          p.round === round
-        ) {
-          changed = true;
-          return { ...p, reasoningEndedAt: at };
-        }
-        return p;
-      });
-      if (!changed) return {} as Partial<S>;
+      const settled = settleOpenReasoning(msg.parts, at, round);
+      if (!settled.changed) return {} as Partial<S>;
 
       const messages = [...state.messages];
-      messages[idx] = { ...msg, parts };
+      messages[idx] = { ...msg, parts: settled.parts };
       persist(messages);
       return { messages } as Partial<S>;
     });
@@ -869,13 +857,44 @@ export function createExecutionChatStore(persistGate?: () => boolean): Execution
     replaceAllMessages: (messages) =>
       set(() => ({ messages: messages.map((m) => ({ ...m })) })),
     finishExecution: () =>
-      set((state) => ({
-        messages: state.messages.map((m) =>
-          m.isStreaming || m.role === "assistant" ? { ...m, isStreaming: false } : m,
-        ),
-        isStreaming: false,
-        isProcessing: false,
-        pendingQuestions: null,
-      })),
+      set((state) => {
+        const now = Date.now();
+        const isLiveToolStatus = (s: ToolCall["status"] | undefined) =>
+          s === "pending" || s === "running" || s === "awaiting_approval";
+        const settleToolCall = (tc: ToolCall): ToolCall =>
+          isLiveToolStatus(tc.status)
+            ? {
+                ...tc,
+                status: tc.result !== undefined ? "completed" : "error",
+                result: tc.result !== undefined ? tc.result : "Interrupted before result",
+                endedAt: tc.endedAt ?? tc.startedAt ?? now,
+              }
+            : tc;
+        return {
+          messages: state.messages.map((m) => {
+            if (!m.isStreaming && !m.isHydrating && m.role !== "assistant") return m;
+            const settledParts = m.parts?.map((p) => {
+              if ((p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined) {
+                return { ...p, reasoningEndedAt: p.roundStartedAt ?? now };
+              }
+              if (p.type === "tool" && p.toolCall && isLiveToolStatus(p.toolCall.status)) {
+                return { ...p, toolCall: settleToolCall(p.toolCall) };
+              }
+              return p;
+            });
+            const settledToolCalls = m.toolCalls?.map((tc) => settleToolCall(tc));
+            return {
+              ...m,
+              isStreaming: false,
+              isHydrating: false,
+              ...(settledParts ? { parts: settledParts } : {}),
+              ...(settledToolCalls ? { toolCalls: settledToolCalls } : {}),
+            };
+          }),
+          isStreaming: false,
+          isProcessing: false,
+          pendingQuestions: null,
+        };
+      }),
   }));
 }

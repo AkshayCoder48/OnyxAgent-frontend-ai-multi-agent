@@ -1324,8 +1324,14 @@ export const MessageItem = React.memo(function MessageItem({
           // contract, for free via identityKey).
           const renderItem = (
             it: FlowItem,
-          ) => {            if (it.kind === "thinking") {
-              const openNow = streaming && it.open;
+            index: number,
+          ) => {
+            if (it.kind === "thinking") {
+              const openNow =
+                Boolean(message.isStreaming) &&
+                !message.isHydrating &&
+                it.open &&
+                index === items.length - 1;
               return openNow ? (
                 <ThinkingBlock key={it.partId} text={it.text} isStreaming />
               ) : (
@@ -1378,6 +1384,12 @@ export const MessageItem = React.memo(function MessageItem({
           if (!useParts) {
             // Synthesize the SAME activity items from the legacy fields so
             // old messages fold into the ActivityBar identically.
+            const legacyToolCalls = !isUser ? (message.toolCalls ?? []) : [];
+            const legacyStillThinking =
+              Boolean(message.isStreaming) &&
+              !message.isHydrating &&
+              !message.content &&
+              legacyToolCalls.length === 0;
             const legacyActivity: FlowItem[] = [];
             if (!isUser && message.thinking) {
               legacyActivity.push({
@@ -1385,7 +1397,7 @@ export const MessageItem = React.memo(function MessageItem({
                 partId: "legacy-thinking",
                 text: message.thinking,
                 variant: "thinking",
-                open: streaming,
+                open: legacyStillThinking && !message.reasoning,
                 startedAt: undefined,
                 endedAt: undefined,
               });
@@ -1396,12 +1408,11 @@ export const MessageItem = React.memo(function MessageItem({
                 partId: "legacy-reasoning",
                 text: message.reasoning,
                 variant: "reasoning",
-                open: streaming,
+                open: legacyStillThinking,
                 startedAt: undefined,
                 endedAt: undefined,
               });
             }
-            const legacyToolCalls = !isUser ? (message.toolCalls ?? []) : [];
             for (const tc of legacyToolCalls) {
               legacyActivity.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
             }
@@ -1417,12 +1428,30 @@ export const MessageItem = React.memo(function MessageItem({
                     getItemKey={(idx) => legacyActivity[idx]?.partId ?? `legacy-${idx}`}
                     renderItemAt={(idx) => {
                       const it = legacyActivity[idx];
-                      return it ? renderItem(it) : null;
+                      if (!it) return null;
+                      if (it.kind === "thinking") {
+                        return it.open ? (
+                          <ThinkingBlock key={it.partId} text={it.text} isStreaming />
+                        ) : (
+                          <PanelThinkingRun key={it.partId} item={it} />
+                        );
+                      }
+                      return renderItem(it, idx);
                     }}
                   />
                 ) : (
-                  legacyActivity.map((it) => (
-                    <React.Fragment key={it.partId}>{renderItem(it)}</React.Fragment>
+                  legacyActivity.map((it, idx) => (
+                    <React.Fragment key={it.partId}>
+                      {it.kind === "thinking" ? (
+                        it.open ? (
+                          <ThinkingBlock text={it.text} isStreaming />
+                        ) : (
+                          <PanelThinkingRun item={it} />
+                        )
+                      ) : (
+                        renderItem(it, idx)
+                      )}
+                    </React.Fragment>
                   ))
                 )}
                 {isUser && editingUser ? (
@@ -1522,14 +1551,14 @@ export const MessageItem = React.memo(function MessageItem({
                   getItemKey={(idx) => barChildrenItems[idx]?.partId ?? `item-${idx}`}
                   renderItemAt={(idx) => {
                     const it = barChildrenItems[idx];
-                    return it ? renderItem(it) : null;
+                    return it ? renderItem(it, idx) : null;
                   }}
                 />
               )}
               {/* The answer texts, in order, after the bar. */}
-              {answerItems.map((it) => (
+              {answerItems.map((it, idx) => (
                 <React.Fragment key={it.partId}>
-                  {renderItem(it)}
+                  {renderItem(it, showBar ? barChildrenItems.length + idx : idx)}
                 </React.Fragment>
               ))}
               {/* No bar (a pure-text turn) — the status circle narrates. */}

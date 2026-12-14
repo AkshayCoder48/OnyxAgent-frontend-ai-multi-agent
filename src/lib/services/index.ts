@@ -908,15 +908,87 @@ export const conversationService = {
         is_streaming?: boolean;
       }>;
       const settled: string[] = [];
+      const isLiveToolStatus = (s: string | undefined) =>
+        s === "pending" || s === "running" || s === "awaiting_approval";
       for (const row of rows) {
         if (row.role !== "assistant" || row.is_streaming !== true) continue;
         const existing = await db.messages.get(row.id);
         if (!existing) continue;
+        const createdMs = Date.parse(existing.created_at);
+        const rawParts = (existing as { parts?: unknown[] | null }).parts;
+        let maxPartTs = Number.isFinite(createdMs) && createdMs > 0 ? createdMs : Date.now();
+        if (Array.isArray(rawParts)) {
+          for (const p of rawParts) {
+            const pr = p as {
+              roundStartedAt?: number;
+              reasoningEndedAt?: number;
+              toolCall?: { startedAt?: number; endedAt?: number };
+            } | null;
+            if (!pr) continue;
+            for (const cand of [pr.roundStartedAt, pr.reasoningEndedAt, pr.toolCall?.startedAt, pr.toolCall?.endedAt]) {
+              if (typeof cand === "number" && Number.isFinite(cand) && cand > maxPartTs) {
+                maxPartTs = cand;
+              }
+            }
+          }
+        }
+        const settledParts = Array.isArray(rawParts)
+          ? rawParts.map((p) => {
+              if (!p || typeof p !== "object") return p;
+              const part = p as {
+                type?: string;
+                roundStartedAt?: number;
+                reasoningEndedAt?: number;
+                toolCall?: {
+                  status?: string;
+                  result?: unknown;
+                  startedAt?: number;
+                  endedAt?: number;
+                };
+              };
+              if (
+                (part.type === "thinking" || part.type === "reasoning") &&
+                part.reasoningEndedAt === undefined
+              ) {
+                const start = part.roundStartedAt ?? maxPartTs;
+                return { ...part, reasoningEndedAt: Math.max(start, maxPartTs) };
+              }
+              if (part.type === "tool" && part.toolCall && isLiveToolStatus(part.toolCall.status)) {
+                return {
+                  ...part,
+                  toolCall: {
+                    ...part.toolCall,
+                    status: part.toolCall.result !== undefined ? "completed" : "error",
+                    result:
+                      part.toolCall.result !== undefined
+                        ? part.toolCall.result
+                        : "Interrupted before result",
+                    endedAt: part.toolCall.endedAt ?? part.toolCall.startedAt ?? maxPartTs,
+                  },
+                };
+              }
+              return p;
+            })
+          : rawParts;
         // MessageRow doesn't DECLARE the non-indexed is_streaming column
         // (it rides the row like saveAgentCheckpoint's put) — the full-row
         // put through a variable skips the excess-property check.
-        const flagOnly = { ...existing, is_streaming: false };
+        const flagOnly = {
+          ...existing,
+          is_streaming: false,
+          ...(Array.isArray(settledParts) ? { parts: settledParts } : {}),
+        };
         await db.messages.put(flagOnly);
+        // Settle any orphaned pending/running tool_calls rows for this message
+        const toolRows = await db.tool_calls.where("message_id").equals(row.id).toArray();
+        for (const tr of toolRows) {
+          if (isLiveToolStatus(tr.status)) {
+            await db.tool_calls.update(tr.id, {
+              status: tr.result ? "completed" : "failed",
+              completed_at: new Date(maxPartTs).toISOString(),
+            });
+          }
+        }
         settled.push(row.id);
       }
       return settled;

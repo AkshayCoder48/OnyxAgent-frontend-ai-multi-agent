@@ -228,7 +228,7 @@ function makeDetachedCheckpointer(
   const write = async (messageId: string): Promise<void> => {
     if (disposed) return;
     const msg = store.getState().messages.find((m) => m.id === messageId);
-    if (!msg || msg.isStreaming === false) return;
+    if (!msg || msg.isStreaming === false || msg.isHydrating === true) return;
     const { conversationService } = await import("@/lib/services");
     // NEVER CLOBBER A LANDED ROW — the exec store's message keeps
     // isStreaming:true forever on the sandbox lane (the terminal
@@ -1028,19 +1028,19 @@ export function useChat(options: UseChatOptions = {}) {
           await refreshConversationRows(convId, userId);
         },
       });
-      executionHub.finishExecution(
-        execution.id,
-        result.status === "completed" ? "completed" : "failed",
-      );
       // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix): the
       // landing owns the row now — stop the checkpointer (a trailing SSE
       // tick must not overwrite the landed row with the exec store's
       // thinner in-flight copy) and settle the exec store's bubble with
-      // the LANDED state so the live paint matches the database.
+      // the LANDED state BEFORE finishExecution syncs the global store.
       checkpointStreamed.dispose();
       if (!result.cancelled && bubbleId) {
         await settleExecBubbleFromRow(execution, bubbleId, convId, userId);
       }
+      executionHub.finishExecution(
+        execution.id,
+        result.status === "completed" ? "completed" : "failed",
+      );
       await refreshConversationRows(convId, userId);
     },
     [],
@@ -1910,19 +1910,18 @@ export function useChat(options: UseChatOptions = {}) {
               await refreshConversationRows(turnId, userId);
             },
           });
+          // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix):
+          // stop the checkpointer and settle the exec store's bubble with
+          // the LANDED row BEFORE finishExecution syncs the global store.
+          checkpointStreamed.dispose();
+          if (!result.cancelled) {
+            await settleExecBubbleFromRow(execution, bubble?.id ?? null, turnId, userId);
+          }
           if (!result.cancelled) {
             executionHub.finishExecution(
               execution.id,
               result.status === "completed" ? "completed" : "failed",
             );
-          }
-          // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix):
-          // stop the checkpointer and settle the exec store's bubble with
-          // the LANDED row — the paint must never keep a mid-replay cut of
-          // a run the database already holds complete.
-          checkpointStreamed.dispose();
-          if (!result.cancelled) {
-            await settleExecBubbleFromRow(execution, bubble?.id ?? null, turnId, userId);
           }
           await refreshConversationRows(turnId, userId);
           return;

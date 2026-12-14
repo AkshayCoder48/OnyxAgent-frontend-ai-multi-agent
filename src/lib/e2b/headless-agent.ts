@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 10;
+export const HEADLESS_RUNNER_VERSION = 11;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -1442,7 +1442,7 @@ def parse_sse_stream(resp, req_id):
     for idx in sorted(tool_acc):
         slot = tool_acc[idx]
         tool_calls.append({
-            "id": slot["id"] or ("call_%s_%d" % (RUN_ID or "run", idx)),
+            "id": slot["id"] or ("call_%s_r%d_%d" % (RUN_ID or "run", PROOF.get("round") or 0, idx)),
             "type": "function",
             "function": {"name": slot["name"], "arguments": slot["args"] or "{}"},
         })

@@ -56,15 +56,34 @@ export interface RawMessage {
  * the public demo replay.
  */
 export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
+  const isStreaming = (msg as { is_streaming?: boolean }).is_streaming === true;
+  const msgTs = (() => {
+    const t = new Date(msg.created_at).getTime();
+    return Number.isFinite(t) && t > 0 ? t : Date.now();
+  })();
+  const isLiveToolStatus = (s: string | undefined) =>
+    s === "pending" || s === "running" || s === "awaiting_approval";
+  const normalizeSettledTool = (tc: ToolCall): ToolCall => {
+    if (isStreaming || !isLiveToolStatus(tc.status)) return tc;
+    return {
+      ...tc,
+      status: tc.result !== undefined ? "completed" : "error",
+      result: tc.result !== undefined ? tc.result : "Interrupted before result",
+      endedAt: tc.endedAt ?? tc.startedAt ?? msgTs,
+    };
+  };
+
   // Always derive flat toolCalls from msg.tool_calls — the chat UI uses
   // toolCalls for copy/rating/exports, independent of the parts timeline.
-  const toolCalls: ToolCall[] | undefined = msg.tool_calls?.map((tc) => ({
-    id: tc.tool_call_id,
-    name: tc.tool_name,
-    args: tc.args,
-    result: tc.result,
-    status: (tc.status === "failed" ? "error" : tc.status) as ToolCall["status"],
-  }));
+  const toolCalls: ToolCall[] | undefined = msg.tool_calls?.map((tc) =>
+    normalizeSettledTool({
+      id: tc.tool_call_id,
+      name: tc.tool_name,
+      args: tc.args,
+      result: tc.result,
+      status: (tc.status === "failed" ? "error" : tc.status) as ToolCall["status"],
+    }),
+  );
 
   // Result lookup by tool_call_id — used to repair legacy parts (see doc).
   const resultByToolId = new Map<string, { result: unknown; status: string }>();
@@ -80,27 +99,46 @@ export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
   let parts: MessagePart[] | undefined;
   if (Array.isArray(msg.parts) && msg.parts.length > 0) {
     parts = (msg.parts as MessagePart[]).map((p) => {
-      // Repair: tool part missing its result → merge from the tool_calls row.
-      if (
-        p.type === "tool" &&
-        p.toolCall &&
-        p.toolCall.result === undefined &&
-        p.toolCall.id
-      ) {
-        const row = resultByToolId.get(p.toolCall.id);
-        if (row) {
-          return {
-            ...p,
-            toolCall: {
-              ...p.toolCall,
-              result: row.result,
-              status: (row.status === "error" ? "error" : (p.toolCall.status ?? "completed")) as ToolCall["status"],
-            },
-          };
-        }
+      if ((p.type === "thinking" || p.type === "reasoning") && !isStreaming && p.reasoningEndedAt === undefined) {
+        return { ...p, reasoningEndedAt: p.roundStartedAt ?? msgTs };
+      }
+      if (p.type === "tool" && p.toolCall) {
+        const row = p.toolCall.id ? resultByToolId.get(p.toolCall.id) : undefined;
+        const repaired: ToolCall =
+          p.toolCall.result === undefined && row
+            ? {
+                ...p.toolCall,
+                result: row.result,
+                status: (row.status === "error" ? "error" : (p.toolCall.status ?? "completed")) as ToolCall["status"],
+              }
+            : p.toolCall;
+        return { ...p, toolCall: normalizeSettledTool(repaired) };
       }
       return p;
     });
+    // Safety recovery: if parts missed tool parts that exist in toolCalls
+    // (e.g. from a truncated checkpoint before landing), splice them in before
+    // the trailing text part so tool cards are never invisible after refresh.
+    if (msg.role === "assistant" && toolCalls && toolCalls.length > 0) {
+      const partToolIds = new Set(
+        parts
+          .filter((p) => p.type === "tool" && p.toolCall?.id)
+          .map((p) => p.toolCall!.id),
+      );
+      const missingTools = toolCalls.filter((tc) => tc.id && !partToolIds.has(tc.id));
+      if (missingTools.length > 0) {
+        const lastIdx = parts.length - 1;
+        const hasTrailingText = lastIdx >= 0 && parts[lastIdx]?.type === "text";
+        const recoveredParts: MessagePart[] = missingTools.map((tc) => ({
+          id: `recovered-${tc.id}`,
+          type: "tool" as const,
+          toolCall: tc,
+        }));
+        parts = hasTrailingText
+          ? [...parts.slice(0, lastIdx), ...recoveredParts, parts[lastIdx]!]
+          : [...parts, ...recoveredParts];
+      }
+    }
   } else if (msg.role === "assistant") {
     parts = [
       ...(toolCalls ?? []).map((tc) => ({
@@ -153,7 +191,7 @@ export function conversationMessageToChatMessage(msg: RawMessage): ChatMessage {
     // every poll; without this map every refreshed row looked SETTLED, so
     // the Like/Dislike/Copy action row rendered under "Onyx is working…"
     // while the turn was still running.
-    isStreaming: (msg as { is_streaming?: boolean }).is_streaming === true,
+    isStreaming,
     // CHAT BRANCHES fork linkage (absent on legacy rows).
     toolCalls,
     parts,
