@@ -397,14 +397,10 @@ export interface EditDiff {
   lines: DiffLine[];
 }
 
-/** Cap the rendered diff body so huge replacements can't bloat the DOM. */
-const MAX_DIFF_LINES = 300;
-
 /**
  * Turn an `edit_file` tool call into CodeDiff props: the `find` string's
- * lines as removals and the `replace` string's lines as additions. Counts
- * in the header are the TRUE line counts; the body is capped at
- * MAX_DIFF_LINES rows with an explicit "… N more lines" marker row.
+ * lines as removals and the `replace` string's lines as additions. All diff
+ * lines are rendered without truncation.
  * Returns null when the call isn't a completed, successful edit_file.
  */
 export function deriveEditDiff(toolCall: ToolCall): EditDiff | null {
@@ -425,19 +421,10 @@ export function deriveEditDiff(toolCall: ToolCall): EditDiff | null {
 
   const removedLines = find ? find.split("\n") : [];
   const addedLines = replace ? replace.split("\n") : [];
-  // Cap the body: removals first, then additions, then an explicit marker.
-  const cappedRemoved = removedLines.slice(0, MAX_DIFF_LINES);
-  const remaining = Math.max(0, MAX_DIFF_LINES - cappedRemoved.length);
-  const cappedAdded = addedLines.slice(0, remaining);
-  const hidden =
-    removedLines.length + addedLines.length - cappedRemoved.length - cappedAdded.length;
   const lines: DiffLine[] = [
-    ...cappedRemoved.map((text) => ({ kind: "removed" as const, text })),
-    ...cappedAdded.map((text) => ({ kind: "added" as const, text })),
+    ...removedLines.map((text) => ({ kind: "removed" as const, text })),
+    ...addedLines.map((text) => ({ kind: "added" as const, text })),
   ];
-  if (hidden > 0) {
-    lines.push({ kind: "context", text: `… ${hidden} more line${hidden === 1 ? "" : "s"}` });
-  }
 
   return {
     filename: path,

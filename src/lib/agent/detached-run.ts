@@ -160,8 +160,72 @@ export interface ConvertedAssistantMessage {
  * the foreground runtime builds parts, so the existing tool-call cards
  * render detached results identically.
  */
+/** Normalize Unix timestamps (seconds or milliseconds) into epoch ms. */
+export function normalizeTsMs(ts: unknown): number | null {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return null;
+  return ts < 1e12 ? Math.round(ts * 1000) : Math.round(ts);
+}
+
+/** Resolve honest run timing from real sandbox/event timestamps so reopening
+ *  a chat hours later NEVER reports "Failed after 6h" / "Worked 2h" for a
+ *  30-second run. */
+export function resolveRunTiming(opts: {
+  rowStartedAt: number;
+  sandboxCompletedAt?: number | null;
+  events?: Array<{ ts?: number } | null | undefined>;
+  parts?: MessagePart[];
+  now?: number;
+}): { startedAt: number; completedAt: number; durationMs: number } {
+  const now = opts.now ?? Date.now();
+  let firstEventTs: number | null = null;
+  let lastEventTs: number | null = null;
+  for (const ev of opts.events ?? []) {
+    const t = normalizeTsMs(ev?.ts);
+    if (t === null) continue;
+    if (firstEventTs === null || t < firstEventTs) firstEventTs = t;
+    if (lastEventTs === null || t > lastEventTs) lastEventTs = t;
+  }
+
+  let firstPartTs: number | null = null;
+  let lastPartTs: number | null = null;
+  for (const p of opts.parts ?? []) {
+    const candidates = [
+      normalizeTsMs(p.roundStartedAt),
+      normalizeTsMs(p.reasoningEndedAt),
+      p.type === "tool" ? normalizeTsMs(p.toolCall?.startedAt) : null,
+      p.type === "tool" ? normalizeTsMs(p.toolCall?.endedAt) : null,
+    ];
+    for (const t of candidates) {
+      if (t === null) continue;
+      if (firstPartTs === null || t < firstPartTs) firstPartTs = t;
+      if (lastPartTs === null || t > lastPartTs) lastPartTs = t;
+    }
+  }
+
+  const sandboxEnd = normalizeTsMs(opts.sandboxCompletedAt);
+  const runnerEnd = sandboxEnd ?? lastEventTs ?? lastPartTs;
+  const startedAt =
+    firstEventTs !== null && runnerEnd !== null && runnerEnd >= firstEventTs
+      ? firstEventTs
+      : firstPartTs !== null && runnerEnd !== null && runnerEnd >= firstPartTs
+        ? firstPartTs
+        : opts.rowStartedAt;
+
+  const completedAt =
+    runnerEnd !== null && runnerEnd >= startedAt
+      ? runnerEnd
+      : Math.max(startedAt, now);
+
+  return {
+    startedAt,
+    completedAt,
+    durationMs: Math.max(0, completedAt - startedAt),
+  };
+}
+
 export function convertHistoryToAssistantMessage(
   history: SandboxHistoryMessage[],
+  fallbackTs?: number,
 ): ConvertedAssistantMessage {
   const parts: MessagePart[] = [];
   const toolCalls: ToolCall[] = [];
@@ -169,60 +233,65 @@ export function convertHistoryToAssistantMessage(
   let sawFailure = false;
   let thinking = "";
   let round = 0;
+  const stamp = normalizeTsMs(fallbackTs) ?? Date.now();
 
   for (const msg of history) {
     if (msg.role !== "assistant") continue;
     round += 1;
     const toolCallSpecs = msg.tool_calls ?? [];
 
-    // The model's thinking for this round — one thinking part per round,
-    // BEFORE its tool parts (the same shape appendThinkingDelta creates so
-    // the thinking panel renders identically to a foreground turn).
     const reasoning = (msg.reasoning ?? "").trim();
     if (reasoning) {
-      thinking += reasoning;
+      thinking += (thinking ? "\n\n" : "") + reasoning;
       parts.push({
         id: `part_${nanoid(8)}`,
         type: "thinking" as const,
         content: reasoning,
         round,
-        roundStartedAt: Date.now(),
+        roundStartedAt: stamp,
+        reasoningEndedAt: stamp,
       });
     }
 
-    for (const spec of toolCallSpecs) {
-      const name = spec.function?.name ?? "unknown";
-      const args = parseArgs(spec.function?.arguments);
-      const result = findToolResult(history, spec.id);
-      const isError = typeof result === "string" && result.startsWith("error:");
-      if (isError) sawFailure = true;
-      const startedAt = Date.now();
-      const toolCall: ToolCall = {
-        id: spec.id || `call_${nanoid(8)}`,
-        name,
-        args,
-        result,
-        status: isError ? "error" : "completed",
-        startedAt,
-        endedAt: startedAt,
-      };
-      toolCalls.push(toolCall);
-      parts.push({
-        id: `part_${nanoid(8)}`,
-        type: "tool",
-        toolCall,
-      });
-    }
+    const msgText = (msg.content ?? "").trim();
 
-    if ((msg.content ?? "").trim()) {
-      finalText = (msg.content ?? "").trim();
+    if (toolCallSpecs.length > 0) {
+      if (msgText) {
+        parts.push({
+          id: `part_${nanoid(8)}`,
+          type: "text",
+          content: msgText,
+          round,
+        });
+      }
+      finalText = "";
+      for (const spec of toolCallSpecs) {
+        const name = spec.function?.name ?? "unknown";
+        const args = parseArgs(spec.function?.arguments);
+        const result = findToolResult(history, spec.id);
+        const isError = typeof result === "string" && result.startsWith("error:");
+        if (isError) sawFailure = true;
+        const toolCall: ToolCall = {
+          id: spec.id || `call_${nanoid(8)}`,
+          name,
+          args,
+          result,
+          status: isError ? "error" : "completed",
+          startedAt: stamp,
+          endedAt: stamp,
+        };
+        toolCalls.push(toolCall);
+        parts.push({
+          id: `part_${nanoid(8)}`,
+          type: "tool",
+          toolCall,
+        });
+      }
+    } else if (msgText) {
+      finalText = msgText;
     }
   }
 
-  // The final text part only when one EXISTS — a tools-only round set
-  // lands its cards with no fabricated closing copy, and the empty case
-  // is handled by the caller (never a synthetic "(the run finished
-  // without a final message)" that wipes real streamed content).
   if (finalText) {
     parts.push({
       id: `part_${nanoid(8)}`,
@@ -678,7 +747,7 @@ const ADOPT_POLL_MS = 2000;
 /** The FIRST poll of a fresh adoption happens even sooner — the runner's
  *  startup events (round.started, the first reasoning deltas) usually
  *  arrive within a second, and an early poll catches a failed start fast. */
-const ADOPT_FIRST_POLL_MS = 750;
+const ADOPT_FIRST_POLL_MS = 150;
 /** Consecutive "no sandbox resolvable" polls tolerated before failing. */
 const ADOPT_NO_SANDBOX_GRACE = 15;
 /** SUSTAINED-STALL GRACE (V2 continuation fix): a hung runner keeps its
@@ -842,7 +911,7 @@ export function openAgentEventStream(
   // finally), so retrying unbounded while the loop polls is safe: short
   // first delay for clean blips, ~1.5× growth capped at 15s for cold
   // resumes, reset to the floor the moment events flow again.
-  let retryDelayMs = 1500;
+  let retryDelayMs = 500;
   const backoff = () => {
     const d = retryDelayMs;
     retryDelayMs = Math.min(15_000, Math.floor(retryDelayMs * 1.5));
@@ -1052,7 +1121,7 @@ export function openExecEventStream(
   let closed = false;
   let lastId = -1;
   let sawTerminalDone = false;
-  let retryDelayMs = 1500;
+  let retryDelayMs = 500;
   const backoff = () => {
     const d = retryDelayMs;
     retryDelayMs = Math.min(15_000, Math.floor(retryDelayMs * 1.5));
@@ -1103,7 +1172,7 @@ export function openExecEventStream(
         }
         const data = dataLines.join("\n");
         if (eventName === "agent") {
-          retryDelayMs = 1500; // events are flowing — reset the backoff floor
+          retryDelayMs = 500; // events are flowing — reset the backoff floor
           try {
             const ev = JSON.parse(data) as SandboxStreamEvent;
             onEvent(ev);
@@ -1310,20 +1379,21 @@ export async function adoptDetachedRun(
   const finishLanding = async (
     status: "completed" | "failed" | "stopped",
     error: string | null,
+    sandboxCompletedAt?: number | null,
   ): Promise<AdoptDetachedRunResult> => {
     if (input.isCancelled()) return { status: "completed", cancelled: true };
-    const drainDeadline = Date.now() + 4_000;
+    const drainDeadline = Date.now() + 2_500;
     while (lastEventAt > 0 && Date.now() < drainDeadline) {
-      if (Date.now() - lastEventAt >= 600) break; // stream quiet — caught up
+      if (Date.now() - lastEventAt >= 400) break; // stream quiet — caught up
       if (input.isCancelled()) return { status: "completed", cancelled: true };
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 100));
     }
     try {
       await input.flushBeforeLand?.();
     } catch {
       // best-effort — the landing's evidence chain still protects content
     }
-    return await landDetachedRun(input, row, status, error);
+    return await landDetachedRun(input, row, status, error, sandboxCompletedAt ?? null);
   };
 
   let noSandboxStreak = 0;
@@ -1414,25 +1484,26 @@ export async function adoptDetachedRun(
           return await finishLanding(
             "failed",
             "The sandbox runner process stopped mid-run (its status still said 'running'). Here is the work it completed before it stopped.",
+            res.status?.finished_at ?? res.status?.updated_at ?? null,
           );
         }
         deadStreak = 0;
-        // SUSTAINED-STALL (V2 continuation fix): runnerAlive + a fresh
-        // heartbeat only prove the PROCESS exists — a hung main thread
-        // beats forever. When the execution's own progress marker never
-        // advances across polls for the full grace window, land an honest
-        // failure with the partial work instead of a spinner forever.
         if (stalled(res.status?.last_progress_at ?? null)) {
           return await finishLanding(
             "failed",
             "The execution stopped making progress (its runner was alive but no longer advancing — a dead connection or a hung operation). Here is the work it completed before it stalled.",
+            res.status?.last_progress_at ?? res.status?.updated_at ?? null,
           );
         }
         input.onProgress?.(res.status!);
         continue;
       }
       if (st === "completed" || st === "failed" || st === "stopped") {
-        return await finishLanding(st, res.status?.error ?? null);
+        return await finishLanding(
+          st,
+          res.status?.error ?? null,
+          res.status?.finished_at ?? res.status?.updated_at ?? null,
+        );
       }
 
       // No status file — the runner is only alive if pgrep says so.
@@ -1481,12 +1552,42 @@ export function buildDetachedSeedRows<T extends { id: string }>(
  *  `data.text` (the SSE mapper renames it to `content` for the processor
  *  vocabulary). Read BOTH — the raw event log (exec_events) uses `text`,
  *  and any future/proxy shape using `content` still assembles. */
+/** Append a delta piece while guarding against exact duplicate replays
+ *  (e.g. a provider retry or chunk re-delivery repeating the same prefix). */
+function appendDedupDelta(buf: string, piece: string): string {
+  if (!piece) return buf;
+  if (piece.length >= 24 && buf.endsWith(piece)) return buf;
+  return buf + piece;
+}
+
+/** Assemble ONLY the final non-tool round's answer text from the durable event
+ *  log (events.jsonl). Intermediate narration emitted BEFORE tool calls and
+ *  aborted partial deltas before a provider retry are NEVER stitched onto the
+ *  final answer. */
 export function assembleTextFromEvents(
   events: Array<{ type?: string; data?: unknown } | null | undefined>,
 ): string {
-  let text = "";
+  let currentRoundText = "";
+  let sawAnyTool = false;
+  let lastRoundHadTool = false;
   for (const ev of events) {
-    if (!ev || ev.type !== "response.delta") continue;
+    if (!ev) continue;
+    if (ev.type === "round.started") {
+      currentRoundText = "";
+      lastRoundHadTool = false;
+      continue;
+    }
+    if (ev.type === "provider.request_retry") {
+      currentRoundText = "";
+      continue;
+    }
+    if (ev.type === "tool.started" || ev.type === "tool.result") {
+      sawAnyTool = true;
+      lastRoundHadTool = true;
+      currentRoundText = "";
+      continue;
+    }
+    if (ev.type !== "response.delta") continue;
     const chunk = ev.data as { text?: unknown; content?: unknown } | undefined;
     const piece =
       typeof chunk?.text === "string"
@@ -1494,25 +1595,31 @@ export function assembleTextFromEvents(
         : typeof chunk?.content === "string"
           ? chunk.content
           : "";
-    text += piece;
+    currentRoundText = appendDedupDelta(currentRoundText, piece);
   }
-  return text;
+  if (sawAnyTool && lastRoundHadTool) return "";
+  return currentRoundText;
 }
 
-/** Assemble the run's CHAIN OF THOUGHT from the durable event log — the
- *  reasoning.delta counterpart of assembleTextFromEvents. The streamed
- *  reasoning blocks are exactly what a mid-replay checkpoint drops (the
- *  tool cards land first, the text/reasoning deltas trail), so the
- *  landing's evidence chain needs the SAME durable backstop for thinking
- *  it already had for text — otherwise a failed history fetch at the
- *  landing moment wipes every reasoning block while keeping the tools
- *  (the reported "it delete all the reasoning … keeps only toolm call"). */
+/** Assemble the run's CHAIN OF THOUGHT from the durable event log, discarding
+ *  aborted retry attempts and separating distinct rounds cleanly. */
 export function assembleThinkingFromEvents(
   events: Array<{ type?: string; data?: unknown } | null | undefined>,
 ): string {
-  let text = "";
+  const rounds: string[] = [];
+  let current = "";
   for (const ev of events) {
-    if (!ev || ev.type !== "reasoning.delta") continue;
+    if (!ev) continue;
+    if (ev.type === "round.started") {
+      if (current.trim()) rounds.push(current.trim());
+      current = "";
+      continue;
+    }
+    if (ev.type === "provider.request_retry") {
+      current = "";
+      continue;
+    }
+    if (ev.type !== "reasoning.delta") continue;
     const chunk = ev.data as { text?: unknown; reasoning?: unknown; content?: unknown } | undefined;
     const piece =
       typeof chunk?.text === "string"
@@ -1522,35 +1629,39 @@ export function assembleThinkingFromEvents(
           : typeof chunk?.content === "string"
             ? chunk.content
             : "";
-    text += piece;
+    current = appendDedupDelta(current, piece);
   }
-  return text;
+  if (current.trim()) rounds.push(current.trim());
+  return rounds.join("\n\n");
 }
 
-/** Assemble the run's TOOL CARDS from the durable event log: tool.started
- *  (call_id + name + args) joined with tool.result (the card's payload).
- *  When the history fetch fails wholesale, the bubble is empty and the
- *  conversion has nothing — the event log is then the ONLY source that
- *  still knows which tools ran. Without this the landing rebuilt text +
- *  reasoning but silently dropped every tool card (the mirrored half of
- *  the "keeps only toolm call" wipe). */
+/** Assemble the run's TOOL CARDS from the durable event log using real runner
+ *  timestamps (never Date.now() for endedAt, so away-gaps never fake hours). */
 export function assembleToolPartsFromEvents(
   events: Array<{ type?: string; data?: unknown; ts?: number } | null | undefined>,
 ): MessagePart[] {
-  const results = new Map<string, string>();
+  const results = new Map<string, { text: string; ts: number | null; isError: boolean }>();
   for (const ev of events) {
     if (!ev || ev.type !== "tool.result") continue;
-    const d = ev.data as { call_id?: unknown; result?: unknown } | undefined;
+    const d = ev.data as { call_id?: unknown; result?: unknown; ok?: unknown; error?: unknown } | undefined;
     const id = typeof d?.call_id === "string" ? d.call_id : "";
     if (!id) continue;
-    results.set(id, typeof d?.result === "string" ? d.result : JSON.stringify(d?.result ?? ""));
+    const text = typeof d?.result === "string" ? d.result : JSON.stringify(d?.result ?? "");
+    results.set(id, {
+      text,
+      ts: normalizeTsMs(ev.ts),
+      isError: d?.ok === false || typeof d?.error === "string" || text.startsWith("error:"),
+    });
   }
   const parts: MessagePart[] = [];
   for (const ev of events) {
     if (!ev || ev.type !== "tool.started") continue;
     const d = ev.data as { call_id?: unknown; name?: unknown; args?: unknown } | undefined;
     const id = typeof d?.call_id === "string" ? d.call_id : "";
-    if (!id || !results.has(id)) continue; // still running — no card yet
+    const res = id ? results.get(id) : undefined;
+    if (!id || !res) continue;
+    const startedAt = normalizeTsMs(ev.ts) ?? res.ts ?? Date.now();
+    const endedAt = res.ts !== null && res.ts >= startedAt ? res.ts : startedAt;
     const toolCall: ToolCall = {
       id,
       name: typeof d?.name === "string" ? d.name : "unknown",
@@ -1558,14 +1669,172 @@ export function assembleToolPartsFromEvents(
         d && typeof d.args === "object" && d.args !== null
           ? (d.args as Record<string, unknown>)
           : {},
-      result: results.get(id),
-      status: "completed",
-      startedAt: typeof ev.ts === "number" ? ev.ts : Date.now(),
-      endedAt: Date.now(),
+      result: res.text,
+      status: res.isError ? "error" : "completed",
+      startedAt,
+      endedAt,
     };
     parts.push({ id: `part_${nanoid(8)}`, type: "tool", toolCall });
   }
   return parts;
+}
+
+/** Assemble the FULL chronological parts timeline from events.jsonl:
+ *  thinking blocks (with real roundStartedAt + reasoningEndedAt), intermediate
+ *  pre-tool narration seated BEFORE its tool cards (so it stays inside
+ *  ActivityBar and NEVER leaks outside), tool cards with real timestamps, and
+ *  ONLY the final tool-less round's text at the end. */
+export function assembleChronologicalPartsFromEvents(
+  events: Array<{ type?: string; data?: unknown; ts?: number } | null | undefined>,
+): { parts: MessagePart[]; finalText: string; thinking: string } {
+  const toolResults = new Map<string, { text: string; ts: number | null; isError: boolean }>();
+  for (const ev of events) {
+    if (!ev || ev.type !== "tool.result") continue;
+    const d = ev.data as { call_id?: unknown; result?: unknown; ok?: unknown; error?: unknown } | undefined;
+    const id = typeof d?.call_id === "string" ? d.call_id : "";
+    if (!id) continue;
+    const text = typeof d?.result === "string" ? d.result : JSON.stringify(d?.result ?? "");
+    toolResults.set(id, {
+      text,
+      ts: normalizeTsMs(ev.ts),
+      isError: d?.ok === false || typeof d?.error === "string" || text.startsWith("error:"),
+    });
+  }
+
+  const parts: MessagePart[] = [];
+  const thinkingChunks: string[] = [];
+  let round = 1;
+  let roundThinking = "";
+  let roundThinkingStart: number | null = null;
+  let roundThinkingEnd: number | null = null;
+  let roundText = "";
+  let roundHadTool = false;
+
+  const flushThinking = (endTs?: number | null) => {
+    const trimmed = roundThinking.trim();
+    if (!trimmed) {
+      roundThinking = "";
+      roundThinkingStart = null;
+      roundThinkingEnd = null;
+      return;
+    }
+    thinkingChunks.push(trimmed);
+    const start = roundThinkingStart ?? normalizeTsMs(endTs) ?? Date.now();
+    const end = roundThinkingEnd ?? normalizeTsMs(endTs) ?? start;
+    parts.push({
+      id: `part_${nanoid(8)}`,
+      type: "thinking",
+      content: trimmed,
+      round,
+      roundStartedAt: start,
+      reasoningEndedAt: Math.max(start, end),
+    });
+    roundThinking = "";
+    roundThinkingStart = null;
+    roundThinkingEnd = null;
+  };
+
+  const flushIntermediateText = () => {
+    const trimmed = roundText.trim();
+    if (trimmed) {
+      parts.push({
+        id: `part_${nanoid(8)}`,
+        type: "text",
+        content: trimmed,
+        round,
+      });
+    }
+    roundText = "";
+  };
+
+  for (const ev of events) {
+    if (!ev) continue;
+    const evTs = normalizeTsMs(ev.ts);
+    if (ev.type === "round.started") {
+      flushThinking(evTs);
+      if (roundHadTool) {
+        roundText = "";
+      } else if (roundText.trim()) {
+        flushIntermediateText();
+      }
+      round++;
+      roundHadTool = false;
+      continue;
+    }
+    if (ev.type === "provider.request_retry") {
+      roundThinking = "";
+      roundThinkingStart = null;
+      roundThinkingEnd = null;
+      roundText = "";
+      continue;
+    }
+    if (ev.type === "reasoning.delta") {
+      const chunk = ev.data as { text?: unknown; reasoning?: unknown; content?: unknown } | undefined;
+      const piece =
+        typeof chunk?.text === "string"
+          ? chunk.text
+          : typeof chunk?.reasoning === "string"
+            ? chunk.reasoning
+            : typeof chunk?.content === "string"
+              ? chunk.content
+              : "";
+      if (piece) {
+        if (roundThinkingStart === null) roundThinkingStart = evTs;
+        if (evTs !== null) roundThinkingEnd = evTs;
+        roundThinking = appendDedupDelta(roundThinking, piece);
+      }
+      continue;
+    }
+    if (ev.type === "response.delta") {
+      const chunk = ev.data as { text?: unknown; content?: unknown } | undefined;
+      const piece =
+        typeof chunk?.text === "string"
+          ? chunk.text
+          : typeof chunk?.content === "string"
+            ? chunk.content
+            : "";
+      if (piece) {
+        flushThinking(evTs);
+        roundText = appendDedupDelta(roundText, piece);
+      }
+      continue;
+    }
+    if (ev.type === "tool.started") {
+      flushThinking(evTs);
+      if (roundText.trim()) flushIntermediateText();
+      roundHadTool = true;
+      const d = ev.data as { call_id?: unknown; name?: unknown; args?: unknown } | undefined;
+      const id = typeof d?.call_id === "string" ? d.call_id : "";
+      const res = id ? toolResults.get(id) : undefined;
+      if (!id || !res) continue;
+      const startedAt = evTs ?? res.ts ?? Date.now();
+      const endedAt = res.ts !== null && res.ts >= startedAt ? res.ts : startedAt;
+      const toolCall: ToolCall = {
+        id,
+        name: typeof d?.name === "string" ? d.name : "unknown",
+        args:
+          d && typeof d.args === "object" && d.args !== null
+            ? (d.args as Record<string, unknown>)
+            : {},
+        result: res.text,
+        status: res.isError ? "error" : "completed",
+        startedAt,
+        endedAt,
+      };
+      parts.push({ id: `part_${nanoid(8)}`, type: "tool", toolCall });
+    }
+  }
+
+  flushThinking(null);
+  const finalText = roundHadTool ? "" : roundText.trim();
+  if (finalText) {
+    parts.push({ id: `part_${nanoid(8)}`, type: "text", content: finalText, round });
+  }
+  return {
+    parts,
+    finalText,
+    thinking: thinkingChunks.join("\n\n"),
+  };
 }
 
 /** Terminal landing shared by adoptDetachedRun: fetch the full history,
@@ -1639,38 +1908,47 @@ async function landDetachedRun(
   row: DetachedRunRow,
   finalStatus: "completed" | "failed" | "stopped",
   runnerError: string | null,
+  knownSandboxCompletedAt: number | null = null,
 ): Promise<AdoptDetachedRunResult> {
   const client = await chatE2BClient(input.userId, input.conversationId);
   let history: SandboxHistoryMessage[] = [];
   let sandboxTodos: unknown[] | null = null;
+  let sandboxCompletedAt: number | null = normalizeTsMs(knownSandboxCompletedAt);
   if (client) {
-    // RETRY (the missing-final-message fix): a transient failure — the
-    // sandbox pausing at the landing moment, a cold auto-resume, a proxy
-    // blip, or a COMPLETED run whose history read came back empty (the
-    // server-side file read failed — history: null on a 200) — must never
-    // conclude "the run finished without a final message". A completed run
-    // ALWAYS wrote chat_history.json before its terminal status, so an
-    // empty read is retried exactly like a throw.
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         if (row.exec_id) {
-          // EXEC LANE: the execution's OWN persisted history (its own dir —
-          // the completed rounds + tool results of exactly this run).
           const full = await client.execGet(row.exec_id, { includeHistory: true });
           history = Array.isArray(full.history)
             ? (full.history as SandboxHistoryMessage[])
             : [];
           sandboxTodos = (full.sandboxTodos as unknown[] | null) ?? null;
+          const fullAny = full as unknown as {
+            result?: { finished_at?: number; completed_at?: number } | null;
+            meta?: { finished_at?: number; updated_at?: number } | null;
+            status?: { finished_at?: number; updated_at?: number } | null;
+          };
+          const cand =
+            normalizeTsMs(fullAny.result?.finished_at) ??
+            normalizeTsMs(fullAny.result?.completed_at) ??
+            normalizeTsMs(fullAny.status?.finished_at) ??
+            normalizeTsMs(fullAny.meta?.finished_at) ??
+            normalizeTsMs(fullAny.status?.updated_at) ??
+            normalizeTsMs(fullAny.meta?.updated_at);
+          if (cand !== null) sandboxCompletedAt = cand;
         } else {
           const full = await client.agentStatus({ includeHistory: true });
           history = full.history ?? [];
           sandboxTodos = full.sandboxTodos;
+          const cand =
+            normalizeTsMs(full.status?.finished_at) ??
+            normalizeTsMs(full.status?.updated_at);
+          if (cand !== null) sandboxCompletedAt = cand;
         }
         if (history.length > 0 || finalStatus !== "completed" || attempt === 2) break;
         await new Promise((r) => setTimeout(r, 700));
       } catch {
         if (attempt < 2) await new Promise((r) => setTimeout(r, 700));
-        // best-effort — land what we have
       }
     }
   }
@@ -1679,13 +1957,14 @@ async function landDetachedRun(
   // execution's OWN recorded state — result + events (rounds + file
   // artifacts from recorded tool calls) + the row's association. Exec lane
   // only; legacy rows land without a summary (nothing fabricated).
+  let fetchedEvents: Array<{ type?: string; data?: unknown; ts?: number }> = [];
   let execSummary: import("@/types/chat").ExecSummary | null = null;
   if (row.exec_id && client) {
     try {
       const evs = await client.execEvents(row.exec_id, -1);
-      const events = Array.isArray(evs.events) ? evs.events : [];
-      const rounds = events.filter((e) => e.type === "round.started").length;
-      const files = events
+      fetchedEvents = Array.isArray(evs.events) ? evs.events : [];
+      const rounds = fetchedEvents.filter((e) => e.type === "round.started").length;
+      const files = fetchedEvents
         .filter(
           (e) =>
             e.type === "tool.started" &&
@@ -1697,13 +1976,18 @@ async function landDetachedRun(
         )
         .filter(Boolean)
         .slice(0, 20);
-      const toolCount = events.filter((e) => e.type === "tool.result").length;
+      const toolCount = fetchedEvents.filter((e) => e.type === "tool.result").length;
+      const summaryTiming = resolveRunTiming({
+        rowStartedAt: row.started_at,
+        sandboxCompletedAt,
+        events: fetchedEvents,
+      });
       execSummary = {
         execId: row.exec_id,
         sandboxId: row.sandbox_id,
         state: finalStatus,
-        startedAt: row.started_at,
-        durationMs: Date.now() - row.started_at,
+        startedAt: summaryTiming.startedAt,
+        durationMs: summaryTiming.durationMs,
         rounds,
         toolCount,
         files,
@@ -1715,36 +1999,24 @@ async function landDetachedRun(
   }
 
   const newSlice = sliceNewRunMessages(history, row.seed_count);
-  const converted = convertHistoryToAssistantMessage(newSlice);
-  const hasAssistantText = newSlice.some(
-    (m) => m.role === "assistant" && (m.content ?? "").trim(),
+  const converted = convertHistoryToAssistantMessage(
+    newSlice,
+    sandboxCompletedAt ?? row.started_at,
   );
+  const hasAssistantText = Boolean(converted.content.trim());
 
-  // COMPLETION VALIDATION (PRD §3): before EVER writing an empty-response
-  // line, inspect EVERY durable source the run left behind — the persisted
-  // assistant content (the Dexie bubble row, below) AND the streaming event
-  // records (events.jsonl via exec_events — append-immediate, independent
-  // of chat_history.json and of the throttled checkpointer). A failed or
-  // stale history fetch is NEVER proof that no response was produced.
-  // BOTH the text AND the reasoning stream assemble from the log: the
-  // reasoning blocks are exactly what a mid-replay checkpoint drops (tool
-  // cards land first, the text/thinking deltas trail), so a text-only
-  // backstop still wipes every reasoning block at the landing moment.
   let eventText = "";
   let eventThinking = "";
   let eventToolResults = 0;
   let eventToolParts: MessagePart[] = [];
-  if (!hasAssistantText && row.exec_id && client) {
-    try {
-      const evs = await client.execEvents(row.exec_id, -1);
-      const events = Array.isArray(evs.events) ? evs.events : [];
-      eventText = assembleTextFromEvents(events).trim();
-      eventThinking = assembleThinkingFromEvents(events).trim();
-      eventToolParts = assembleToolPartsFromEvents(events);
-      eventToolResults = events.filter((e) => e?.type === "tool.result").length;
-    } catch {
-      // best-effort — the empty-response gate below still protects
-    }
+  let eventChronoParts: MessagePart[] = [];
+  if (!hasAssistantText && fetchedEvents.length > 0) {
+    const assembled = assembleChronologicalPartsFromEvents(fetchedEvents);
+    eventText = assembled.finalText.trim();
+    eventThinking = assembled.thinking.trim();
+    eventChronoParts = assembled.parts;
+    eventToolParts = assembleToolPartsFromEvents(fetchedEvents);
+    eventToolResults = fetchedEvents.filter((e) => e?.type === "tool.result").length;
   }
 
   // PRESERVE-THE-STREAMED-MESSAGE (the "(the run finished without a final
@@ -1839,40 +2111,40 @@ async function landDetachedRun(
   // REASONING rides as a thinking part + the thinking string — the same
   // shape the live stream produced, so the reasoning panel renders it
   // identically after the landing.
-  if (!hasAssistantText && !preserveExisting && (eventText || eventThinking)) {
-    // Tool evidence precedence: the history conversion's parts (the most
-    // faithful — reasoning + cards together), else the streamed bubble's
-    // cards, else the event log's own cards (a wholesale history-fetch
-    // failure with an empty bubble — the log is then the only source that
-    // knows which tools ran).
-    const toolEvidence: MessagePart[] =
-      converted.parts.length > 0
-        ? converted.parts
-        : streamedToolParts.length > 0
-          ? streamedToolParts
-          : eventToolParts;
-    // Timeline order — the converter's own: the reasoning block first, the
-    // tool cards, then the closing text. Never duplicate thinking: the
-    // conversion's parts may already carry its own thinking blocks.
-    const evidenceHasThinking = toolEvidence.some((p) => p.type === "thinking");
-    const thinkingPart: MessagePart[] =
-      eventThinking && !evidenceHasThinking
-        ? [
-            {
-              id: `part_${nanoid(8)}`,
-              type: "thinking" as const,
-              content: eventThinking,
-              round: 1,
-              roundStartedAt: Date.now(),
-            },
-          ]
+  if (!hasAssistantText && !preserveExisting && (eventText || eventThinking || eventChronoParts.length > 0)) {
+    if (converted.parts.length === 0 && eventChronoParts.length > 0) {
+      parts = eventChronoParts;
+      content = eventText;
+      if (eventThinking) thinking = eventThinking;
+    } else {
+      const toolEvidence: MessagePart[] =
+        converted.parts.length > 0
+          ? converted.parts
+          : streamedToolParts.length > 0
+            ? streamedToolParts
+            : eventToolParts;
+      const evidenceHasThinking = toolEvidence.some((p) => p.type === "thinking");
+      const fallbackStamp = sandboxCompletedAt ?? row.started_at;
+      const thinkingPart: MessagePart[] =
+        eventThinking && !evidenceHasThinking
+          ? [
+              {
+                id: `part_${nanoid(8)}`,
+                type: "thinking" as const,
+                content: eventThinking,
+                round: 1,
+                roundStartedAt: fallbackStamp,
+                reasoningEndedAt: fallbackStamp,
+              },
+            ]
+          : [];
+      const textPart: MessagePart[] = eventText
+        ? [{ id: `part_${nanoid(8)}`, type: "text", content: eventText }]
         : [];
-    const textPart: MessagePart[] = eventText
-      ? [{ id: `part_${nanoid(8)}`, type: "text", content: eventText }]
-      : [];
-    parts = [...thinkingPart, ...toolEvidence, ...textPart];
-    content = eventText || converted.content;
-    if (eventThinking) thinking = eventThinking;
+      parts = [...thinkingPart, ...toolEvidence, ...textPart];
+      content = eventText || converted.content;
+      if (eventThinking) thinking = eventThinking;
+    }
   }
 
   if (finalStatus === "completed" && !hasAssistantText && !preserveExisting && parts.length === 0) {
@@ -1982,6 +2254,24 @@ async function landDetachedRun(
   }
 
   const now = Date.now();
+  const finalPartsForTiming = preserveExisting && bestStreamed ? bestStreamed.parts : parts;
+  const runTiming = resolveRunTiming({
+    rowStartedAt: row.started_at,
+    sandboxCompletedAt,
+    events: fetchedEvents,
+    parts: finalPartsForTiming,
+    now,
+  });
+  const sealThinkingParts = (ps: MessagePart[]): MessagePart[] =>
+    ps.map((p) =>
+      (p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined
+        ? { ...p, reasoningEndedAt: runTiming.completedAt }
+        : p,
+    );
+  parts = sealThinkingParts(parts);
+  if (bestStreamed) {
+    bestStreamed = { ...bestStreamed, parts: sealThinkingParts(bestStreamed.parts) };
+  }
   let resultMessageId: string | null = input.messageId;
 
   // ── DELETED-MESSAGE GUARDS (message-simplification PRD §8) ─────────────
@@ -2020,10 +2310,11 @@ async function landDetachedRun(
         const patch: Record<string, unknown> = {
           is_streaming: false,
           generation: {
-            startedAt: row.started_at,
-            completedAt: now,
-            durationMs: now - row.started_at,
+            startedAt: runTiming.startedAt,
+            completedAt: runTiming.completedAt,
+            durationMs: runTiming.durationMs,
             failed: finalStatus === "failed",
+            ...(finalStatus === "stopped" ? { stopped: true } : {}),
           },
           exec_summary: execSummary ?? undefined,
         };
@@ -2047,10 +2338,11 @@ async function landDetachedRun(
           parts,
           is_streaming: false,
           generation: {
-            startedAt: row.started_at,
-            completedAt: now,
-            durationMs: now - row.started_at,
+            startedAt: runTiming.startedAt,
+            completedAt: runTiming.completedAt,
+            durationMs: runTiming.durationMs,
             failed: finalStatus === "failed",
+            ...(finalStatus === "stopped" ? { stopped: true } : {}),
           },
           exec_summary: execSummary ?? undefined,
         };
@@ -2092,10 +2384,11 @@ async function landDetachedRun(
           status: tc.status === "error" ? ("error" as const) : ("completed" as const),
         })),
         generation: {
-          startedAt: row.started_at,
-          completedAt: now,
-          durationMs: now - row.started_at,
+          startedAt: runTiming.startedAt,
+          completedAt: runTiming.completedAt,
+          durationMs: runTiming.durationMs,
           failed: finalStatus === "failed",
+          ...(finalStatus === "stopped" ? { stopped: true } : {}),
         },
         exec_summary: execSummary ?? undefined,
       });

@@ -131,11 +131,10 @@ function formatBytes(n: number | undefined): string {
 }
 
 /** Compact monospace value preview (KV get / storage read text). */
-function ValuePreview({ text, max = 480 }: { text: string; max?: number }) {
-  const clipped = text.length > max ? `${text.slice(0, max)}…` : text;
+function ValuePreview({ text }: { text: string; max?: number }) {
   return (
-    <pre className="scrollbar-thin bg-muted/40 border-border/60 max-h-40 overflow-auto rounded-lg border p-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
-      {clipped || "—"}
+    <pre className="scrollbar-thin bg-muted/40 border-border/60 max-h-64 overflow-auto rounded-lg border p-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
+      {text || "—"}
     </pre>
   );
 }
@@ -214,8 +213,8 @@ export function DatabaseToolResult({ data }: { data: DatabasePayload }) {
           {ov.schema.entityCount === 1 ? "y" : "ies"}
         </p>
         {ov.kv.sampleKeys.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {ov.kv.sampleKeys.slice(0, 6).map((k) => (
+          <div className="scrollbar-thin flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+            {ov.kv.sampleKeys.map((k) => (
               <Chip key={k}>{k}</Chip>
             ))}
           </div>
@@ -278,11 +277,10 @@ export function DatabaseToolResult({ data }: { data: DatabasePayload }) {
           {data.migrated ? ` · adopted ${data.migrated} legacy record(s)` : ""}
         </p>
         {records.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {records.slice(0, 6).map((r) => (
+          <div className="scrollbar-thin flex max-h-48 flex-wrap gap-1 overflow-y-auto">
+            {records.map((r) => (
               <Chip key={r.key}>{r.key}</Chip>
             ))}
-            {records.length > 6 && <Chip>+{records.length - 6} more</Chip>}
           </div>
         )}
       </div>
@@ -300,11 +298,10 @@ export function DatabaseToolResult({ data }: { data: DatabasePayload }) {
           {data.prefix ? ` · prefix "${data.prefix}"` : ""}
         </p>
         {files.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {files.slice(0, 6).map((f) => (
+          <div className="scrollbar-thin flex max-h-48 flex-wrap gap-1 overflow-y-auto">
+            {files.map((f) => (
               <Chip key={f.path}>{f.path}</Chip>
             ))}
-            {files.length > 6 && <Chip>+{files.length - 6} more</Chip>}
           </div>
         )}
       </div>

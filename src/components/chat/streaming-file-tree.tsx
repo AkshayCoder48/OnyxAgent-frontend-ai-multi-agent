@@ -22,6 +22,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { FILE_TOOLS } from "@/lib/agent-tool-steps";
 import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
+import { Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import { getE2BClient } from "@/lib/e2b/client";
+import { settingsService } from "@/lib/services";
+import { useAuthStore, useConversationStore, useFilePreviewStore } from "@/stores";
+import { extOf, isEditablePreviewKind, previewKind } from "./file-preview-card";
 import type { ToolCall } from "@/types";
 
 // ── FilesFooter (Beta V1.3) ─────────────────────────────────────────────────
@@ -572,22 +578,87 @@ function FooterFolder({
 function FooterFile({ node }: { node: StreamingTreeNode; depth: number }) {
   const failed = node.state === "error";
   const deleted = node.state === "deleted";
+  const [opening, setOpening] = React.useState(false);
   // Description carries "+N −M" churn (from deriveStreamingTree).
   const m = node.description?.match(/^\+(\d+)(?:\s*−(\d+))?$/);
   const additions = m ? Number(m[1]) : null;
   const deletions = m && m[2] ? Number(m[2]) : null;
+
+  const canOpen = !deleted && !failed;
+  const handleOpen = async () => {
+    if (!canOpen || opening) return;
+    const userId = useAuthStore.getState().user?.id;
+    const conversationId = useConversationStore.getState().currentConversationId;
+    if (!userId) return;
+    setOpening(true);
+    try {
+      const apiKey = await settingsService.getDecryptedSandboxKey(userId);
+      if (!apiKey) {
+        toast.error("No sandbox workspace configured");
+        return;
+      }
+      const mode = await settingsService.getSandboxMode(userId);
+      const client = getE2BClient(apiKey, mode === "separate" ? conversationId : null, mode);
+      const cleanPath = node.id.replace(/^\/home\/user\//, "");
+      const blob = await client.readFileBytes(cleanPath);
+      if (!blob) {
+        toast.error("Could not load file from sandbox", { description: cleanPath });
+        return;
+      }
+      const ext = extOf(node.label);
+      const kind = previewKind(blob.type || undefined, ext);
+      let textContent: string | undefined;
+      if (isEditablePreviewKind(kind) && blob.size <= 5 * 1024 * 1024) {
+        try {
+          textContent = await blob.text();
+        } catch {
+          textContent = undefined;
+        }
+      }
+      const url = URL.createObjectURL(blob);
+      useFilePreviewStore.getState().openSandbox({
+        kind: "sandbox",
+        id: `sbx:${cleanPath}:${Date.now()}`,
+        filename: node.label,
+        path: cleanPath,
+        url,
+        size: blob.size,
+        mime_type: blob.type || null,
+        textContent,
+        initialMode: "preview",
+        returnToPanel: null,
+      });
+    } catch (e) {
+      toast.error("Preview failed", {
+        description: e instanceof Error ? e.message : "Unknown error",
+      });
+    } finally {
+      setOpening(false);
+    }
+  };
+
   return (
-    <div
-      className="group flex h-7 w-full cursor-default items-center gap-2 rounded px-2 transition-colors hover:bg-muted/70"
-      title={node.id}
+    <button
+      type="button"
+      disabled={!canOpen || opening}
+      onClick={() => void handleOpen()}
+      className={cn(
+        "group flex h-7 w-full items-center gap-2 rounded px-2 text-left transition-colors",
+        canOpen ? "cursor-pointer hover:bg-muted/70" : "cursor-default",
+      )}
+      title={canOpen ? `Open ${node.id} in preview sidebar` : node.id}
     >
-      <File
-        className={cn(
-          "h-4 w-4 shrink-0",
-          deleted ? "text-muted-foreground/50" : "text-muted-foreground",
-        )}
-        aria-hidden
-      />
+      {opening ? (
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden />
+      ) : (
+        <File
+          className={cn(
+            "h-4 w-4 shrink-0",
+            deleted ? "text-muted-foreground/50" : "text-muted-foreground",
+          )}
+          aria-hidden
+        />
+      )}
       <span
         className={cn(
           "truncate",
@@ -595,7 +666,7 @@ function FooterFile({ node }: { node: StreamingTreeNode; depth: number }) {
             ? "text-destructive/90"
             : deleted
               ? "text-muted-foreground/60 line-through"
-              : "text-foreground/85",
+              : "text-foreground/85 group-hover:text-foreground",
         )}
       >
         {node.label}
@@ -612,7 +683,7 @@ function FooterFile({ node }: { node: StreamingTreeNode; depth: number }) {
           </>
         ) : null}
       </span>
-    </div>
+    </button>
   );
 }
 

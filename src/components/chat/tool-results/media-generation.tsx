@@ -617,7 +617,7 @@ function UsageResult({ data }: { data: Rec }) {
   const rows = (Array.isArray(data.provider_usage) ? data.provider_usage : []) as Rec[];
   const total = num(data.provider_total_cost_pollen);
   const days = num(data.window_days);
-  const recent = rows.slice(0, 8);
+  const recent = rows;
   return (
     <div className="step-card-in w-full max-w-xl space-y-1.5 py-1">
       <p className={monoLabelClass}>Usage — actual provider costs</p>
@@ -968,7 +968,7 @@ function PayloadResult({ data, operation }: { data: Rec; operation: string }) {
   } catch {
     json = String(data.result ?? "(unserializable payload)");
   }
-  if (json.length > 20_000) json = `${json.slice(0, 20_000)}\n… (truncated)`;
+  // Show full payload inside the scrollable container without truncating.
   return (
     <div className="step-card-in w-full max-w-xl space-y-1.5 py-1">
       <div className="flex items-center gap-2">

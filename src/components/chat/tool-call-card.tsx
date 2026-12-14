@@ -626,10 +626,8 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
         renderContent={() => (
           <div className="px-1.5 pb-2 sm:px-2">
             {runPythonAnswer && (
-              <p className="text-foreground/80 px-0.5 pb-2 pt-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap">
-                {runPythonAnswer.length > 600
-                  ? `${runPythonAnswer.slice(0, 600).trimEnd()}…`
-                  : runPythonAnswer}
+              <p className="text-foreground/80 scrollbar-thin max-h-80 overflow-y-auto px-0.5 pb-2 pt-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap">
+                {runPythonAnswer}
               </p>
             )}
             <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-foreground/10 pb-1.5">

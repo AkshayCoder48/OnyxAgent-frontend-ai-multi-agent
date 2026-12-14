@@ -74,16 +74,14 @@ export function parseKBResult(toolCall: ToolCall): {
   if (action === "search" && Array.isArray(obj.results)) {
     const chips = (obj.results as unknown[])
       .map(toChip)
-      .filter((c): c is MemoryChip => c !== null)
-      .slice(0, 6);
+      .filter((c): c is MemoryChip => c !== null);
     return { chips, hostedFile: null };
   }
   // list → same shape.
   if (action === "list" && Array.isArray(obj.items)) {
     const chips = (obj.items as unknown[])
       .map(toChip)
-      .filter((c): c is MemoryChip => c !== null)
-      .slice(0, 8);
+      .filter((c): c is MemoryChip => c !== null);
     return { chips, hostedFile: null };
   }
   return { chips: [], hostedFile: null };

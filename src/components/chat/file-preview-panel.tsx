@@ -1,125 +1,115 @@
 "use client";
 
 import { memo, useCallback, useEffect, useState } from "react";
-import { Download, ExternalLink, FileAudio, FileCode, FileImage, FileText, FileVideo, Loader2, X } from "lucide-react";
-
-import { useFilePreviewStore, isSandboxPreview } from "@/stores";
-import { getFileUrl, loadFileUrl } from "@/lib/file-api";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Download,
+  Eye,
+  Loader2,
+  Pencil,
+  RotateCcw,
+  Save,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { FilePreviewCard, extOf, previewKind, type PreviewKind } from "./file-preview-card";
+import { getFileUrl, loadFileUrl } from "@/lib/file-api";
+import { getE2BClient } from "@/lib/e2b/client";
+import { settingsService } from "@/lib/services";
+import { useAuthStore, useConversationStore } from "@/stores";
+import { isSandboxPreview, useFilePreviewStore } from "@/stores/file-preview-store";
+import {
+  extOf,
+  FilePreviewCard,
+  iconFor,
+  isEditablePreviewKind,
+  previewKind,
+} from "./file-preview-card";
 
-const DEFAULT_WIDTH = 480;
-const MIN_WIDTH = 320;
-const MAX_WIDTH = 1100;
-const STORAGE_KEY = "filePreviewPanelWidth";
-
-function clamp(n: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, n));
+function formatSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Read the persisted panel width from localStorage (client-only value). */
-function initialWidth(): number {
-  if (typeof window === "undefined") return DEFAULT_WIDTH;
-  const stored = window.localStorage.getItem(STORAGE_KEY);
-  if (!stored) return DEFAULT_WIDTH;
-  const n = parseInt(stored, 10);
-  return Number.isFinite(n) ? clamp(n, MIN_WIDTH, MAX_WIDTH) : DEFAULT_WIDTH;
+async function resolveSandboxClient(userId: string | undefined, conversationId: string | null) {
+  if (!userId) throw new Error("Sign in required to save sandbox files.");
+  const apiKey = await settingsService.getDecryptedSandboxKey(userId);
+  if (!apiKey) throw new Error("No E2B sandbox API key configured in Settings → Config.");
+  const mode = await settingsService.getSandboxMode(userId);
+  return getE2BClient(apiKey, mode === "separate" ? conversationId : null, mode);
 }
 
-/**
- * Module-level icon switcher — rendering `<KindIcon kind={…} />` keeps the
- * component identity static (the React Compiler lint forbids assigning
- * component references to variables during render, which the previous
- * `const KindIcon = iconFor(kind)` pattern violated).
- */
-function KindIcon({ kind, className }: { kind: PreviewKind; className?: string }) {
-  switch (kind) {
-    case "image":
-      return <FileImage className={className} />;
-    case "audio":
-      return <FileAudio className={className} />;
-    case "video":
-      return <FileVideo className={className} />;
-    case "code":
-    case "json":
-    case "html":
-      return <FileCode className={className} />;
-    default:
-      return <FileText className={className} />;
-  }
+export interface FilePreviewPanelProps {
+  /** Optional return callback to jump back to the Files right sidebar. */
+  onBackToFiles?: () => void;
 }
 
 /**
- * Right-hand sidebar that previews the file currently selected in the chat.
- * Switches viewer based on MIME type / extension; the user can drag the left
- * edge to resize, and the chosen width persists across sessions.
+ * Right-sidebar docked file preview & inline editor.
+ *
+ * Mounted inside `<DockedPanel id="file-preview-panel">` in ChatWorkspace
+ * so it docks cleanly beside the chat on desktop (never full screen) and
+ * slides in as a right-hand drawer on mobile.
  */
-// PERF (streaming PRD): memoized — mounts inside ChatUI (re-renders per
-// store flush while streaming); self-subscribes to the preview store.
-export const FilePreviewPanel = memo(function FilePreviewPanel() {
+export const FilePreviewPanel = memo(function FilePreviewPanel({
+  onBackToFiles,
+}: FilePreviewPanelProps) {
   const file = useFilePreviewStore((s) => s.file);
-
   if (!file) return null;
-
-  // Keyed on the file id so the inner component's lazily-initialized state
-  // (panel width, cached blob URL) resets whenever a different file is
-  // opened — no effects needed for the reset.
-  return <FilePreviewContent key={file.id} />;
+  return <FilePreviewContent key={file.id} onBackToFiles={onBackToFiles} />;
 });
 
-/**
- * Inner content — separated so hooks can live after the outer early-return
- * guard. Mounted only when a file is selected; remounted per file via key.
- */
-function FilePreviewContent() {
+function FilePreviewContent({ onBackToFiles }: FilePreviewPanelProps) {
   const file = useFilePreviewStore((s) => s.file);
   const close = useFilePreviewStore((s) => s.close);
+  const updateSandboxContent = useFilePreviewStore((s) => s.updateSandboxContent);
+  const userId = useAuthStore((s) => s.user?.id);
+  const conversationId = useConversationStore((s) => s.currentConversationId);
 
-  // Workspace-sourced previews carry their own blob URL (minted by the
-  // caller from sandbox bytes) — no OPFS lookup, and the URL is revoked
-  // when this content unmounts (close or open-another-file).
   const sandbox = isSandboxPreview(file);
+  const ext = file ? extOf(file.filename) : null;
+  const kind = file ? previewKind(file.mime_type ?? undefined, ext) : "binary";
+  const editable = sandbox && isEditablePreviewKind(kind);
 
-  // Lazy initializers — read localStorage / the blob-URL cache exactly once
-  // per mounted file instead of syncing through an effect.
-  const [width, setWidth] = useState<number>(initialWidth);
-  const [isDragging, setIsDragging] = useState(false);
-  const [inlineUrl, setInlineUrl] = useState<string>(() =>
-    file ? (isSandboxPreview(file) ? file.url : getFileUrl(file.id)) : "",
+  const [mode, setMode] = useState<"preview" | "edit">(() =>
+    sandbox && editable && file.initialMode === "edit" ? "edit" : "preview",
+  );
+  const [opfsUrl, setOpfsUrl] = useState<string>(() =>
+    file && !isSandboxPreview(file) ? getFileUrl(file.id) : "",
   );
   const [urlError, setUrlError] = useState<string | null>(null);
 
-  // Revoke the sandbox blob URL when the preview closes or is replaced
-  // (this content is remounted per file via the outer key).
-  useEffect(
-    () => () => {
-      if (sandbox && file && isSandboxPreview(file)) {
-        try {
-          URL.revokeObjectURL(file.url);
-        } catch {
-          /* already revoked */
-        }
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sandbox],
+  // Editor state — initialized lazily from pre-decoded textContent if present.
+  const [savedText, setSavedText] = useState<string | null>(() =>
+    sandbox && file.textContent !== undefined ? file.textContent : null,
   );
+  const [draft, setDraft] = useState<string>(() =>
+    sandbox && file.textContent !== undefined ? file.textContent : "",
+  );
+  const [loadingEditor, setLoadingEditor] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
-  // Load the blob URL when it isn't already cached. `getFileUrl` is
-  // synchronous and returns "" when the URL isn't warm (e.g. when opening a
-  // file from conversation history). `loadFileUrl` reads the file from OPFS
-  // and caches a fresh blob URL — without this, the viewers get url="" and
-  // fetch("") throws "Failed to fetch". Workspace files skip this — their
-  // URL is already resolved above.
-  const fileId = file && !isSandboxPreview(file) ? file.id : null;
+  // Resolved URL: sandbox previews always use the latest store URL directly
+  // (never revoked by React effects; store owns revocation!).
+  const inlineUrl = sandbox ? file.url : opfsUrl;
+
+  // Load chat-attachment URL from OPFS when cold after refresh.
+  const attachmentId = file && !isSandboxPreview(file) ? file.id : null;
   useEffect(() => {
-    if (!fileId || getFileUrl(fileId)) return;
+    if (!attachmentId || getFileUrl(attachmentId)) return;
     let cancelled = false;
-    loadFileUrl(fileId)
+    loadFileUrl(attachmentId)
       .then((url) => {
         if (cancelled) return;
         if (url) {
-          setInlineUrl(url);
+          setOpfsUrl(url);
         } else {
           setUrlError("File not found in local storage");
         }
@@ -130,174 +120,246 @@ function FilePreviewContent() {
     return () => {
       cancelled = true;
     };
-  }, [fileId]);
+  }, [attachmentId]);
 
-  const onMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
-  }, []);
+  // Ensure UTF-8 text is loaded whenever the user enters Edit mode (or copies).
+  const loadEditableText = useCallback(async (): Promise<string | null> => {
+    if (!file || !sandbox) return null;
+    if (savedText !== null) return savedText;
+    if (file.textContent !== undefined) {
+      setSavedText(file.textContent);
+      setDraft(file.textContent);
+      return file.textContent;
+    }
+    setLoadingEditor(true);
+    setEditorError(null);
+    try {
+      let text: string;
+      if (file.url) {
+        try {
+          const isLocalBlob = file.url.startsWith("blob:") || file.url.startsWith("data:");
+          const res = await fetch(file.url, isLocalBlob ? undefined : { credentials: "include" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          text = await res.text();
+        } catch {
+          // Fallback: fetch fresh UTF-8 directly from the E2B sandbox.
+          const client = await resolveSandboxClient(userId, conversationId);
+          text = await client.readFile(file.path);
+        }
+      } else {
+        const client = await resolveSandboxClient(userId, conversationId);
+        text = await client.readFile(file.path);
+      }
+      setSavedText(text);
+      setDraft(text);
+      return text;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Could not load file text";
+      setEditorError(msg);
+      return null;
+    } finally {
+      setLoadingEditor(false);
+    }
+  }, [file, sandbox, savedText, userId, conversationId]);
 
   useEffect(() => {
-    if (!isDragging) return;
-    const onMove = (e: MouseEvent) => {
-      // Width = distance from cursor to right edge of viewport.
-      const next = clamp(window.innerWidth - e.clientX, MIN_WIDTH, MAX_WIDTH);
-      setWidth(next);
-    };
-    const onUp = () => {
-      setIsDragging(false);
-      try {
-        localStorage.setItem(STORAGE_KEY, String(width));
-      } catch {
-        /* private mode / quota — drop persistence silently */
+    if (mode === "edit" && savedText === null && !loadingEditor && !editorError) {
+      void loadEditableText();
+    }
+  }, [mode, savedText, loadingEditor, editorError, loadEditableText]);
+
+  const isDirty = savedText !== null && draft !== savedText;
+
+  const handleSave = useCallback(async () => {
+    if (!file || !sandbox || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const client = await resolveSandboxClient(userId, conversationId);
+      await client.writeFile(file.path, draft);
+      const mime = file.mime_type || "text/plain;charset=utf-8";
+      const nextBlob = new Blob([draft], { type: mime });
+      const nextUrl = URL.createObjectURL(nextBlob);
+      updateSandboxContent(file.id, draft, nextUrl, nextBlob.size);
+      setSavedText(draft);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("onyx:workspace-file-saved", { detail: { path: file.path } }),
+        );
+      }
+      toast.success(`Saved ${file.filename}`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Failed to save file";
+      setSaveError(msg);
+      toast.error("Save failed", { description: msg });
+    } finally {
+      setSaving(false);
+    }
+  }, [file, sandbox, saving, userId, conversationId, draft, updateSandboxContent]);
+
+  // Cmd/Ctrl+S keyboard shortcut while in Edit mode.
+  useEffect(() => {
+    if (mode !== "edit") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (isDirty && !saving) void handleSave();
       }
     };
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [isDragging, width]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mode, isDirty, saving, handleSave]);
+
+  const handleCopy = useCallback(async () => {
+    if (!file) return;
+    let textToCopy: string | null = null;
+    if (mode === "edit" && savedText !== null) {
+      textToCopy = draft;
+    } else if (sandbox && file.textContent !== undefined) {
+      textToCopy = file.textContent;
+    } else if (inlineUrl) {
+      try {
+        const isLocalBlob = inlineUrl.startsWith("blob:") || inlineUrl.startsWith("data:");
+        const res = await fetch(inlineUrl, isLocalBlob ? undefined : { credentials: "include" });
+        if (res.ok) textToCopy = await res.text();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (textToCopy === null) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast.error("Copy failed");
+    }
+  }, [file, mode, savedText, draft, sandbox, inlineUrl]);
 
   if (!file) return null;
 
-  // For blob URLs, just use inlineUrl directly — the <a download> attribute
-  // forces the browser to download. Appending ?disposition=attachment to a
-  // blob: URL makes it invalid and breaks the download.
-  const downloadUrl = inlineUrl;
-  const ext = extOf(file.filename);
-  const kind = previewKind(file.mime_type ?? undefined, ext);
-
-  // Loading state while the blob URL is being fetched from OPFS.
-  if (!inlineUrl && !urlError) {
-    return (
-      <aside
-        className="border-foreground/10 bg-card relative flex h-full max-w-full shrink-0 flex-col border-l animate-slide-in-right"
-        style={{ width: `${width}px` }}
-        aria-label="File preview"
-      >
-        <header className="border-foreground/10 flex items-center gap-2 border-b px-3 py-2">
-          <span className="bg-foreground/8 text-foreground/65 flex h-7 w-7 shrink-0 items-center justify-center rounded-md">
-            <KindIcon kind={kind} className="h-3.5 w-3.5" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="text-foreground truncate text-sm font-medium" title={file.filename}>
-              {file.filename}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={close}
-            className="text-foreground/55 hover:bg-foreground/5 hover:text-foreground inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors"
-            aria-label="Close preview"
-            title="Close"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </header>
-        <div className="text-foreground/55 flex min-h-0 flex-1 items-center justify-center gap-2 text-xs">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          Loading file…
-        </div>
-      </aside>
-    );
-  }
-
-  // Error state — file not in OPFS / load failed.
-  if (urlError) {
-    return (
-      <aside
-        className="border-foreground/10 bg-card relative flex h-full max-w-full shrink-0 flex-col border-l"
-        style={{ width: `${width}px` }}
-        aria-label="File preview"
-      >
-        <header className="border-foreground/10 flex items-center gap-2 border-b px-3 py-2">
-          <span className="bg-foreground/8 text-foreground/65 flex h-7 w-7 shrink-0 items-center justify-center rounded-md">
-            <KindIcon kind={kind} className="h-3.5 w-3.5" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="text-foreground truncate text-sm font-medium" title={file.filename}>
-              {file.filename}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={close}
-            className="text-foreground/55 hover:bg-foreground/5 hover:text-foreground inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors"
-            aria-label="Close preview"
-            title="Close"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </header>
-        <div className="text-destructive/80 flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs">
-          <p>Couldn&apos;t load file</p>
-          <p className="text-foreground/55 font-mono text-[10px] tracking-wider uppercase">{urlError}</p>
-          <p className="text-foreground/45 mt-2 max-w-[280px] leading-relaxed">
-            The file may have been uploaded in a different browser session. Files are stored locally
-            (OPFS) and don&apos;t sync across devices.
-          </p>
-        </div>
-      </aside>
-    );
-  }
+  const KindIcon = iconFor(kind);
+  const sizeLabel = formatSize(file.size);
+  const subtitle = sandbox
+    ? [file.path, sizeLabel].filter(Boolean).join(" · ")
+    : sizeLabel;
+  const showBackToFiles = Boolean(onBackToFiles && sandbox && file.returnToPanel === "files");
+  const effectiveTextContent =
+    savedText !== null ? savedText : sandbox ? file.textContent : undefined;
 
   return (
-    <aside
-      className="border-foreground/10 bg-card relative flex h-full max-w-full shrink-0 flex-col border-l"
-      style={{ width: `${width}px` }}
+    <div
+      className="bg-card relative flex h-full min-h-0 w-full flex-col overflow-hidden"
       aria-label="File preview"
     >
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize file preview"
-        onMouseDown={onMouseDown}
-        className={cn(
-          "group absolute top-0 left-0 z-20 h-full w-1.5 -translate-x-1/2 cursor-col-resize",
-          isDragging && "bg-foreground/20",
+      {/* Header */}
+      <header className="border-border flex shrink-0 items-center gap-2 border-b px-3 py-2">
+        {showBackToFiles && (
+          <button
+            type="button"
+            onClick={onBackToFiles}
+            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors"
+            title="Back to Files"
+            aria-label="Back to Files"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Files</span>
+          </button>
         )}
-      >
-        <div className="bg-foreground/0 group-hover:bg-foreground/15 absolute top-1/2 left-1/2 h-12 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors" />
-      </div>
 
-      <header className="border-foreground/10 flex items-center gap-2 border-b px-3 py-2">
         <span className="bg-foreground/8 text-foreground/65 flex h-7 w-7 shrink-0 items-center justify-center rounded-md">
-          <KindIcon kind={kind} className="h-3.5 w-3.5" />
+          <KindIcon className="h-3.5 w-3.5" />
         </span>
+
         <div className="min-w-0 flex-1">
           <p className="text-foreground truncate text-sm font-medium" title={file.filename}>
             {file.filename}
           </p>
-          <p className="text-foreground/50 truncate font-mono text-[10px] tracking-wider uppercase">
-            {ext ?? file.mime_type ?? "file"}
-          </p>
+          {subtitle && (
+            <p
+              className="text-muted-foreground truncate font-mono text-[10px]"
+              title={sandbox ? file.path : undefined}
+            >
+              {subtitle}
+            </p>
+          )}
         </div>
-        <a
-          href={inlineUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-foreground/55 hover:bg-foreground/5 hover:text-foreground inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors"
-          title="Open in new tab"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-        </a>
-        <a
-          href={downloadUrl}
-          className="text-foreground/55 hover:bg-foreground/5 hover:text-foreground inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors"
-          title="Download"
-        >
-          <Download className="h-3.5 w-3.5" />
-        </a>
+
+        {/* Preview / Edit switch for editable sandbox files */}
+        {editable && (
+          <div className="border-border bg-muted/50 inline-flex shrink-0 items-center rounded-md border p-0.5">
+            <button
+              type="button"
+              onClick={() => setMode("preview")}
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                mode === "preview"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              title="Preview"
+            >
+              <Eye className="h-3 w-3" />
+              <span>Preview</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("edit")}
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium transition-colors",
+                mode === "edit"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              title="Edit file"
+            >
+              <Pencil className="h-3 w-3" />
+              <span>Edit</span>
+              {isDirty && (
+                <span
+                  className="bg-amber-500 h-1.5 w-1.5 rounded-full"
+                  aria-label="Unsaved changes"
+                />
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Copy button for text/code files */}
+        {isEditablePreviewKind(kind) && (inlineUrl || effectiveTextContent !== undefined) && (
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors"
+            aria-label="Copy file content"
+            title="Copy content"
+          >
+            {copied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-500" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+
+        {/* Download link */}
+        {inlineUrl && (
+          <a
+            href={inlineUrl}
+            download={file.filename}
+            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors"
+            aria-label="Download file"
+            title="Download"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </a>
+        )}
+
+        {/* Close */}
         <button
           type="button"
           onClick={close}
-          className="text-foreground/55 hover:bg-foreground/5 hover:text-foreground inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors"
+          className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors"
           aria-label="Close preview"
           title="Close"
         >
@@ -305,16 +367,135 @@ function FilePreviewContent() {
         </button>
       </header>
 
-      {/* Viewer — flex column so iframe/video can use h-full reliably */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <FilePreviewCard
-          kind={kind}
-          url={inlineUrl}
-          downloadUrl={downloadUrl}
-          filename={file.filename}
-          ext={ext}
-        />
-      </div>
-    </aside>
+      {/* Body */}
+      {!inlineUrl && !urlError && effectiveTextContent === undefined ? (
+        <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center gap-2 text-xs">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Loading file…
+        </div>
+      ) : urlError && effectiveTextContent === undefined ? (
+        <div className="text-destructive/80 flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs">
+          <p>Couldn&apos;t load file</p>
+          <p className="text-muted-foreground font-mono text-[10px] tracking-wider uppercase">
+            {urlError}
+          </p>
+          <p className="text-muted-foreground/80 mt-2 max-w-[280px] leading-relaxed">
+            The file may have been uploaded in a different browser session. Files are stored locally
+            (OPFS) and don&apos;t sync across devices.
+          </p>
+        </div>
+      ) : mode === "edit" && editable ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {/* Edit toolbar */}
+          <div className="border-border bg-muted/30 flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px]">
+            <div className="text-muted-foreground flex min-w-0 items-center gap-2">
+              <span className="font-mono">
+                {draft.split("\n").length.toLocaleString()} lines
+              </span>
+              {isDirty ? (
+                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                  Unsaved
+                </span>
+              ) : (
+                <span className="text-emerald-600 dark:text-emerald-400">Saved</span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!isDirty || saving}
+                onClick={() => {
+                  if (savedText !== null) setDraft(savedText);
+                  setSaveError(null);
+                }}
+                className="border-border text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-40"
+                title="Revert unsaved changes"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Revert
+              </button>
+              <button
+                type="button"
+                disabled={!isDirty || saving}
+                onClick={() => void handleSave()}
+                className="bg-primary text-primary-foreground inline-flex h-6 items-center gap-1 rounded px-2.5 text-[11px] font-medium transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-40"
+                title="Save changes (Ctrl/Cmd+S)"
+              >
+                {saving ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Save className="h-3 w-3" />
+                )}
+                Save
+              </button>
+            </div>
+          </div>
+
+          {saveError && (
+            <div className="border-destructive/30 bg-destructive/10 text-destructive shrink-0 border-b px-3 py-1.5 text-xs">
+              Save failed: {saveError}
+            </div>
+          )}
+
+          {loadingEditor ? (
+            <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center gap-2 text-xs">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Loading editor…
+            </div>
+          ) : editorError ? (
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs">
+              <p className="text-destructive">Couldn&apos;t open editor</p>
+              <p className="text-muted-foreground font-mono text-[11px]">{editorError}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditorError(null);
+                  void loadEditableText();
+                }}
+                className="border-border hover:bg-accent mt-1 rounded-md border px-3 py-1 text-xs font-medium"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <textarea
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                if (saveError) setSaveError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Tab") {
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  const start = el.selectionStart;
+                  const end = el.selectionEnd;
+                  const next = draft.slice(0, start) + "  " + draft.slice(end);
+                  setDraft(next);
+                  requestAnimationFrame(() => {
+                    el.selectionStart = el.selectionEnd = start + 2;
+                  });
+                }
+              }}
+              spellCheck={false}
+              aria-label={`Edit ${file.filename}`}
+              className="bg-background text-foreground scrollbar-thin min-h-0 w-full flex-1 resize-none border-0 p-3.5 font-mono text-xs leading-relaxed outline-none"
+            />
+          )}
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <FilePreviewCard
+            kind={kind}
+            url={inlineUrl}
+            downloadUrl={inlineUrl}
+            filename={file.filename}
+            ext={ext}
+            content={effectiveTextContent}
+          />
+        </div>
+      )}
+    </div>
   );
 }

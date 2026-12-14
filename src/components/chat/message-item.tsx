@@ -1041,6 +1041,7 @@ function PanelThinkingRun({
       elapsedSeconds={elapsed}
       verb={item.variant === "thinking" ? "Thought" : "Reasoned"}
       activeLabel={item.variant === "thinking" ? "Thinking…" : "Reasoning…"}
+      keepOpenOnDone
     />
   );
 }
@@ -1093,7 +1094,27 @@ export const MessageItem = React.memo(function MessageItem({
     () => (!isUser ? extractSources(message) : []),
     [isUser, message],
   );
-  const hasSources = sources.length > 0 && !message.isStreaming;
+  const hasLiveTools = React.useMemo(() => {
+    const inParts = (message.parts ?? []).some(
+      (p) =>
+        p.type === "tool" &&
+        p.toolCall != null &&
+        (p.toolCall.status === "pending" ||
+          p.toolCall.status === "running" ||
+          p.toolCall.status === "awaiting_approval"),
+    );
+    if (inParts) return true;
+    return (message.toolCalls ?? []).some(
+      (tc) =>
+        tc.status === "pending" ||
+        tc.status === "running" ||
+        tc.status === "awaiting_approval",
+    );
+  }, [message.parts, message.toolCalls]);
+
+  const isTurnLive = Boolean(message.isStreaming) || Boolean(message.isHydrating) || hasLiveTools;
+
+  const hasSources = sources.length > 0 && !isTurnLive;
   const onCiteClick = React.useMemo(
     () => (hasSources ? (index: number) => openSources(sources, index) : undefined),
     [hasSources, sources, openSources],
@@ -1192,7 +1213,7 @@ export const MessageItem = React.memo(function MessageItem({
   // the story of "what changed" belongs at the end, compact, not a growing
   // panel that fights the streaming answer for space.
   const streamTree = React.useMemo(() => {
-    if (isUser || message.isStreaming) return null;
+    if (isUser || isTurnLive) return null;
     const toolCalls = message.parts?.length
       ? message.parts
           .filter((p) => p.type === "tool" && p.toolCall)
@@ -1201,7 +1222,7 @@ export const MessageItem = React.memo(function MessageItem({
     if (toolCalls.length === 0) return null;
     const derived = deriveStreamingTree(toolCalls);
     return derived.fileCount > 0 ? derived : null;
-  }, [isUser, message.isStreaming, message.parts, message.toolCalls]);
+  }, [isUser, isTurnLive, message.parts, message.toolCalls]);
 
   return (
     <div
@@ -1285,14 +1306,14 @@ export const MessageItem = React.memo(function MessageItem({
           // toolCalls fields so EVERY turn shows the same single activity
           // container — no duplicate per-tool panels.
 
-          const streaming = Boolean(message.isStreaming);
+          const streaming = isTurnLive;
           // (Derivation memoized above in `flow` — see PERF note there.)
           const items = flow.items;
 
           // The text part currently streaming (the active tail), if any.
           const lastItem = items[items.length - 1];
           const streamingTextTailId =
-            streaming && lastItem && lastItem.kind === "text"
+            Boolean(message.isStreaming) && !message.isHydrating && lastItem && lastItem.kind === "text"
               ? lastItem.partId
               : null;
 
@@ -1390,10 +1411,10 @@ export const MessageItem = React.memo(function MessageItem({
             for (const tc of legacyToolCalls) {
               legacyActivity.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
             }
-            const showLegacyBar = legacyActivity.length > 0;
+            const showLegacyBar = legacyToolCalls.length > 0;
             return (
               <>
-                {showLegacyBar && (
+                {showLegacyBar ? (
                   <ActivityBar
                     message={message}
                     toolCalls={legacyToolCalls}
@@ -1405,6 +1426,10 @@ export const MessageItem = React.memo(function MessageItem({
                       return it ? renderItem(it) : null;
                     }}
                   />
+                ) : (
+                  legacyActivity.map((it) => (
+                    <React.Fragment key={it.partId}>{renderItem(it)}</React.Fragment>
+                  ))
                 )}
                 {isUser && editingUser ? (
                   <UserMessageEditor
@@ -1415,16 +1440,16 @@ export const MessageItem = React.memo(function MessageItem({
                       onEditUserMessage?.(message.id, text);
                     }}
                   />
-                ) : message.content ? (
+                ) : message.content && (!showLegacyBar || !isTurnLive) ? (
                   <TextBubble
                     text={message.content}
-                    showCursor={!isUser && Boolean(message.isStreaming)}
+                    showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
                     isUser={isUser}
                     onCiteClick={onCiteClick}
                     sources={sources}
-                    genuiNodes={!message.isStreaming ? message.genui : undefined}
-                    isStreaming={Boolean(message.isStreaming)}
-                    identityKey={message.id}
+                    genuiNodes={!isTurnLive ? message.genui : undefined}
+                    isStreaming={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
+                    identityKey={message.isHydrating ? `${message.id}#hydrate` : message.id}
                     message={message}
                   />
                 ) : null}
@@ -1449,10 +1474,24 @@ export const MessageItem = React.memo(function MessageItem({
           // the bar as the answer. A turn with interleaving therefore
           // shows: bar → interleaved texts in-position → answer texts.
           const activityItems = items.filter((it) => it.kind !== "text");
-          // The bar's own children: the FULL chronological walk up to (and
-          // including) the first item of the terminal answer run — every
-          // tool/thinking item plus the interleaved texts seated between
-          // them. Texts after the LAST non-text item are the answer.
+          const toolCallsForBar = activityItems
+            .filter((it): it is Extract<FlowItem, { kind: "tool" }> => it.kind === "tool")
+            .map((it) => it.toolCall);
+
+          // Show the collapsible ActivityBar whenever tool calls ran.
+          // Tool-less thinking turns render their thinking bar directly above
+          // the answer (with keepOpenOnDone) so completed thinking blocks never
+          // stay hidden inside a collapsed bar after cut/stop or refresh.
+          const showBar = toolCallsForBar.length > 0;
+
+          // The bar's own children:
+          // - While a tool turn is still live (streaming / hydrating / running
+          //   tools), keep ALL items (including intermediate narration emitted
+          //   after a tool before the next tool starts) INSIDE the bar so
+          //   narration text NEVER leaks into chat while the bar is collapsed.
+          // - Once the turn settles (!isTurnLive), everything up to the last
+          //   non-text activity item lives in the bar, and only the genuine
+          //   final answer after the last activity renders below the bar.
           const activityEndIdx = (() => {
             let last = -1;
             for (let i = items.length - 1; i >= 0; i--) {
@@ -1460,20 +1499,18 @@ export const MessageItem = React.memo(function MessageItem({
             }
             return last;
           })();
-          const barChildrenItems = items.slice(0, activityEndIdx + 1);
-          // The answer: the text run AFTER the last activity item (all
-          // items for an all-text turn — no activity, no bar; slice past
-          // the final activity item yields [] naturally).
-          const answerItems = activityEndIdx < 0 ? items : items.slice(activityEndIdx + 1);
-          const toolCallsForBar = activityItems
-            .filter((it): it is Extract<FlowItem, { kind: "tool" }> => it.kind === "tool")
-            .map((it) => it.toolCall);
-
-          // A turn with zero activity yet (pure pre-thinking latency) has
-          // NO bar AND no status line (the zero-generation window renders
-          // nothing — see AgentStatusLine); the bar appears with the first
-          // real activity (thinking text or a tool call).
-          const showBar = activityItems.length > 0;
+          const barChildrenItems = !showBar
+            ? []
+            : isTurnLive
+              ? items
+              : items.slice(0, activityEndIdx + 1);
+          const answerItems = !showBar
+            ? items
+            : isTurnLive
+              ? []
+              : activityEndIdx < 0
+                ? items
+                : items.slice(activityEndIdx + 1);
 
           return (
             <>
@@ -1534,7 +1571,7 @@ export const MessageItem = React.memo(function MessageItem({
             confirms itself in place (copy → check + emerald, rating
             fills, regenerate spins). No hover-only opacity games
             (Realtime PRD §20–§21: no invisible hitboxes). */}
-        {!isUser && !message.isStreaming && (
+        {!isUser && !isTurnLive && (
           <AssistantMessageActions
             message={message}
             onRegenerate={onRegenerate}
@@ -1570,6 +1607,7 @@ export const MessageItem = React.memo(function MessageItem({
     prev.message.id === next.message.id &&
     prev.message.content === next.message.content &&
     prev.message.isStreaming === next.message.isStreaming &&
+    prev.message.isHydrating === next.message.isHydrating &&
     prev.message.parts === next.message.parts &&
     prev.message.toolCalls === next.message.toolCalls &&
     prev.message.genui === next.message.genui &&

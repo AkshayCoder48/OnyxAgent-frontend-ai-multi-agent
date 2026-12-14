@@ -116,6 +116,24 @@ export function previewKind(mime: string | undefined, ext: string | null): Previ
   return "binary";
 }
 
+export function isEditablePreviewKind(kind: PreviewKind): boolean {
+  return (
+    kind === "text" ||
+    kind === "code" ||
+    kind === "json" ||
+    kind === "markdown" ||
+    kind === "html" ||
+    kind === "csv"
+  );
+}
+
+async function fetchPreviewText(url: string): Promise<string> {
+  const isLocalBlob = url.startsWith("blob:") || url.startsWith("data:");
+  const res = await fetch(url, isLocalBlob ? undefined : { credentials: "include" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
 export function iconFor(kind: PreviewKind) {
   switch (kind) {
     case "image":
@@ -139,9 +157,18 @@ interface FilePreviewCardProps {
   downloadUrl: string;
   filename: string;
   ext: string | null;
+  /** Optional pre-decoded UTF-8 text (bypasses blob: fetch & updates live on save). */
+  content?: string;
 }
 
-export function FilePreviewCard({ kind, url, downloadUrl, filename, ext }: FilePreviewCardProps) {
+export function FilePreviewCard({
+  kind,
+  url,
+  downloadUrl,
+  filename,
+  ext,
+  content,
+}: FilePreviewCardProps) {
   switch (kind) {
     case "image":
       return <ImageViewer url={url} alt={filename} />;
@@ -152,17 +179,17 @@ export function FilePreviewCard({ kind, url, downloadUrl, filename, ext }: FileP
     case "video":
       return <VideoViewer url={url} filename={filename} />;
     case "csv":
-      return <CsvViewer url={url} />;
+      return <CsvViewer url={url} content={content} />;
     case "html":
-      return <HtmlViewer url={url} />;
+      return <HtmlViewer url={url} content={content} />;
     case "json":
-      return <TextViewer url={url} mode="json" />;
+      return <TextViewer url={url} content={content} mode="json" />;
     case "markdown":
-      return <TextViewer url={url} mode="markdown" />;
+      return <TextViewer url={url} content={content} mode="markdown" />;
     case "code":
-      return <TextViewer url={url} mode="code" lang={CODE_EXTS[ext ?? ""] ?? "text"} />;
+      return <TextViewer url={url} content={content} mode="code" lang={CODE_EXTS[ext ?? ""] ?? "text"} />;
     case "text":
-      return <TextViewer url={url} mode="text" />;
+      return <TextViewer url={url} content={content} mode="text" />;
     case "binary":
       return <BinaryFallback url={downloadUrl} filename={filename} />;
   }
@@ -208,18 +235,21 @@ function VideoViewer({ url, filename }: { url: string; filename: string }) {
   );
 }
 
-function HtmlViewer({ url }: { url: string }) {
+function HtmlViewer({ url, content }: { url: string; content?: string }) {
   // Sandboxed: no script execution, no same-origin access. The user can still
   // see the rendered HTML (incl. styles) but untrusted content can't escape.
-  const [html, setHtml] = useState<string | null>(null);
+  const [fetched, setFetched] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (content !== undefined) return;
     let cancelled = false;
-    fetch(url, { credentials: "include" })
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    fetchPreviewText(url)
       .then((text) => {
-        if (!cancelled) setHtml(text);
+        if (!cancelled) {
+          setError(null);
+          setFetched(text);
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load");
@@ -227,7 +257,9 @@ function HtmlViewer({ url }: { url: string }) {
     return () => {
       cancelled = true;
     };
-  }, [url]);
+  }, [url, content]);
+
+  const html = content !== undefined ? content : fetched;
 
   if (error) return <ErrorState message={error} />;
   if (html === null) return <LoadingState />;
@@ -242,16 +274,19 @@ function HtmlViewer({ url }: { url: string }) {
   );
 }
 
-function CsvViewer({ url }: { url: string }) {
-  const [rows, setRows] = useState<string[][] | null>(null);
+function CsvViewer({ url, content }: { url: string; content?: string }) {
+  const [fetched, setFetched] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (content !== undefined) return;
     let cancelled = false;
-    fetch(url, { credentials: "include" })
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    fetchPreviewText(url)
       .then((text) => {
-        if (!cancelled) setRows(parseCsv(text));
+        if (!cancelled) {
+          setError(null);
+          setFetched(text);
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load");
@@ -259,16 +294,15 @@ function CsvViewer({ url }: { url: string }) {
     return () => {
       cancelled = true;
     };
-  }, [url]);
+  }, [url, content]);
 
-  if (error) return <ErrorState message={error} />;
-  if (rows === null) return <LoadingState />;
+  const rawText = content !== undefined ? content : fetched;
+  if (error && rawText === null) return <ErrorState message={error} />;
+  if (rawText === null) return <LoadingState />;
+  const rows = parseCsv(rawText);
   if (rows.length === 0) return <EmptyState message="Empty file" />;
 
   const [header, ...body] = rows;
-  const MAX_ROWS = 500;
-  const truncated = body.length > MAX_ROWS;
-  const visible = truncated ? body.slice(0, MAX_ROWS) : body;
 
   return (
     <div className="min-h-0 flex-1 overflow-auto p-3">
@@ -287,7 +321,7 @@ function CsvViewer({ url }: { url: string }) {
             </tr>
           </thead>
           <tbody>
-            {visible.map((row, ri) => (
+            {body.map((row, ri) => (
               <tr key={ri} className="hover:bg-foreground/[0.03]">
                 {row.map((cell, ci) => (
                   <td
@@ -302,12 +336,6 @@ function CsvViewer({ url }: { url: string }) {
           </tbody>
         </table>
       </div>
-      {truncated && (
-        <p className="text-foreground/55 mt-2 text-center font-mono text-[10px] tracking-wider uppercase">
-          Showing {MAX_ROWS.toLocaleString()} of {body.length.toLocaleString()} rows · download to
-          see all
-        </p>
-      )}
     </div>
   );
 }
@@ -369,30 +397,35 @@ function parseCsv(text: string): string[][] {
 
 interface TextViewerProps {
   url: string;
+  content?: string;
   mode: "text" | "json" | "markdown" | "code";
   /** highlight.js language slug — only used for ``mode === "code"``. */
   lang?: string;
 }
 
-function TextViewer({ url, mode, lang }: TextViewerProps) {
-  const [text, setText] = useState<string | null>(null);
+function formatDisplayText(raw: string, mode: TextViewerProps["mode"]): string {
+  if (mode === "json") {
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function TextViewer({ url, content, mode, lang }: TextViewerProps) {
+  const [fetched, setFetched] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (content !== undefined) return;
     let cancelled = false;
-    fetch(url, { credentials: "include" })
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    fetchPreviewText(url)
       .then((t) => {
         if (cancelled) return;
-        if (mode === "json") {
-          try {
-            setText(JSON.stringify(JSON.parse(t), null, 2));
-          } catch {
-            setText(t);
-          }
-        } else {
-          setText(t);
-        }
+        setError(null);
+        setFetched(t);
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load");
@@ -400,10 +433,12 @@ function TextViewer({ url, mode, lang }: TextViewerProps) {
     return () => {
       cancelled = true;
     };
-  }, [url, mode]);
+  }, [url, content]);
 
-  if (error) return <ErrorState message={error} />;
-  if (text === null) return <LoadingState />;
+  const rawText = content !== undefined ? content : fetched;
+  if (error && rawText === null) return <ErrorState message={error} />;
+  if (rawText === null) return <LoadingState />;
+  const text = formatDisplayText(rawText, mode);
 
   if (mode === "markdown") {
     return (
@@ -448,6 +483,7 @@ function BinaryFallback({ url, filename }: { url: string; filename: string }) {
       </div>
       <a
         href={url}
+        download={filename}
         className="border-foreground/15 hover:border-foreground/40 hover:bg-foreground/5 mt-2 inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 font-mono text-[11px] tracking-wider uppercase transition-colors"
       >
         <Download className="h-3.5 w-3.5" />

@@ -4,6 +4,8 @@ import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from "
 import { ChatContainer, ConversationSidebar } from "@/components/chat";
 import { ExportDialog } from "@/components/export/export-dialog";
 import { FileSidebar } from "@/components/chat/file-sidebar";
+import { FilePreviewPanel } from "@/components/chat/file-preview-panel";
+import { isSandboxPreview, useFilePreviewStore } from "@/stores/file-preview-store";
 import { PlatformsSidebar } from "@/components/chat/platforms-sidebar";
 import { DockedPanel } from "@/components/chat/docked-panel";
 import { Button } from "@/components/ui/button";
@@ -80,6 +82,7 @@ const PANEL_WIDTH_PREFS = {
   timeline: { storageKey: "timeline-sidebar-width", defaultWidth: 340 },
   logs: { storageKey: "logs-sidebar-width", defaultWidth: 420 },
   knowledge: { storageKey: "kb-sidebar-width", defaultWidth: 380 },
+  preview: { storageKey: "file-preview-sidebar-width", defaultWidth: 460 },
 } as const;
 
 type DockedPanelId = keyof typeof PANEL_WIDTH_PREFS;
@@ -232,19 +235,27 @@ export function ChatWorkspace() {
   const unseenErrors = useLogStore((s) => s.unseenErrors);
   const markLogsSeen = useLogStore((s) => s.markSeen);
 
+  // File preview (opened from chat attachments, Files sidebar, or FilesFooter)
+  // docks cleanly in the RIGHT sidebar instead of going full screen or
+  // colliding with the Files panel.
+  const previewFile = useFilePreviewStore((s) => s.file);
+  const closePreview = useFilePreviewStore((s) => s.close);
+  const previewOpen = Boolean(previewFile);
+
   // Only one right-hand panel VISIBLE at a time — fully DERIVED during
-  // render (no state syncing, so it is React-Compiler-safe). The Platforms
-  // panel is gated on the Composio key being present — removing the key in
-  // Settings closes it here (derived), and re-adding the key restores it if
-  // it was the user's last choice.
-  const platformsOpen = sidePanel === "platforms" && composioConnected;
-  const filesOpen = sidePanel === "files";
-  const timelineOpen = sidePanel === "timeline";
-  const logsOpen = sidePanel === "logs";
-  const knowledgeOpen = sidePanel === "knowledge";  // The panel currently occupying the right-hand dock (drives the auto-rail
+  // render (no state syncing, so it is React-Compiler-safe). When a file
+  // preview is open it owns the right-hand dock cleanly.
+  const platformsOpen = !previewOpen && sidePanel === "platforms" && composioConnected;
+  const filesOpen = !previewOpen && sidePanel === "files";
+  const timelineOpen = !previewOpen && sidePanel === "timeline";
+  const logsOpen = !previewOpen && sidePanel === "logs";
+  const knowledgeOpen = !previewOpen && sidePanel === "knowledge";
+
+  // The panel currently occupying the right-hand dock (drives the auto-rail
   // math below) — a "platforms" choice with the key absent closes the dock.
-  const activeDockedPanel: DockedPanelId | null =
-    platformsOpen
+  const activeDockedPanel: DockedPanelId | null = previewOpen
+    ? "preview"
+    : platformsOpen
       ? "platforms"
       : sidePanel === "platforms"
         ? null
@@ -311,15 +322,26 @@ export function ChatWorkspace() {
 
   const closeSidePanel = useCallback(() => setSidePanel(null), []);
 
+  const handleBackToFiles = useCallback(() => {
+    closePreview();
+    setSidePanel("files");
+  }, [closePreview]);
+
   const toggleSidePanel = useCallback(
     (panel: Exclude<SidePanel, null>) => {
+      const hadPreview = Boolean(useFilePreviewStore.getState().file);
+      if (hadPreview) {
+        closePreview();
+        setSidePanel(panel);
+        return;
+      }
       setSidePanel((cur) => {
         const wasVisible =
           panel === "platforms" ? cur === "platforms" && composioConnected : cur === panel;
         return wasVisible ? null : panel;
       });
     },
-    [composioConnected],
+    [composioConnected, closePreview],
   );
 
   return (
@@ -511,6 +533,26 @@ export function ChatWorkspace() {
         sheetClassName="w-[85vw] max-w-sm"
       >
         <FileSidebar />
+      </DockedPanel>
+
+      <DockedPanel
+        id="file-preview-panel"
+        label={previewFile?.filename ?? "File preview"}
+        open={previewOpen}
+        onClose={closePreview}
+        storageKey="file-preview-sidebar-width"
+        defaultWidth={460}
+        minWidth={320}
+        maxWidth={760}
+        sheetClassName="w-[92vw] max-w-lg"
+      >
+        <FilePreviewPanel
+          onBackToFiles={
+            isSandboxPreview(previewFile) && previewFile.returnToPanel === "files"
+              ? handleBackToFiles
+              : undefined
+          }
+        />
       </DockedPanel>
 
       <DockedPanel

@@ -126,18 +126,13 @@ export function RAGSearchResult({ args, result }: ResultProps) {
         <Badge variant="secondary" className="ml-auto text-[10px]">{matches.length} matches</Badge>
       </div>
       {matches.length > 0 && (
-        <div className="max-h-48 space-y-1 overflow-y-auto">
-          {matches.slice(0, 10).map((m, i) => (
+        <div className="max-h-64 space-y-1 overflow-y-auto scrollbar-thin">
+          {matches.map((m, i) => (
             <div key={i} className="rounded border-l-2 border-primary/40 bg-muted/40 px-2 py-1 text-[11px]">
               <div className="font-mono text-[10px] text-muted-foreground">{m.file}:{m.line}</div>
-              <div className="truncate">{m.text}</div>
+              <div className="break-words">{m.text}</div>
             </div>
           ))}
-          {matches.length > 10 && (
-            <div className="text-center text-[10px] text-muted-foreground">
-              +{matches.length - 10} more…
-            </div>
-          )}
         </div>
       )}
     </div>
@@ -351,7 +346,7 @@ export function WebSearchResults({ result }: ResultProps) {
   // parseable hostname become cards (LinkPreview also self-gates unsafe
   // protocols, but never feed it garbage). DDG's own icon is used as the
   // favicon when it's an http(s) URL, else the Google s2 favicon service.
-  const cards = results.slice(0, 8).flatMap((item, i) => {
+  const cards = results.flatMap((item, i) => {
     const url = typeof item.url === "string" ? item.url : "";
     if (!/^https?:\/\//i.test(url)) return [];
     const hostname = hostnameOf(url);
@@ -624,7 +619,7 @@ export function VideoSearchResults({ result }: ResultProps) {
         <Badge variant="secondary" className="text-[9px] font-mono uppercase tracking-wider">{parsed?.output?.provider ?? "ddg"}</Badge>
       </div>
       <div className="space-y-1.5">
-        {results.slice(0, 5).map((item, i) => {
+        {results.map((item, i) => {
           const thumb = item.thumbUrl || item.imageUrl || item.thumbnail;
           const linkUrl = item.videoUrl || item.url || "#";
           const channel = item.channelTitle || item.source;

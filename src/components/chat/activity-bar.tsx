@@ -119,7 +119,7 @@ export function formatWorkDuration(ms: number): string {
  *  the approval gate (an interactive approval card must never be folded
  *  behind the summary row). */
 function isLive(message: ChatMessage, toolCalls: readonly ToolCall[]): boolean {
-  if (message.isStreaming) return true;
+  if (message.isStreaming || message.isHydrating) return true;
   return toolCalls.some(
     (tc) =>
       tc.status === "pending" ||
@@ -206,20 +206,27 @@ export const ActivityBar = React.memo(function ActivityBar({
   getItemKey,
   renderItemAt,
 }: ActivityBarProps) {
-  const streaming = Boolean(message.isStreaming);
   const live = isLive(message, toolCalls);
 
   // ── the dynamic summary line ────────────────────────────────────────
   const summary = useMemo(() => {
-    if (streaming) {
+    if (live) {
       return statusCaptionFor(message) ?? "Working";
     }
     const gen = message.generation;
-    let durationMs = gen?.durationMs;
+    let durationMs =
+      typeof gen?.durationMs === "number" && Number.isFinite(gen.durationMs) && gen.durationMs >= 0
+        ? gen.durationMs
+        : undefined;
     if (durationMs === undefined) {
+      const normTs = (t: number | undefined): number | undefined => {
+        if (typeof t !== "number" || !Number.isFinite(t) || t <= 0) return undefined;
+        return t < 1e11 ? Math.round(t * 1000) : Math.round(t);
+      };
       let first: number | undefined;
       let last: number | undefined;
-      const see = (t: number | undefined, isStart: boolean) => {
+      const see = (raw: number | undefined, isStart: boolean) => {
+        const t = normTs(raw);
         if (t === undefined) return;
         if (isStart && (first === undefined || t < first)) first = t;
         if (!isStart && (last === undefined || t > last)) last = t;
@@ -246,7 +253,7 @@ export const ActivityBar = React.memo(function ActivityBar({
       return `${durationLabel ? `Failed after ${durationLabel}` : "Failed"}${toolLabel}`;
     }
     return `${durationLabel ? `Worked ${durationLabel}` : "Finished"}${toolLabel}`;
-  }, [streaming, message, toolUnitCount]);
+  }, [live, message, toolUnitCount]);
 
   // COLLAPSE-ON-START: the timeline starts FOLDED — only the user's click
   // opens it (except interactive approval cards which must never hide).
@@ -256,7 +263,7 @@ export const ActivityBar = React.memo(function ActivityBar({
     (tc) => tc.status === "awaiting_approval",
   );
   const panelOpen = approvalGated || open;
-  const failed = !streaming && (message.generation?.failed || message.generation?.stopped || false);
+  const failed = !live && (message.generation?.failed || message.generation?.stopped || false);
 
   return (
     <div className="activity-bar step-card-in w-full">

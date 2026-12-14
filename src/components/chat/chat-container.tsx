@@ -7,7 +7,6 @@ import { useChat } from "@/hooks";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { ChatEmptyState } from "./chat-empty-state";
 import { ChatInput } from "./chat-input";
-import { FilePreviewPanel } from "./file-preview-panel";
 import { MessageList } from "./message-list";
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
@@ -1209,7 +1208,6 @@ function ChatUI({
         </div>{" "}
         {/* /scroll owner (chat-underlay wrapper) */}
       </div>
-      <FilePreviewPanel />
     </div>
   );
 }

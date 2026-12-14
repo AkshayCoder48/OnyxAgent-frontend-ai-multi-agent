@@ -55,18 +55,13 @@ export function CreateAppResult({ data }: { data: CreateAppPayload }) {
               <FileCode2 className="h-3 w-3" aria-hidden />
               {data.fileCount} file{data.fileCount === 1 ? "" : "s"} scaffolded
             </div>
-            <div className="max-h-40 overflow-y-auto scrollbar-thin">
-              {data.files.slice(0, 12).map((f) => (
+            <div className="max-h-56 overflow-y-auto scrollbar-thin">
+              {data.files.map((f) => (
                 <div key={f} className="text-foreground/70 hover:bg-foreground/[0.03] flex items-center gap-2 px-3 py-1 font-mono text-[11px]">
                   <CheckCircle2 className="text-primary h-3 w-3 shrink-0" aria-hidden />
                   {f}
                 </div>
               ))}
-              {data.files.length > 12 && (
-                <div className="text-muted-foreground px-3 py-1 font-mono text-[11px]">
-                  + {data.files.length - 12} more…
-                </div>
-              )}
             </div>
           </div>
           {data.hasServer ? (

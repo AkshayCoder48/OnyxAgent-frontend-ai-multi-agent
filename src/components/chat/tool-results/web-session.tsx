@@ -67,8 +67,7 @@ export function WebSessionResult({ data }: { data: WebSessionPayload }) {
           {data.text ? (
             <div className="border-foreground/10 bg-foreground/[0.02] max-h-40 overflow-y-auto scrollbar-thin rounded-xl border p-2.5">
               <p className="text-foreground/75 whitespace-pre-wrap text-[11px] leading-relaxed">
-                {data.text.slice(0, 2000)}
-                {data.text.length > 2000 ? "\n…" : ""}
+                {data.text}
               </p>
             </div>
           ) : null}

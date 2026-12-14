@@ -153,6 +153,8 @@ async function refreshConversationRows(conversationId: string, userId: string): 
             | null
             | undefined,
           generation: (row as { generation?: ChatMessage["generation"] }).generation,
+          is_streaming: (row as { is_streaming?: boolean }).is_streaming,
+          exec_summary: (row as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
         }),
       );
       // LIVE-TIMELINE PROTECTION, MADE CONDITIONAL ON THE DB (the
@@ -852,6 +854,39 @@ export function useChat(options: UseChatOptions = {}) {
         }
       }
 
+      // INSTANT WORKING STATE: create and adopt the streaming assistant bubble
+      // BEFORE dispatching to the sandbox so the UI transitions to "Working"
+      // in 0ms instead of appearing stopped/idle during sandbox boot/deploy.
+      let bubbleId: string | null = null;
+      try {
+        const placeholder = await conversationService.addMessage(convId, userId, {
+          role: "assistant",
+          content: "",
+          parts: [],
+        });
+        await conversationService.updateMessage(placeholder.id, {
+          is_streaming: true,
+        } as never);
+        bubbleId = placeholder.id;
+      } catch (err) {
+        console.warn("[useChat] detached: placeholder bubble could not be persisted", err);
+      }
+      const pendingGenerationId = `pending_${convId}_${Date.now()}`;
+      if (bubbleId) {
+        execution.processor.adoptStreamingMessage(bubbleId, pendingGenerationId);
+      }
+
+      const cleanupFailedPlaceholder = async () => {
+        if (!bubbleId) return;
+        execution.store.getState().removeMessage(bubbleId);
+        try {
+          const { getDB } = await import("@/lib/db");
+          await getDB().messages.delete(bubbleId);
+        } catch {
+          // best-effort
+        }
+      };
+
       // Dispatch to the sandbox (deploy → run config → detached launch →
       // durable Dexie row + store mirror).
       const { startDetachedRun, adoptDetachedRun } = await import(
@@ -859,21 +894,13 @@ export function useChat(options: UseChatOptions = {}) {
       );
       let started: Awaited<ReturnType<typeof startDetachedRun>>;
       try {
-        // FULL TOOLSET (the tool-calling fix): the runner's native surface
-        // (sandbox files + terminal + todos + NATIVE web research) plus the
-        // browser-registry tools as BRIDGED defs — every registered tool
-        // reaches the model again, executed in the right environment.
         const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
         const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/e2b/headless-agent");
         let bridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
         try {
-          // FULL REGISTRY (user directive: "give access to full registry of
-          // tool to ai"): every registered tool ships — umbrellas included —
-          // except the runner's own native names (a tool executes in exactly
-          // one environment; native always wins).
           bridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
         } catch {
-          bridgeTools = []; // the registry failed to load — the native tools still ship
+          bridgeTools = [];
         }
         started = await startDetachedRun({
           userId,
@@ -894,6 +921,7 @@ export function useChat(options: UseChatOptions = {}) {
           bridgeTools,
         });
       } catch (err) {
+        await cleanupFailedPlaceholder();
         failTurn(
           `Failed to start the sandbox run: ${
             err instanceof Error ? err.message : String(err)
@@ -902,36 +930,13 @@ export function useChat(options: UseChatOptions = {}) {
         return;
       }
       if (!started.ok) {
+        await cleanupFailedPlaceholder();
         failTurn(`Sandbox run failed to start: ${started.error ?? "unknown error"}`);
         return;
       }
 
-      // Placeholder bubble — a REAL Dexie row created up front (deterministic
-      // id, no scanning): the SSE stream renders into it live, the throttled
-      // checkpointer caches partial work every ~2.5s, the landing rewrites it
-      // in place, and the reattach-on-return path adopts it after a reload.
-      // EMPTY by design (user directive: never show "the response will
-      // stream here" text): the row narrates through the ActivityBar's live
-      // caption (Working…/Thinking…/tool captions) — there is no filler line
-      // that can linger if a fetch hiccups, and nothing to clean up later.
-      let bubbleId: string | null = null;
-      try {
-        const placeholder = await conversationService.addMessage(convId, userId, {
-          role: "assistant",
-          content: "",
-          parts: [],
-        });
-        await conversationService.updateMessage(placeholder.id, {
-          is_streaming: true,
-        } as never);
-        bubbleId = placeholder.id;
-      } catch (err) {
-        console.warn("[useChat] detached: placeholder bubble could not be persisted", err);
-      }
-
-      // The hub-side streaming placeholder (what the user watches while the
-      // events stream in) shares the RUN's id as its generation id — every
-      // streamed round, tool card and token lands in the same message.
+      // Re-key the already-visible placeholder bubble to the real runId so
+      // every streamed round, tool card and token lands in this SAME message.
       const generationId = started.runId;
       // CLAIM the placeholder row BEFORE the first generation event (the
       // reattach path's pattern): the streamed timeline renders into THIS
@@ -1408,13 +1413,21 @@ export function useChat(options: UseChatOptions = {}) {
       const doomed = msgs.slice(idx);
       const global = useChatStore.getState();
       for (const m of doomed) global.removeMessage(m.id);
+      const existingExec = executionHub.getFor(convId);
+      if (existingExec) {
+        for (const m of doomed) existingExec.store.getState().removeMessage(m.id);
+      }
 
-      // 2. Persist the replacement deletion (atomic cascade: the reply, its
-      //    tool calls, ratings, charts — everything the deleted chain
-      //    exclusively owns), THEN re-run the turn reusing the SAME user
-      //    row. The deletion commits BEFORE the new turn's seed is read,
-      //    so the seed can never contain the retired reply.
+      // 2. Clear any stale localStorage stream ref + persist the replacement
+      //    deletion BEFORE re-running, so prior run events/history can NEVER
+      //    bleed into the regenerated response.
       void (async () => {
+        try {
+          const { clearStreamRef } = await import("@/lib/agent/detached-run");
+          clearStreamRef(convId);
+        } catch {
+          // best-effort
+        }
         try {
           const { conversationService } = await import("@/lib/services");
           await conversationService.deleteMessagesFrom(convId, assistantMessageId);
@@ -1781,7 +1794,9 @@ export function useChat(options: UseChatOptions = {}) {
                     | import("@/types").MessagePart[]
                     | null
                     | undefined,
-                    generation: (r as { generation?: ChatMessage["generation"] }).generation,
+                  generation: (r as { generation?: ChatMessage["generation"] }).generation,
+                  is_streaming: (r as { is_streaming?: boolean }).is_streaming,
+                  exec_summary: (r as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
                 }),
               ),
             );

@@ -108,8 +108,7 @@ export function WebPageResult({ toolCall }: { toolCall: ToolCall }) {
       {text ? (
         <div className="max-h-64 overflow-y-auto rounded-lg border border-border bg-foreground/[0.02] px-2.5 py-2 scrollbar-thin">
           <p className="text-muted-foreground text-[11px] leading-relaxed break-words whitespace-pre-wrap">
-            {text.slice(0, 4000)}
-            {text.length > 4000 ? "\n…" : ""}
+            {text}
           </p>
         </div>
       ) : null}

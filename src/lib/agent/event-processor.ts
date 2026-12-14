@@ -62,7 +62,7 @@ function scheduleSearchIndexingFor(conversationId: string | null): void {
 /** How long after the FIRST replayed event the live edge is declared —
  * the SSE bridge forwards the whole historical backlog in one connect burst
  * (the server's first poll), after which events arrive as they happen. */
-const HYDRATION_LIVE_EDGE_MS = 1800;
+const HYDRATION_LIVE_EDGE_MS = 500;
 
 /** STREAM-START GATE: a hold before the FIRST flush of a message. Was
  *  120ms (a deliberate visual pause) — 0ms since the 2026-12-08
@@ -396,15 +396,13 @@ export class AgentEventProcessor {
       this.hydrating
         ? {
             ...m,
-            // HYDRATION (the no-recap reattach): KEEP the checkpointed
-            // state as the display base — the replay reconstructs the
-            // original timeline on top of it, and while it does the
-            // message renders SETTLED (isStreaming:false → the typewriter
-            // pass-through, no working pill): historical events must
-            // restore state, never replay as new activity. The live-edge
-            // timer (handle) flips this to real streaming once the
-            // replay burst has landed.
-            isStreaming: false,
+            // HYDRATION (instant working state + no-recap reattach): KEEP the
+            // checkpointed state as the display base AND keep isStreaming:true
+            // immediately so the UI shows "Working" right away (never flashing
+            // "Finished" / bottom action buttons for 1–40s while reconnecting).
+            // isHydrating:true alone disables the word-fade typewriter recap
+            // over historical text until the live-edge timer clears it.
+            isStreaming: true,
             isHydrating: true,
           }
         : {
@@ -533,7 +531,17 @@ export class AgentEventProcessor {
       msg?.parts?.forEach((p) => {
         if (p.type === "tool" && p.toolCall) markStopped(p.toolCall);
       });
-      this.store.getState().updateMessage(msgId, (m) => ({ ...m, isStreaming: false }));
+      const stopTs = this.lastEventTs ?? Date.now();
+      this.store.getState().updateMessage(msgId, (m) => ({
+        ...m,
+        isStreaming: false,
+        isHydrating: false,
+        parts: m.parts?.map((p) =>
+          (p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined
+            ? { ...p, reasoningEndedAt: stopTs }
+            : p,
+        ),
+      }));
       // User-stopped turns keep their work summary too ("Worked {time}").
       this.stampGeneration({ stopped: true });
     }
@@ -1237,7 +1245,17 @@ export class AgentEventProcessor {
           } else {
             this.store.getState().updateMessage(id, (msg) => ({ ...msg, content: msg.content + errText }));
           }
-          this.store.getState().updateMessage(id, (msg) => ({ ...msg, isStreaming: false }));
+          const errEndTs = this.lastEventTs ?? Date.now();
+          this.store.getState().updateMessage(id, (msg) => ({
+            ...msg,
+            isStreaming: false,
+            isHydrating: false,
+            parts: msg.parts?.map((p) =>
+              (p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined
+                ? { ...p, reasoningEndedAt: errEndTs }
+                : p,
+            ),
+          }));
         } else {
           const { message } = wsEvent.data as { message: string };
           const errText = `❌ Error: ${message || "Unknown error"}`;
@@ -1381,7 +1399,20 @@ export class AgentEventProcessor {
         // HONEST DURATIONS: end the round at the runner's last wall-clock
         // stamp when the stream carried one (bg replay) — not at receive
         // time — so no away-gap leaks into the timeline stamps.
-        this.endActiveRound(this.activeRound, this.lastEventTs ?? undefined);
+        const endTs = this.lastEventTs ?? Date.now();
+        this.endActiveRound(this.activeRound, endTs);
+        if (this.currentMessageId) {
+          this.store.getState().updateMessage(this.currentMessageId, (m) => ({
+            ...m,
+            isStreaming: false,
+            isHydrating: false,
+            parts: m.parts?.map((p) =>
+              (p.type === "thinking" || p.type === "reasoning") && p.reasoningEndedAt === undefined
+                ? { ...p, reasoningEndedAt: endTs }
+                : p,
+            ),
+          }));
+        }
         // Settled — the whole generation collapses into "Worked {time}".
         this.stampGeneration({});
         this.store.getState().setProcessing(false);

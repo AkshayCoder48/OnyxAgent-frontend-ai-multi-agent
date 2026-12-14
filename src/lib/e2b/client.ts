@@ -532,28 +532,46 @@ export class E2BClient {
     return res.blob();
   }
 
-  async readFile(path: string): Promise<string> {
-    const r = await this.call<{ content: string; isBase64?: boolean }>("read_file", { path });
-    // The server now returns base64-encoded content to avoid UTF-8 corruption.
-    // Decode it back to a string for text files. For binary files, use
-    // readFileBytes instead.
-    if (r.isBase64 && typeof atob !== "undefined") {
-      try {
-        const binary = atob(r.content);
-        // Try to decode as UTF-8 — if it's text, this works. If it's binary,
-        // the caller should use readFileBytes instead.
-        return binary;
-      } catch {
-        return r.content ?? "";
-      }
-    }
-    return r.content ?? "";
+  private static mimeForPath(path: string): string {
+    const ext = path.includes(".") ? path.split(".").pop()?.toLowerCase() ?? "" : "";
+    const map: Record<string, string> = {
+      pdf: "application/pdf",
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      gif: "image/gif",
+      webp: "image/webp",
+      svg: "image/svg+xml",
+      bmp: "image/bmp",
+      ico: "image/x-icon",
+      avif: "image/avif",
+      mp3: "audio/mpeg",
+      wav: "audio/wav",
+      ogg: "audio/ogg",
+      m4a: "audio/mp4",
+      flac: "audio/flac",
+      mp4: "video/mp4",
+      webm: "video/webm",
+      mov: "video/quicktime",
+      html: "text/html;charset=utf-8",
+      htm: "text/html;charset=utf-8",
+      css: "text/css;charset=utf-8",
+      csv: "text/csv;charset=utf-8",
+      tsv: "text/tab-separated-values;charset=utf-8",
+      json: "application/json;charset=utf-8",
+      md: "text/markdown;charset=utf-8",
+      markdown: "text/markdown;charset=utf-8",
+      txt: "text/plain;charset=utf-8",
+      xml: "application/xml;charset=utf-8",
+      zip: "application/zip",
+    };
+    return map[ext] ?? "application/octet-stream";
   }
 
-  /** Read a file as raw bytes (Blob). Use this for binary files (images,
-   *  PDFs, archives, etc.) to avoid UTF-8 corruption. */
-  async readFileBytes(path: string): Promise<Blob | null> {
+  async readFile(path: string): Promise<string> {
     const r = await this.call<{ content: string; isBase64?: boolean }>("read_file", { path });
+    // Decode base64 bytes through TextDecoder("utf-8") so multibyte UTF-8
+    // characters (Unicode prose, emoji, CJK, etc.) never corrupt into mojibake.
     if (r.isBase64 && typeof atob !== "undefined") {
       try {
         const binary = atob(r.content);
@@ -561,13 +579,33 @@ export class E2BClient {
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
-        return new Blob([bytes]);
+        return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      } catch {
+        return r.content ?? "";
+      }
+    }
+    return r.content ?? "";
+  }
+
+  /** Read a file as raw bytes (Blob) with an extension-derived MIME type so
+   *  PDFs, images, media, and text previews render reliably. */
+  async readFileBytes(path: string): Promise<Blob | null> {
+    const r = await this.call<{ content: string; isBase64?: boolean }>("read_file", { path });
+    const type = E2BClient.mimeForPath(path);
+    if (r.isBase64 && typeof atob !== "undefined") {
+      try {
+        const binary = atob(r.content);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return new Blob([bytes], { type });
       } catch {
         return null;
       }
     }
-    // Fallback: treat as text.
-    return new Blob([r.content ?? ""]);
+    // Fallback: treat as UTF-8 text.
+    return new Blob([r.content ?? ""], { type: type === "application/octet-stream" ? "text/plain;charset=utf-8" : type });
   }
 
   async writeFile(path: string, content: string): Promise<void> {

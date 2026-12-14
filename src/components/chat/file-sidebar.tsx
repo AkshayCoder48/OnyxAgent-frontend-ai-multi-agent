@@ -38,6 +38,7 @@ import { getE2BClient, E2BClient, type E2BFile } from "@/lib/e2b/client";
 import { settingsService } from "@/lib/services";
 import { uploadFile } from "@/lib/file-api";
 import { useConversationStore, useFilePreviewStore } from "@/stores";
+import { extOf, isEditablePreviewKind, previewKind } from "./file-preview-card";
 import {
   listUploads,
   deleteUpload,
@@ -307,8 +308,13 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         setRefreshTick((t) => t + 1);
       }
     };
+    const onSaved = () => setRefreshTick((t) => t + 1);
     window.addEventListener("tool_result", handler as EventListener);
-    return () => window.removeEventListener("tool_result", handler as EventListener);
+    window.addEventListener("onyx:workspace-file-saved", onSaved);
+    return () => {
+      window.removeEventListener("tool_result", handler as EventListener);
+      window.removeEventListener("onyx:workspace-file-saved", onSaved);
+    };
   }, []);
 
   // Fetch only when (a) a E2B client is available, (b) the path changes,
@@ -387,7 +393,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   const openPreview = useFilePreviewStore((s) => s.openSandbox);
   const [previewingPath, setPreviewingPath] = useState<string | null>(null);
 
-  const handlePreviewFile = async (entry: WorkspaceEntry) => {
+  const handlePreviewFile = async (
+    entry: WorkspaceEntry,
+    initialMode: "preview" | "edit" = "preview",
+  ) => {
     if (entry.type !== "file" || !client) return;
     const fullPath = currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
     setPreviewingPath(fullPath);
@@ -397,6 +406,16 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         toast.error("Preview failed", { description: "The file could not be read from the sandbox." });
         return;
       }
+      const ext = extOf(entry.name);
+      const kind = previewKind(blob.type || undefined, ext);
+      let textContent: string | undefined;
+      if (isEditablePreviewKind(kind) && blob.size <= 5 * 1024 * 1024) {
+        try {
+          textContent = await blob.text();
+        } catch {
+          textContent = undefined;
+        }
+      }
       const url = URL.createObjectURL(blob);
       openPreview({
         kind: "sandbox",
@@ -404,10 +423,11 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         filename: entry.name,
         path: fullPath,
         url,
-        size: entry.size,
-        // No MIME from the sandbox listing — the preview card derives the
-        // viewer from the extension when mime is absent.
-        mime_type: null,
+        size: entry.size || blob.size,
+        mime_type: blob.type || null,
+        textContent,
+        initialMode,
+        returnToPanel: "files",
       });
     } catch (e) {
       toast.error("Preview failed", {
@@ -965,7 +985,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                   </button>
                   <FileItemMenu
                     entry={entry}
-                    onPreview={() => void handlePreviewFile(entry)}
+                    onPreview={() => void handlePreviewFile(entry, "preview")}
+                    onEdit={
+                      isEditablePreviewKind(previewKind(undefined, extOf(entry.name)))
+                        ? () => void handlePreviewFile(entry, "edit")
+                        : undefined
+                    }
                     onDownload={() => handleDownloadFile(entry)}
                     onDelete={async () => {
                       if (!client) return;
@@ -1032,12 +1057,14 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
 function FileItemMenu({
   entry,
   onPreview,
+  onEdit,
   onDownload,
   onDelete,
   onRename,
 }: {
   entry: WorkspaceEntry;
   onPreview?: () => void;
+  onEdit?: () => void;
   onDownload: () => void;
   onDelete: () => void;
   onRename: (newName: string) => void;
@@ -1086,6 +1113,11 @@ function FileItemMenu({
         {onPreview && (
           <DropdownMenuItem onClick={() => { setOpen(false); onPreview(); }}>
             <Eye className="h-3.5 w-3.5 mr-2" /> Preview
+          </DropdownMenuItem>
+        )}
+        {onEdit && (
+          <DropdownMenuItem onClick={() => { setOpen(false); onEdit(); }}>
+            <FileCode className="h-3.5 w-3.5 mr-2" /> Edit
           </DropdownMenuItem>
         )}
         <DropdownMenuItem onClick={() => { setOpen(false); onDownload(); }}>

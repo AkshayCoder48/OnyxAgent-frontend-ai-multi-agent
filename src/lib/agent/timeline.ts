@@ -225,14 +225,11 @@ export type AgentPhase = "thinking" | "working" | null;
  * so this stays exact.
  */
 export function deriveAgentPhase(message: ChatMessage): AgentPhase {
-  if (message.role !== "assistant" || !message.isStreaming) return null;
+  if (message.role !== "assistant" || (!message.isStreaming && !message.isHydrating)) return null;
   const parts = message.parts ?? [];
-  // ZERO-GENERATION WINDOW (user directive 2026-11-23: "remove the dot
-  // thinking … when ai haven't generated anything"): while streaming has
-  // started but not ONE part exists yet (pre-first-token latency), render
-  // NOTHING — no dot, no "Thinking" label. The first real part (thinking
-  // text, tool call or answer text) is what brings the UI up.
-  if (parts.length === 0) return null;
+  // Instant running feedback: as soon as a turn starts or is hydrating, show
+  // "Working" immediately instead of leaving the bubble blank/stopped for 1–40s.
+  if (parts.length === 0) return "working";
 
   // Model actively reasoning → the ThinkingReasoning panel header shows
   // "Thinking…" at the reasoning's own timeline position. No second line.

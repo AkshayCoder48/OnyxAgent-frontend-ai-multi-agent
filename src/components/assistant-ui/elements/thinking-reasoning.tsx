@@ -73,7 +73,7 @@ export function ThinkingReasoning({
   headerlessLive = false,
   keepOpenOnDone = false,
 }: ThinkingReasoningProps) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(keepOpenOnDone);
   const [userToggled, setUserToggled] = useState(false);
 
   useEffect(() => {
@@ -86,8 +86,9 @@ export function ThinkingReasoning({
   }, []);
 
   const toggle = () => {
+    const currentlyOpen = userToggled ? open : keepOpenOnDone;
     setUserToggled(true);
-    setOpen((v) => !v);
+    setOpen(!currentlyOpen);
   };
 
   // While thinking the stream is always open; once done it folds into the
