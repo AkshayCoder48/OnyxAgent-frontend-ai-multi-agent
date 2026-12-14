@@ -207,3 +207,71 @@ export async function resetBlockEdit(
   await conversationService.updateMessage(message.id, patch as Record<string, unknown>);
   return { ok: true };
 }
+
+export interface GenUIBlockVersion {
+  id: string;
+  label: string;
+  source: string;
+  editedAt?: string;
+  isOriginal: boolean;
+  isCurrent: boolean;
+}
+
+/**
+ * List inspectable versions for a GenUI block (PRD Part C §22):
+ *   - Current saved version
+ *   - Prior manual edits (newest first, preserved in edit.history)
+ *   - Original generated version (never overwritten)
+ */
+export function listBlockVersions(
+  message: ChatMessage | undefined,
+  blockIndex: number,
+): GenUIBlockVersion[] {
+  const { source, isEdited, originalSource } = blockSourceFor(message, blockIndex);
+  if (!source && !originalSource) return [];
+  const edit = loadEdits(message).find((e) => e.blockIndex === blockIndex);
+  const versions: GenUIBlockVersion[] = [];
+
+  if (!isEdited || !edit) {
+    versions.push({
+      id: "original",
+      label: "Original",
+      source: source || originalSource || "",
+      isOriginal: true,
+      isCurrent: true,
+    });
+    return versions;
+  }
+
+  const priorHistory = Array.isArray(edit.history) ? edit.history : [];
+  versions.push({
+    id: "current",
+    label: `Manual edit #${priorHistory.length + 1} (Current)`,
+    source: edit.source,
+    editedAt: edit.editedAt,
+    isOriginal: false,
+    isCurrent: true,
+  });
+
+  for (let i = priorHistory.length - 1; i >= 0; i--) {
+    const entry = priorHistory[i]!;
+    versions.push({
+      id: `history-${i}`,
+      label: `Manual edit #${i + 1}`,
+      source: entry.source,
+      editedAt: entry.editedAt,
+      isOriginal: false,
+      isCurrent: false,
+    });
+  }
+
+  versions.push({
+    id: "original",
+    label: "Original",
+    source: edit.originalSource,
+    isOriginal: true,
+    isCurrent: false,
+  });
+
+  return versions;
+}

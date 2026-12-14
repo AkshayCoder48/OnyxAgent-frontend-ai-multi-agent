@@ -55,12 +55,43 @@ export function EmbedBlock({ props, streaming }: GenUIComponentProps) {
 
   const [loaded, setLoaded] = React.useState(false);
   const [blocked, setBlocked] = React.useState(false);
+  const [checking, setChecking] = React.useState(false);
+
+  // Pre-check framing headers via /api/frame-check so sites with X-Frame-Options
+  // or restrictive CSP frame-ancestors surface the clean fallback immediately
+  // instead of showing a broken browser error frame (PRD Part C §18).
+  React.useEffect(() => {
+    if (!src) return;
+    let alive = true;
+    const ctrl = new AbortController();
+    setLoaded(false);
+    setBlocked(false);
+    setChecking(true);
+    fetch(`/api/frame-check?url=${encodeURIComponent(src)}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; frameable?: boolean } | null) => {
+        if (!alive) return;
+        if (data && data.ok === true && data.frameable === false) {
+          setBlocked(true);
+        }
+      })
+      .catch(() => {
+        /* fallback to iframe + watchdog if frame-check is unavailable */
+      })
+      .finally(() => {
+        if (alive) setChecking(false);
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [src]);
 
   React.useEffect(() => {
-    if (!src || loaded || blocked) return;
+    if (!src || loaded || blocked || checking) return;
     const t = window.setTimeout(() => setBlocked(true), EMBED_WATCHDOG_S * 1000);
     return () => window.clearTimeout(t);
-  }, [src, loaded, blocked]);
+  }, [src, loaded, blocked, checking]);
 
   if (streaming && !src) {
     return <div className="bg-muted/50 w-full animate-pulse rounded-xl" style={{ height }} />;
@@ -107,7 +138,7 @@ export function EmbedBlock({ props, streaming }: GenUIComponentProps) {
             className="flex w-full flex-col items-center justify-center gap-2 bg-muted/30 px-4 text-center"
             style={{ height }}
           >
-            <div className="text-[13px] font-semibold">This site can't be embedded</div>
+            <div className="text-[13px] font-semibold">This website cannot be embedded.</div>
             <div className="text-muted-foreground max-w-md text-[11.5px] leading-relaxed">
               {prettyFileName(src)} refuses to be displayed inside another page (a security
               header most large sites send). Onyx will not bypass that — open it in a new tab
@@ -119,7 +150,7 @@ export function EmbedBlock({ props, streaming }: GenUIComponentProps) {
               rel="noopener noreferrer"
               className="bg-primary text-primary-foreground mt-1 rounded-lg px-3 py-1.5 text-[12px] font-medium"
             >
-              Open {label} ↗
+              Open externally ↗
             </a>
           </div>
         ) : (

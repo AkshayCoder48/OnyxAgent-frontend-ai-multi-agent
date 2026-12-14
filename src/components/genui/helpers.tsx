@@ -139,3 +139,36 @@ export function gridCols(count: number): string {
   };
   return map[c] ?? map[2]!;
 }
+
+/**
+ * Validate and normalize an external link URL (PRD Part C §19).
+ * Rejects empty strings, literal "undefined"/"null", and unsafe schemes
+ * (javascript:, vbscript:, data:, file:). Preserves query parameters and
+ * hashes verbatim on valid http(s)/mailto URLs.
+ */
+export function safeExternalHref(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "undefined" ||
+    lower === "null" ||
+    lower === "#" ||
+    lower.startsWith("javascript:") ||
+    lower.startsWith("vbscript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("file:")
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

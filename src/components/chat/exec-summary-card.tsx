@@ -1,24 +1,35 @@
 "use client";
 
 /**
- * EXECUTION SUMMARY CARD + SEE RAW (the background-execution PRD §5–6):
- * the compact task preview under a landed background message — what the
- * execution actually did (state, duration, rounds, tools, artifacts) with
- * a "See Raw" button that opens the operation inspector.
- *
- * The inspector shows the execution's ACTUALLY RECORDED operations (AI
- * provider requests + tool executions, straight from the sandbox's
- * append-only event log via the exec_operations endpoint) — never
- * fabricated payloads; secrets are masked at the API boundary and again
- * defensively here.
+ * EXECUTION SUMMARY CARD + SEE RAW (PRD Part D §24):
+ * Compact task preview under a landed background message with a "See Raw"
+ * inspector that surfaces the real persisted execution metadata (execution ID,
+ * status, worker liveness/PID/heartbeat, sandbox ID, workspace/conversation ID,
+ * checkpoints/events, recovery attempts, errors, timestamps, artifacts) AND
+ * recorded AI provider + tool operations — never fabricated, with defense-in-depth
+ * secret redaction (keys + inline bearer/API tokens).
  */
 import * as React from "react";
-import { Check, Clock, Copy, FileCode2, Layers, Loader2, ShieldCheck, Terminal, X } from "lucide-react";
+import {
+  Check,
+  Clock,
+  Copy,
+  FileCode2,
+  Layers,
+  Loader2,
+  ShieldCheck,
+  Terminal,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ChatMessage } from "@/types/chat";
 
-const SENSITIVE_KEY_RE = /authorization|api[-_]?key|token|password|secret|credential/i;
-function maskDeep(value: unknown, depth = 0): unknown {
+const SENSITIVE_KEY_RE =
+  /authorization|api[-_]?key|token|password|passwd|secret|credential|cookie|private[-_]?key|session[-_]?id|x[-_]api[-_]key|bearer|^env$/i;
+const INLINE_SECRET_RE =
+  /\b(Bearer\s+[A-Za-z0-9._~+/-]{12,}|(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|AIza)[-_A-Za-z0-9]{12,})/g;
+
+export function maskDeep(value: unknown, depth = 0): unknown {
   if (depth > 6) return "[depth-limit]";
   if (Array.isArray(value)) return value.map((v) => maskDeep(v, depth + 1));
   if (value && typeof value === "object") {
@@ -27,6 +38,9 @@ function maskDeep(value: unknown, depth = 0): unknown {
       out[k] = SENSITIVE_KEY_RE.test(k) ? "[redacted]" : maskDeep(v, depth + 1);
     }
     return out;
+  }
+  if (typeof value === "string") {
+    return value.replace(INLINE_SECRET_RE, "[redacted]");
   }
   return value;
 }
@@ -37,6 +51,15 @@ function fmtDuration(ms: number): string {
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
   return `${m}m ${s % 60}s`;
+}
+
+function fmtTimestamp(ts: unknown): string | null {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return null;
+  try {
+    return new Date(ts).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+  } catch {
+    return null;
+  }
 }
 
 type ExecOperation = {
@@ -52,30 +75,44 @@ type ExecOperation = {
   http_status?: number | string | null;
   duration_ms?: number | null;
   started_at?: number | null;
+  completed_at?: number | null;
   request_id?: string | null;
   tool_call_id?: string | null;
   messages_count?: number | null;
   wire_mode?: string | null;
 };
 
-/**
- * JSON syntax highlighting (PRD §4 "appropriate syntax highlighting" —
- * JSON / plain text / structured output): a zero-dependency tokenizer —
- * property keys, strings, numbers, booleans + null each get a tinted
- * token. Non-JSON text (terminal output) falls through untouched.
- */
+type ExecRawMeta = {
+  exec_id?: string;
+  state?: string;
+  stage?: string | null;
+  sandbox_id?: string;
+  conversation_id?: string;
+  runner_pid?: number;
+  runner_alive?: boolean;
+  heartbeat_at?: number;
+  heartbeatAgeMs?: number | null;
+  created_at?: number;
+  updated_at?: number;
+  completed_at?: number;
+  last_event_seq?: number;
+  recovery_attempts?: number;
+  attempts?: number;
+  error?: string | null;
+  [key: string]: unknown;
+};
+
+/** Zero-dependency JSON syntax highlighter. */
 function JsonHighlighted({ code }: { code: string }) {
   const tokens: React.ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
-  // A fresh literal per call — never a shared, mutable lastIndex.
   const re =
     /("(?:\\.|[^"\\])*")(\s*:)|(?:")((?:\\.|[^"\\])*)(?:")|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
   let key = 0;
   while ((m = re.exec(code)) !== null) {
     if (m.index > last) tokens.push(code.slice(last, m.index));
     if (m[1] !== undefined && m[2] !== undefined) {
-      // property key + its colon
       tokens.push(
         <span key={key++} className="text-sky-600 dark:text-sky-400">{m[1]}</span>,
         <span key={key++}>{m[2]}</span>,
@@ -101,6 +138,99 @@ function JsonHighlighted({ code }: { code: string }) {
   return <>{tokens}</>;
 }
 
+/** Real persisted execution metadata overview (PRD §24). */
+function ExecutionMetadataPanel({
+  meta,
+  summary,
+}: {
+  meta: ExecRawMeta | null;
+  summary: NonNullable<ChatMessage["execSummary"]>;
+}) {
+  const [showMetaJson, setShowMetaJson] = React.useState(false);
+
+  const workerStatus =
+    meta?.runner_alive === true
+      ? `active${meta.runner_pid ? ` (pid ${meta.runner_pid})` : ""}`
+      : meta?.runner_alive === false
+        ? "settled"
+        : "recorded";
+
+  const rows: Array<[string, string]> = [
+    ["Execution ID", String(meta?.exec_id ?? summary.execId)],
+    ["Status", String(meta?.state ?? summary.state)],
+    ...(meta?.stage ? [["Stage", String(meta.stage)] as [string, string]] : []),
+    ["Worker", workerStatus],
+    ["Sandbox", String(meta?.sandbox_id ?? summary.sandboxId)],
+    ...(meta?.conversation_id
+      ? [["Workspace / Chat", String(meta.conversation_id)] as [string, string]]
+      : []),
+    ["Duration", fmtDuration(summary.durationMs)],
+    ["Tool calls", String(summary.toolCount)],
+    ...(typeof meta?.last_event_seq === "number"
+      ? [["Checkpoints / Events", String(meta.last_event_seq)] as [string, string]]
+      : []),
+    ...(typeof meta?.recovery_attempts === "number" && meta.recovery_attempts > 0
+      ? [["Recovery attempts", String(meta.recovery_attempts)] as [string, string]]
+      : []),
+    ...(fmtTimestamp(meta?.created_at)
+      ? [["Started", fmtTimestamp(meta?.created_at)!] as [string, string]]
+      : []),
+    ...(fmtTimestamp(meta?.updated_at)
+      ? [["Last updated", fmtTimestamp(meta?.updated_at)!] as [string, string]]
+      : []),
+    ...(fmtTimestamp(meta?.heartbeat_at)
+      ? [["Last heartbeat", fmtTimestamp(meta?.heartbeat_at)!] as [string, string]]
+      : []),
+  ];
+
+  return (
+    <div className="border-border bg-muted/20 border-b px-4 py-2.5 text-[11px]">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="text-muted-foreground text-[10px] font-semibold tracking-wide uppercase">
+          Execution metadata
+        </span>
+        {meta ? (
+          <button
+            type="button"
+            onClick={() => setShowMetaJson((v) => !v)}
+            className="text-muted-foreground hover:text-foreground font-mono text-[10px] underline-offset-2 hover:underline"
+          >
+            {showMetaJson ? "Hide raw meta" : "Raw meta JSON"}
+          </button>
+        ) : null}
+      </div>
+      <div className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
+        {rows.map(([label, value]) => (
+          <div key={label} className="min-w-0">
+            <span className="text-muted-foreground block text-[10px]">{label}</span>
+            <span className="block truncate font-mono text-[11px]" title={value}>
+              {value}
+            </span>
+          </div>
+        ))}
+      </div>
+      {summary.files.length > 0 ? (
+        <div className="mt-2">
+          <span className="text-muted-foreground block text-[10px]">Artifacts</span>
+          <p className="truncate font-mono text-[11px]" title={summary.files.join(", ")}>
+            {summary.files.join(", ")}
+          </p>
+        </div>
+      ) : null}
+      {meta?.error ? (
+        <div className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400">
+          {String(maskDeep(meta.error))}
+        </div>
+      ) : null}
+      {showMetaJson && meta ? (
+        <pre className="bg-muted/50 mt-2 max-h-36 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
+          <JsonHighlighted code={JSON.stringify(maskDeep(meta), null, 2)} />
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
 /** The raw-operation inspector — a clean developer-style list. */
 function OperationsList({ operations }: { operations: ExecOperation[] }) {
   const [expanded, setExpanded] = React.useState<string | null>(null);
@@ -113,12 +243,12 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
     );
   }
   return (
-    <div className="max-h-[46vh] overflow-y-auto">
+    <div className="min-h-0 flex-1 overflow-y-auto">
       {operations.map((op, i) => {
         const id = op.op_id ?? `op_${i}`;
         const ok = op.status === "succeeded";
         const open = expanded === id;
-        const raw = JSON.stringify(maskDeep(op), null, 2);
+        const raw = open ? JSON.stringify(maskDeep(op), null, 2) : "";
         return (
           <div key={id} className="border-b border-border/50 last:border-0">
             <button
@@ -153,9 +283,29 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                     Request
                   </p>
                   <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
-                    <JsonHighlighted code={JSON.stringify(maskDeep(op.kind === "ai_provider"
-                      ? { method: op.method, endpoint: op.endpoint, model: op.model, wire_mode: op.wire_mode, messages_count: op.messages_count }
-                      : { tool: op.tool_name, args: op.args }), null, 2)} />
+                    <JsonHighlighted
+                      code={JSON.stringify(
+                        maskDeep(
+                          op.kind === "ai_provider"
+                            ? {
+                                method: op.method,
+                                endpoint: op.endpoint,
+                                model: op.model,
+                                wire_mode: op.wire_mode,
+                                messages_count: op.messages_count,
+                                started_at: fmtTimestamp(op.started_at),
+                              }
+                            : {
+                                tool: op.tool_name,
+                                tool_call_id: op.tool_call_id,
+                                args: op.args,
+                                started_at: fmtTimestamp(op.started_at),
+                              },
+                        ),
+                        null,
+                        2,
+                      )}
+                    />
                   </pre>
                 </div>
                 <div>
@@ -163,13 +313,27 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                     Response
                   </p>
                   <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
-                    <JsonHighlighted code={JSON.stringify(
-                      maskDeep(op.kind === "ai_provider"
-                        ? { status: op.status, http_status: op.http_status }
-                        : { status: op.status, result: op.result }),
-                      null,
-                      2,
-                    )} />
+                    <JsonHighlighted
+                      code={JSON.stringify(
+                        maskDeep(
+                          op.kind === "ai_provider"
+                            ? {
+                                status: op.status,
+                                http_status: op.http_status,
+                                duration_ms: op.duration_ms,
+                                completed_at: fmtTimestamp(op.completed_at),
+                              }
+                            : {
+                                status: op.status,
+                                duration_ms: op.duration_ms,
+                                completed_at: fmtTimestamp(op.completed_at),
+                                result: op.result,
+                              },
+                        ),
+                        null,
+                        2,
+                      )}
+                    />
                   </pre>
                 </div>
                 <Button
@@ -205,6 +369,7 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
   const [copiedAll, setCopiedAll] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [ops, setOps] = React.useState<ExecOperation[] | null>(null);
+  const [execMeta, setExecMeta] = React.useState<ExecRawMeta | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -223,7 +388,29 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
       if (!userId || !convId) throw new Error("session unavailable");
       const client = await chatE2BClient(userId, convId);
       if (!client) throw new Error("E2B key unavailable");
-      const res = await client.execOperations(summary.execId);
+      const [res, liveInfo] = await Promise.all([
+        client.execOperations(summary.execId),
+        client.execGet(summary.execId, { includeHistory: false }).catch(() => null),
+      ]);
+      const baseMeta =
+        (res.meta && typeof res.meta === "object" ? (res.meta as ExecRawMeta) : null) ??
+        (liveInfo?.meta && typeof liveInfo.meta === "object" ? (liveInfo.meta as ExecRawMeta) : null);
+      const mergedMeta: ExecRawMeta | null = baseMeta
+        ? {
+            ...baseMeta,
+            ...(typeof liveInfo?.runnerAlive === "boolean"
+              ? { runner_alive: liveInfo.runnerAlive }
+              : {}),
+            ...(typeof liveInfo?.heartbeatAgeMs === "number"
+              ? { heartbeatAgeMs: liveInfo.heartbeatAgeMs }
+              : {}),
+            ...(liveInfo?.result &&
+            typeof (liveInfo.result as Record<string, unknown>).error === "string"
+              ? { error: (liveInfo.result as Record<string, unknown>).error as string }
+              : {}),
+          }
+        : null;
+      setExecMeta(mergedMeta);
       setOps(Array.isArray(res.operations) ? (res.operations as ExecOperation[]) : []);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -242,8 +429,6 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
         <span className="text-muted-foreground inline-flex items-center gap-1">
           <Clock className="h-3 w-3" aria-hidden /> {fmtDuration(summary.durationMs)}
         </span>
-        {/* PRD §2 (rounds removal): agent-loop iteration counts stay
-            internal — only tool-call count is user-facing here. */}
         <span className="text-muted-foreground">
           {summary.toolCount} tool call{summary.toolCount === 1 ? "" : "s"}
         </span>
@@ -268,13 +453,18 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
 
       {open ? (
         <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
-          <button type="button" aria-label="Close" className="absolute inset-0 bg-black/50" onClick={() => setOpen(false)} />
-          <div className="border-border bg-background relative flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl">
+          <button
+            type="button"
+            aria-label="Close"
+            className="absolute inset-0 bg-black/50"
+            onClick={() => setOpen(false)}
+          />
+          <div className="border-border bg-background relative flex max-h-[84vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl">
             <div className="border-border flex items-center gap-2 border-b px-4 py-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">Raw execution — {summary.execId}</p>
                 <p className="text-muted-foreground truncate text-[11px]">
-                  Recorded operations (AI provider + tools) · sandbox {summary.sandboxId}
+                  Persisted metadata & recorded operations · sandbox {summary.sandboxId}
                 </p>
               </div>
               <Button
@@ -284,7 +474,10 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
                 className="h-7 gap-1 px-2 text-[11px]"
                 onClick={() => {
                   const all = JSON.stringify(
-                    (ops ?? []).map((o) => maskDeep(o)),
+                    {
+                      execution: execMeta ? maskDeep(execMeta) : maskDeep(summary),
+                      operations: (ops ?? []).map((o) => maskDeep(o)),
+                    },
                     null,
                     2,
                   );
@@ -300,18 +493,27 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
                 )}
                 Copy all
               </Button>
-              <Button type="button" variant="ghost" size="icon" className="h-7 w-7" onClick={() => setOpen(false)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => setOpen(false)}
+              >
                 <X className="h-4 w-4" aria-hidden />
               </Button>
             </div>
             {loading ? (
               <div className="text-muted-foreground flex items-center justify-center gap-2 px-4 py-10 text-xs">
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading recorded operations…
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading recorded execution data…
               </div>
             ) : error ? (
               <p className="px-4 py-8 text-center text-xs text-red-500">{error}</p>
             ) : (
-              <OperationsList operations={ops ?? []} />
+              <>
+                <ExecutionMetadataPanel meta={execMeta} summary={summary} />
+                <OperationsList operations={ops ?? []} />
+              </>
             )}
           </div>
         </div>

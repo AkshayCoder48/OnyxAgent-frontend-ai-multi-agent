@@ -128,8 +128,6 @@ function isLive(message: ChatMessage, toolCalls: readonly ToolCall[]): boolean {
   );
 }
 
-const ACTIVITY_PAGE_SIZE = 40;
-
 interface ActivityBarProps {
   message: ChatMessage;
   /** The message's tool calls in order (unit counting mirrors the rows the
@@ -138,15 +136,65 @@ interface ActivityBarProps {
   /** Count of tool UNITS (browser runs folded to one) — supplied by the
    *  caller which already runs mapBrowserRunStarts. */
   toolUnitCount: number;
-  /** Optional eager children (backwards-compatible). Prefer `renderContent`
-   *  so collapsed bars avoid constructing heavy subtrees on every render. */
+  /** Optional eager children (backwards-compatible). Prefer `renderItemAt`
+   *  so collapsed bars avoid constructing heavy subtrees and expanded 100+
+   *  tool bars seamlessly virtualize against the chat scroll container. */
   children?: React.ReactNode;
-  /** Lazy renderer called ONLY while the bar is expanded (or playing its
-   *  brief collapse animation). Receives `visibleLimit` for incremental
-   *  windowing on 100+ tool turns so expanding on mobile stays instant. */
-  renderContent?: (visibleLimit: number) => React.ReactNode;
-  /** Total chronological items available to `renderContent`. */
-  totalItems?: number;
+  /** Total chronological items available to `renderItemAt`. */
+  itemCount?: number;
+  /** Stable key for item at `index` (drives height cache across scroll). */
+  getItemKey?: (index: number) => string;
+  /** Lazy per-index renderer — called ONLY while the bar is expanded and
+   *  ONLY for rows intersecting the visible viewport (± overscan). Zero
+   *  artificial "Show more" limits: 100% of items live on one continuous
+   *  scroll track even if every ActivityBar and ToolCallCard is expanded. */
+  renderItemAt?: (index: number) => React.ReactNode;
+}
+
+/** Inner seamless virtualized list — mounted ONLY while ActivityBar is open. */
+function VirtualizedActivityItems({
+  itemCount,
+  getItemKey,
+  renderItemAt,
+}: {
+  itemCount: number;
+  getItemKey: (index: number) => string;
+  renderItemAt: (index: number) => React.ReactNode;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const { start, end, topPad, bottomPad, measureRef } = useVirtualList({
+    count: itemCount,
+    getKey: getItemKey,
+    containerRef: listRef,
+    estimatedItemHeight: 42,
+    overscan: 6,
+    minVirtualizeCount: 20,
+    ownScrollContainer: false,
+  });
+
+  const rows: React.ReactNode[] = [];
+  if (end >= start && itemCount > 0) {
+    for (let i = start; i <= end; i++) {
+      const key = getItemKey(i);
+      rows.push(
+        <div
+          key={key}
+          ref={(el) => measureRef(i, el)}
+          style={{ contain: "layout style" }}
+        >
+          {renderItemAt(i)}
+        </div>,
+      );
+    }
+  }
+
+  return (
+    <div ref={listRef} className="mb-stagger space-y-0 pt-0.5">
+      {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
+      {rows}
+      {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
+    </div>
+  );
 }
 
 export const ActivityBar = React.memo(function ActivityBar({
@@ -154,21 +202,14 @@ export const ActivityBar = React.memo(function ActivityBar({
   toolCalls,
   toolUnitCount,
   children,
-  renderContent,
-  totalItems,
+  itemCount,
+  getItemKey,
+  renderItemAt,
 }: ActivityBarProps) {
   const streaming = Boolean(message.isStreaming);
   const live = isLive(message, toolCalls);
 
   // ── the dynamic summary line ────────────────────────────────────────
-  // RUNNING  — the live caption narrates the CURRENT activity ("Thinking",
-  //            "Searching “dragons”", "Writing"). NO tool count while the
-  //            turn is live (user directive 2026-11-27: "remove used N tool
-  //            when ai is running or working and show after done task") —
-  //            the count only joins the settled summary.
-  // SETTLED  — "Worked 2m 34s · Used 4 tools" / "Stopped after 42s · …" /
-  //            "Failed after 8s · …" from the stamped generation summary
-  //            (fallback: derived from the part stamps).
   const summary = useMemo(() => {
     if (streaming) {
       return statusCaptionFor(message) ?? "Working";
@@ -176,10 +217,6 @@ export const ActivityBar = React.memo(function ActivityBar({
     const gen = message.generation;
     let durationMs = gen?.durationMs;
     if (durationMs === undefined) {
-      // Fallback: earliest activity stamp → latest settle stamp across the
-      // parts — tool calls carry startedAt/endedAt (epoch ms), thinking
-      // parts carry roundStartedAt/reasoningEndedAt. A thinking-less turn
-      // (a provider without reasoning) still resolves from its tools.
       let first: number | undefined;
       let last: number | undefined;
       const see = (t: number | undefined, isStart: boolean) => {
@@ -211,35 +248,18 @@ export const ActivityBar = React.memo(function ActivityBar({
     return `${durationLabel ? `Worked ${durationLabel}` : "Finished"}${toolLabel}`;
   }, [streaming, message, toolUnitCount]);
 
-  // COLLAPSE-ON-START (user directive 2026-11-27: "make it be collapsed on
-  // starting, we enlarge to see process"): the timeline starts FOLDED —
-  // the summary row's click (or Enter/Space) is the ONLY thing that opens
-  // it, at any time including mid-stream. The earlier auto-open-while-live
-  // behavior is gone; the live→settled transition no longer touches the
-  // fold either way (a manual choice survives the settle). The ONE
-  // exception stays the approval gate below: an interactive approval card
-  // must never hide behind the summary row.
+  // COLLAPSE-ON-START: the timeline starts FOLDED — only the user's click
+  // opens it (except interactive approval cards which must never hide).
   const [open, setOpen] = useState(false);
-  const [visibleLimit, setVisibleLimit] = useState(ACTIVITY_PAGE_SIZE);
 
-  // The approval gate is the ONE state that never folds (an interactive
-  // approval card must not hide behind the summary row): while any call
-  // awaits approval the panel is forced open — manual toggle included.
   const approvalGated = toolCalls.some(
     (tc) => tc.status === "awaiting_approval",
   );
   const panelOpen = approvalGated || open;
-  const effectiveLimit = approvalGated && totalItems ? totalItems : visibleLimit;
-  const remainingItems =
-    typeof totalItems === "number" ? Math.max(0, totalItems - effectiveLimit) : 0;
-
   const failed = !streaming && (message.generation?.failed || message.generation?.stopped || false);
 
   return (
     <div className="activity-bar step-card-in w-full">
-      {/* The summary row — status glyph · dynamic summary · chevron. The
-          WHOLE row is the disclosure (div role=button so the nested
-          interactive timeline rows stay legal). */}
       <div
         role="button"
         tabIndex={0}
@@ -284,38 +304,24 @@ export const ActivityBar = React.memo(function ActivityBar({
         />
       </div>
 
-      {/* The folded timeline — lazy-mounted height + fade disclosure so
-          collapsed 100-tool turns keep ZERO hidden tool cards in the DOM.
-          COLLAPSED BY DEFAULT (user directive 2026-11-27): only the user's
-          click opens it; the approval gate pins it open. */}
+      {/* Lazy-mounted disclosure + seamless viewport virtualization:
+          - Collapsed: 0 hidden tool cards in the DOM.
+          - Expanded: 100% of items on one continuous scroll track, mounting
+            only the rows intersecting the visible viewport (± overscan). */}
       <CollapsePanel
         open={panelOpen}
         unmountWhenClosed
-        renderContent={() => (
-          <div className="mb-stagger space-y-0 pt-0.5">
-            {renderContent ? renderContent(effectiveLimit) : children}
-            {remainingItems > 0 && (
-              <div className="flex items-center gap-2 px-1 py-1.5">
-                <button
-                  type="button"
-                  onClick={() => setVisibleLimit((n) => n + ACTIVITY_PAGE_SIZE)}
-                  className="text-muted-foreground hover:text-foreground hover:bg-accent/50 rounded-md border border-border/60 px-2.5 py-1 text-xs font-medium transition-colors"
-                >
-                  Show {Math.min(ACTIVITY_PAGE_SIZE, remainingItems)} more ({remainingItems} remaining)
-                </button>
-                {remainingItems > ACTIVITY_PAGE_SIZE && (
-                  <button
-                    type="button"
-                    onClick={() => setVisibleLimit(totalItems ?? effectiveLimit + remainingItems)}
-                    className="text-muted-foreground/80 hover:text-foreground px-1.5 py-1 text-xs transition-colors"
-                  >
-                    Show all
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        renderContent={() =>
+          renderItemAt && getItemKey && typeof itemCount === "number" ? (
+            <VirtualizedActivityItems
+              itemCount={itemCount}
+              getItemKey={getItemKey}
+              renderItemAt={renderItemAt}
+            />
+          ) : (
+            <div className="mb-stagger space-y-0 pt-0.5">{children}</div>
+          )
+        }
       />
     </div>
   );

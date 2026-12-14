@@ -1,58 +1,47 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import type { ToolCall } from "@/types";
-import { useConversationStore } from "@/stores";
-import { useToolDisplayStore } from "@/stores/tool-display-store";
-import { useExecutionFor, useExecutionMessages } from "@/lib/agent/execution-hub";
-import {
-  SimpleToolTimeline,
-  ToolTimeline,
-} from "@/components/assistant-ui/elements";
-import { deriveTimeline } from "@/lib/agent-tool-steps";
-import { friendlyStep } from "@/lib/agent-friendly-steps";
-import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
-import { isComposioToolName, useComposioBranding } from "@/lib/composio/branding";
-import { ComposioToolBadge } from "./tool-results/composio-branding";
-import { useAuthStore } from "@/stores/auth-store";
-import { ListTree, X } from "lucide-react";
-
 /**
- * TimelineSidebar — the conversation's whole working session as a DOCKED
- * right sidebar (not a popup dialog): a fixed-height, scrollable panel that
- * updates in real time as the agent works.
- *
- * Every tool call across every assistant turn becomes one step. The panel
- * reads the live chat store, so streaming tools appear the moment they
- * start — and while a turn runs, the list auto-follows the newest step.
- *
- * In "simple" display mode the same session is retold as plain sentences
- * (agent-friendly-steps.ts) — no verbs, chips, or +/- stats.
- *
- * The FIXED SCROLL AREA: the steps list lives in a `flex-1 min-h-0
- * overflow-y-auto` container — the panel NEVER grows unboundedly with the
- * conversation; long sessions scroll inside the fixed area.
+ * Right-side Tool Timeline panel (user directive 2026-11-26):
+ *   - Fixed header ("Tool timeline · N steps · M files changed") + close button.
+ *   - Fixed scrollable step list (overflow-y-auto inside h-full flex-col) —
+ *     never expands the panel off-screen, never scrolls the chat.
+ *   - Seamless viewport virtualization (ZERO artificial "Show earlier" caps):
+ *     even on 1,100+ tool-call chats, 100% of steps live on one continuous
+ *     scroll track while only the visible viewport slice (± overscan) mounts.
+ *   - Auto-follows new steps while a turn is running so live progress stays
+ *     in view; stops following once settled.
  */
-const TIMELINE_PAGE_SIZE = 60;
+import * as React from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { Check, FileText, ListTree, Loader2, X } from "lucide-react";
+import { useAuthStore, useChatStore, useConversationStore } from "@/stores";
+import { useToolDisplayStore } from "@/stores/tool-display-store";
+import { deriveTimeline } from "@/lib/tool-timeline";
+import { friendlyStep, resolveEffectiveToolCall } from "@/lib/tool-labels";
+import { isComposioToolName } from "@/lib/composio/branding";
+import { useComposioBranding } from "@/hooks/use-composio-branding";
+import { ComposioToolBadge } from "@/components/chat/composio-tool-badge";
+import {
+  chipClass,
+  DeltaChip,
+  ShimmerLabel,
+} from "@/components/assistant-ui/elements/surfaces";
+import { useVirtualList } from "./list-virtualizer";
+import type { ToolCall } from "@/types";
 
-export const TimelineSidebar = memo(function TimelineSidebar({ onClose }: { onClose?: () => void }) {
-  // Merged message source: the live execution's store when the viewed
-  // conversation has a running agent (its events keep flowing regardless of
-  // navigation), otherwise the global chat store.
+export interface TimelineSidebarProps {
+  onClose?: () => void;
+}
+
+export const TimelineSidebar = React.memo(function TimelineSidebar({
+  onClose,
+}: TimelineSidebarProps) {
+  const messages = useChatStore((s) => s.messages);
   const currentConversationId = useConversationStore((s) => s.currentConversationId);
-  const execSummary = useExecutionFor(currentConversationId);
-  const messages = useExecutionMessages(execSummary?.id ?? null);
   const displayMode = useToolDisplayStore((s) => s.mode);
   const isSimple = displayMode === "simple";
   const scrollRef = useRef<HTMLDivElement>(null);
-  // Composio branding is user-scoped only through the vault-decrypted key
-  // (the catalog load) — the resolved maps are shared.
   const userId = useAuthStore((s) => s.user?.id ?? null);
-  const [visibleLimit, setVisibleLimit] = useState(TIMELINE_PAGE_SIZE);
-
-  useEffect(() => {
-    setVisibleLimit(TIMELINE_PAGE_SIZE);
-  }, [currentConversationId]);
 
   const { brandable, totalCount, derivedSteps, stats, filesChanged, anyRunning } = useMemo(() => {
     const all: ToolCall[] = [];
@@ -83,46 +72,106 @@ export const TimelineSidebar = memo(function TimelineSidebar({ onClose }: { onCl
     };
   }, [messages, isSimple]);
 
-  const hiddenCount = Math.max(0, totalCount - visibleLimit);
-  const sliceStart = hiddenCount;
+  const getStepKey = useCallback(
+    (index: number) => {
+      if (isSimple) {
+        const tc = brandable[index];
+        return tc ? `s-${tc.id}-${index}` : `s-${index}`;
+      }
+      const tc = brandable[index];
+      return tc ? `t-${tc.id}-${index}` : `t-${index}`;
+    },
+    [isSimple, brandable],
+  );
 
-  const { visibleSteps, visibleFriendlySteps, visibleFriendlyRunning } = useMemo(() => {
-    if (isSimple) {
-      const slice = brandable.slice(sliceStart);
-      return {
-        visibleSteps: [] as typeof derivedSteps,
-        visibleFriendlySteps: slice.map((tc) => friendlyStep(resolveEffectiveToolCall(tc))),
-        visibleFriendlyRunning: slice.map(
-          (tc) => tc.status === "running" || tc.status === "pending",
-        ),
-      };
-    }
-    const slice = derivedSteps.slice(sliceStart);
-    return {
-      visibleSteps: slice.map((step, offset) => {
-        const tc = brandable[sliceStart + offset];
-        return tc && isComposioToolName(tc.name)
-          ? { ...step, iconNode: <TimelineComposioIcon toolCall={tc} userId={userId} /> }
-          : step;
-      }),
-      visibleFriendlySteps: [],
-      visibleFriendlyRunning: [],
-    };
-  }, [isSimple, brandable, derivedSteps, sliceStart, userId]);
+  const { start, end, topPad, bottomPad, measureRef } = useVirtualList({
+    count: totalCount,
+    getKey: getStepKey,
+    containerRef: scrollRef,
+    estimatedItemHeight: 28,
+    overscan: 10,
+    minVirtualizeCount: 30,
+    ownScrollContainer: true,
+    enabled: totalCount > 0,
+  });
 
   // REAL-TIME AUTO-FOLLOW: while a turn runs and new steps arrive, keep the
-  // newest step in view (the user watches progress, not a stale crop). When
-  // nothing is running the scroll position is left alone.
-  const stepsCount = totalCount;
-  const prevCountRef = useRef(stepsCount);
+  // newest step in view. When nothing is running, preserve user scroll.
+  const prevCountRef = useRef(totalCount);
   useEffect(() => {
-    if (stepsCount !== prevCountRef.current) {
-      prevCountRef.current = stepsCount;
+    if (totalCount !== prevCountRef.current) {
+      prevCountRef.current = totalCount;
       if (anyRunning && scrollRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       }
     }
-  }, [stepsCount, anyRunning]);
+  }, [totalCount, anyRunning]);
+
+  // Reset scroll to bottom when switching conversations so newest steps appear first.
+  useEffect(() => {
+    if (scrollRef.current && totalCount > 0) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentConversationId]);
+
+  // Format ONLY the visible viewport slice so 1,100-step chats stay instant.
+  const visibleSlice = useMemo(() => {
+    if (totalCount === 0 || end < start) {
+      return {
+        simpleRows: [] as Array<{
+          index: number;
+          key: string;
+          step: ReturnType<typeof friendlyStep>;
+          running: boolean;
+        }>,
+        techRows: [] as Array<{
+          index: number;
+          key: string;
+          step: (typeof derivedSteps)[number];
+          tc: ToolCall | undefined;
+        }>,
+      };
+    }
+
+    if (isSimple) {
+      const simpleRows: Array<{
+        index: number;
+        key: string;
+        step: ReturnType<typeof friendlyStep>;
+        running: boolean;
+      }> = [];
+      for (let i = start; i <= end; i++) {
+        const tc = brandable[i];
+        if (!tc) continue;
+        simpleRows.push({
+          index: i,
+          key: getStepKey(i),
+          step: friendlyStep(resolveEffectiveToolCall(tc)),
+          running: tc.status === "running" || tc.status === "pending",
+        });
+      }
+      return { simpleRows, techRows: [] };
+    }
+
+    const techRows: Array<{
+      index: number;
+      key: string;
+      step: (typeof derivedSteps)[number];
+      tc: ToolCall | undefined;
+    }> = [];
+    for (let i = start; i <= end; i++) {
+      const step = derivedSteps[i];
+      if (!step) continue;
+      techRows.push({
+        index: i,
+        key: getStepKey(i),
+        step,
+        tc: brandable[i],
+      });
+    }
+    return { simpleRows: [], techRows };
+  }, [totalCount, start, end, isSimple, brandable, derivedSteps, getStepKey]);
 
   const stepWord = totalCount === 1 ? "step" : "steps";
   const fileWord = filesChanged === 1 ? "file" : "files";
@@ -160,64 +209,102 @@ export const TimelineSidebar = memo(function TimelineSidebar({ onClose }: { onCl
         )}
       </div>
 
-      {/* The FIXED SCROLL AREA — the list scrolls inside this bounded
-          container instead of enlarging the panel forever. */}
+      {/* Seamless virtualized scroll container — 100% of steps continuously
+          scrollable with zero pagination buttons or artificial limits. */}
       <div
         ref={scrollRef}
         className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-2 py-3"
         role="region"
         aria-label="Tool timeline steps"
       >
-        {hiddenCount > 0 && (
-          <div className="mb-2 flex items-center justify-center gap-2 px-2">
-            <button
-              type="button"
-              onClick={() => setVisibleLimit((n) => n + TIMELINE_PAGE_SIZE)}
-              className="text-muted-foreground hover:text-foreground hover:bg-accent/50 rounded-md border border-border/60 px-2.5 py-1 text-xs font-medium transition-colors"
-            >
-              Show {Math.min(TIMELINE_PAGE_SIZE, hiddenCount)} earlier ({hiddenCount} hidden)
-            </button>
-            {hiddenCount > TIMELINE_PAGE_SIZE && (
-              <button
-                type="button"
-                onClick={() => setVisibleLimit(totalCount)}
-                className="text-muted-foreground/80 hover:text-foreground px-1.5 py-1 text-xs transition-colors"
-              >
-                Show all
-              </button>
-            )}
-          </div>
-        )}
         {totalCount === 0 ? (
           <p className="text-muted-foreground px-3 py-6 text-center text-[13px]">
             The agent hasn&apos;t used any tools in this conversation yet.
           </p>
         ) : isSimple ? (
-          <SimpleToolTimeline
-            steps={visibleFriendlySteps}
-            stepRunning={visibleFriendlyRunning}
-            streaming={anyRunning}
-            open={true}
-            onOpenChange={() => undefined}
-            restingLabel={restingLabel}
-            activeLabel="Working"
-            filesChanged={filesChanged}
-            className="max-w-none"
-            embedded
-          />
+          <div data-slot="simple-tool-timeline" className="max-w-none space-y-1 px-6 pt-1 pb-2">
+            {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
+            {visibleSlice.simpleRows.map(({ index, key, step, running }) => {
+              const isLiveRow = anyRunning && running;
+              return (
+                <div
+                  key={key}
+                  ref={(el) => measureRef(index, el)}
+                  className="flex min-h-6 items-baseline gap-2 py-0.5 text-sm [contain:layout_style]"
+                >
+                  {isLiveRow ? (
+                    <Loader2
+                      className="h-3.5 w-3.5 shrink-0 translate-y-0.5 animate-spin text-primary"
+                      aria-hidden
+                    />
+                  ) : (
+                    <Check className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-primary/70" aria-hidden />
+                  )}
+                  {isLiveRow ? (
+                    <ShimmerLabel className="text-sm font-medium">{step.present}</ShimmerLabel>
+                  ) : (
+                    <span className="text-sm text-foreground/80">
+                      {step.past}
+                      {step.detail && (
+                        <>
+                          {" "}
+                          <span className="text-foreground/55">{step.detail}</span>
+                        </>
+                      )}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+            {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
+            {filesChanged > 0 && (
+              <div className="flex min-h-6 items-baseline gap-2 py-0.5 pt-1.5 text-sm">
+                <FileText className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-muted-foreground" aria-hidden />
+                <span className="text-sm text-foreground/70">
+                  Updated {filesChanged} {filesChanged === 1 ? "file" : "files"}
+                </span>
+              </div>
+            )}
+          </div>
         ) : (
-          <ToolTimeline
-            steps={visibleSteps}
-            visibleSteps={visibleSteps.length}
-            streaming={anyRunning}
-            open={true}
-            onOpenChange={() => undefined}
-            restingLabel={restingLabel}
-            activeLabel="Working"
-            stats={stats}
-            className="max-w-none"
-            embedded
-          />
+          <div data-slot="tool-timeline" className="max-w-none space-y-1 px-6 pt-1 pb-2">
+            {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
+            {visibleSlice.techRows.map(({ index, key, step, tc }) => {
+              const isLast = index === totalCount - 1;
+              const Icon = step.icon;
+              return (
+                <div
+                  key={key}
+                  ref={(el) => measureRef(index, el)}
+                  className="flex items-center gap-2 py-0.5 text-sm [contain:layout_style]"
+                >
+                  {tc && isComposioToolName(tc.name) ? (
+                    <TimelineComposioIcon toolCall={tc} userId={userId} />
+                  ) : (
+                    <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  {anyRunning && isLast ? (
+                    <ShimmerLabel className="text-sm">{step.verb}</ShimmerLabel>
+                  ) : (
+                    <span className="text-sm text-foreground/80">{step.verb}</span>
+                  )}
+                  <span className={chipClass}>{step.chip}</span>
+                </div>
+              );
+            })}
+            {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
+            {stats.length > 0 && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1.5">
+                {stats.map((stat) => (
+                  <span key={stat.file} className="inline-flex items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-foreground/75">{stat.file}</span>
+                    {stat.added !== undefined && <DeltaChip value={stat.added} kind="added" />}
+                    {stat.removed !== undefined && <DeltaChip value={stat.removed} kind="removed" />}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -225,9 +312,7 @@ export const TimelineSidebar = memo(function TimelineSidebar({ onClose }: { onCl
 });
 
 /** One technical-timeline row's Composio platform badge — resolves branding
- *  live (catalog load / search-result harvest) so the row re-brands itself
- *  when the real platform identity lands (PRD §18–§23, §25). Simple-mode
- *  rows show no per-tool icons, so they need no badge. */
+ *  live only for rows currently inside the visible viewport slice. */
 function TimelineComposioIcon({
   toolCall,
   userId,

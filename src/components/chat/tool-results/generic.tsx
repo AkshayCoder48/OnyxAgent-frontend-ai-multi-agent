@@ -1,4 +1,5 @@
 "use client";
+import { useMemo } from "react";
 import type { ToolCall } from "@/types";
 import { CopyButton } from "../copy-button";
 
@@ -27,11 +28,20 @@ function isEmptyArgs(args: unknown): boolean {
   return false;
 }
 
-/** Raw view: arguments + the exact tool output, monospace, unparsed. */
+/** Raw view: arguments + the exact tool output, monospace, unparsed.
+ *  Memoizes JSON serialization and bounds scrollable containers with CSS
+ *  containment so expanding huge 200KB tool outputs stays responsive without
+ *  truncating a single byte of content. */
 export function RawToolView({ toolCall, resultText }: { toolCall: ToolCall; resultText: string }) {
+  const emptyArgs = isEmptyArgs(toolCall.args);
+  const formattedArgs = useMemo(
+    () => (emptyArgs ? "" : formatArgs(toolCall.args)),
+    [emptyArgs, toolCall.args],
+  );
+
   return (
-    <div className="space-y-3">
-      {isEmptyArgs(toolCall.args) ? (
+    <div className="space-y-3 [contain:layout_style]">
+      {emptyArgs ? (
         <p className="text-muted-foreground text-xs italic">No arguments</p>
       ) : (
         <div className="group relative">
@@ -40,12 +50,12 @@ export function RawToolView({ toolCall, resultText }: { toolCall: ToolCall; resu
               Arguments
             </p>
             <CopyButton
-              text={formatArgs(toolCall.args)}
+              text={formattedArgs}
               className="opacity-0 group-hover:opacity-100"
             />
           </div>
-          <pre className="border-foreground/10 bg-background/60 scrollbar-thin overflow-x-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed">
-            {formatArgs(toolCall.args)}
+          <pre className="border-foreground/10 bg-background/60 max-h-72 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed [contain:layout_paint_style]">
+            {formattedArgs}
           </pre>
         </div>
       )}
@@ -57,7 +67,7 @@ export function RawToolView({ toolCall, resultText }: { toolCall: ToolCall; resu
             </p>
             <CopyButton text={resultText} className="opacity-0 group-hover:opacity-100" />
           </div>
-          <pre className="border-foreground/10 bg-background/60 max-h-72 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
+          <pre className="border-foreground/10 bg-background/60 max-h-72 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap [contain:layout_paint_style]">
             {resultText}
           </pre>
         </div>
@@ -76,15 +86,24 @@ export function GenericToolResult({
   toolCall: ToolCall;
   resultText: string;
 }) {
-  let prettyJson: string | null = null;
-  try {
-    const parsed = JSON.parse(resultText);
-    if (parsed && typeof parsed === "object") {
-      prettyJson = JSON.stringify(parsed, null, 2);
+  const emptyArgs = isEmptyArgs(toolCall.args);
+  const formattedArgs = useMemo(
+    () => (emptyArgs ? "" : formatArgs(toolCall.args)),
+    [emptyArgs, toolCall.args],
+  );
+
+  const prettyJson = useMemo(() => {
+    if (!resultText) return null;
+    try {
+      const parsed = JSON.parse(resultText);
+      if (parsed && typeof parsed === "object") {
+        return JSON.stringify(parsed, null, 2);
+      }
+    } catch {
+      /* not JSON — render as text */
     }
-  } catch {
-    /* not JSON — render as text */
-  }
+    return null;
+  }, [resultText]);
 
   if (toolCall.status !== "completed" && !resultText) {
     return (
@@ -95,30 +114,30 @@ export function GenericToolResult({
   }
 
   return (
-    <div className="space-y-3 py-1">
-      {!isEmptyArgs(toolCall.args) && (
+    <div className="space-y-3 py-1 [contain:layout_style]">
+      {!emptyArgs && (
         <div className="group relative">
           <div className="mb-1 flex items-center justify-between">
             <p className="text-foreground/55 font-mono text-[10px] tracking-wider uppercase">
               Arguments
             </p>
             <CopyButton
-              text={formatArgs(toolCall.args)}
+              text={formattedArgs}
               className="opacity-0 group-hover:opacity-100"
             />
           </div>
-          <pre className="border-foreground/10 bg-background/60 scrollbar-thin overflow-x-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed">
-            {formatArgs(toolCall.args)}
+          <pre className="border-foreground/10 bg-background/60 max-h-72 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed [contain:layout_paint_style]">
+            {formattedArgs}
           </pre>
         </div>
       )}
       {resultText &&
         (prettyJson ? (
-          <pre className="border-foreground/10 bg-background/60 max-h-80 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed">
+          <pre className="border-foreground/10 bg-background/60 max-h-80 scrollbar-thin overflow-x-auto overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed [contain:layout_paint_style]">
             {prettyJson}
           </pre>
         ) : (
-          <p className="text-foreground/80 max-h-80 overflow-y-auto text-[13px] leading-relaxed break-words whitespace-pre-wrap">
+          <p className="text-foreground/80 max-h-80 overflow-y-auto text-[13px] leading-relaxed break-words whitespace-pre-wrap [contain:layout_paint_style]">
             {resultText}
           </p>
         ))}

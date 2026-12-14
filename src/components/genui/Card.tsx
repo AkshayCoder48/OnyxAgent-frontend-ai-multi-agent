@@ -4,7 +4,7 @@ import * as React from "react";
 import { ArrowUpRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Card, CardContent, Badge } from "@/components/ui";
-import { GenUIComponentProps, str } from "./helpers";
+import { GenUIComponentProps, safeExternalHref, str } from "./helpers";
 
 /**
  * `card` — generic card with title / body / badge / href.
@@ -22,7 +22,7 @@ export function CardBlock({ props, children, streaming, renderChildren }: GenUIC
   const title = str(props.title);
   const body = str(props.description || props.body || props.text);
   const badge = str(props.badge || props.label);
-  const href = str(props.href || props.url);
+  const href = safeExternalHref(props.href ?? props.url) ?? "";
   const icon = str(props.icon);
   const footer = str(props.footer);
   const accent = str(props.accent);

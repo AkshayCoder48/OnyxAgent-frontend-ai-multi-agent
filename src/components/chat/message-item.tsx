@@ -1398,14 +1398,12 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                     toolCalls={legacyToolCalls}
                     toolUnitCount={countToolUnits(legacyToolCalls)}
-                    totalItems={legacyActivity.length}
-                    renderContent={(limit) =>
-                      legacyActivity.slice(0, limit).map((it) => (
-                        <React.Fragment key={it.partId}>
-                          {renderItem(it)}
-                        </React.Fragment>
-                      ))
-                    }
+                    itemCount={legacyActivity.length}
+                    getItemKey={(idx) => legacyActivity[idx]?.partId ?? `legacy-${idx}`}
+                    renderItemAt={(idx) => {
+                      const it = legacyActivity[idx];
+                      return it ? renderItem(it) : null;
+                    }}
                   />
                 )}
                 {isUser && editingUser ? (
@@ -1489,14 +1487,12 @@ export const MessageItem = React.memo(function MessageItem({
                   message={message}
                   toolCalls={toolCallsForBar}
                   toolUnitCount={countToolUnits(toolCallsForBar)}
-                  totalItems={barChildrenItems.length}
-                  renderContent={(limit) =>
-                    barChildrenItems.slice(0, limit).map((it) => (
-                      <React.Fragment key={it.partId}>
-                        {renderItem(it)}
-                      </React.Fragment>
-                    ))
-                  }
+                  itemCount={barChildrenItems.length}
+                  getItemKey={(idx) => barChildrenItems[idx]?.partId ?? `item-${idx}`}
+                  renderItemAt={(idx) => {
+                    const it = barChildrenItems[idx];
+                    return it ? renderItem(it) : null;
+                  }}
                 />
               )}
               {/* The answer texts, in order, after the bar. */}

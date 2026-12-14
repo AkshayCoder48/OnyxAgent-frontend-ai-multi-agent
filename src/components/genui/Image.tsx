@@ -3,7 +3,7 @@
 import * as React from "react";
 import Image from "next/image";
 import { cn } from "@/lib/utils";
-import { GenUIComponentProps, str, num, obj } from "./helpers";
+import { GenUIComponentProps, str, num, obj , safeExternalHref } from "./helpers";
 
 /**
  * `image` — next/image with caption / credit / href.
@@ -25,7 +25,7 @@ export function ImageBlock({ props, streaming }: GenUIComponentProps) {
   const caption = str(props.caption);
   const metaObj = obj(props.meta);
   const credit = str(props.credit || metaObj.source || props.source);
-  const href = str(props.href);
+  const href = safeExternalHref(props.href ?? props.link ?? props.url) ?? "";
   const width = num(props.width, 800);
   const height = num(props.height, 600);
 

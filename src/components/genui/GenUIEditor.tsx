@@ -38,7 +38,7 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types";
-import { blockSourceFor, parseBlockSource, resetBlockEdit, saveBlockEdit } from "@/lib/genui/edits";
+import { blockSourceFor, listBlockVersions, parseBlockSource, resetBlockEdit, saveBlockEdit } from "@/lib/genui/edits";
 import { GenUIBlock } from "./GenUIBlock";
 
 /* ── JSON syntax highlighting (a small tokenizer — no dependency) ────────── */
@@ -408,6 +408,11 @@ export function GenUIEditor({ open, onClose, message, blockIndex }: GenUIEditorP
     }
   };
 
+  const versions = React.useMemo(
+    () => listBlockVersions(message, blockIndex),
+    [message, blockIndex, savedSource],
+  );
+  const [selectedVersionId, setSelectedVersionId] = React.useState<string>("current");
   const dirty = text !== savedSource;
   const lineCount = text.split("\n").length;
 
@@ -544,6 +549,30 @@ export function GenUIEditor({ open, onClose, message, blockIndex }: GenUIEditorP
           >
             {wrap ? "No wrap" : "Wrap"}
           </button>
+          {versions.length > 1 && (
+            <label className="inline-flex items-center gap-1 text-[11px]">
+              <span className="text-muted-foreground">Version:</span>
+              <select
+                aria-label="Version history"
+                value={selectedVersionId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  const picked = versions.find((v) => v.id === id);
+                  if (!picked) return;
+                  setSelectedVersionId(id);
+                  if (mode === "html") setMode("source");
+                  applyText(picked.source);
+                }}
+                className="bg-muted/50 border-border rounded-md border px-1.5 py-0.5 text-[11px] outline-none"
+              >
+                {versions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {isEdited && (
             <button
               onClick={doReset}
@@ -551,7 +580,7 @@ export function GenUIEditor({ open, onClose, message, blockIndex }: GenUIEditorP
               className="hover:bg-muted rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-40"
               title="Restore the first-generated source"
             >
-              Reset
+              Reset to original
             </button>
           )}
           <div className="ml-auto flex items-center gap-2">
@@ -561,7 +590,7 @@ export function GenUIEditor({ open, onClose, message, blockIndex }: GenUIEditorP
               </span>
             )}
             {saveState.kind === "saved" && (
-              <span className="text-primary text-[11px] font-medium">Saved ✓</span>
+              <span className="text-primary text-[11px] font-medium">Applied ✓</span>
             )}
             <button
               onClick={doSave}
@@ -573,7 +602,7 @@ export function GenUIEditor({ open, onClose, message, blockIndex }: GenUIEditorP
                   : "bg-muted text-muted-foreground cursor-not-allowed",
               )}
             >
-              {saving ? "Saving…" : dirty ? "Save" : "Saved"}
+              {saving ? "Applying…" : dirty ? "Apply" : "Applied"}
             </button>
           </div>
         </div>

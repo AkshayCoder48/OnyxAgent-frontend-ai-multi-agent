@@ -970,12 +970,39 @@ export function execGetToStatusResponse(
   const projected = typeof projection?.status === "string" ? projection.status : null;
   if (projected && LEGACY_STATES.includes(projected)) status = projected;
   if (!status && metaState) {
-    status = ["completed", "failed", "cancelled"].includes(metaState)
+    status = ["completed", "failed", "cancelled", "interrupted"].includes(metaState)
       ? metaState === "cancelled"
         ? "stopped"
-        : metaState
-      : "starting";
+        : metaState === "interrupted"
+          ? "failed"
+          : metaState
+      : metaState === "queued" || metaState === "initializing" || metaState === "starting"
+        ? "starting"
+        : "running";
   }
+  // Surface honest user-facing recovery / cancellation / stale-heartbeat stages
+  // (PRD Part A §4 & Part B §7/§16) rather than generic spinning or false stops.
+  const rawStage =
+    typeof projection?.stage === "string"
+      ? (projection.stage as string)
+      : typeof g.meta?.stage === "string"
+        ? (g.meta.stage as string)
+        : undefined;
+  const heartbeatAt = typeof g.meta?.heartbeat_at === "number" ? (g.meta.heartbeat_at as number) : null;
+  const heartbeatStale =
+    (status === "running" || status === "starting") &&
+    heartbeatAt !== null &&
+    Date.now() - heartbeatAt > 45_000;
+  const stage =
+    metaState === "recovering" || metaState === "reconnecting"
+      ? rawStage && /recover|restor/i.test(rawStage)
+        ? rawStage
+        : "Sandbox interrupted — recovering your workspace..."
+      : metaState === "cancel_requested"
+        ? "Cancelling safely..."
+        : heartbeatStale && rawStage !== "queued"
+          ? "Waiting for execution update..."
+          : rawStage;
   const round =
     typeof projection?.round === "number" ? projection.round : undefined;
   return {
@@ -984,15 +1011,7 @@ export function execGetToStatusResponse(
     status: status
       ? {
           status: status as "starting" | "running" | "completed" | "failed" | "stopped",
-          // Stage: the runner's own stage record (surfaces "queued" — the
-          // adoption loop must distinguish a QUEUED job (the daemon owns
-          // it) from a dead process (honest evidence of a lost runner)).
-          stage:
-            typeof projection?.stage === "string"
-              ? (projection.stage as string)
-              : typeof g.meta?.stage === "string"
-                ? (g.meta.stage as string)
-                : undefined,
+          stage,
           round,
           total_rounds: typeof projection?.total_rounds === "number" ? projection.total_rounds : undefined,
           current_tool: typeof projection?.current_tool === "string" ? projection.current_tool : undefined,
@@ -1383,7 +1402,13 @@ export async function adoptDetachedRun(
         // state (spinner forever, never landing). Land an honest failure
         // with the partial work after the grace period.
         queuedStreak = 0;
-        if (res.runnerAlive) {
+        // During active sandbox recovery / workspace restoration, the old runner
+        // PID is expected to be gone while the replacement sandbox restores and
+        // relaunches — never declare "runner stopped mid-run" mid-recovery.
+        const isRecoveringStage =
+          typeof res.status?.stage === "string" &&
+          /recover|relaunch|restor/i.test(res.status.stage);
+        if (res.runnerAlive || isRecoveringStage) {
           deadWhileRunningStreak = 0;
         } else if (++deadWhileRunningStreak >= ADOPT_DEAD_WHILE_RUNNING_GRACE) {
           return await finishLanding(

@@ -52,10 +52,44 @@ export const EXEC_ROOT = "/home/user/.onyx/exec";
 /** Re-exported for the route (pause guard + external tick). */
 export { SCHED_REGISTRY_PATH, SCHED_PGREP_PATTERN };
 
+/**
+ * Separated timeout budgets (PRD Part A §6) — never tie long-running
+ * background execution lifetime to a short frontend HTTP or poll timeout.
+ */
+export const EXECUTION_TIMEOUTS = {
+  /** Short client HTTP request timeout (status / control calls). */
+  frontendRequestMs: 15_000,
+  /** Status retrieval / liveness probe inside the sandbox. */
+  statusRetrievalMs: 15_000,
+  /** Individual tool execution ceiling. */
+  toolOperationMs: 120_000,
+  /** Sandbox provisioning / rotation operation budget. */
+  sandboxOperationMs: 60_000,
+  /** Worker lease / heartbeat staleness budget before recovery consideration. */
+  workerLeaseMs: 90_000,
+  /** Single recovery / relaunch attempt ceiling. */
+  recoveryAttemptMs: 60_000,
+  /** Long-running execution sandbox window (24h). */
+  sandboxLifetimeMs: 24 * 60 * 60 * 1000,
+} as const;
+
 export type ExecutionState =
-  | "queued" | "starting" | "running" | "thinking" | "executing_tools"
-  | "waiting_tool" | "reconnecting" | "recovering"
-  | "completed" | "failed" | "cancelled";
+  | "queued"
+  | "initializing"
+  | "starting"
+  | "running"
+  | "thinking"
+  | "executing_tools"
+  | "waiting_for_tool"
+  | "waiting_tool"
+  | "checkpointing"
+  | "reconnecting"
+  | "recovering"
+  | "cancel_requested"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
 
 export interface ExecutionMeta {
   exec_id: string;
@@ -67,12 +101,18 @@ export interface ExecutionMeta {
   state: ExecutionState | string;
   stage?: string | null;
   state_ts?: Record<string, number>;
+  created_at?: number;
   updated_at?: number;
   heartbeat_at?: number;
   runner_pid?: number;
   runner_alive?: boolean;
   cancel_requested?: boolean;
   last_event_seq?: number;
+  /** Worker lease + monotonic fencing token (prevents duplicate workers). */
+  lease_owner?: string;
+  lease_expires_at?: number;
+  fencing_token?: number;
+  recovery_attempts?: number;
   [key: string]: unknown;
 }
 
@@ -259,9 +299,20 @@ export async function execCreate(
     // of the same exec id, not a duplicate: the runner re-reads its own
     // persisted state. Record the recovery state (PRD: recovering).
     try {
+      const nextFence = (typeof existingMeta.fencing_token === "number" ? existingMeta.fencing_token : 0) + 1;
+      const nextRecoveries = (typeof existingMeta.recovery_attempts === "number" ? existingMeta.recovery_attempts : 0) + 1;
       await sandbox.files.write(
         `${dir}/meta.json`,
-        JSON.stringify({ ...existingMeta, state: "recovering", stage: "relaunch", updated_at: Date.now() }),
+        JSON.stringify({
+          ...existingMeta,
+          state: "recovering",
+          stage: "Sandbox interrupted — recovering your workspace...",
+          fencing_token: nextFence,
+          recovery_attempts: nextRecoveries,
+          lease_owner: sandbox.sandboxId,
+          lease_expires_at: Date.now() + EXECUTION_TIMEOUTS.workerLeaseMs,
+          updated_at: Date.now(),
+        }),
       );
     } catch {
       // best-effort
@@ -306,7 +357,11 @@ export async function execCreate(
       conversation_id: cfg.conversation_id ?? "",
       message_id: cfg.message_id ?? "",
       sandbox_id: sandbox.sandboxId,
-      attempts: 0,
+      lease_owner: sandbox.sandboxId,
+      lease_expires_at: Date.now() + EXECUTION_TIMEOUTS.workerLeaseMs,
+      fencing_token: (typeof existingMeta?.fencing_token === "number" ? existingMeta.fencing_token : 0) + 1,
+      recovery_attempts: typeof existingMeta?.recovery_attempts === "number" ? existingMeta.recovery_attempts : 0,
+      attempts: (typeof existingMeta?.attempts === "number" ? existingMeta.attempts : 0),
     }),
   );
   if (!spawnNow) {
@@ -500,10 +555,13 @@ export async function execResume(
 /** Keys whose VALUES are masked at the operations boundary — defense in
  *  depth: the runner never records secrets, but any key that LOOKS like a
  *  credential is masked anyway before anything leaves the sandbox. */
-const SENSITIVE_KEY_RE = /authorization|api[-_]?key|token|password|secret|credential/i;
+const SENSITIVE_KEY_RE =
+  /authorization|api[-_]?key|token|password|passwd|secret|credential|cookie|private[-_]?key|session[-_]?id|x[-_]api[-_]key|bearer|^env$/i;
+const INLINE_SECRET_RE =
+  /\b(Bearer\s+[A-Za-z0-9._~+/-]{12,}|(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|AIza)[-_A-Za-z0-9]{12,})/g;
 const REDACTED = "[redacted]";
 
-function redactDeep(value: unknown, depth = 0): unknown {
+export function redactDeep(value: unknown, depth = 0): unknown {
   if (depth > 6) return "[depth-limit]";
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1));
   if (value && typeof value === "object") {
@@ -513,8 +571,12 @@ function redactDeep(value: unknown, depth = 0): unknown {
     }
     return out;
   }
-  if (typeof value === "string" && value.length > 8000) {
-    return value.slice(0, 8000) + `… (+${value.length - 8000} chars)`;
+  if (typeof value === "string") {
+    const cleaned = value.replace(INLINE_SECRET_RE, REDACTED);
+    if (cleaned.length > 8000) {
+      return cleaned.slice(0, 8000) + `… (+${cleaned.length - 8000} chars)`;
+    }
+    return cleaned;
   }
   return value;
 }
@@ -634,26 +696,58 @@ export async function execCancel(
   } catch {
     // best-effort — the force path below still stops the process
   }
+
+  let runnerAlive = false;
+  if (args.force !== true) {
+    try {
+      const probe = await sandbox.commands.run(
+        `pgrep -f "[h]eadless_runner.py ${dir}/run" >/dev/null 2>&1 && echo 1 || echo 0`,
+        { timeoutMs: EXECUTION_TIMEOUTS.statusRetrievalMs },
+      );
+      runnerAlive = (probe.stdout ?? "").trim() === "1";
+    } catch {
+      runnerAlive = false;
+    }
+  }
+
+  // Cooperative cancel (PRD Part A §4/§14): while the runner is still settling
+  // an in-flight tool or checkpoint, transition to "cancel_requested" so
+  // completed tool results are preserved cleanly before settling to "cancelled".
+  const nextState: ExecutionState =
+    args.force === true || !runnerAlive ? "cancelled" : "cancel_requested";
+  const now = Date.now();
   try {
-    await sandbox.files.write(
-      `${dir}/meta.json`,
-      JSON.stringify({
-        ...((await readJson(sandbox, `${dir}/meta.json`)) as Record<string, unknown> | null ?? {}),
-        cancel_requested: true,
-        state: "cancelled",
-        stage: "cancelling",
-        updated_at: Date.now(),
-      }),
-    );
+    const prevMeta = ((await readJson(sandbox, `${dir}/meta.json`)) as Record<string, unknown> | null) ?? {};
+    if (!TERMINAL_STATES.has(String(prevMeta.state ?? ""))) {
+      await sandbox.files.write(
+        `${dir}/meta.json`,
+        JSON.stringify({
+          ...prevMeta,
+          cancel_requested: true,
+          cancel_requested_at: prevMeta.cancel_requested_at ?? now,
+          state: nextState,
+          stage: nextState === "cancel_requested" ? "Cancelling safely..." : "cancelled",
+          updated_at: now,
+        }),
+      );
+    }
   } catch {
     // best-effort
   }
   if (args.force === true) {
     await sandbox.commands
-      .run(`pkill -f "headless_runner.py ${dir}/run.json" 2>/dev/null; true`, { timeoutMs: 15_000 })
+      .run(`pkill -f "headless_runner.py ${dir}/run.json" 2>/dev/null; true`, {
+        timeoutMs: EXECUTION_TIMEOUTS.statusRetrievalMs,
+      })
       .catch(() => {});
   }
-  return { executionId: args.executionId, cancelled: true, cooperative: true };
+  return {
+    executionId: args.executionId,
+    cancelled: nextState === "cancelled",
+    cancelRequested: true,
+    state: nextState,
+    cooperative: args.force !== true,
+  };
 }
 
 /** List executions (optionally filtered by conversation) — newest first. */

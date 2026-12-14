@@ -116,26 +116,33 @@ const LINK_NORMALIZER = `<base target="_blank" rel="noopener noreferrer">
   }
   function normalize(el) {
     if (!el || el.tagName !== 'A') return;
-    var href = el.getAttribute('href') || '';
-    if (!href) return;
-    if (BLOCKED.test(href.trim()) || href.trim().toLowerCase().indexOf('data:') === 0) {
+    var raw = (el.getAttribute('href') || '').trim();
+    var low = raw.toLowerCase();
+    if (!raw || low === 'undefined' || low === 'null' || BLOCKED.test(raw) || low.indexOf('data:') === 0) {
       el.setAttribute('href', '#');
       el.setAttribute('data-genui-blocked', 'true');
-      el.addEventListener('click', function (e) { e.preventDefault(); });
-      return;
+      return false;
     }
-    // Relative or absolute http(s) → open as a real top-level tab.
-    el.setAttribute('target', '_blank');
-    el.setAttribute('rel', 'noopener noreferrer');
+    if (low.indexOf('#') === 0) return true;
+    // Absolute http(s) or mailto → preserve query params and open as a top-level tab.
+    if (isHttpHref(raw) || low.indexOf('mailto:') === 0) {
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noopener noreferrer');
+      return true;
+    }
+    el.setAttribute('href', '#');
+    el.setAttribute('data-genui-blocked', 'true');
+    return false;
   }
   document.addEventListener('click', function (e) {
     if (e.defaultPrevented) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
     var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-    if (el) normalize(el);
-    // A link inside a BUTTON (or other clickable container) must not also
-    // trigger the parent's action: stop the bubble once we've normalized.
-    if (el) e.stopPropagation();
+    if (el) {
+      var ok = normalize(el);
+      if (!ok) e.preventDefault();
+      e.stopPropagation();
+    }
   }, true);
 })();
 </script>`;
