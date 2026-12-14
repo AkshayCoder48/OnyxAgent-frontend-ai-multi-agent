@@ -23,7 +23,7 @@
  *                                          .txt, or .json into Dexie.
  */
 
-import { inflateRawSync, strFromU8, unzipSync, unzlibSync } from "fflate";
+import { inflateSync, strFromU8, unzipSync, unzlibSync } from "fflate";
 
 export const CHAT_IMPORT_ACCEPT =
   ".md,.markdown,.pdf,.docx,.txt,.json,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,application/json";
@@ -338,7 +338,7 @@ function tryInflatePdfStream(raw: Uint8Array): Uint8Array | null {
     return unzlibSync(trimmed);
   } catch {
     try {
-      return inflateRawSync(trimmed);
+      return inflateSync(trimmed);
     } catch {
       return null;
     }
@@ -1261,7 +1261,7 @@ export async function importAllLocalData(
     }
   }
 
-  const userScopedTables: Array<[string, { put: (row: never) => Promise<unknown> }]> = [
+  const userScopedTables: Array<[string, { put: (row: never) => PromiseLike<unknown> }]> = [
     ["skills", db.skills],
     ["files", db.chat_files],
     ["mcpServers", db.mcp_servers],
@@ -1308,8 +1308,10 @@ export async function importAllLocalData(
         const segments = cleanPath.split("/").filter(Boolean);
         const filename = segments.pop() || "file";
         const subPath = segments.length > 0 ? `workspace/${segments.join("/")}` : "workspace";
-        const payload = entry.isBase64 ? base64ToBytes(entry.content) : entry.content;
-        await opfs.writeFile(userId, subPath, filename, payload as BufferSource | string);
+        const payload: Blob | string = entry.isBase64
+          ? new Blob([base64ToBytes(entry.content).slice().buffer as ArrayBuffer])
+          : entry.content;
+        await opfs.writeFile(userId, subPath, filename, payload);
         summary.opfsFiles++;
       } catch {}
     }

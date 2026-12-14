@@ -186,6 +186,17 @@ export function useMessageVirtualizer(
 
   const n = messages.length;
 
+  // Refs shared with the mount-once scroll/resize listeners below.
+  const lastPrefixRef = React.useRef(prefix);
+  lastPrefixRef.current = prefix;
+  const atBottomRef = React.useRef(true);
+  const lastWinRef = React.useRef<{ start: number; end: number; viewport: number; atBottom: boolean }>({
+    start: -1,
+    end: -1,
+    viewport: 0,
+    atBottom: true,
+  });
+
   // ── Scroll parent + listeners (mount-once) ──────────────────────────
   React.useEffect(() => {
     const list = listRef.current;
@@ -264,9 +275,7 @@ export function useMessageVirtualizer(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // OPEN-AT-BOTTOM helper: total content height + viewport at this moment.
-  const lastPrefixRef = React.useRef(prefix);
-  lastPrefixRef.current = prefix;
+  // OPEN-AT-BOTTOM helper uses lastPrefixRef declared above.
 
   // ── OPEN-AT-BOTTOM on conversation hydration ──────────────────────────
   // The thread's messages arrive ASYNCHRONOUSLY (Dexie fetch → store) —
@@ -294,7 +303,6 @@ export function useMessageVirtualizer(
   // messages APPEND and the user is within the last viewport-height of
   // the end, keep the window pinned to the last row (re-derive from the
   // END so the newest row is always mounted during a live stream).
-  const atBottomRef = React.useRef(true);
   React.useEffect(() => {
     const node = scrollParentRef.current;
     if (!node) return;
@@ -307,12 +315,6 @@ export function useMessageVirtualizer(
   const rowElsRef = React.useRef(new Map<number, HTMLElement>());
   const roRef = React.useRef<ResizeObserver | null>(null);
   const heightRafRef = React.useRef<number>(0);
-  const lastWinRef = React.useRef<{ start: number; end: number; viewport: number; atBottom: boolean }>({
-    start: -1,
-    end: -1,
-    viewport: 0,
-    atBottom: true,
-  });
 
   const measureRef = React.useCallback((index: number, el: HTMLElement | null) => {
     if (!roRef.current && typeof ResizeObserver !== "undefined") {

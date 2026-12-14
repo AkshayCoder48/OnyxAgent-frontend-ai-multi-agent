@@ -16,11 +16,11 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Check, FileText, ListTree, Loader2, X } from "lucide-react";
 import { useAuthStore, useChatStore, useConversationStore } from "@/stores";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
-import { deriveTimeline } from "@/lib/tool-timeline";
-import { friendlyStep, resolveEffectiveToolCall } from "@/lib/tool-labels";
-import { isComposioToolName } from "@/lib/composio/branding";
-import { useComposioBranding } from "@/hooks/use-composio-branding";
-import { ComposioToolBadge } from "@/components/chat/composio-tool-badge";
+import { deriveTimeline } from "@/lib/agent-tool-steps";
+import { friendlyStep } from "@/lib/agent-friendly-steps";
+import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
+import { isComposioToolName, useComposioBranding } from "@/lib/composio/branding";
+import { ComposioToolBadge } from "./tool-results/composio-branding";
 import {
   chipClass,
   DeltaChip,
