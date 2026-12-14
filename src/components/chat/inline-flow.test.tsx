@@ -154,12 +154,14 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     const h = header(container)!;
     expect(h).toBeTruthy();
     expect(h.getAttribute("aria-expanded")).toBe("false"); // auto-folded on settle
-    // The timeline rows stay mounted behind the fold.
-    expect(text).toContain("Searched the web");
+    // PERF: collapsed timeline rows are lazy-mounted (zero hidden tool cards
+    // until expanded) — expanding reveals them synchronously on click.
+    expect(text).not.toContain("Searched the web");
     expect(panel(container)!.getAttribute("data-open")).toBe("false");
     fireEvent.click(h);
     expect(h.getAttribute("aria-expanded")).toBe("true");
     expect(panel(container)!.getAttribute("data-open")).toBe("true");
+    expect(container.textContent ?? "").toContain("Searched the web");
     cleanup();
   });
 
@@ -218,6 +220,10 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
+    // Expand the lazy-mounted activity bar to inspect its chronological rows.
+    const h = header(container)!;
+    expect(h).toBeTruthy();
+    fireEvent.click(h);
     // MarkdownContent is next/dynamic (ssr:false) — wait for the chunk.
     await waitFor(() => {
       expect(container.textContent ?? "").toContain("Let me also read a page about it.");

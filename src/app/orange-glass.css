@@ -427,7 +427,6 @@ div.fixed.inset-y-0.bg-background {
   backdrop-filter: var(--og-bf-pop);
   box-shadow: var(--glass-shadow-2),
               inset 0 1.5px 0 var(--glass-edge-highlight);
-  animation: rise .8s cubic-bezier(.2,.7,.2,1) both;
 }
 
 /* Tooltips — small hero panes (§3.4: gets glass). */
@@ -594,6 +593,39 @@ input.bg-background:focus {
   .glass-card, .bg-card, .composer-dock { background: var(--glass-solid-fill); }
   [role="dialog"], [data-radix-popper-content-wrapper] > *, [role="tooltip"] { background: var(--glass-solid-fill); }
   button.bg-secondary, button.bg-background { background: var(--glass-solid-fill); }
+}
+
+/* ---- 12b · Mobile / touch GPU performance relief -------------------- */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  :root {
+    --og-bf-ctl: none;
+    --og-bf-card: none;
+    --og-bf-ogcard: none;
+    --og-bf-dock: none;
+    --og-bf-drawer: none;
+    --og-bf-hero: none;
+    --og-bf-pop: none;
+    --glass-blur-soft: none;
+    --glass-blur-frost: none;
+    --glass-blur-float: none;
+    --glass-blur-dock: none;
+  }
+  .glass-header, .conv-sidebar, .glass-strong,
+  div.fixed.inset-y-0.bg-background,
+  .glass-card, .bg-card, .composer-dock,
+  [role="dialog"], [data-radix-popper-content-wrapper] > *, [role="tooltip"],
+  button.bg-secondary, button.bg-background {
+    background: var(--glass-solid-fill);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  [role="dialog"]::after,
+  .glass-card::after {
+    display: none;
+  }
+  button, [role="button"], a {
+    touch-action: manipulation;
+  }
 }
 
 /* =========================================================================

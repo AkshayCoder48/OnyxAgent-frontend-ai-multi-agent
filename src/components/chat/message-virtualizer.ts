@@ -58,10 +58,17 @@ export function estimateMessageHeight(m: ChatMessage): number {
   }
   let h = 64;
   const parts = m.parts ?? [];
-  for (const p of parts) {
+  let lastActivityIdx = -1;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i]?.type !== "text") {
+      lastActivityIdx = i;
+      break;
+    }
+  }
+  if (lastActivityIdx >= 0) h += 48; // single collapsed ActivityBar row
+  for (let i = lastActivityIdx + 1; i < parts.length; i++) {
+    const p = parts[i];
     if (p?.type === "text") h += 80 + (p.content?.length ?? 0) * 0.22;
-    else if (p?.type === "tool") h += 64;
-    else h += 52; // thinking / reasoning (collapsed summary row)
   }
   if (parts.length === 0) h += 80 + (m.content?.length ?? 0) * 0.22;
   return clamp(h, 96, 3200);
@@ -145,7 +152,7 @@ export function useMessageVirtualizer(
   messages: ChatMessage[],
   opts: UseMessageVirtualizerOptions = {},
 ): UseMessageVirtualizerResult {
-  const overscan = opts.overscan ?? 8;
+  const overscan = opts.overscan ?? 3;
 
   // ── Inputs to the derived window ─────────────────────────────────────
   // ONE state object, updated ONLY by the scroll listener / observers.

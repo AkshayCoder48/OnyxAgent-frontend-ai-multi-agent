@@ -72,10 +72,19 @@ export const BorderBeam = ({
   const ref = React.useRef<HTMLDivElement | null>(null);
   const inView = useInView(ref, { amount: 0.1 });
   const reduced = useReducedMotion();
+  const [isMobileOrTouch, setIsMobileOrTouch] = React.useState(false);
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 767px), (hover: none) and (pointer: coarse)");
+    const update = () => setIsMobileOrTouch(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
 
-  // Reduced motion or off-screen: no beam at all (the container keeps its
+  // Reduced motion or mobile/touch: no beam at all (the container keeps its
   // normal border — the beam is purely decorative).
-  if (reduced) return null;
+  if (reduced || isMobileOrTouch) return null;
 
   return (
     <div

@@ -64,19 +64,42 @@ export function ShimmerLabel({
 
 /** Animated disclosure panel — animates between 0 and measured height WITH a
  * soft opacity fade (the `.mb-collapse` utility from the Terra motion system:
- * grid-template-rows 0fr→1fr + opacity + visibility). */
+ * grid-template-rows 0fr→1fr + opacity + visibility).
+ *
+ * PERF: when `unmountWhenClosed` is true, collapsed panels mount ZERO inner
+ * DOM nodes (and never invoke `renderContent`) until opened, then unmount
+ * shortly after the 220ms collapse transition finishes. */
 export function CollapsePanel({
   open,
   children,
+  renderContent,
+  unmountWhenClosed = false,
   className,
 }: {
   open: boolean;
-  children: React.ReactNode;
+  children?: React.ReactNode;
+  renderContent?: () => React.ReactNode;
+  unmountWhenClosed?: boolean;
   className?: string;
 }) {
+  const [mounted, setMounted] = React.useState(open);
+  React.useEffect(() => {
+    if (!unmountWhenClosed) return;
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    const t = window.setTimeout(() => setMounted(false), 260);
+    return () => window.clearTimeout(t);
+  }, [open, unmountWhenClosed]);
+
+  const shouldRender = !unmountWhenClosed || open || mounted;
+
   return (
     <div className={cn("mb-collapse", className)} data-open={open} aria-hidden={!open}>
-      <div className="min-h-0 overflow-hidden">{children}</div>
+      <div className="min-h-0 overflow-hidden">
+        {shouldRender ? (renderContent ? renderContent() : children) : null}
+      </div>
     </div>
   );
 }

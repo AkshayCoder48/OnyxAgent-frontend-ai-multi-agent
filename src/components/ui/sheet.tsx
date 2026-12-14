@@ -19,7 +19,7 @@ import { X } from "lucide-react";
  */
 
 /** Exit duration — matches the `duration-300` on the drawer + scrim. */
-const SHEET_EXIT_MS = 300;
+const SHEET_EXIT_MS = 220;
 
 /** True while the sheet is playing its closing animation. */
 const SheetClosingContext = React.createContext(false);
@@ -128,7 +128,7 @@ export function Sheet({
         <div
           className={cn(
             "fixed inset-0",
-            closing ? "animate-out fade-out duration-300" : "animate-in fade-in duration-300",
+            closing ? "animate-out fade-out duration-200 will-change-[opacity]" : "animate-in fade-in duration-200 will-change-[opacity]",
           )}
           style={{ backgroundColor: "var(--glass-scrim)" }}
           onClick={() => onOpenChange(false)}
@@ -145,10 +145,10 @@ export function SheetContent({ children, className, side = "left" }: SheetConten
   return (
     <div
       className={cn(
-        "bg-background fixed inset-y-0 z-50 flex w-72 flex-col shadow-lg",
+        "bg-background fixed inset-y-0 z-50 flex w-72 flex-col shadow-lg transform-gpu will-change-transform [contain:layout_paint_style]",
         closing
-          ? `animate-out duration-300 ${side === "left" ? "slide-out-to-left left-0" : "slide-out-to-right right-0"}`
-          : `animate-in duration-300 ${side === "left" ? "slide-in-from-left left-0" : "slide-in-from-right right-0"}`,
+          ? `animate-out duration-200 ${side === "left" ? "slide-out-to-left left-0" : "slide-out-to-right right-0"}`
+          : `animate-in duration-200 ${side === "left" ? "slide-in-from-left left-0" : "slide-in-from-right right-0"}`,
         className,
       )}
     >

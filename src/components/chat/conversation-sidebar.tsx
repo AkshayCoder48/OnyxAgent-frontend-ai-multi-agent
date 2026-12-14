@@ -129,7 +129,17 @@ const ConversationItem = memo(function ConversationItem({
   // The menu now portals to document.body with fixed coordinates measured
   // from the button's rect: never clipped, always opaque, always on top.
   const [showMenu, setShowMenu] = useState(false);
+  const [menuMounted, setMenuMounted] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
+  useEffect(() => {
+    if (showMenu) {
+      setMenuMounted(true);
+      return;
+    }
+    if (!menuMounted) return;
+    const t = window.setTimeout(() => setMenuMounted(false), 180);
+    return () => window.clearTimeout(t);
+  }, [showMenu, menuMounted]);
   const menuBtnRef = useRef<HTMLButtonElement | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editTitle, setEditTitle] = useState(conversation.title || "");
@@ -295,6 +305,7 @@ const ConversationItem = memo(function ConversationItem({
             the app's framer-motion system). Renders outside the sidebar's
             clipping scroll container. */}
         {typeof document !== "undefined" &&
+          (showMenu || menuMounted) &&
           createPortal(
             <AnimatePresence>
               {showMenu && (
@@ -375,7 +386,7 @@ interface ConversationListProps {
   onLoadMore?: () => void;
 }
 
-function ConversationList({
+const ConversationList = memo(function ConversationList({
   conversations = [],
   currentConversationId,
   isLoading,
@@ -624,15 +635,26 @@ function ConversationList({
       )}
     </>
   );
-}
+});
 
 interface ConversationSidebarProps {
   className?: string;
 }
 
-export function ConversationSidebar({ className }: ConversationSidebarProps) {
+export const ConversationSidebar = memo(function ConversationSidebar({ className }: ConversationSidebarProps) {
   const t = useTranslations("chat");
   const router = useRouter();
+  // Viewport gate: never mount a hidden duplicate desktop <ConversationList />
+  // while on mobile (<768px), and never mount the mobile <Sheet /> on desktop.
+  const [isDesktop, setIsDesktop] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const update = () => setIsDesktop(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
   // Collapse state lives in the chat-sidebar store (not local state) so the
   // workspace layout (ChatPage) can auto-collapse the rail to its icon form
   // when a right-hand panel needs the horizontal space. SELECTOR-based
@@ -731,18 +753,32 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
     [renameConversation],
   );
 
-  const listProps = {
-    conversations: generalConversations,
-    currentConversationId,
-    isLoading,
-    onSelect: selectConversation,
-    onDelete: handleDelete,
-    onArchive: archiveConversation,
-    onUnarchive: unarchiveConversation,
-    onRename: handleRename,
-    onNewChat: startNewChat,
-    onLoadMore: fetchMoreConversations,
-  };
+  const listProps = useMemo(
+    () => ({
+      conversations: generalConversations,
+      currentConversationId,
+      isLoading,
+      onSelect: selectConversation,
+      onDelete: handleDelete,
+      onArchive: archiveConversation,
+      onUnarchive: unarchiveConversation,
+      onRename: handleRename,
+      onNewChat: startNewChat,
+      onLoadMore: fetchMoreConversations,
+    }),
+    [
+      generalConversations,
+      currentConversationId,
+      isLoading,
+      selectConversation,
+      handleDelete,
+      archiveConversation,
+      unarchiveConversation,
+      handleRename,
+      startNewChat,
+      fetchMoreConversations,
+    ],
+  );
 
   // ── ANIMATED COLLAPSE/EXPAND (user request: "the chat sidebar appears
   // suddenly — copy the other sidebars' animation"). Same motion language
@@ -850,7 +886,7 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
               <ChevronLeft className="h-4 w-4" aria-hidden />
             </Button>
           </div>
-          <ConversationList {...listProps} />
+          {isDesktop !== false && <ConversationList {...listProps} />}
           {/* Account row pinned to the base (Terra spec): ink initial avatar +
               name + plan + gear. */}
           <div className="flex shrink-0 items-center gap-2.5 border-t px-3 py-2.5">
@@ -938,6 +974,7 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
           opened on mobile it stays mounted (hidden) after every close, so
           re-opens are instant instead of remounting the whole conversation
           list + framer-motion rows on every tap. */}
+      {isDesktop !== true && (
       <Sheet open={isOpen} onOpenChange={close} keepMountedOnceOpen>
         <SheetContent side="left" className="w-80 p-0 flex flex-col bg-secondary">
           <SheetHeader className="h-12 shrink-0 px-4">
@@ -984,9 +1021,10 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
           </div>
         </SheetContent>
       </Sheet>
+      )}
     </>
   );
-}
+});
 
 function ViewTab({
   label,

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  memo,
   startTransition,
   useCallback,
   useEffect,
@@ -152,7 +153,7 @@ interface DockedPanelProps {
   keepAlive?: boolean;
 }
 
-export function DockedPanel({
+export const DockedPanel = memo(function DockedPanel({
   id,
   label,
   open,
@@ -329,4 +330,4 @@ export function DockedPanel({
       )}
     </>
   );
-}
+});

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useChat } from "@/hooks";
@@ -340,7 +340,7 @@ function useChatScrollController(
  * status line appears with the first generated part.
  */
 
-export function ChatContainer(
+export const ChatContainer = memo(function ChatContainer(
   { onOpenSettings }: { onOpenSettings?: () => void } = {},
 ) {
   // SELECTOR-BASED SUBSCRIPTIONS (render isolation — the previous
@@ -897,7 +897,7 @@ export function ChatContainer(
       isLoadingEarlier={isLoadingEarlier}
     />
   );
-}
+});
 
 interface ChatUIProps {
   messages: import("@/types").ChatMessage[];

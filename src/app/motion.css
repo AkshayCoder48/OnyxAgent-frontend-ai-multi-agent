@@ -99,6 +99,15 @@
   animation: mb-row-in 220ms var(--ease-enter) 40ms backwards;
 }
 
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .mb-collapse[data-open="true"] > * {
+    animation: none;
+  }
+  .mb-stagger > * {
+    animation-delay: 0ms !important;
+  }
+}
+
 /* ---- 4 · Press feedback (spec §8 — tactile, restrained) --------------
    Compression on activation for the primary touch targets. Pure
    transform: compositor-only, zero layout. */

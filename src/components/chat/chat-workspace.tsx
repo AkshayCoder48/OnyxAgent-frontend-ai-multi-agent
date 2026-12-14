@@ -309,19 +309,18 @@ export function ChatWorkspace() {
     }
   }, [activeDockedPanel, viewportWidth, convCollapsed, collapseConv, expandConv]);
 
-  const toggleSidePanel = (panel: Exclude<SidePanel, null>) => {
-    const wasVisible =
-      panel === "platforms"
-        ? platformsOpen
-        : panel === "files"
-          ? filesOpen
-          : panel === "timeline"
-            ? timelineOpen
-            : panel === "knowledge"
-              ? knowledgeOpen
-              : logsOpen;
-    setSidePanel(wasVisible ? null : panel);
-  };
+  const closeSidePanel = useCallback(() => setSidePanel(null), []);
+
+  const toggleSidePanel = useCallback(
+    (panel: Exclude<SidePanel, null>) => {
+      setSidePanel((cur) => {
+        const wasVisible =
+          panel === "platforms" ? cur === "platforms" && composioConnected : cur === panel;
+        return wasVisible ? null : panel;
+      });
+    },
+    [composioConnected],
+  );
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -472,7 +471,7 @@ export function ChatWorkspace() {
         id="kb-panel"
         label="Knowledge Base"
         open={knowledgeOpen}
-        onClose={() => setSidePanel(null)}
+        onClose={closeSidePanel}
         storageKey="kb-sidebar-width"
         defaultWidth={380}
         minWidth={300}
@@ -488,7 +487,7 @@ export function ChatWorkspace() {
         id="platforms-panel"
         label="Platforms"
         open={platformsOpen}
-        onClose={() => setSidePanel(null)}
+        onClose={closeSidePanel}
         storageKey="platforms-sidebar-width"
         defaultWidth={360}
         minWidth={280}
@@ -503,7 +502,7 @@ export function ChatWorkspace() {
         id="files-panel"
         label="Files"
         open={filesOpen}
-        onClose={() => setSidePanel(null)}
+        onClose={closeSidePanel}
         storageKey="file-sidebar-width"
         defaultWidth={320}
         minWidth={240}
@@ -518,7 +517,7 @@ export function ChatWorkspace() {
         id="logs-panel"
         label="Error logs"
         open={logsOpen}
-        onClose={() => setSidePanel(null)}
+        onClose={closeSidePanel}
         storageKey="logs-sidebar-width"
         defaultWidth={420}
         minWidth={320}
@@ -552,14 +551,14 @@ export function ChatWorkspace() {
         id="timeline-panel"
         label="Tool timeline"
         open={timelineOpen}
-        onClose={() => setSidePanel(null)}
+        onClose={closeSidePanel}
         storageKey="timeline-sidebar-width"
         defaultWidth={340}
         minWidth={280}
         maxWidth={600}
         sheetClassName="w-[85vw] max-w-sm"
       >
-        <TimelineSidebar onClose={() => setSidePanel(null)} />
+        <TimelineSidebar onClose={closeSidePanel} />
       </DockedPanel>
 
     </div>

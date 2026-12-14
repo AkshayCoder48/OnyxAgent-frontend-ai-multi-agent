@@ -1398,13 +1398,15 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                     toolCalls={legacyToolCalls}
                     toolUnitCount={countToolUnits(legacyToolCalls)}
-                  >
-                    {legacyActivity.map((it) => (
-                      <React.Fragment key={it.partId}>
-                        {renderItem(it)}
-                      </React.Fragment>
-                    ))}
-                  </ActivityBar>
+                    totalItems={legacyActivity.length}
+                    renderContent={(limit) =>
+                      legacyActivity.slice(0, limit).map((it) => (
+                        <React.Fragment key={it.partId}>
+                          {renderItem(it)}
+                        </React.Fragment>
+                      ))
+                    }
+                  />
                 )}
                 {isUser && editingUser ? (
                   <UserMessageEditor
@@ -1487,13 +1489,15 @@ export const MessageItem = React.memo(function MessageItem({
                   message={message}
                   toolCalls={toolCallsForBar}
                   toolUnitCount={countToolUnits(toolCallsForBar)}
-                >
-                  {barChildrenItems.map((it) => (
-                    <React.Fragment key={it.partId}>
-                      {renderItem(it)}
-                    </React.Fragment>
-                  ))}
-                </ActivityBar>
+                  totalItems={barChildrenItems.length}
+                  renderContent={(limit) =>
+                    barChildrenItems.slice(0, limit).map((it) => (
+                      <React.Fragment key={it.partId}>
+                        {renderItem(it)}
+                      </React.Fragment>
+                    ))
+                  }
+                />
               )}
               {/* The answer texts, in order, after the bar. */}
               {answerItems.map((it) => (

@@ -620,43 +620,47 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
       {/* ROW DETAILS (Task 24) — the whole row toggles this disclosure:
           tool name · status · duration · arguments · output. Same anatomy
           as the technical row's expanded panel, in friendly-mode clothes. */}
-      <CollapsePanel open={detailsOpen}>
-        <div className="px-1.5 pb-2 sm:px-2">
-          {runPythonAnswer && (
-            <p className="text-foreground/80 px-0.5 pb-2 pt-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap">
-              {runPythonAnswer.length > 600
-                ? `${runPythonAnswer.slice(0, 600).trimEnd()}…`
-                : runPythonAnswer}
-            </p>
-          )}
-          <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-foreground/10 pb-1.5">
-            <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/55">
-              {toolCall.name || "tool"}
-            </span>
-            {isError ? (
-              <span className="text-[11px] font-medium text-destructive">Failed</span>
-            ) : isCompleted ? (
-              <span className="text-[11px] font-medium text-[var(--tool-ok)]">
-                Completed
+      <CollapsePanel
+        open={detailsOpen}
+        unmountWhenClosed
+        renderContent={() => (
+          <div className="px-1.5 pb-2 sm:px-2">
+            {runPythonAnswer && (
+              <p className="text-foreground/80 px-0.5 pb-2 pt-1 text-[13px] leading-relaxed break-words whitespace-pre-wrap">
+                {runPythonAnswer.length > 600
+                  ? `${runPythonAnswer.slice(0, 600).trimEnd()}…`
+                  : runPythonAnswer}
+              </p>
+            )}
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-foreground/10 pb-1.5">
+              <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/55">
+                {toolCall.name || "tool"}
               </span>
-            ) : null}
-            <ToolDurationBadge
-              startedAt={toolCall.startedAt}
-              endedAt={toolCall.endedAt}
+              {isError ? (
+                <span className="text-[11px] font-medium text-destructive">Failed</span>
+              ) : isCompleted ? (
+                <span className="text-[11px] font-medium text-[var(--tool-ok)]">
+                  Completed
+                </span>
+              ) : null}
+              <ToolDurationBadge
+                startedAt={toolCall.startedAt}
+                endedAt={toolCall.endedAt}
+              />
+            </div>
+            <GenericToolResult
+              toolCall={toolCall}
+              resultText={
+                toolCall.result !== undefined
+                  ? typeof toolCall.result === "string"
+                    ? toolCall.result
+                    : JSON.stringify(toolCall.result, null, 2)
+                  : ""
+              }
             />
           </div>
-          <GenericToolResult
-            toolCall={toolCall}
-            resultText={
-              toolCall.result !== undefined
-                ? typeof toolCall.result === "string"
-                  ? toolCall.result
-                  : JSON.stringify(toolCall.result, null, 2)
-                : ""
-            }
-          />
-        </div>
-      </CollapsePanel>
+        )}
+      />
     </div>
   );
 }
@@ -812,12 +816,12 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     : null;
   const displayHint = composioArgHint ?? inputHint ?? settledHint;
 
-  const resultText =
-    toolCall.result !== undefined
-      ? typeof toolCall.result === "string"
-        ? toolCall.result
-        : JSON.stringify(toolCall.result, null, 2)
-      : "";
+  const resultText = useMemo(() => {
+    if (!expanded || toolCall.result === undefined) return "";
+    return typeof toolCall.result === "string"
+      ? toolCall.result
+      : JSON.stringify(toolCall.result, null, 2);
+  }, [expanded, toolCall.result]);
 
   const isDateTime =
     (toolCall.name === "get_current_datetime" || toolCall.name === "current_datetime") &&
@@ -1273,8 +1277,11 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
       {/* Disclosure panel — the ARGUMENTS/OUTPUT and every specialized
           renderer live behind the simple line. Height animates open/closed
           via the CollapsePanel grid trick. */}
-      <CollapsePanel open={expanded}>
-        <div className="px-1.5 pt-0.5 pb-2 sm:px-2">
+      <CollapsePanel
+        open={expanded}
+        unmountWhenClosed
+        renderContent={() => (
+          <div className="px-1.5 pt-0.5 pb-2 sm:px-2">
           {/* DETAILS HEADER (Task 24 spec: tool name · status · duration,
               with the raw/formatted toggle INSIDE the details — never on
               the row). Errors surface their status here too. */}
@@ -1391,8 +1398,9 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             // card shows exactly what went in and what came out.
             <GenericToolResult toolCall={toolCall} resultText={resultText} />
           )}
-        </div>
-      </CollapsePanel>
+          </div>
+        )}
+      />
     </div>
   );
 }

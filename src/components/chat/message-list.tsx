@@ -150,7 +150,7 @@ function hasResearchPart(message: ChatMessage): boolean {
 // falls back to rendering ALL rows (the pre-virtualization behavior), so
 // tests and non-DOM environments are unaffected.
 
-export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
+export const MessageList = React.memo(function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
   const groupPositions = useGroupPositions(messages);
   const setQuote = useQuoteStore((s) => s.setQuote);
   // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
@@ -270,4 +270,4 @@ export function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserM
       )}
     </div>
   );
-}
+});

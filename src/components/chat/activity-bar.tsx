@@ -128,6 +128,8 @@ function isLive(message: ChatMessage, toolCalls: readonly ToolCall[]): boolean {
   );
 }
 
+const ACTIVITY_PAGE_SIZE = 40;
+
 interface ActivityBarProps {
   message: ChatMessage;
   /** The message's tool calls in order (unit counting mirrors the rows the
@@ -136,15 +138,24 @@ interface ActivityBarProps {
   /** Count of tool UNITS (browser runs folded to one) — supplied by the
    *  caller which already runs mapBrowserRunStarts. */
   toolUnitCount: number;
-  /** The chronological timeline rows (thinking + tool cards). */
-  children: React.ReactNode;
+  /** Optional eager children (backwards-compatible). Prefer `renderContent`
+   *  so collapsed bars avoid constructing heavy subtrees on every render. */
+  children?: React.ReactNode;
+  /** Lazy renderer called ONLY while the bar is expanded (or playing its
+   *  brief collapse animation). Receives `visibleLimit` for incremental
+   *  windowing on 100+ tool turns so expanding on mobile stays instant. */
+  renderContent?: (visibleLimit: number) => React.ReactNode;
+  /** Total chronological items available to `renderContent`. */
+  totalItems?: number;
 }
 
-export function ActivityBar({
+export const ActivityBar = React.memo(function ActivityBar({
   message,
   toolCalls,
   toolUnitCount,
   children,
+  renderContent,
+  totalItems,
 }: ActivityBarProps) {
   const streaming = Boolean(message.isStreaming);
   const live = isLive(message, toolCalls);
@@ -209,6 +220,7 @@ export function ActivityBar({
   // exception stays the approval gate below: an interactive approval card
   // must never hide behind the summary row.
   const [open, setOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(ACTIVITY_PAGE_SIZE);
 
   // The approval gate is the ONE state that never folds (an interactive
   // approval card must not hide behind the summary row): while any call
@@ -217,6 +229,9 @@ export function ActivityBar({
     (tc) => tc.status === "awaiting_approval",
   );
   const panelOpen = approvalGated || open;
+  const effectiveLimit = approvalGated && totalItems ? totalItems : visibleLimit;
+  const remainingItems =
+    typeof totalItems === "number" ? Math.max(0, totalItems - effectiveLimit) : 0;
 
   const failed = !streaming && (message.generation?.failed || message.generation?.stopped || false);
 
@@ -269,13 +284,39 @@ export function ActivityBar({
         />
       </div>
 
-      {/* The folded timeline — height + fade disclosure; rows stay mounted
-          so the expand/collapse transition is smooth. COLLAPSED BY DEFAULT
-          (user directive 2026-11-27): only the user's click opens it; the
-          approval gate pins it open. */}
-      <CollapsePanel open={panelOpen}>
-        <div className="mb-stagger space-y-0 pt-0.5">{children}</div>
-      </CollapsePanel>
+      {/* The folded timeline — lazy-mounted height + fade disclosure so
+          collapsed 100-tool turns keep ZERO hidden tool cards in the DOM.
+          COLLAPSED BY DEFAULT (user directive 2026-11-27): only the user's
+          click opens it; the approval gate pins it open. */}
+      <CollapsePanel
+        open={panelOpen}
+        unmountWhenClosed
+        renderContent={() => (
+          <div className="mb-stagger space-y-0 pt-0.5">
+            {renderContent ? renderContent(effectiveLimit) : children}
+            {remainingItems > 0 && (
+              <div className="flex items-center gap-2 px-1 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((n) => n + ACTIVITY_PAGE_SIZE)}
+                  className="text-muted-foreground hover:text-foreground hover:bg-accent/50 rounded-md border border-border/60 px-2.5 py-1 text-xs font-medium transition-colors"
+                >
+                  Show {Math.min(ACTIVITY_PAGE_SIZE, remainingItems)} more ({remainingItems} remaining)
+                </button>
+                {remainingItems > ACTIVITY_PAGE_SIZE && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit(totalItems ?? effectiveLimit + remainingItems)}
+                    className="text-muted-foreground/80 hover:text-foreground px-1.5 py-1 text-xs transition-colors"
+                  >
+                    Show all
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      />
     </div>
   );
-}
+});
