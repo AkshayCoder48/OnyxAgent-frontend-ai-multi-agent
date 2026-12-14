@@ -22,6 +22,7 @@ import {
 } from "recharts";
 
 import type { ChartSpec } from "@/types";
+import { normalizeChartSpec } from "./chart-message";
 
 // Neutral, brand-leaning defaults. The agent can override per-series colors
 // or the whole palette via spec.style.palette.
@@ -88,10 +89,23 @@ function compact(value: unknown): string {
  */
 export const ChartMessage = memo(ChartMessageInner);
 
-function ChartMessageInner({ spec }: { spec: ChartSpec }) {
+const SAFE_EMPTY_SPEC: ChartSpec = {
+  kind: "chart",
+  chart_type: "line",
+  title: "Chart",
+  data: [],
+  x_key: "x",
+  series: [],
+  style: {},
+};
+
+function ChartMessageInner({ spec: rawSpec }: { spec: ChartSpec }) {
+  const spec = useMemo(() => normalizeChartSpec(rawSpec) ?? SAFE_EMPTY_SPEC, [rawSpec]);
   const palette = useMemo(
     () =>
-      spec.style?.palette && spec.style.palette.length > 0 ? spec.style.palette : DEFAULT_PALETTE,
+      Array.isArray(spec.style?.palette) && spec.style.palette.length > 0
+        ? spec.style.palette
+        : DEFAULT_PALETTE,
     [spec.style],
   );
 
@@ -406,6 +420,15 @@ function ChartMessageInner({ spec }: { spec: ChartSpec }) {
         );
     }
   };
+
+  if (spec.data.length === 0 || spec.series.length === 0) {
+    return (
+      <div className="bg-card overflow-hidden rounded-xl border p-3 sm:p-4">
+        <p className="text-foreground mb-1 text-sm font-semibold">{spec.title}</p>
+        <p className="text-muted-foreground text-xs">No plottable chart data available.</p>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-card overflow-hidden rounded-xl border p-3 sm:p-4">
