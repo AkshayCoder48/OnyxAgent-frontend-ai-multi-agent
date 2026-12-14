@@ -162,6 +162,11 @@ export function ChatWorkspace() {
     useActivityBarStore.getState().closeAll();
   }, [currentConversationId]);
 
+  // Export conversation dialog (PRD §12) — opened from the chat top bar.
+  const [exportOpen, setExportOpen] = useState(false);
+  const importChatInputRef = useRef<HTMLInputElement>(null);
+  const queryClient = useQueryClient();
+
   const handleImportChat = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(e.target.files ?? []);
@@ -226,11 +231,6 @@ export function ChatWorkspace() {
     if (!prewarmAuthResolved) return; // wait for auth — the key is per-user
     void prewarmSandbox({ userId: prewarmUserId });
   }, [prewarmAuthResolved, prewarmUserId]);
-
-  // Export conversation dialog (PRD §12) — opened from the chat top bar.
-  const [exportOpen, setExportOpen] = useState(false);
-  const importChatInputRef = useRef<HTMLInputElement>(null);
-  const queryClient = useQueryClient();
 
   // ── LEGACY GUARD ────────────────────────────────────────────────────────
   // OnyxCode (Code Mode) is gone. If the store still points at a legacy
