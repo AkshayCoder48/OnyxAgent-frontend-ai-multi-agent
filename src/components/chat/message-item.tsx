@@ -49,7 +49,6 @@ import {
 } from "@/components/ui/dialog";
 import { stripUploadTags } from "@/lib/uploads/registry";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
-import { ExecSummaryCard } from "@/components/chat/exec-summary-card";
 
 /**
  * Extract + validate GenUI nodes from a message's full text (content + parts).
@@ -680,11 +679,6 @@ function AssistantMessageActions({
 
   return (
     <div className="relative -ml-1">
-      {/* TASK PREVIEW + SEE RAW — only on messages landed from a background
-          execution (the exec_summary part); purely conversational turns
-          render nothing here. */}
-      {message.execSummary ? <ExecSummaryCard message={message} /> : null}
-
       <MessageActions
         copied={copied}
         reaction={reaction}
