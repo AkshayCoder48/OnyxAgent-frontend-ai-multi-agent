@@ -19,6 +19,15 @@ export interface Conversation {
    *  conversation keeps its project association across navigation and
    *  refreshes. */
   project_id?: string | null;
+  /** Hidden Chat visibility flag: when true, excluded from regular chat
+   *  history, global search, and recent-activity suggestions while staying
+   *  saved under its original id for the Hidden Chats section. */
+  is_hidden?: boolean;
+  /** Timestamp when the conversation was hidden (cleared when unhidden). */
+  hidden_at?: string | null;
+  /** Temporary Chat flag: session-scoped conversation excluded from regular
+   *  chat history, Hidden Chats, and global search; cleared when discarded. */
+  is_temporary?: boolean;
 }
 
 export interface ConversationMessage {

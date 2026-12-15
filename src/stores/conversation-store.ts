@@ -56,6 +56,11 @@ interface ConversationState {
   /** Mark the window as exhausted (no older rows) — hides the button. */
   setHasOlderMessages: (hasOlder: boolean) => void;
   setLoadingEarlier: (loading: boolean) => void;
+  /** Temporary Chat session flag: true while the active chat is a Temporary
+   *  Chat (before or after first message creation). Cleared on normal new chat
+   *  or when selecting a non-temporary conversation. */
+  isTemporaryMode: boolean;
+  setTemporaryMode: (temporary: boolean) => void;
 }
 
 /**
@@ -84,6 +89,7 @@ const initialState = {
   error: null as string | null,
   hasOlderMessages: false,
   isLoadingEarlier: false,
+  isTemporaryMode: false,
 };
 
 export const useConversationStore = create<ConversationState>((set) => ({
@@ -182,6 +188,8 @@ export const useConversationStore = create<ConversationState>((set) => ({
   setHasOlderMessages: (hasOlder) => set({ hasOlderMessages: hasOlder }),
 
   setLoadingEarlier: (loading) => set({ isLoadingEarlier: loading }),
+
+  setTemporaryMode: (temporary) => set({ isTemporaryMode: temporary }),
 
   setLoading: (loading) => set({ isLoading: loading }),
 

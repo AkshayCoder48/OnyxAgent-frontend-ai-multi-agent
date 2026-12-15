@@ -9,7 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { CHAT_IMPORT_ACCEPT, importChatFileToDb } from "@/lib/import/chat-import";
 import { useConversations } from "@/hooks";
-import { useAuthStore } from "@/stores";
+import { useAuthStore, useConversationStore } from "@/stores";
 import { Button, Skeleton } from "@/components/ui";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetClose } from "@/components/ui";
 import { useResizableSidebar } from "@/components/ui/resize-handle";
@@ -22,8 +22,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  EyeOff,
   LibraryBig,
   MessageSquare,
+  MessageSquareDashed,
   MoreVertical,
   Pencil,
   Search,
@@ -41,6 +43,7 @@ import {
 } from "@/lib/chat-events";
 import { ShareDialog } from "./share-dialog";
 import { RunningExecutionsSection } from "./running-executions";
+import { HiddenChatsDialog } from "./hidden-chats-dialog";
 import { ExportDialog } from "@/components/export/export-dialog";
 import { ProjectSection, useGeneralConversations } from "@/components/projects/project-section";
 // SEMANTIC SEARCH (Task 2-b) — the "Search all messages" affordance opens the
@@ -109,6 +112,7 @@ interface ConversationItemProps {
   onDelete: (id: string) => void;
   onArchive: (id: string) => void;
   onUnarchive: (id: string) => void;
+  onHide: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onShare: (id: string) => void;
   onExport: (id: string) => void;
@@ -121,6 +125,7 @@ const ConversationItem = memo(function ConversationItem({
   onDelete,
   onArchive,
   onUnarchive,
+  onHide,
   onRename,
   onShare,
   onExport,
@@ -175,7 +180,7 @@ const ConversationItem = memo(function ConversationItem({
       return;
     }
     const MENU_W = 176; // w-44
-    const MENU_H = 264; // 5 items ≈ 5×48 + padding
+    const MENU_H = 312; // 6 items ≈ 6×48 + padding
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let left = rect.right - MENU_W;
@@ -229,6 +234,7 @@ const ConversationItem = memo(function ConversationItem({
         { key: "rename", icon: Pencil, label: t("rename"), run: () => setIsEditing(true) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
+        { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
         { key: "restore", icon: ArchiveRestore, label: "Restore", run: () => onUnarchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ]
@@ -236,6 +242,7 @@ const ConversationItem = memo(function ConversationItem({
         { key: "rename", icon: Pencil, label: t("rename"), run: () => setIsEditing(true) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
+        { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
         { key: "archive", icon: Archive, label: t("archive"), run: () => onArchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ];
@@ -378,28 +385,38 @@ type ConversationView = "active" | "archived";
 
 interface ConversationListProps {
   conversations: Conversation[];
+  hiddenConversations: Conversation[];
   currentConversationId: string | null;
+  isTemporaryMode: boolean;
   isLoading: boolean;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
   onArchive: (id: string) => void;
   onUnarchive: (id: string) => void;
+  onHide: (id: string) => void;
+  onUnhide: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onNewChat: () => void;
+  onTemporaryChat: () => void;
   onNavigate?: () => void;
   onLoadMore?: () => void;
 }
 
 const ConversationList = memo(function ConversationList({
   conversations = [],
+  hiddenConversations = [],
   currentConversationId,
+  isTemporaryMode,
   isLoading,
   onSelect,
   onDelete,
   onArchive,
   onUnarchive,
+  onHide,
+  onUnhide,
   onRename,
   onNewChat,
+  onTemporaryChat,
   onNavigate,
   onLoadMore,
 }: ConversationListProps) {
@@ -407,6 +424,7 @@ const ConversationList = memo(function ConversationList({
   const [view, setView] = useState<ConversationView>("active");
   const [shareConversationId, setShareConversationId] = useState<string | null>(null);
   const [exportConversationId, setExportConversationId] = useState<string | null>(null);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [importingChat, setImportingChat] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -503,11 +521,21 @@ const ConversationList = memo(function ConversationList({
     onNavigate?.();
   };
 
+  const handleTemporaryChat = () => {
+    onTemporaryChat();
+    onNavigate?.();
+  };
+
+  const hiddenConversationIds = useMemo(
+    () => new Set(hiddenConversations.map((c) => c.id)),
+    [hiddenConversations],
+  );
+
   const isArchivedView = view === "archived";
 
   return (
     <>
-      {/* Terracotta "New conversation" button + compact "Import chat" button. */}
+      {/* Terracotta "New conversation" button + Temporary Chat + compact "Import chat". */}
       <div className="flex items-center gap-1.5 px-3 pt-3 pb-2">
         <button
           type="button"
@@ -521,6 +549,21 @@ const ConversationList = memo(function ConversationList({
           <kbd className="text-primary-foreground/70 shrink-0 font-mono text-[10px] tracking-wider">
             ⌘N
           </kbd>
+        </button>
+        <button
+          type="button"
+          onClick={handleTemporaryChat}
+          title="Temporary Chat (not saved to history)"
+          aria-label="Temporary Chat"
+          aria-pressed={isTemporaryMode}
+          className={cn(
+            "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors",
+            isTemporaryMode
+              ? "border-primary/60 bg-primary/12 text-primary"
+              : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+          )}
+        >
+          <MessageSquareDashed className="h-4 w-4" aria-hidden />
         </button>
         <button
           type="button"
@@ -547,6 +590,7 @@ const ConversationList = memo(function ConversationList({
           re-subscribes the chat UI to the execution's live store. */}
       <RunningExecutionsSection
         conversations={all}
+        hiddenConversationIds={hiddenConversationIds}
         currentConversationId={currentConversationId}
         onSelect={(id) => handleSelect(id)}
       />
@@ -581,7 +625,7 @@ const ConversationList = memo(function ConversationList({
         </div>
       </div>
 
-      <div className="px-3 pb-2">
+      <div className="space-y-1.5 px-3 pb-2">
         <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
           <ViewTab
             label="Active"
@@ -596,6 +640,23 @@ const ConversationList = memo(function ConversationList({
             onClick={() => setView("archived")}
           />
         </div>
+        {/* Dedicated Hidden Chats entry inside chat management */}
+        <button
+          type="button"
+          onClick={() => setHiddenOpen(true)}
+          className="border-border/60 bg-background/70 text-muted-foreground hover:bg-accent/70 hover:text-foreground flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+          aria-label="Open Hidden Chats"
+        >
+          <span className="inline-flex items-center gap-2">
+            <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span>Hidden Chats</span>
+          </span>
+          {hiddenConversations.length > 0 && (
+            <span className="bg-muted text-foreground/75 rounded-md px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
+              {hiddenConversations.length}
+            </span>
+          )}
+        </button>
       </div>
 
       <div
@@ -669,6 +730,7 @@ const ConversationList = memo(function ConversationList({
                         onDelete={onDelete}
                         onArchive={onArchive}
                         onUnarchive={onUnarchive}
+                        onHide={onHide}
                         onRename={onRename}
                         onShare={handleShare}
                         onExport={handleExport}
@@ -681,6 +743,15 @@ const ConversationList = memo(function ConversationList({
           </div>
         )}
       </div>
+      <HiddenChatsDialog
+        open={hiddenOpen}
+        onOpenChange={setHiddenOpen}
+        hiddenConversations={hiddenConversations}
+        currentConversationId={currentConversationId}
+        onSelect={handleSelect}
+        onUnhide={onUnhide}
+        onDelete={onDelete}
+      />
       {shareConversationId && (
         <ShareDialog
           conversationId={shareConversationId}
@@ -739,6 +810,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
     450,
   );
   const {
+    hiddenConversations,
     currentConversationId,
     isLoading,
     fetchConversations,
@@ -747,9 +819,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
     deleteConversation,
     archiveConversation,
     unarchiveConversation,
+    hideConversation,
+    unhideConversation,
     renameConversation,
     startNewChat,
+    startTemporaryChat,
   } = useConversations();
+  const isTemporaryMode = useConversationStore((s) => s.isTemporaryMode);
 
   // Subscribe to the auth store's user ID so we can refetch conversations
   // when the user loads (the auth store initializes async — the user might
@@ -822,26 +898,36 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
   const listProps = useMemo(
     () => ({
       conversations: generalConversations,
+      hiddenConversations,
       currentConversationId,
+      isTemporaryMode,
       isLoading,
       onSelect: selectConversation,
       onDelete: handleDelete,
       onArchive: archiveConversation,
       onUnarchive: unarchiveConversation,
+      onHide: hideConversation,
+      onUnhide: unhideConversation,
       onRename: handleRename,
       onNewChat: startNewChat,
+      onTemporaryChat: startTemporaryChat,
       onLoadMore: fetchMoreConversations,
     }),
     [
       generalConversations,
+      hiddenConversations,
       currentConversationId,
+      isTemporaryMode,
       isLoading,
       selectConversation,
       handleDelete,
       archiveConversation,
       unarchiveConversation,
+      hideConversation,
+      unhideConversation,
       handleRename,
       startNewChat,
+      startTemporaryChat,
       fetchMoreConversations,
     ],
   );
@@ -1017,6 +1103,19 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
             aria-label="New chat"
           >
             <SquarePen className="h-4 w-4" aria-hidden />
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className={cn(
+              "mt-1 h-10 w-10 p-0",
+              isTemporaryMode && "bg-primary/12 text-primary",
+            )}
+            onClick={startTemporaryChat}
+            title="Temporary Chat"
+            aria-label="Temporary Chat"
+          >
+            <MessageSquareDashed className="h-4 w-4" aria-hidden />
           </Button>
         </div>
 

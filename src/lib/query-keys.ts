@@ -38,6 +38,7 @@ export const qk = {
      * swap a NEW cache entry that fetches with the correct user. Prefix
      * invalidation via `all()` still matches every scoped key. */
     list: (userId?: string) => ["conversations", "list", userId ?? "anon"] as const,
+    hiddenList: (userId?: string) => ["conversations", "hidden", userId ?? "anon"] as const,
     count: () => ["conversations", "count"] as const,
     messages: (id: string) => ["conversations", id, "messages"] as const,
   },

@@ -25,6 +25,7 @@ import { ChatControls } from "./chat-controls";
 import { useDictation } from "@/hooks/use-dictation";
 import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { useQuoteStore } from "@/stores";
+import { getPrivateKeyboardProps } from "@/lib/chat/privacy";
 
 interface ChatInputProps {
   onSend: (message: string, fileIds?: string[], files?: FileUploadResponse[]) => void;
@@ -49,6 +50,10 @@ interface ChatInputProps {
   onProviderSelect?: (provider: { id: string } | null) => void;
   onTemperatureChange?: (value: number | null) => void;
   onThinkingEffortChange?: (value: "low" | "medium" | "high" | null) => void;
+  /** P0 Keyboard Privacy: true in Hidden Chats and Temporary Chats to disable
+   *  personalized keyboard learning / autocomplete / autocorrect / spellcheck.
+   *  False/omitted in normal saved chats (existing behavior unchanged). */
+  privateKeyboard?: boolean;
 }
 
 /**
@@ -91,7 +96,12 @@ export const ChatInput = memo(function ChatInput({
   onProviderSelect,
   onTemperatureChange,
   onThinkingEffortChange,
+  privateKeyboard = false,
 }: ChatInputProps) {
+  const privateKeyboardProps = useMemo(
+    () => getPrivateKeyboardProps(Boolean(privateKeyboard)),
+    [privateKeyboard],
+  );
   const [message, setMessage] = useState("");
   const [attachedFiles, setAttachedFiles] = useState<FileUploadResponse[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
@@ -340,7 +350,12 @@ export const ChatInput = memo(function ChatInput({
   const isStopMode = Boolean((bgExecutionPhase === "running" || isProcessing) && onStop);
 
   return (
-    <form ref={formRef} onSubmit={handleSubmit} className={cn("relative", sendPulse && "mb-send-pulse")}>
+    <form
+      ref={formRef}
+      onSubmit={handleSubmit}
+      autoComplete={privateKeyboard ? "off" : undefined}
+      className={cn("relative", sendPulse && "mb-send-pulse")}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -430,6 +445,7 @@ export const ChatInput = memo(function ChatInput({
           disabled={disabled}
           rows={1}
           aria-label="Reply to OnyxAgent… or type / for commands"
+          {...privateKeyboardProps}
           className="prompt-mirror-scroll relative mb-height placeholder:text-muted-foreground/60 min-h-[40px] w-full resize-none scrollbar-thin bg-transparent py-2.5 text-sm leading-relaxed text-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:text-[15px]"
         />
       )}

@@ -144,7 +144,10 @@ export function useGeneralConversations(): Conversation[] {
   return useMemo(() => {
     const byId = new Map<string, Conversation>();
     const isGeneral = (c: Conversation) =>
-      !c.project_id && (!c.mode || c.mode === "agent");
+      !c.project_id &&
+      !c.is_hidden &&
+      !c.is_temporary &&
+      (!c.mode || c.mode === "agent");
     if (scoped) for (const c of scoped) if (isGeneral(c)) byId.set(c.id, c);
     for (const c of shared) if (isGeneral(c)) byId.set(c.id, c);
     return [...byId.values()].sort((a, b) =>

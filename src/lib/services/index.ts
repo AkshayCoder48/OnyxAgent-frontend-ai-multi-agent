@@ -308,6 +308,11 @@ export const conversationService = {
     userId: string,
     opts: {
       includeArchived?: boolean;
+      /** Hidden Chats visibility: false by default so normal sidebars,
+       *  recent activity, and suggestions NEVER expose hidden chats. */
+      includeHidden?: boolean;
+      /** Dedicated Hidden Chats query: returns ONLY hidden non-temporary chats. */
+      onlyHidden?: boolean;
       limit?: number;
       skip?: number;
       /** Projects data layer scope: a string = that project's conversations;
@@ -316,10 +321,29 @@ export const conversationService = {
       projectId?: string | null;
     } = {},
   ): Promise<Conversation[]> {
-    const { includeArchived = true, limit = 50, skip = 0, projectId } = opts;
+    const {
+      includeArchived = true,
+      includeHidden = false,
+      onlyHidden = false,
+      limit = 50,
+      skip = 0,
+      projectId,
+    } = opts;
     const collection = db.conversations.where("user_id").equals(userId);
     const all = await collection.toArray();
-    let filtered = includeArchived ? all : all.filter((c) => !c.is_archived);
+    // Temporary chats NEVER appear in regular chat history, archived history,
+    // Hidden Chats, or project drawers.
+    let filtered = all.filter((c) => !c.is_temporary);
+    if (onlyHidden) {
+      filtered = filtered.filter((c) => Boolean(c.is_hidden));
+    } else {
+      if (!includeHidden) {
+        filtered = filtered.filter((c) => !c.is_hidden);
+      }
+      if (!includeArchived) {
+        filtered = filtered.filter((c) => !c.is_archived);
+      }
+    }
     if (projectId !== undefined) {
       filtered =
         projectId === null
@@ -330,6 +354,21 @@ export const conversationService = {
       (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
     );
     return filtered.slice(skip, skip + limit).map(toConversation);
+  },
+
+  /** Dedicated Hidden Chats list: returns all hidden non-temporary conversations
+   *  for the user, ordered by most recent activity first. */
+  async listHidden(
+    userId: string,
+    opts: { limit?: number; skip?: number } = {},
+  ): Promise<Conversation[]> {
+    return this.list(userId, {
+      includeArchived: true,
+      includeHidden: true,
+      onlyHidden: true,
+      limit: opts.limit ?? 200,
+      skip: opts.skip ?? 0,
+    });
   },
 
   async get(id: string, userId: string): Promise<Conversation | null> {
@@ -351,10 +390,11 @@ export const conversationService = {
     userId: string,
     title?: string,
     mode?: "agent" | "code",
-    opts: { projectId?: string } = {},
+    opts: { projectId?: string; isTemporary?: boolean } = {},
   ): Promise<Conversation> {
     const id = nanoid();
     const ts = nowISO();
+    const isTemporary = Boolean(opts.isTemporary);
     const row: ConversationRow = {
       id,
       user_id: userId,
@@ -363,14 +403,16 @@ export const conversationService = {
       updated_at: ts,
       is_archived: false,
       is_demo: false,
+      is_hidden: false,
+      hidden_at: null,
+      ...(isTemporary ? { is_temporary: true } : {}),
       last_message_preview: null,
       last_message_at: null,
       // OnyxCode Code Mode chats are tagged so the sidebars can filter them.
       ...(mode === "code" ? { mode: "code" as const } : {}),
       // Projects data layer: conversations created inside a project carry
-      // its id (null/absent = general chat). The association survives
-      // navigation and refreshes (PRD §14.2).
-      ...(opts.projectId ? { project_id: opts.projectId } : {}),
+      // its id (null/absent = general chat). Temporary chats never bind to a project.
+      ...(!isTemporary && opts.projectId ? { project_id: opts.projectId } : {}),
     };
     await db.conversations.add(row);
     return toConversation(row);
@@ -378,21 +420,32 @@ export const conversationService = {
 
   async update(
     id: string,
-    patch: Partial<Pick<Conversation, "title" | "is_archived" | "is_demo" | "active_knowledge_base_ids" | "mode">>,
+    patch: Partial<
+      Pick<
+        Conversation,
+        "title" | "is_archived" | "is_demo" | "active_knowledge_base_ids" | "mode" | "is_hidden" | "hidden_at"
+      >
+    >,
   ): Promise<void> {
     const update: Partial<ConversationRow> = { updated_at: nowISO() };
     if (patch.title !== undefined) update.title = patch.title;
     if (patch.is_archived !== undefined) update.is_archived = patch.is_archived;
     if (patch.is_demo !== undefined) update.is_demo = patch.is_demo;
     if (patch.mode !== undefined) update.mode = patch.mode;
+    if (patch.is_hidden !== undefined) update.is_hidden = patch.is_hidden;
+    if (patch.hidden_at !== undefined) update.hidden_at = patch.hidden_at;
     if (patch.active_knowledge_base_ids !== undefined) {
       update.active_knowledge_base_ids = patch.active_knowledge_base_ids;
     }
     await db.conversations.update(id, update);
-    // Renames must propagate into the search index's cached titles.
+    // Renames must propagate into the search index's cached titles (only for
+    // visible non-temporary conversations).
     if (patch.title !== undefined) {
       try {
-        await updateConversationTitleCache(id, patch.title);
+        const current = await db.conversations.get(id);
+        if (current && !current.is_hidden && !current.is_temporary) {
+          await updateConversationTitleCache(id, patch.title);
+        }
       } catch {
         // Index title refresh is best-effort — never block a rename.
       }
@@ -401,6 +454,60 @@ export const conversationService = {
 
   async archive(id: string, archived: boolean): Promise<void> {
     await this.update(id, { is_archived: archived });
+  },
+
+  /**
+   * Hide or unhide a conversation while preserving its original ID, messages,
+   * attachments, and any active execution. Hiding removes it from the normal
+   * global search index; unhiding schedules re-indexing so it returns to
+   * normal chat history seamlessly.
+   */
+  async hide(id: string, hidden: boolean): Promise<void> {
+    const existing = await db.conversations.get(id);
+    if (!existing || existing.is_temporary) return;
+    await db.conversations.update(id, {
+      is_hidden: hidden,
+      hidden_at: hidden ? nowISO() : null,
+    });
+    if (hidden) {
+      try {
+        await removeConversationFromIndex(id);
+      } catch {
+        // Best-effort — searchChats also filters out hidden conversations.
+      }
+    } else {
+      scheduleSearchIndexing(id);
+    }
+  },
+
+  /**
+   * Discard a Temporary Chat completely: removes its conversation row,
+   * messages, tool calls, ratings, charts, attachment registry rows, shares,
+   * and any search index entries so it never lingers or converts to permanent.
+   */
+  async discardTemporary(id: string): Promise<void> {
+    try {
+      await db.chat_files.where("conversation_id").equals(id).delete();
+    } catch {
+      // Best-effort attachment record cleanup.
+    }
+    await this.delete(id);
+  },
+
+  /**
+   * Remove orphaned temporary conversations (e.g. after a page reload) whose
+   * ids are NOT currently running in the ExecutionHub / detached runner.
+   */
+  async cleanupOrphanedTemporary(
+    userId: string,
+    activeExecutionIds: Set<string> = new Set(),
+  ): Promise<number> {
+    const rows = await db.conversations.where("user_id").equals(userId).toArray();
+    const staleTemp = rows.filter((c) => c.is_temporary && !activeExecutionIds.has(c.id));
+    for (const c of staleTemp) {
+      await this.discardTemporary(c.id).catch(() => {});
+    }
+    return staleTemp.length;
   },
 
   /**
@@ -723,8 +830,12 @@ export const conversationService = {
         .anyOf(input.fileIds)
         .modify({ message_id: id, conversation_id: conversationId });
     }
-    // Search index: debounced fire-and-forget re-index of this conversation.
-    scheduleSearchIndexing(conversationId);
+    // Search index: debounced fire-and-forget re-index of this conversation
+    // (hidden and temporary conversations are excluded from regular search).
+    const parentConv = await db.conversations.get(conversationId).catch(() => undefined);
+    if (parentConv && !parentConv.is_hidden && !parentConv.is_temporary) {
+      scheduleSearchIndexing(conversationId);
+    }
     // Return message — keep thinking/reasoning/parts now that
     // ConversationMessage exposes them.
     return messageRow as unknown as ConversationMessage;
@@ -1068,6 +1179,9 @@ function toConversation(row: {
   last_message_at?: string | null;
   mode?: "agent" | "code";
   project_id?: string | null;
+  is_hidden?: boolean;
+  hidden_at?: string | null;
+  is_temporary?: boolean;
 }): Conversation {
   const {
     id,
@@ -1080,6 +1194,9 @@ function toConversation(row: {
     active_knowledge_base_ids,
     mode,
     project_id,
+    is_hidden,
+    hidden_at,
+    is_temporary,
   } = row;
   return {
     id,
@@ -1092,6 +1209,9 @@ function toConversation(row: {
     active_knowledge_base_ids,
     ...(mode ? { mode } : {}),
     ...(project_id !== undefined && project_id !== null ? { project_id } : {}),
+    ...(is_hidden ? { is_hidden: true } : {}),
+    ...(hidden_at ? { hidden_at } : {}),
+    ...(is_temporary ? { is_temporary: true } : {}),
   };
 }
 

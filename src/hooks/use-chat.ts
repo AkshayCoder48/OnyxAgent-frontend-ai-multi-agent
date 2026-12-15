@@ -1276,10 +1276,16 @@ export function useChat(options: UseChatOptions = {}) {
         });
       }
       if (!convId) {
+        const isTemporary = useConversationStore.getState().isTemporaryMode;
         const collapsed = content.replace(/\s+/g, " ").trim();
-        const finalTitle =
-          collapsed.length > 60 ? `${collapsed.slice(0, 60)}…` : collapsed;
-        const conv = await conversationService.create(userId, finalTitle);
+        const finalTitle = isTemporary
+          ? "Temporary chat"
+          : collapsed.length > 60
+            ? `${collapsed.slice(0, 60)}…`
+            : collapsed;
+        const conv = await conversationService.create(userId, finalTitle, undefined, {
+          isTemporary,
+        });
         convId = conv.id;
         // The pre-created conversation is what this turn runs against
         // (buildTurnOptions read the conversation id from the RENDER scope,
@@ -1287,15 +1293,17 @@ export function useChat(options: UseChatOptions = {}) {
         opts.conversationId = conv.id;
         // Same event the runtime/background paths emit when THEY create the
         // conversation — the pipeline attaches the id, fixes the URL +
-        // sessionStorage, stamps every store message with the id, re-keys
-        // the execution, and notifies the host (sidebar refresh).
+        // sessionStorage (for non-temporary chats), stamps every store message
+        // with the id, re-keys the execution, and notifies the host.
         execution.processor.handle({
           type: "conversation_created",
           data: { conversation_id: conv.id },
         });
-        // Sidebar + subheader re-render with the new title (React Query
-        // refetch via the conversations-changed event).
-        notifyConversationsChanged();
+        // Sidebar + subheader re-render with the new title for saved chats;
+        // temporary chats never appear in regular chat history or Hidden Chats.
+        if (!isTemporary) {
+          notifyConversationsChanged();
+        }
       }
 
       if (detachedMode) {

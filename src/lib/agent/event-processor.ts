@@ -694,15 +694,19 @@ export class AgentEventProcessor {
         // state — if they already switched to another conversation, a late
         // attach would hijack the view. The hub re-keys the execution
         // regardless (below).
-        const attachToView =
-          useConversationStore.getState().currentConversationId === null;
+        const convStore = useConversationStore.getState();
+        const isTemporary = convStore.isTemporaryMode;
+        const attachToView = convStore.currentConversationId === null;
         if (attachToView) {
           // `attachConversation` switches the id WITHOUT clearing anything
           // and marks the conversation hydrated — the live streaming
           // messages are authoritative, no DB reload may fire for this id.
-          useConversationStore.getState().attachConversation(conversation_id);
-          // Reflect the new ID in the URL so the page is refreshable.
-          setUrlParam("id", conversation_id);
+          convStore.attachConversation(conversation_id);
+          // Temporary chats stay out of the URL so a reload never restores
+          // them as permanent saved chats.
+          if (!isTemporary) {
+            setUrlParam("id", conversation_id);
+          }
         }
         // Dev-time integrity tracing (PRD §14 chat_created envelope).
         logChatIntegrity("chat_created", {
@@ -710,9 +714,9 @@ export class AgentEventProcessor {
           attachedToView: attachToView,
           viewedChatId: useConversationStore.getState().currentConversationId,
         });
-        // CRITICAL: associate the persisted (sessionStorage) messages with
-        // the new conversation ID (refresh would otherwise wipe them).
-        if (typeof window !== "undefined") {
+        // Associate persisted (sessionStorage) messages with the new
+        // conversation ID for saved chats only (never persist temporary chats).
+        if (typeof window !== "undefined" && !isTemporary) {
           window.sessionStorage.setItem("chat-store:conversationId", conversation_id);
         }
         // Update all messages that don't have a conversationId yet — in the

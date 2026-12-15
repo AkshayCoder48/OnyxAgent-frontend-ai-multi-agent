@@ -1,0 +1,287 @@
+// @vitest-environment jsdom
+import "fake-indexeddb/auto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import React from "react";
+import { db } from "@/lib/db";
+import { conversationService } from "@/lib/services";
+import { searchChats } from "@/lib/search/search";
+import { indexConversationMessages } from "@/lib/search/indexer";
+import { useConversationStore } from "@/stores/conversation-store";
+import { useChatStore } from "@/stores/chat-store";
+import { useResearchStore } from "@/stores/research-store";
+import { useToolDisplayStore } from "@/stores/tool-display-store";
+import { startNewChatSession, startTemporaryChatSession } from "./new-chat";
+import {
+  filterHiddenConversations,
+  filterNormalConversations,
+  getPrivateKeyboardProps,
+  isPrivateKeyboardChat,
+  shouldProtectTemporaryDiscard,
+} from "./privacy";
+import { ChatInput } from "@/components/chat/chat-input";
+import { HiddenChatsDialog } from "@/components/chat/hidden-chats-dialog";
+import { ToolCallCard } from "@/components/chat/tool-call-card";
+import type { ToolCall } from "@/types";
+
+vi.mock("@/hooks/use-data", () => ({
+  useProviders: () => ({ providers: [] }),
+}));
+
+vi.mock("@/hooks/use-dictation", () => ({
+  useDictation: () => ({
+    supported: false,
+    active: false,
+    recording: false,
+    seconds: 0,
+    interim: "",
+    error: null,
+    start: vi.fn(),
+    stop: vi.fn(),
+  }),
+}));
+
+const USER_ID = "user-privacy-test";
+
+describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collapsed Tools", () => {
+  beforeEach(async () => {
+    cleanup();
+    await db.conversations.clear();
+    await db.messages.clear();
+    await db.tool_calls.clear();
+    await db.chat_files.clear();
+    await db.message_search_index.clear();
+    useConversationStore.getState().reset();
+    useChatStore.getState().clearMessages();
+    useResearchStore.setState({ byTurn: {}, currentTurnId: null });
+    useToolDisplayStore.getState().setMode("technical");
+  });
+
+  it("hides and unhides chats preserving original id, messages, attachments, and search isolation", async () => {
+    const conv = await conversationService.create(USER_ID, "Secret Architecture Plan");
+    const msg = await conversationService.addMessage(conv.id, USER_ID, {
+      role: "user",
+      content: "Keep this hidden token quartz987token",
+    });
+    await db.chat_files.put({
+      id: "file_1",
+      user_id: USER_ID,
+      conversation_id: conv.id,
+      message_id: msg.id,
+      filename: "notes.txt",
+      mime_type: "text/plain",
+      size: 12,
+      storage_path: "users/u/files/file_1/notes.txt",
+      file_type: "text",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    await indexConversationMessages(conv.id);
+
+    // Before hiding: present in normal list & search
+    expect((await conversationService.list(USER_ID)).map((c) => c.id)).toContain(conv.id);
+    const beforeSearch = await searchChats("quartz987token", { scope: "all", userId: USER_ID });
+    expect(beforeSearch.hits.some((r) => r.conversationId === conv.id)).toBe(true);
+
+    // Hide chat
+    await conversationService.hide(conv.id, true);
+
+    // Excluded from normal list, search, and regular filters; present in listHidden with SAME id
+    expect(await conversationService.list(USER_ID)).toEqual([]);
+    const hiddenList = await conversationService.listHidden(USER_ID);
+    expect(hiddenList.map((c) => c.id)).toEqual([conv.id]);
+    expect(hiddenList[0]?.is_hidden).toBe(true);
+    expect(filterNormalConversations(hiddenList)).toEqual([]);
+
+    const duringHiddenSearch = await searchChats("quartz987token", { scope: "all", userId: USER_ID });
+    expect(duringHiddenSearch.hits).toEqual([]);
+
+    // Messages and attachments remain intact
+    const messagesWhileHidden = await conversationService.getMessages(conv.id, USER_ID);
+    expect(messagesWhileHidden).toHaveLength(1);
+    expect(messagesWhileHidden[0]?.content).toContain("quartz987token");
+    expect(await db.chat_files.where("conversation_id").equals(conv.id).count()).toBe(1);
+
+    // Unhide returns it to regular history preserving original ID
+    await conversationService.hide(conv.id, false);
+    const normalAfterUnhide = await conversationService.list(USER_ID);
+    expect(normalAfterUnhide.map((c) => c.id)).toEqual([conv.id]);
+    expect(await conversationService.listHidden(USER_ID)).toEqual([]);
+  });
+
+  it("manages Hidden Chats in the dedicated dialog (search, open, unhide, permanent delete)", async () => {
+    const hidden = [
+      {
+        id: "h1",
+        title: "Private Legal Draft",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        is_archived: false,
+        is_demo: false,
+        is_hidden: true,
+      },
+      {
+        id: "h2",
+        title: "Medical Checkup Notes",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        is_archived: false,
+        is_demo: false,
+        is_hidden: true,
+      },
+    ];
+    const onSelect = vi.fn();
+    const onUnhide = vi.fn();
+    const onDelete = vi.fn();
+
+    render(
+      <HiddenChatsDialog
+        open
+        onOpenChange={vi.fn()}
+        hiddenConversations={hidden}
+        currentConversationId={null}
+        onSelect={onSelect}
+        onUnhide={onUnhide}
+        onDelete={onDelete}
+      />,
+    );
+
+    const searchInput = screen.getByLabelText("Search hidden conversations");
+    expect(searchInput.getAttribute("data-private-keyboard")).toBe("true");
+    expect(searchInput.getAttribute("autocomplete")).toBe("off");
+
+    expect(screen.getByText("Private Legal Draft")).toBeTruthy();
+    expect(screen.getByText("Medical Checkup Notes")).toBeTruthy();
+
+    fireEvent.change(searchInput, { target: { value: "Medical" } });
+    expect(screen.queryByText("Private Legal Draft")).toBeNull();
+    expect(screen.getByText("Medical Checkup Notes")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Unhide Medical Checkup Notes" }));
+    expect(onUnhide).toHaveBeenCalledWith("h2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Permanently delete Medical Checkup Notes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    expect(onDelete).toHaveBeenCalledWith("h2");
+  });
+
+  it("isolates Temporary Chats from regular history, Hidden Chats, search, and cleans up safely", async () => {
+    startTemporaryChatSession();
+    expect(useConversationStore.getState().isTemporaryMode).toBe(true);
+    expect(useConversationStore.getState().currentConversationId).toBeNull();
+
+    const tempConv = await conversationService.create(USER_ID, "Temporary chat", undefined, {
+      isTemporary: true,
+    });
+    await conversationService.addMessage(tempConv.id, USER_ID, {
+      role: "user",
+      content: "ephemeral secret phrase temponly456token",
+    });
+
+    // Excluded from normal list, archived list, Hidden Chats, and global search
+    expect(await conversationService.list(USER_ID, { includeArchived: true })).toEqual([]);
+    expect(await conversationService.listHidden(USER_ID)).toEqual([]);
+    expect(filterHiddenConversations([tempConv])).toEqual([]);
+    const tempSearch = await searchChats("temponly456token", { scope: "all", userId: USER_ID });
+    expect(tempSearch.hits).toEqual([]);
+
+    // Active execution guard requires explicit confirmation when running
+    expect(shouldProtectTemporaryDiscard(true)).toBe(true);
+    expect(shouldProtectTemporaryDiscard(false)).toBe(false);
+
+    // Cleanup orphaned temporary chats respects active executions
+    const tempRunning = await conversationService.create(USER_ID, "Temporary chat", undefined, {
+      isTemporary: true,
+    });
+    const purged = await conversationService.cleanupOrphanedTemporary(
+      USER_ID,
+      new Set([tempRunning.id]),
+    );
+    expect(purged).toBe(1);
+    expect(await db.conversations.get(tempConv.id)).toBeUndefined();
+    expect(await db.conversations.get(tempRunning.id)).toBeDefined();
+
+    // Discarding deletes conversation + messages
+    await conversationService.discardTemporary(tempRunning.id);
+    expect(await db.conversations.get(tempRunning.id)).toBeUndefined();
+
+    // Starting normal chat exits temporary mode cleanly
+    startNewChatSession();
+    expect(useConversationStore.getState().isTemporaryMode).toBe(false);
+  });
+
+  it("enforces P0 Keyboard Privacy for Hidden & Temporary Chats while preserving normal chats", () => {
+    expect(isPrivateKeyboardChat({ isHidden: false, isTemporary: false })).toBe(false);
+    expect(isPrivateKeyboardChat({ isHidden: true, isTemporary: false })).toBe(true);
+    expect(isPrivateKeyboardChat({ isHidden: false, isTemporary: true })).toBe(true);
+    expect(getPrivateKeyboardProps(false)).toEqual({});
+
+    // Normal chat retains normal keyboard behavior (no private keyboard attributes)
+    const { rerender } = render(<ChatInput onSend={vi.fn()} isConnected privateKeyboard={false} />);
+    const normalTextarea = screen.getByRole("textbox");
+    expect(normalTextarea.getAttribute("data-private-keyboard")).toBeNull();
+    expect(normalTextarea.getAttribute("autocomplete")).toBeNull();
+
+    // Hidden / Temporary chat enables full keyboard privacy attributes
+    rerender(<ChatInput onSend={vi.fn()} isConnected privateKeyboard />);
+    const privateTextarea = screen.getByRole("textbox");
+    expect(privateTextarea.getAttribute("data-private-keyboard")).toBe("true");
+    expect(privateTextarea.getAttribute("autocomplete")).toBe("off");
+    expect(privateTextarea.getAttribute("autocorrect")).toBe("off");
+    expect(privateTextarea.getAttribute("autocapitalize")).toBe("off");
+    expect(privateTextarea.getAttribute("spellcheck")).toBe("false");
+    expect(privateTextarea.getAttribute("aria-autocomplete")).toBe("none");
+    expect(privateTextarea.getAttribute("data-lpignore")).toBe("true");
+  });
+
+  it("keeps ALL tool call cards (including web_search) collapsed by default across running and completed updates", () => {
+    const webSearchRunning: ToolCall = {
+      id: "tc_web_1",
+      name: "web_search",
+      args: { query: "latest onyx docs" },
+      status: "running",
+      startedAt: 1000,
+    };
+
+    const { rerender } = render(<ToolCallCard toolCall={webSearchRunning} />);
+    const trigger = screen.getByRole("button");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    // Settling / streaming completion must NOT auto-expand
+    const webSearchCompleted: ToolCall = {
+      ...webSearchRunning,
+      status: "completed",
+      endedAt: 2000,
+      result: JSON.stringify({
+        query: "latest onyx docs",
+        results: [{ title: "Onyx Docs", url: "https://example.com", snippet: "Summary" }],
+      }),
+    };
+    rerender(<ToolCallCard toolCall={webSearchCompleted} />);
+    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+
+    // Manual click expands, and second click collapses
+    const getToggle = () => screen.getAllByRole("button")[0]!;
+    fireEvent.click(getToggle());
+    expect(getToggle().getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(getToggle());
+    expect(getToggle().getAttribute("aria-expanded")).toBe("false");
+
+    // Streaming updates while collapsed stay collapsed (also check image_search, video_search, run_terminal)
+    for (const tool of [
+      { id: "tc_img", name: "image_search", args: { query: "cats" }, status: "completed" as const, result: "{}" },
+      { id: "tc_vid", name: "video_search", args: { query: "demo" }, status: "completed" as const, result: "{}" },
+      { id: "tc_term", name: "run_terminal", args: { command: "ls" }, status: "running" as const },
+    ]) {
+      cleanup();
+      render(<ToolCallCard toolCall={tool} />);
+      expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+    }
+
+    // Simple mode also starts collapsed by default for web_search
+    cleanup();
+    useToolDisplayStore.getState().setMode("simple");
+    render(<ToolCallCard toolCall={webSearchCompleted} />);
+    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+  });
+});

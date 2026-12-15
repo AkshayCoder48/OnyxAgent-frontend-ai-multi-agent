@@ -679,79 +679,20 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // the REAL app logo + name, resolved dynamically from Composio metadata.
   const isComposio = isComposioToolName(toolCall.name);
   const branding = useComposioBranding(useAuthStore.getState().user?.id, toolCall);
-  // DDG search tools — detect and auto-expand
+  // DDG search tools — detect specialized renderer (collapsed by default).
   const isDDGWebSearch = toolCall.name === "web_search" && toolCall.status === "completed";
   const isDDGImageSearch = toolCall.name === "image_search" && toolCall.status === "completed";
   const isDDGVideoSearch = toolCall.name === "video_search" && toolCall.status === "completed";
   const isAnyDDGSearch =
     isDDGWebSearch || isDDGImageSearch || isDDGVideoSearch;
 
-  const [expanded, setExpanded] = useState(() =>
-    toolCall.name === "ask_user" ||
-      (toolCall.name === "media_generation" && toolCall.status === "completed") ||
-      (toolCall.name === "create_chart" &&
-        toolCall.status === "completed" &&
-        parseChartResult(toolCall.result) !== null) ||
-      (toolCall.name === "preview_image" && toolCall.status === "completed") ||
-      ((toolCall.name === "send_file" || toolCall.name === "send_folder") &&
-        toolCall.status === "completed" &&
-        parseFileDownloadResult(toolCall.result) !== null) ||
-      isAnyDDGSearch ||
-      (toolCall.name === "edit_file" &&
-        toolCall.status === "completed" &&
-        deriveEditDiff(toolCall) !== null),
-  );
+  // ALL tool calls (including web_search, image_search, video_search,
+  // run_terminal, run_python, edit_file, etc.) start collapsed by default and
+  // never auto-expand while running or on completion. Users manually click
+  // any row to expand or collapse it independently.
+  const [expanded, setExpanded] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
-
-  // PAYLOAD AUTO-EXPAND: tools whose disclosure IS the content. Declared
-  // before the running-transition block so the settle branch can keep them
-  // open. Name-based (not result-based) — it gates the SETTLE decision,
-  // while the fix-up block below re-asserts expansion once results land.
-  const payloadAutoExpand =
-    toolCall.name === "ask_user" ||
-    toolCall.name === "media_generation" ||
-    toolCall.name === "preview_image" ||
-    toolCall.name === "web_search" ||
-    toolCall.name === "image_search" ||
-    toolCall.name === "video_search" ||
-    toolCall.name === "create_chart" ||
-    toolCall.name === "send_file" ||
-    toolCall.name === "send_folder" ||
-    toolCall.name === "edit_file";
-
-  // Auto-expand while a long-running tool (run_terminal, run_python, etc.)
-  // is in flight so the user can see the live output without having to
-  // click — then FOLD BACK to the compact row when it settles (fix
-  // 2026-11-14: "python tool output is visible even if collapsed" — the
-  // settle used to leave the card stuck open). A manual toggle during the
-  // run is honored: the settle only collapses cards the auto-expand opened.
-  //
-  // Implemented with the render-time "adjust state when a prop changes"
-  // pattern from the React docs instead of a useEffect + setState (which
-  // triggers cascading renders and is flagged by the React Compiler lint).
   const isRunning = toolCall.status === "running" || toolCall.status === "pending";
-  // LIVE-MOUNT FIX: cards created during a live run mount ALREADY running,
-  // so the idle→running transition below never fires for them (the card
-  // stayed collapsed and never showed live output). Mount-time running
-  // counts as the auto-expand trigger too.
-  const [prevIsRunning, setPrevIsRunning] = useState(false);
-  const [manualDuringRun, setManualDuringRun] = useState(false);
-  if (isRunning !== prevIsRunning) {
-    setPrevIsRunning(isRunning);
-    // Auto-expand on running transition (idle → running).
-    if (isRunning) {
-      setManualDuringRun(false);
-      setExpanded(true);
-    } else if (!manualDuringRun && !payloadAutoExpand) {
-      // Settle (running → completed/error): collapse back to the compact
-      // row so the finished stack stays minimal. A user who opened it
-      // themselves keeps it open (manualDuringRun). Payload cards —
-      // media_generation, preview_image, DDG searches, charts, downloads,
-      // edit diffs: the disclosure IS the content — they stay expanded on
-      // settle (the fix-up block below re-asserts it).
-      setExpanded(false);
-    }
-  }
 
   // Short input hint shown in the collapsed bar — the query for search
   // tools, the URL for fetch_url, etc. (any tool with a url/query arg).
@@ -960,26 +901,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     [toolCall.name, toolCall.status, toolCall.result],
   );
   const isWebSessionResult = webSessionResultSpec !== null;
-  // A chart that finishes after this card mounted (live streaming) won't
-  // have triggered the initial-state default — expand it on transition.
-  // Same for file_download cards and the edit_file diff (the card IS the
-  // content). Uses the same render-time adjustment pattern as the running
-  // auto-expand above (no effect → no cascading render).
-  const [prevAutoExpand, setPrevAutoExpand] = useState(false);
-  // LIVE-SETTLE FIX: media_generation / preview_image / DDG searches
-  // finished after mount never expanded live (the old expression only
-  // covered chart/file/diff) — a live-generated image or search-result row
-  // stayed hidden behind the disclosure while the same card mounted
-  // expanded after refresh. Include every payload tool.
-  const autoExpand =
-    isChart || isFileDownload || isEditDiff ||
-    ((toolCall.name === "media_generation" || toolCall.name === "preview_image" ||
-      toolCall.name === "web_search" || toolCall.name === "image_search" ||
-      toolCall.name === "video_search") && toolCall.status === "completed");
-  if (autoExpand !== prevAutoExpand) {
-    setPrevAutoExpand(autoExpand);
-    if (autoExpand) setExpanded(true);
-  }
 
   const hasSpecialRenderer =
     isDateTime || isRAGSearch || isWebSearch || isAskUser || isMediaGeneration || isChart || isRunPython || isFileDownload || isAnyDDGSearch || isShowTodo || isManageTodo || isEditDiff || isMemorySave || isMemoryList || isMemorySearch || isImagePreview || isWebSessionResult || isWebFetch;
@@ -1108,7 +1029,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
                                   : Wrench;
 
   const toggleExpanded = () => {
-    if (isRunning) setManualDuringRun(true);
     setExpanded((prev) => {
       const next = !prev;
       if (!next) setShowRaw(false);

@@ -31,12 +31,15 @@ import {
   Blocks,
   Check,
   EllipsisVertical,
+  Eye,
+  EyeOff,
   FileDown,
   FileUp,
   FolderOpen,
   LibraryBig,
   ListTree,
   Menu,
+  MessageSquareDashed,
   ScrollText,
 } from "lucide-react";
 import { useActiveProject } from "@/lib/projects/store";
@@ -151,10 +154,24 @@ export function ChatWorkspace() {
   // entire chat-sidebar store).
   const openChatSidebar = useChatSidebarStore((s) => s.open);
   const currentConversationId = useConversationStore((s) => s.currentConversationId);
-  const { conversations, isLoading: conversationsLoading, selectConversation, startNewChat } =
-    useConversations();
-  const conversationTitle =
-    conversations.find((c) => c.id === currentConversationId)?.title ?? null;
+  const isTemporaryMode = useConversationStore((s) => s.isTemporaryMode);
+  const {
+    conversations,
+    hiddenConversations,
+    isLoading: conversationsLoading,
+    selectConversation,
+    startNewChat,
+    hideConversation,
+    unhideConversation,
+  } = useConversations();
+  const currentHiddenConversation = currentConversationId
+    ? hiddenConversations.find((c) => c.id === currentConversationId) ?? null
+    : null;
+  const conversationTitle = isTemporaryMode
+    ? "Temporary Chat"
+    : (conversations.find((c) => c.id === currentConversationId)?.title ??
+        currentHiddenConversation?.title ??
+        null);
 
   // Collapse any enlarged ActivityBar when switching conversations so the new
   // chat always opens cleanly folded.
@@ -416,6 +433,16 @@ export function ChatWorkspace() {
               <h1 className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg">
                 {"New conversation"}
               </h1>
+            ) : isTemporaryMode ? (
+              <div className="flex min-w-0 items-center gap-2">
+                <MessageSquareDashed className="text-primary h-4 w-4 shrink-0" aria-hidden />
+                <h1 className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg">
+                  Temporary Chat
+                </h1>
+                <span className="border-primary/35 bg-primary/10 text-primary hidden shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium sm:inline-flex">
+                  Not saved
+                </span>
+              </div>
             ) : currentConversationId && !conversationTitle ? (
               /* PRD §12 — the naming call is in flight: a shimmer skeleton
                  holds the empty title space (no layout jump when the title
@@ -428,12 +455,20 @@ export function ChatWorkspace() {
               /* The title reveals with a fade/slide/blur-to-sharp settle
                  (keyed on the text so the generated title, renames, and
                  chat switches all animate in seamlessly). */
-              <h1
-                key={conversationTitle ?? "new"}
-                className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg"
-              >
-                {conversationTitle || "New conversation"}
-              </h1>
+              <div className="flex min-w-0 items-center gap-2">
+                <h1
+                  key={conversationTitle ?? "new"}
+                  className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg"
+                >
+                  {conversationTitle || "New conversation"}
+                </h1>
+                {currentHiddenConversation && (
+                  <span className="border-border bg-muted/80 text-muted-foreground inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium">
+                    <EyeOff className="h-2.5 w-2.5" aria-hidden />
+                    Hidden
+                  </span>
+                )}
+              </div>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
@@ -466,6 +501,29 @@ export function ChatWorkspace() {
                   >
                     <FileDown className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                     <span className="flex-1">Export conversation</span>
+                  </DropdownMenuItem>
+                )}
+                {/* Hide / Unhide conversation (for saved non-temporary chats). */}
+                {currentConversationId && !isTemporaryMode && (
+                  <DropdownMenuItem
+                    onClick={() =>
+                      currentHiddenConversation
+                        ? void unhideConversation(currentConversationId)
+                        : void hideConversation(currentConversationId)
+                    }
+                    className="gap-2.5"
+                  >
+                    {currentHiddenConversation ? (
+                      <>
+                        <Eye className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                        <span className="flex-1">Unhide Chat</span>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                        <span className="flex-1">Hide Chat</span>
+                      </>
+                    )}
                   </DropdownMenuItem>
                 )}
                 {/* Import chat from Markdown, PDF, DOCX, TXT, or JSON. */}

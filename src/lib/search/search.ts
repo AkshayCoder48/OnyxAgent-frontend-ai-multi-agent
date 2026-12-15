@@ -307,8 +307,18 @@ export async function searchChats(query: string, opts: SearchOptions): Promise<S
   // ── 2) Orphan reconciliation + live metadata join ─────────────────────
   const conversationIds = [...new Set(candidates.map((r) => r.conversation_id))];
   const conversations = await db.conversations.bulkGet(conversationIds).catch(() => []);
-  const convById = new Map<string, { title?: string | null }>();
-  for (const c of conversations) if (c) convById.set(c.id, c as { id: string; title?: string | null });
+  const convById = new Map<
+    string,
+    { title?: string | null; is_hidden?: boolean; is_temporary?: boolean }
+  >();
+  for (const c of conversations) {
+    if (c) {
+      convById.set(
+        c.id,
+        c as { id: string; title?: string | null; is_hidden?: boolean; is_temporary?: boolean },
+      );
+    }
+  }
 
   let rows = candidates;
   const orphanConvIds = conversationIds.filter((id) => !convById.has(id));
@@ -321,6 +331,12 @@ export async function searchChats(query: string, opts: SearchOptions): Promise<S
       // Non-fatal — next search retries the purge.
     }
   }
+  // Privacy gate: Hidden Chats and Temporary Chats must NEVER leak into
+  // regular global chat search results.
+  rows = rows.filter((r) => {
+    const meta = convById.get(r.conversation_id);
+    return !meta?.is_hidden && !meta?.is_temporary;
+  });
 
   const projectIds = [...new Set(rows.map((r) => r.project_id).filter((p): p is string => !!p))];
   const projects = projectIds.length

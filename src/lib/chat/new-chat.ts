@@ -41,9 +41,25 @@ import { logChatIntegrity } from "@/lib/chat/integrity";
 export function startNewChatSession(): void {
   const previousChatId = useConversationStore.getState().currentConversationId;
   useChatStore.getState().clearMessages();
+  useConversationStore.getState().setTemporaryMode(false);
   useConversationStore.getState().selectConversation(null, { loading: false });
   setUrlParam("id", null);
   // Fresh chat = EMPTY todo dock (PRD §10 — temporary todos never leak).
   useResearchStore.getState().reset();
   logChatIntegrity("new_chat_session", { previousChatId, activeChatId: null });
+}
+
+/**
+ * Start a clean Temporary Chat session. Never adds to regular history or
+ * Hidden Chats, clears the URL `?id=`, resets the todo dock, and never
+ * interrupts any running execution in another conversation.
+ */
+export function startTemporaryChatSession(): void {
+  const previousChatId = useConversationStore.getState().currentConversationId;
+  useChatStore.getState().clearMessages();
+  useConversationStore.getState().selectConversation(null, { loading: false });
+  useConversationStore.getState().setTemporaryMode(true);
+  setUrlParam("id", null);
+  useResearchStore.getState().reset();
+  logChatIntegrity("temporary_chat_session", { previousChatId, activeChatId: null });
 }

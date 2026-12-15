@@ -21,9 +21,26 @@ import { useSlashCommands } from "@/hooks";
 import { conversationMessageToChatMessage } from "@/lib/conversation-to-chat";
 import { genuiPerfLog } from "@/lib/genui/perf";
 import { executionHub } from "@/lib/agent/execution-hub";
-import { ArrowDown, Hourglass } from "lucide-react";
+import { ArrowDown, Eye, EyeOff, Hourglass, MessageSquareDashed, ShieldCheck, X } from "lucide-react";
 import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  getChatPrivacyMode,
+  isPrivateKeyboardChat,
+  shouldProtectTemporaryDiscard,
+  type ChatPrivacyMode,
+} from "@/lib/chat/privacy";
 // PROJECTS (Task 1-b) — minimal, surgical additions: the project empty state
 // swaps in for the generic one while a project workspace is open, and a
 // conversation the RUNTIME creates mid-turn is claimed for the active
@@ -357,9 +374,18 @@ export const ChatContainer = memo(function ChatContainer(
     (s) => s.hydratedConversationId,
   );
   const isConversationLoading = useConversationStore((s) => s.isLoading);
+  const isTemporaryMode = useConversationStore((s) => s.isTemporaryMode);
   const replaceAllMessages = useChatStore((s) => s.replaceAllMessages);
   const restorePersisted = useChatStore((s) => s.restorePersisted);
-  const { fetchConversations, selectConversation, loadEarlierMessages } = useConversations();
+  const {
+    hiddenConversations,
+    fetchConversations,
+    selectConversation,
+    loadEarlierMessages,
+    unhideConversation,
+    discardTemporaryConversation,
+  } = useConversations();
+  const [tempCloseGuardOpen, setTempCloseGuardOpen] = useState(false);
   // Windowed-hydration backfill flags (drive the "Load earlier messages"
   // button in the thread; subscribed here in ChatContainer and passed to
   // ChatUI as props so ChatUI itself stays store-narrow).
@@ -367,6 +393,59 @@ export const ChatContainer = memo(function ChatContainer(
   const isLoadingEarlier = useConversationStore((s) => s.isLoadingEarlier);
   const router = useRouter();
   const prevConversationIdRef = useRef<string | null | undefined>(undefined);
+
+  const isHiddenChat = useMemo(
+    () =>
+      Boolean(
+        !isTemporaryMode &&
+          currentConversationId &&
+          hiddenConversations.some((c) => c.id === currentConversationId),
+      ),
+    [isTemporaryMode, currentConversationId, hiddenConversations],
+  );
+  const privacyMode: ChatPrivacyMode = getChatPrivacyMode({
+    conversation: isHiddenChat ? { is_hidden: true, is_temporary: false } : null,
+    isTemporaryMode,
+  });
+  const privateKeyboard = isPrivateKeyboardChat({
+    isHidden: isHiddenChat,
+    isTemporary: isTemporaryMode,
+  });
+
+  // Orphaned Temporary Chat cleanup on mount: any stale temporary conversation
+  // with NO active execution in ExecutionHub / detached runner is purged so
+  // temporary chats never linger or restore as permanent saved chats.
+  const authUserId = useAuthStore((s) => s.user?.id);
+  useEffect(() => {
+    if (!authUserId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { conversationService } = await import("@/lib/services");
+        if (cancelled) return;
+        const activeIds = new Set<string>();
+        for (const exec of executionHub.listRunning()) {
+          if (exec.conversationId) activeIds.add(exec.conversationId);
+        }
+        const detachedRuns = useDetachedRunStore.getState().runs;
+        for (const [cid, run] of Object.entries(detachedRuns)) {
+          if (run.status === "starting" || run.status === "running" || run.status === "paused") {
+            activeIds.add(cid);
+          }
+        }
+        const currId = useConversationStore.getState().currentConversationId;
+        if (currId && useConversationStore.getState().isTemporaryMode) {
+          activeIds.add(currId);
+        }
+        await conversationService.cleanupOrphanedTemporary(authUserId, activeIds);
+      } catch {
+        // Best-effort cleanup.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUserId]);
 
   const handleConversationCreated = useCallback(
     (conversationId?: string) => {
@@ -377,18 +456,19 @@ export const ChatContainer = memo(function ChatContainer(
       // (null) state must NOT be misclassified, or the load-effect skips the
       // DB paint and the chat renders empty until the user switches away and
       // back (the "tap new chat → open same chat → blank" bug).
+      const tempActive = useConversationStore.getState().isTemporaryMode;
       if (conversationId) {
         runtimeCreatedConvIdRef.current = conversationId;
-        // PROJECTS: a turn started from inside a project workspace (its empty
-        // state / "new chat") created this conversation WITHOUT a project id
-        // (use-chat's creation call has no project notion). Claim it for the
-        // ACTIVE project — best-effort, never blocks the streaming turn.
+        // PROJECTS: a turn started from inside a project workspace claims the
+        // conversation for the active project — NEVER for Temporary Chats.
         const activeProjectId = useProjectsStore.getState().activeProjectId;
-        if (activeProjectId) {
+        if (activeProjectId && !tempActive) {
           void claimConversationForProject(conversationId, activeProjectId);
         }
       }
-      fetchConversations();
+      if (!tempActive) {
+        fetchConversations();
+      }
     },
     [fetchConversations],
   );
@@ -478,7 +558,9 @@ export const ChatContainer = memo(function ChatContainer(
       // writing null here would wipe the marker before the restore effect
       // below reads it (a fresh load starts unselected). A deliberate
       // "New Chat" writes null via the id-change path below.
-      if (currId) setLastActiveConversation(currId);
+      if (currId && !useConversationStore.getState().isTemporaryMode) {
+        setLastActiveConversation(currId);
+      }
       return;
     }
 
@@ -538,11 +620,12 @@ export const ChatContainer = memo(function ChatContainer(
     loadedConvIdRef.current = null;
     paintedMessagesRef.current = null;
 
-    // Track the last-active conversation for the fresh-load restore below.
-    setLastActiveConversation(currId);
-
-    // Remember which conversation the persisted messages belong to.
-    setPersistedConversationId(currId);
+    // Track the last-active conversation for fresh-load restore — NEVER
+    // persist a Temporary Chat id as the last active saved conversation.
+    if (!useConversationStore.getState().isTemporaryMode) {
+      setLastActiveConversation(currId);
+      setPersistedConversationId(currId);
+    }
 
     prevConversationIdRef.current = currId;
   }, [currentConversationId, clearMessages, clearQueued, restorePersisted]);
@@ -740,6 +823,7 @@ export const ChatContainer = memo(function ChatContainer(
   useEffect(() => {
     const st = useConversationStore.getState();
     if (st.currentConversationId !== null) return;
+    if (st.isTemporaryMode) return;
     if (new URLSearchParams(window.location.search).get("id")) return;
     if (useChatStore.getState().messages.length > 0) return;
     const lastId = getLastActiveConversation();
@@ -863,42 +947,97 @@ export const ChatContainer = memo(function ChatContainer(
         ? ("running" as const)
         : undefined;
 
+  const hasRunningTemporaryExecution = Boolean(
+    isTemporaryMode &&
+      (isProcessing ||
+        bgPhase === "running" ||
+        bgPhase === "paused" ||
+        (currentConversationId && executionHub.getFor(currentConversationId)?.status === "running")),
+  );
+
+  const handleRequestCloseTemporary = useCallback(() => {
+    if (shouldProtectTemporaryDiscard(hasRunningTemporaryExecution)) {
+      setTempCloseGuardOpen(true);
+      return;
+    }
+    void discardTemporaryConversation(currentConversationId);
+  }, [hasRunningTemporaryExecution, discardTemporaryConversation, currentConversationId]);
+
+  const handleForceStopAndDiscardTemporary = useCallback(() => {
+    setTempCloseGuardOpen(false);
+    stopGeneration();
+    void discardTemporaryConversation(currentConversationId);
+  }, [stopGeneration, discardTemporaryConversation, currentConversationId]);
+
+  const handleUnhideCurrent = useCallback(() => {
+    if (currentConversationId) {
+      void unhideConversation(currentConversationId);
+    }
+  }, [currentConversationId, unhideConversation]);
+
   return (
-    <ChatUI
-      messages={messages}
-      isConnected={isConnected}
-      isProcessing={isProcessing}
-      isLoadingConversation={
-        currentConversationId !== null && isConversationLoading && messages.length === 0
-      }
-      sendMessage={sendMessage}
-      onModelChange={setModel}
-      onProviderChange={setProviderId}
-      onTemperatureChange={setTemperature}
-      onThinkingEffortChange={setThinkingEffort}
-      slashContext={slashContext}
-      slashCommands={slashCommands}
-      queuedMessages={queuedMessages}
-      onCancelQueued={cancelQueued}
-      messagesEndRef={messagesEndRef}
-      scrollContainerRef={scrollContainerRef}
-      showJumpToLatest={showJump}
-      hasNewBelow={hasNewBelow}
-      onJumpToLatest={jumpToBottom}
-      pendingQuestions={pendingQuestions}
-      onAnswerQuestions={sendAskUserResponses}
-      onTodoAction={sendTodoAction}
-      onStop={stopGeneration}
-      bgExecutionPhase={bgPhase}
-      onRegenerate={handleRegenerate}
-      onEditUserMessage={handleEditUserMessage}
-      onDeleteFromMessage={handleDeleteFromMessage}
-      rateLimitStatus={rateLimitStatus}
-      conversationId={currentConversationId}
-      onLoadEarlier={loadEarlierMessages}
-      hasOlderMessages={hasOlderMessages}
-      isLoadingEarlier={isLoadingEarlier}
-    />
+    <>
+      <ChatUI
+        messages={messages}
+        isConnected={isConnected}
+        isProcessing={isProcessing}
+        isLoadingConversation={
+          currentConversationId !== null && isConversationLoading && messages.length === 0
+        }
+        sendMessage={sendMessage}
+        onModelChange={setModel}
+        onProviderChange={setProviderId}
+        onTemperatureChange={setTemperature}
+        onThinkingEffortChange={setThinkingEffort}
+        slashContext={slashContext}
+        slashCommands={slashCommands}
+        queuedMessages={queuedMessages}
+        onCancelQueued={cancelQueued}
+        messagesEndRef={messagesEndRef}
+        scrollContainerRef={scrollContainerRef}
+        showJumpToLatest={showJump}
+        hasNewBelow={hasNewBelow}
+        onJumpToLatest={jumpToBottom}
+        pendingQuestions={pendingQuestions}
+        onAnswerQuestions={sendAskUserResponses}
+        onTodoAction={sendTodoAction}
+        onStop={stopGeneration}
+        bgExecutionPhase={bgPhase}
+        onRegenerate={handleRegenerate}
+        onEditUserMessage={handleEditUserMessage}
+        onDeleteFromMessage={handleDeleteFromMessage}
+        rateLimitStatus={rateLimitStatus}
+        conversationId={currentConversationId}
+        onLoadEarlier={loadEarlierMessages}
+        hasOlderMessages={hasOlderMessages}
+        isLoadingEarlier={isLoadingEarlier}
+        privacyMode={privacyMode}
+        privateKeyboard={privateKeyboard}
+        onCloseTemporaryChat={handleRequestCloseTemporary}
+        onUnhideChat={isHiddenChat ? handleUnhideCurrent : undefined}
+      />
+      <AlertDialog open={tempCloseGuardOpen} onOpenChange={setTempCloseGuardOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Execution is still running</AlertDialogTitle>
+            <AlertDialogDescription>
+              This temporary chat still has an active AI execution in progress. Closing it now
+              without stopping would leave the task running, or you can explicitly stop and discard
+              this temporary conversation.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep running</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={handleForceStopAndDiscardTemporary}
+            >
+              Stop &amp; discard
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 });
 
@@ -950,6 +1089,10 @@ interface ChatUIProps {
   onLoadEarlier?: () => void;
   hasOlderMessages?: boolean;
   isLoadingEarlier?: boolean;
+  privacyMode?: ChatPrivacyMode;
+  privateKeyboard?: boolean;
+  onCloseTemporaryChat?: () => void;
+  onUnhideChat?: () => void;
 }
 
 function ChatUI({
@@ -984,6 +1127,10 @@ function ChatUI({
   onEditUserMessage,
   onDeleteFromMessage,
   rateLimitStatus,
+  privacyMode = "normal",
+  privateKeyboard = false,
+  onCloseTemporaryChat,
+  onUnhideChat,
 }: ChatUIProps) {
   // PROJECTS: while a project workspace is open, the zero-message screen is
   // the PROJECT's own empty state (orb + name + goal + suggestions that
@@ -1042,6 +1189,63 @@ function ChatUI({
           companion is the INLINE cursor riding the response stream
           (CompanionCursor in markdown-content) — no floating pet. */}
       <div className="mx-auto flex h-full w-full max-w-[760px] min-w-0 flex-1 flex-col">
+        {/* Temporary Chat / Hidden Chat indicator banner */}
+        {privacyMode === "temporary" && (
+          <div
+            data-testid="temporary-chat-banner"
+            className="border-primary/25 bg-primary/[0.06] mx-2 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs sm:mx-4"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <MessageSquareDashed className="text-primary h-4 w-4 shrink-0" aria-hidden />
+              <div className="min-w-0">
+                <span className="text-foreground font-medium">Temporary Chat</span>
+                <span className="text-muted-foreground ml-1.5">
+                  Not saved to regular history or Hidden Chats. Private keyboard enabled.
+                </span>
+              </div>
+            </div>
+            {onCloseTemporaryChat && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onCloseTemporaryChat}
+                className="text-muted-foreground hover:text-foreground h-7 shrink-0 gap-1 rounded-lg px-2 text-xs"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+                <span>Close</span>
+              </Button>
+            )}
+          </div>
+        )}
+        {privacyMode === "hidden" && (
+          <div
+            data-testid="hidden-chat-banner"
+            className="border-border/80 bg-muted/45 mx-2 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs sm:mx-4"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <EyeOff className="text-muted-foreground h-4 w-4 shrink-0" aria-hidden />
+              <div className="min-w-0">
+                <span className="text-foreground font-medium">Hidden Chat</span>
+                <span className="text-muted-foreground ml-1.5">
+                  Hidden from regular history · Private keyboard enabled.
+                </span>
+              </div>
+            </div>
+            {onUnhideChat && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onUnhideChat}
+                className="text-muted-foreground hover:text-foreground h-7 shrink-0 gap-1 rounded-lg px-2 text-xs"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden />
+                <span>Unhide</span>
+              </Button>
+            )}
+          </div>
+        )}
         {/* Relative wrapper hosts BOTH the scroll area (absolute, full
             height — the chat runs UNDER the composer) and the composer
             underlay (absolute bottom). --chat-underlay-h pads the scroll
@@ -1228,7 +1432,7 @@ function ChatUI({
             <BorderBeam />
             <div className="px-2.5 py-2.5 sm:px-4 sm:py-3.5">
               <ChatInput
-                key={conversationId ?? "new-chat"}
+                key={`${conversationId ?? "new-chat"}:${privacyMode}`}
                 onSend={sendMessage}
                 disabled={
                   !isConnected ||
@@ -1244,12 +1448,22 @@ function ChatUI({
                 onProviderSelect={handleProviderSelect}
                 onTemperatureChange={onTemperatureChange}
                 onThinkingEffortChange={onThinkingEffortChange}
+                privateKeyboard={privateKeyboard}
               />
             </div>
           </div>
           {/* Centered disclaimer below the composer card (Terra spec). */}
-          <p className="text-muted-foreground/80 relative z-[2] mt-2 text-center text-[11px]">
-            OnyxAgent can make mistakes. Double-check important information.
+          <p className="text-muted-foreground/80 relative z-[2] mt-2 flex items-center justify-center gap-1.5 text-center text-[11px]">
+            {privateKeyboard && (
+              <ShieldCheck className="text-primary/80 h-3 w-3 shrink-0" aria-hidden />
+            )}
+            <span>
+              {privacyMode === "temporary"
+                ? "Temporary Chat · Not stored in chat history · Personalized keyboard learning disabled."
+                : privacyMode === "hidden"
+                  ? "Hidden Chat · Kept out of regular history · Personalized keyboard learning disabled."
+                  : "OnyxAgent can make mistakes. Double-check important information."}
+            </span>
           </p>
         </div>{" "}
         {/* /composer underlay */}

@@ -24,10 +24,12 @@ function formatElapsed(ms: number): string {
 
 export function RunningExecutionsSection({
   conversations,
+  hiddenConversationIds,
   currentConversationId,
   onSelect,
 }: {
   conversations: Conversation[];
+  hiddenConversationIds?: Set<string>;
   currentConversationId: string | null;
   onSelect: (id: string) => void;
 }) {
@@ -54,9 +56,12 @@ export function RunningExecutionsSection({
       </div>
       <div className="max-h-40 overflow-y-auto">
         {running.map((exec) => {
-          const title =
-            conversations.find((c) => c.id === exec.conversationId)?.title?.trim() ||
-            "Working…";
+          const isHidden = Boolean(exec.conversationId && hiddenConversationIds?.has(exec.conversationId));
+          const matched = conversations.find((c) => c.id === exec.conversationId);
+          // Privacy guard: never leak a hidden chat's title into the normal sidebar.
+          const title = isHidden
+            ? "Hidden chat"
+            : matched?.title?.trim() || "Temporary chat";
           const active = exec.conversationId === currentConversationId;
           return (
             <button

@@ -4,12 +4,15 @@ import { useCallback, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { conversationService } from "@/lib/services";
+import { db } from "@/lib/db";
+import { executionHub } from "@/lib/agent/execution-hub";
 import { touchProjectActivity } from "@/lib/projects/service";
 import { useAuthStore } from "@/stores";
 import { qk } from "@/lib/query-keys";
 import { getErrorMessage, setUrlParam } from "@/lib/utils";
 import { useConversationStore, useChatStore } from "@/stores";
-import { startNewChatSession } from "@/lib/chat/new-chat";
+import { startNewChatSession, startTemporaryChatSession } from "@/lib/chat/new-chat";
+import { notifyConversationsChanged } from "@/lib/chat-events";
 import type { Conversation } from "@/types";
 
 /** NEWEST-N HYDRATION WINDOW (large-conversation perf): how many messages
@@ -102,6 +105,7 @@ export function useConversations() {
   // local-user → real-user swap on app boot refetches instead of showing
   // a stale empty list until a route change.
   const listKey = qk.conversations.list(userId ?? undefined);
+  const hiddenListKey = qk.conversations.hiddenList(userId ?? undefined);
   const { data: conversations = [], isLoading: listLoading } = useQuery({
     queryKey: listKey,
     queryFn: async () => {
@@ -109,15 +113,20 @@ export function useConversations() {
       const items = await conversationService.list(userId, {
         limit: PAGE_SIZE,
         includeArchived: true,
+        includeHidden: false,
       });
       hasMoreRef.current = items.length >= PAGE_SIZE;
       return items;
     },
-    // Don't fetch until the auth store has a user. The sidebar calls
-    // fetchConversations() on mount, but the user might not be loaded yet
-    // (the auth store initializes async). Without this guard, getUserId()
-    // throws, the query fails, and conversations don't show until a manual
-    // refresh. With enabled, React Query retries once the user is set.
+    enabled: !!userId,
+  });
+
+  const { data: hiddenConversations = [], isLoading: hiddenListLoading } = useQuery({
+    queryKey: hiddenListKey,
+    queryFn: async () => {
+      const userId = getUserId();
+      return conversationService.listHidden(userId);
+    },
     enabled: !!userId,
   });
 
@@ -129,6 +138,14 @@ export function useConversations() {
         updater(prev),
       ),
     [queryClient, listKey],
+  );
+
+  const writeHiddenCache = useCallback(
+    (updater: (prev: Conversation[]) => Conversation[]) =>
+      queryClient.setQueryData<Conversation[]>(hiddenListKey, (prev = []) =>
+        updater(prev),
+      ),
+    [queryClient, hiddenListKey],
   );
 
   // `isLoading` historically reflected both the list fetch and the
@@ -159,9 +176,27 @@ export function useConversations() {
       messagesAbortRef.current = controller;
       const myRequestId = ++selectRequestIdRef.current;
 
+      // Peek the target conversation's visibility metadata so we never write
+      // `?id=` for a temporary chat or auto-restore an orphaned temp chat.
+      const targetRow = await db.conversations.get(id).catch(() => undefined);
+      if (controller.signal.aborted || selectRequestIdRef.current !== myRequestId) {
+        return;
+      }
+      const targetIsTemporary = Boolean(targetRow?.is_temporary);
+      if (opts?.verifyInList && targetIsTemporary) {
+        const hasLiveExec = executionHub.getFor(id)?.status === "running";
+        if (!hasLiveExec) {
+          useConversationStore.getState().setTemporaryMode(false);
+          useConversationStore.getState().selectConversation(null, { loading: false });
+          setUrlParam("id", null);
+          return;
+        }
+      }
+
       // Atomically switch id + clear messages + flag loading. The clear is
       // the critical fix: `currentMessages` can never hold the PREVIOUS
       // conversation's messages while the id points at the new one.
+      useConversationStore.getState().setTemporaryMode(targetIsTemporary);
       useConversationStore.getState().selectConversation(id, { loading: true });
       // Also synchronously clear the chat-store (streaming buffer) when this
       // is a real SWITCH so the previous conversation's streamed content
@@ -171,7 +206,7 @@ export function useConversations() {
       if (state0.currentConversationId !== id) {
         clearMessages();
       }
-      setUrlParam("id", id);
+      setUrlParam("id", targetIsTemporary ? null : id);
       setError(null);
       try {
         // WINDOWED HYDRATION (large-conversation perf): fetch only the
@@ -192,21 +227,13 @@ export function useConversations() {
           return;
         }
         if (opts?.verifyInList) {
-          // PRD §18.3 — verify the conversation actually exists, DIRECTLY
-          // against the database (Dexie get-by-id), NOT the React Query list
-          // cache: on a hard refresh the auth user resolves asynchronously
-          // (transient default user first), so the list query may still be
-          // disabled and the cache empty at this moment — treating that as
-          // "conversation deleted" wrongly cleared the selection + URL.
-          // Existence is checked WITHOUT user scoping (see
-          // conversationService.exists) because the local-first app has
-          // transient/legacy user identities.
           const exists = await conversationService.exists(id);
           if (controller.signal.aborted || selectRequestIdRef.current !== myRequestId) {
             return;
           }
           if (!exists) {
             // Not accessible (deleted, no permission) — clear the stale id.
+            useConversationStore.getState().setTemporaryMode(false);
             useConversationStore.getState().selectConversation(null, { loading: false });
             setUrlParam("id", null);
             return;
@@ -443,32 +470,112 @@ export function useConversations() {
     [writeCache, setError],
   );
 
+  const hideConversation = useCallback(
+    async (id: string) => {
+      // Hiding NEVER interrupts an active execution and ALWAYS preserves the
+      // original conversation ID, messages, attachments, and execution history.
+      let target: Conversation | undefined;
+      writeCache((prev) => {
+        target = prev.find((c) => c.id === id);
+        return prev.filter((c) => c.id !== id);
+      });
+      try {
+        await conversationService.hide(id, true);
+        const now = new Date().toISOString();
+        const hiddenRow = target ?? (await db.conversations.get(id).catch(() => undefined));
+        if (hiddenRow) {
+          const updated: Conversation = {
+            ...hiddenRow,
+            is_hidden: true,
+            hidden_at: now,
+          };
+          writeHiddenCache((prev) => [
+            updated,
+            ...prev.filter((c) => c.id !== id),
+          ]);
+        }
+        notifyConversationsChanged();
+        toast.success("Chat hidden from regular history");
+      } catch (err) {
+        const message = getErrorMessage(err, "Failed to hide conversation");
+        setError(message);
+        if (target) writeCache((prev) => [target!, ...prev.filter((c) => c.id !== id)]);
+        toast.error(message);
+      }
+    },
+    [writeCache, writeHiddenCache, setError],
+  );
+
+  const unhideConversation = useCallback(
+    async (id: string) => {
+      // Unhiding returns the conversation to normal history with its original
+      // conversation ID intact, never interrupting active executions.
+      let target: Conversation | undefined;
+      writeHiddenCache((prev) => {
+        target = prev.find((c) => c.id === id);
+        return prev.filter((c) => c.id !== id);
+      });
+      try {
+        await conversationService.hide(id, false);
+        const row = target ?? (await db.conversations.get(id).catch(() => undefined));
+        if (row) {
+          const restored: Conversation = {
+            ...row,
+            is_hidden: false,
+            hidden_at: null,
+          };
+          writeCache((prev) =>
+            [restored, ...prev.filter((c) => c.id !== id)].sort((a, b) =>
+              (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
+            ),
+          );
+        }
+        notifyConversationsChanged();
+        toast.success("Chat returned to regular history");
+      } catch (err) {
+        const message = getErrorMessage(err, "Failed to unhide conversation");
+        setError(message);
+        if (target) writeHiddenCache((prev) => [target!, ...prev.filter((c) => c.id !== id)]);
+        toast.error(message);
+      }
+    },
+    [writeCache, writeHiddenCache, setError],
+  );
+
   const deleteConversation = useCallback(
     async (id: string) => {
       // OPTIMISTIC DELETE (2026-11-14 directive — instant UI, background
       // work): the row disappears immediately; the service call runs behind
       // it. On failure the row is restored with an apology toast.
       let snapshot: Conversation[] | undefined;
+      let hiddenSnapshot: Conversation[] | undefined;
       writeCache((prev) => {
         snapshot = prev;
+        return prev.filter((c) => c.id !== id);
+      });
+      writeHiddenCache((prev) => {
+        hiddenSnapshot = prev;
         return prev.filter((c) => c.id !== id);
       });
       // Mirror the old store behavior: clear the active selection if it was
       // the conversation we just removed.
       if (useConversationStore.getState().currentConversationId === id) {
+        useConversationStore.getState().setTemporaryMode(false);
         setCurrentConversationId(null);
       }
       try {
         await conversationService.delete(id);
+        notifyConversationsChanged();
         toast.success("Conversation deleted");
       } catch (err) {
         const message = getErrorMessage(err, "Failed to delete conversation");
         setError(message);
         if (snapshot) writeCache(() => snapshot!);
+        if (hiddenSnapshot) writeHiddenCache(() => hiddenSnapshot!);
         toast.error(message);
       }
     },
-    [writeCache, setCurrentConversationId, setError],
+    [writeCache, writeHiddenCache, setCurrentConversationId, setError],
   );
 
   const renameConversation = useCallback(
@@ -476,6 +583,7 @@ export function useConversations() {
       try {
         await conversationService.update(id, { title });
         writeCache((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
+        writeHiddenCache((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
         toast.success("Conversation renamed");
       } catch (err) {
         const message = getErrorMessage(err, "Failed to rename conversation");
@@ -483,7 +591,7 @@ export function useConversations() {
         toast.error(message);
       }
     },
-    [writeCache, setError],
+    [writeCache, writeHiddenCache, setError],
   );
 
   const updateActiveKBs = useCallback(
@@ -505,21 +613,25 @@ export function useConversations() {
   );
 
   const startNewChat = useCallback(async () => {
-    // FULL RESET via the ONE canonical new-chat session reset (lib/chat/
-    // new-chat.ts). The old "reuse the current conversation when it looks
-    // empty" shortcut is GONE: `currentMessages` is [] not only for
-    // genuinely-empty chats but also for every chat the runtime attached
-    // mid-first-message (its history lives in the live execution store +
-    // the DB, not this array) — the shortcut kept the view pointed at the
-    // PREVIOUS chat's identity (selection, ?id=, last-active, DB writes)
-    // while showing an empty thread, which is exactly the reported
-    // corruption: "new chat with the old title, old context, and the
-    // message lands in the old chat after refresh".
+    startNewChatSession();
+  }, []);
+
+  const startTemporaryChat = useCallback(async () => {
+    startTemporaryChatSession();
+  }, []);
+
+  const discardTemporaryConversation = useCallback(async (id?: string | null) => {
+    const targetId = id ?? useConversationStore.getState().currentConversationId;
+    if (targetId) {
+      await conversationService.discardTemporary(targetId).catch(() => {});
+    }
     startNewChatSession();
   }, []);
 
   return {
     conversations,
+    hiddenConversations,
+    hiddenListLoading,
     currentConversationId,
     // NOTE: `currentMessages` is deliberately NOT returned — no consumer
     // reads it from this hook, and subscribing to it here would re-render
@@ -536,9 +648,13 @@ export function useConversations() {
     loadEarlierMessages,
     archiveConversation,
     unarchiveConversation,
+    hideConversation,
+    unhideConversation,
     deleteConversation,
     renameConversation,
     startNewChat,
+    startTemporaryChat,
+    discardTemporaryConversation,
     updateActiveKBs,
   };
 }

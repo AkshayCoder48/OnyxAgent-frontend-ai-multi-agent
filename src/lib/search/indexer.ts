@@ -147,6 +147,10 @@ export async function indexMessage(message: IndexableMessage): Promise<void> {
   const content = (message.content ?? "").trim();
   if (!content || message.role === "system") return; // nothing searchable
   const conv = await db.conversations.get(message.conversation_id).catch(() => undefined);
+  if (conv?.is_hidden || conv?.is_temporary) {
+    await removeMessageFromIndex(message.id).catch(() => {});
+    return;
+  }
   const row = buildSearchRow(message, {
     projectId: conv?.project_id ?? null,
     title: conv?.title ?? "",
@@ -188,7 +192,7 @@ async function indexConversationMessagesBounded(
 ): Promise<number> {
   if (maxWrites <= 0) return 0;
   const conv = await db.conversations.get(conversationId).catch(() => undefined);
-  if (!conv) {
+  if (!conv || conv.is_hidden || conv.is_temporary) {
     await removeConversationFromIndex(conversationId);
     return 0;
   }
