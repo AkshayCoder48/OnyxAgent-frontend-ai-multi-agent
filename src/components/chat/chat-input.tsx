@@ -100,7 +100,7 @@ export const ChatInput = memo(function ChatInput({
   const formRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const { isKeyboardActive: mobileKeyboardOpen } = useMobileKeyboard(formRef);
+  const { isMobile, isKeyboardActive: mobileKeyboardOpen } = useMobileKeyboard(formRef);
 
   // QUOTED REPLY (assistant-ui "Quote" element flow): text quoted from an
   // assistant message rides above the composer until sent (or dismissed).
@@ -131,10 +131,12 @@ export const ChatInput = memo(function ChatInput({
   }, [filteredCommands.length, message]);
 
   useEffect(() => {
-    if (!isProcessing && textareaRef.current) {
+    // Only auto-focus on desktop when a response finishes; on mobile, forcing
+    // focus programmatically pops or churns the software keyboard unexpectedly.
+    if (!isProcessing && !isMobile && textareaRef.current) {
       textareaRef.current.focus();
     }
-  }, [isProcessing]);
+  }, [isProcessing, isMobile]);
 
   // Auto-resize textarea — MEASURED HEIGHT, ANIMATED (PRD §20 seamless
   // motion: the resize must never snap). Two-phase write: restore the
@@ -441,6 +443,9 @@ export const ChatInput = memo(function ChatInput({
           type="button"
           size="sm"
           variant="ghost"
+          onMouseDown={(e) => {
+            if (mobileKeyboardOpen) e.preventDefault();
+          }}
           onClick={() => fileInputRef.current?.click()}
           disabled={disabled || uploadingCount > 0}
           className={cn(
@@ -544,6 +549,9 @@ export const ChatInput = memo(function ChatInput({
                 key="send"
                 type="submit"
                 size="default"
+                onMouseDown={(e) => {
+                  if (mobileKeyboardOpen) e.preventDefault();
+                }}
                 disabled={disabled || !canSend}
                 className={cn(
                   "icon-swap-in h-9 min-w-9 gap-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",

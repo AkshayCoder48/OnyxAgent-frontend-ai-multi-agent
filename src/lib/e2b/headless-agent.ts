@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 15;
+export const HEADLESS_RUNNER_VERSION = 16;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -2533,6 +2533,98 @@ def llm_chat_with_retries(cfg, messages, use_tools):
     raise last_error
 
 # ---------------------------------------------------------------------------
+# Evidence Integrity Audit Gate (Master Engineering PRD — v16)
+# ---------------------------------------------------------------------------
+
+_EVIDENCE_SKIP_RE = _re.compile(
+    r"\b(?:you can|you could|for example|e\.g\.|hypothetically|typically returns|might return|would return|if you run|not verified|unverified|unable to verify|did not execute|haven't run|have not run|cannot verify|could not verify|no tool was executed)\b",
+    _re.I,
+)
+_EVIDENCE_GITHUB_RE = _re.compile(
+    r"\b(?:searched\s+github|scanned\s+github|found\s+(?:in\s+)?(?:public\s+)?github\s+(?:repos?|repositories|commits?|code)|github\s+code\s+search\s+(?:returned|revealed|found)|committed\s+(?:api\s+keys?|tokens?|secrets?)\s+(?:in|to)\s+(?:github|public\s+repo)|queried\s+github)\b",
+    _re.I,
+)
+_EVIDENCE_HTTP_CLAIM_RE = _re.compile(
+    r"\b(?:returned|received|responded\s+with|observed|got|yielded|confirmed)\s+(?:an?\s+)?(?:HTTP\s+)?(200|201|204|301|302|400|401|403|404|429|500|502|503)\b|\bHTTP\s+(200|201|401|403|404|429|500|502|503)\s+(?:OK|Unauthorized|Forbidden|Not Found|Internal Server Error|response|returned)\b",
+    _re.I,
+)
+_EVIDENCE_HTTP_OBSERVED_RE = _re.compile(
+    r"\bHTTP/[0-9.]+\s+([1-5]\d{2})\b|\b(?:status[_\s-]*code|http[_\s-]*status|status)\s*[:=]\s*['\"]?([1-5]\d{2})\b|\bHTTP\s+([1-5]\d{2})\b",
+    _re.I,
+)
+_EVIDENCE_TERM_RE = _re.compile(
+    r"\b(?:I\s+(?:ran|executed|killed|terminated|restarted|inspected|checked)\s+(?:the\s+)?(?:command|script|process|server|PID|daemon|logs?|container|sandbox)|killed\s+(?:process|PID)\s+#?\d+|terminated\s+PID\s+\d+|exit\s+code\s+0\s+confirmed|checked\s+the\s+(?:server|terminal|process)\s+logs?\s+and\s+(?:found|saw|confirmed))\b",
+    _re.I,
+)
+_EVIDENCE_FILE_RE = _re.compile(
+    r"\b(?:I\s+(?:created|wrote|updated|modified|edited|patched|deleted|saved)\s+(?:the\s+)?(?:file|script|config|report)\s+['\"]?[A-Za-z0-9._/-]+)\b",
+    _re.I,
+)
+_EVIDENCE_SEC_RE = _re.compile(
+    r"\b(?:confirmed\s+(?:active|live|valid|exposed|leaked)\s+(?:api\s+keys?|tokens?|credentials?|secrets?|vulnerability|exploit)|successfully\s+(?:validated|verified)\s+(?:leaked|exposed)\s+(?:tokens?|keys?|credentials?)|reproduced\s+the\s+(?:vulnerability|exploit|bypass))\b",
+    _re.I,
+)
+
+
+def _audit_claims_against_evidence(text, messages):
+    raw = str(text or "").strip()
+    if len(raw) < 24:
+        return []
+    kept = []
+    for seg in _re.split(r"(?<=[.!?])\s+|\n+", raw):
+        s = seg.strip()
+        if not s or _EVIDENCE_SKIP_RE.search(s):
+            continue
+        kept.append(s)
+    filtered = "\n".join(kept)
+    if not filtered:
+        return []
+
+    tool_msgs = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") == "tool"]
+    tool_names = set(str(m.get("name") or "").lower() for m in tool_msgs)
+    ok_tool_names = set(
+        str(m.get("name") or "").lower()
+        for m in tool_msgs
+        if not str(m.get("content") or "").startswith("error:")
+    )
+    observed_http = set()
+    for m in tool_msgs:
+        c = str(m.get("content") or "")
+        for hm in _EVIDENCE_HTTP_OBSERVED_RE.finditer(c):
+            code = hm.group(1) or hm.group(2) or hm.group(3)
+            if code:
+                observed_http.add(int(code))
+
+    issues = []
+    if _EVIDENCE_GITHUB_RE.search(filtered):
+        if not any(n in ok_tool_names for n in ("web_search", "web_fetch", "run_terminal", "web", "code_exec")):
+            issues.append("github_evidence: claimed GitHub findings with no executed search/HTTP/terminal tool evidence")
+
+    claimed_http = set()
+    for hm in _EVIDENCE_HTTP_CLAIM_RE.finditer(filtered):
+        code = hm.group(1) or hm.group(2)
+        if code:
+            claimed_http.add(int(code))
+    if claimed_http:
+        missing = sorted(c for c in claimed_http if c not in observed_http)
+        if not tool_msgs or missing:
+            issues.append("http_response_evidence: claimed HTTP status %s not observed in tool results" % (missing or sorted(claimed_http)))
+
+    if _EVIDENCE_TERM_RE.search(filtered):
+        if not any(n in tool_names for n in ("run_terminal", "run_python", "code_exec", "shell", "bash")):
+            issues.append("terminal_process_evidence: claimed terminal/process action with no executed terminal tool")
+
+    if _EVIDENCE_FILE_RE.search(filtered):
+        if not any(n in ok_tool_names for n in ("create_file", "write_file", "edit_file", "files", "run_terminal", "code_exec")):
+            issues.append("file_mutation_evidence: claimed file creation/modification with no successful file/terminal tool")
+
+    if _EVIDENCE_SEC_RE.search(filtered) and not ok_tool_names:
+        issues.append("security_finding_confirmation: claimed confirmed security/credential finding with zero verified tool evidence")
+
+    return issues
+
+
+# ---------------------------------------------------------------------------
 # Status reporting
 # ---------------------------------------------------------------------------
 
@@ -2683,6 +2775,8 @@ def main():
     cancelled = False
     narration_challenges = 0
     MAX_NARRATION_CHALLENGES = 2
+    evidence_challenges = 0
+    MAX_EVIDENCE_CHALLENGES = 2
     # Tool-Execution PRD (2026-11-28): the run-scoped retry budget.
     retry_budget = RetryBudget()
 
@@ -2755,6 +2849,39 @@ def main():
                 })
                 write_json(HISTORY_PATH, messages)
                 continue
+            evidence_issues = _audit_claims_against_evidence(entry["content"], messages)
+            if evidence_issues:
+                if (
+                    use_tools
+                    and not DEGRADED
+                    and evidence_challenges < MAX_EVIDENCE_CHALLENGES
+                    and round_no < total_rounds
+                ):
+                    evidence_challenges += 1
+                    emit_event("evidence.audit_challenged", {
+                        "round": round_no,
+                        "challenge": evidence_challenges,
+                        "issues": evidence_issues[:5],
+                    })
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "[EVIDENCE INTEGRITY CHECK FAILED] Your previous response makes empirical or operational claims "
+                            "not backed by executed tool outputs in this run: "
+                            + "; ".join(evidence_issues)
+                            + ". Either invoke the REAL tools now to verify, or explicitly retract/label every unverified statement as UNVERIFIED / NOT EXECUTED."
+                        ),
+                    })
+                    write_json(HISTORY_PATH, messages)
+                    continue
+                notice = (
+                    "\n\n---\n**Evidence Integrity Notice (Unverified Claims Detected):** "
+                    + "; ".join(evidence_issues)
+                    + ". Treat unbacked operational claims above as unverified."
+                )
+                entry["content"] = str(entry.get("content") or "").strip() + notice
+                messages[-1]["content"] = entry["content"]
+                write_json(HISTORY_PATH, messages)
             final_text = entry["content"]
             break
 

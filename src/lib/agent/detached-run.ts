@@ -1541,13 +1541,19 @@ export async function adoptDetachedRun(
       }
 
       if (res.noSandbox) {
-        // Nothing resolvable yet (a just-dispatched beacon, a resuming pause).
+        // Sandbox temporarily unreachable / resetting / auto-resuming pause:
+        // emit explicit sandbox_reconnecting state and NEVER drop streamed work.
+        mirrorRecord("RECONNECTING", "sandbox_reconnecting");
+        input.onProgress?.({
+          status: "running",
+          stage: "sandbox_reconnecting",
+        });
         if (++noSandboxStreak >= ADOPT_NO_SANDBOX_GRACE) {
-          return {
-            status: "failed",
-            error: "The sandbox could not be reached — it may have expired. Re-send the message to continue.",
-            cancelled: false,
-          };
+          return await finishLanding(
+            "failed",
+            "The sandbox could not be reached after reconnection attempts — it may have reset or expired. Any completed work above has been preserved.",
+            Date.now(),
+          );
         }
         continue;
       }

@@ -57,6 +57,10 @@ import { validateToolArgs, invalidArgumentsResult } from "@/lib/tools/arg-valida
 import { RetryBudget } from "@/lib/tools/retry-budget";
 import { ExecutionLedger } from "@/lib/tools/execution-ledger";
 import {
+  EvidenceRegistry,
+  auditClaimsAgainstEvidence,
+} from "@/lib/agent/evidence-integrity";
+import {
   classifyFailure,
   investigationDirective,
   objectiveVsMethod,
@@ -2812,6 +2816,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   //   HTTP-vs-functional evidence classes. Fed from EVERY tool result.
   const retryBudget = new RetryBudget();
   const executionLedger = new ExecutionLedger();
+  const evidenceRegistry = new EvidenceRegistry(`fg_${conversationId}_${Date.now()}`);
   // AUTONOMOUS RECOVERY (Self-Recovery PRD, 2026-11-28): the per-turn
   // recovery-directive bookkeeping — how many investigation directives
   // were issued (total + per failure category) so injection stays bounded
@@ -3567,6 +3572,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // challenge would only ping-pong) — but the ledger verdict is still
       // attached to the final message metadata for honest UI display.
       const ledgerVerdict = executionLedger.verdict();
+      const evidenceAudit = auditClaimsAgainstEvidence(roundResult.content, evidenceRegistry);
       const ledgerDisagrees =
         sawToolActivity &&
         (ledgerVerdict.completion === "FAILED" ||
@@ -3581,12 +3587,19 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // ordinary, reversible troubleshooting needs NO user permission.
       const passiveExit =
         sawToolActivity && isPassiveFailureResponse(roundResult.content);
+      // EVIDENCE INTEGRITY GATE (Master Engineering PRD): even when
+      // sawToolActivity is FALSE, if the assistant's text claims empirical
+      // operational results (GitHub search findings, HTTP 200/401/403 codes,
+      // terminal command/process kills, file mutations, confirmed security
+      // leaks) without backing tool evidence, challenge before finishing!
+      const evidenceFailed = !evidenceAudit.ok;
       if (
         !loopStopped &&
         !roundResult.aborted &&
-        sawToolActivity &&
         completionChallenges < 2 &&
-        (!looksLikeFinalAnswer(roundResult.content) || ledgerDisagrees || passiveExit)
+        (evidenceFailed ||
+          (sawToolActivity &&
+            (!looksLikeFinalAnswer(roundResult.content) || ledgerDisagrees || passiveExit)))
       ) {
         completionChallenges += 1;
         emit({
@@ -3594,7 +3607,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           data: {
             retryAfterMs: 1_000,
             attempt: completionChallenges,
-            reason: "verifying the task is fully complete before finishing",
+            reason: evidenceFailed
+              ? "verifying operational claims against real tool evidence"
+              : "verifying the task is fully complete before finishing",
           },
           timestamp: nowISO(),
         });
@@ -3605,6 +3620,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         messages.push({
           role: "system",
           content:
+            (evidenceFailed && evidenceAudit.challengePrompt
+              ? `${evidenceAudit.challengePrompt}\n\n`
+              : "") +
             "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. " +
             `The execution ledger for this turn says: ${ledgerVerdict.completion} — ${ledgerVerdict.summary}. ` +
             (passiveExit
@@ -3627,14 +3645,22 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         round -= 1; // the challenge re-enters this round number
         continue;
       }
-      // If the content is empty, fall back to the LAST round that produced
-      // text (the disappearing-response fix): a completion-challenge round
-      // (or a provider quirk) can return empty content while EARLIER
-      // rounds already streamed the answer — the final save must persist
-      // that text, never an empty row that replaces the live message on
-      // rehydrate. Same rule the safety-ceiling path applies.
-      const finalContent =
+      // If unbacked operational claims remain after the bounded challenges,
+      // append an explicit Evidence Integrity disclosure so fabricated output
+      // is never presented silently as verified execution.
+      let auditedContent =
         roundResult.content || lastAssistantContent || (roundResult.aborted ? "" : "");
+      if (!roundResult.aborted && evidenceFailed && evidenceAudit.disclosureNotice && auditedContent) {
+        auditedContent = `${auditedContent.trim()}${evidenceAudit.disclosureNotice}`;
+        assistantParts.push({
+          id: `p-evidence-${Date.now()}-${round}`,
+          type: "text",
+          content: evidenceAudit.disclosureNotice.trim(),
+          round,
+          roundStartedAt: roundStartTimes[round] ?? Date.now(),
+        });
+      }
+      const finalContent = auditedContent;
       // Use accumulated assistantParts (correct multi-round ordering) if
       // available, otherwise fall back to buildAssistantParts.
       const finalParts = assistantParts.length > 0
@@ -4369,6 +4395,13 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           evidence: cls.evidence,
           externalBlocker: cls.externalBlocker,
           note: cls.note,
+        });
+        evidenceRegistry.recordToolExecution({
+          toolCallId: tc.id,
+          toolName: execName,
+          args: effectiveArgs,
+          result,
+          ok: cls.state !== "failed",
         });
         if (cls.state === "failed") {
           retryBudget.recordFailure(execName, effectiveArgs);
