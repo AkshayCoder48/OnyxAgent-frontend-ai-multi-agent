@@ -266,6 +266,7 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       // Arrival order at tool boundaries is guaranteed by the event
       // processor, which flushes pending text buffers BEFORE a tool part
       // is added, so the parts array is the true execution timeline.
+      let nextFlatContent = msg.content + text;
       if (canMergeIntoLastTextPart(parts, round ?? 0)) {
         const last = parts[parts.length - 1]!;
         parts[parts.length - 1] = {
@@ -274,10 +275,18 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
         };
       } else {
         parts.push({ id: newPartId(), type: "text" as const, content: text, round });
+        if (
+          msg.content.length > 0 &&
+          text.length > 0 &&
+          !msg.content.endsWith("\n") &&
+          !text.startsWith("\n")
+        ) {
+          nextFlatContent = `${msg.content}\n\n${text}`;
+        }
       }
 
       const messages = [...state.messages];
-      messages[idx] = { ...msg, parts, content: msg.content + text };
+      messages[idx] = { ...msg, parts, content: nextFlatContent };
       persist(messages);
       return { messages } as Partial<S>;
     });

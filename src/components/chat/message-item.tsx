@@ -144,7 +144,7 @@ function ReasoningPanel({
         elapsedSeconds={elapsedSeconds}
         verb={isThinking ? "Thought" : "Reasoned"}
         activeLabel={isThinking ? "Thinking…" : "Reasoning…"}
-        keepOpenOnDone={!ranTools}
+        keepOpenOnDone={false}
         // CIRCLE CONTINUITY: the live header is the SAME dot+label indicator
         // shown before the first sentence arrived — the pulsing dot stays
         // beside the caption for the whole thinking stream (never removed
@@ -1037,7 +1037,6 @@ function PanelThinkingRun({
       elapsedSeconds={elapsed}
       verb={item.variant === "thinking" ? "Thought" : "Reasoned"}
       activeLabel={item.variant === "thinking" ? "Thinking…" : "Reasoning…"}
-      keepOpenOnDone
     />
   );
 }

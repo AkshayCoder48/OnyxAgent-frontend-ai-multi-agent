@@ -34,6 +34,14 @@ import { ONYX_MD } from "@/lib/agent/onyx-md";
 import { advanceEventCursor } from "@/lib/agent/event-cursor";
 import { MASTER_SKILLS, MASTER_SKILLS_VERSION } from "@/lib/agent/master-skills";
 import { ensureMasterSkillsInBackground } from "@/lib/e2b/attach-master-skills";
+import {
+  backupSandboxWorkspace,
+  getBackupStatus,
+  resolveConfiguredBackupAdapter,
+  restoreSandboxWorkspace,
+  sanitizeWorkspaceKey,
+  type BackupTrigger,
+} from "@/lib/e2b/workspace-backup";
 // HEADLESS SANDBOX AGENT ("close and resume"): the detached Python
 // orchestration loop + its protocol file paths. See
 // src/lib/e2b/headless-agent.ts for the full architecture notes.
@@ -1269,6 +1277,34 @@ async function createAndCacheSandbox(
     // best-effort — file may already exist or write may fail
   }
 
+  // VERIFIED WORKSPACE RESTORATION (PRD §§8-10): when a replacement sandbox is
+  // created after permanent sandbox loss and server-side backup storage is
+  // configured, automatically verify and restore the latest snapshot.
+  const backupAdapter = resolveConfiguredBackupAdapter();
+  if (backupAdapter) {
+    const workspaceKey = sanitizeWorkspaceKey(
+      mode === "separate" && conversationId ? `conv_${conversationId}` : "shared_workspace",
+    );
+    void (async () => {
+      try {
+        const status = await getBackupStatus({ adapter: backupAdapter, workspaceKey });
+        if (status.hasVerifiedBackup) {
+          const restored = await restoreSandboxWorkspace(sandbox, workspaceKey, {
+            adapter: backupAdapter,
+            forceOverwrite: false,
+          });
+          if (restored.ok) {
+            console.log(
+              `[sandbox] restored verified backup ${restored.snapshotId} (${restored.restoredCount} files) into ${sandbox.sandboxId}`,
+            );
+          }
+        }
+      } catch (restoreErr) {
+        console.warn("[sandbox] background workspace restore skipped:", restoreErr);
+      }
+    })();
+  }
+
   // CACHE IMMEDIATELY after Onyx.md — the heavy extras below must NEVER
   // sit between a tool call and its sandbox (the "simple tools take 2-3
   // minutes" fix, cold-start edition 2026-11-14): the 2 MB master-skills
@@ -1867,7 +1903,8 @@ export async function GET(req: NextRequest): Promise<Response> {
     return new Response(body, { status: 200, headers: sseHeaders });
   }
 
-  const STREAM_POLL_MS = 700;
+  const STREAM_POLL_ACTIVE_MS = 120;
+  const STREAM_POLL_IDLE_MS = 220;
   const STREAM_HEARTBEAT_MS = 15_000;
   const STREAM_KEEPALIVE_MS = 4 * 60_000; // extend the sandbox timeout every 4 min
   const STREAM_MAX_LIFETIME_MS = 240_000; // hard cap — EventSource reconnects w/ Last-Event-ID
@@ -1888,53 +1925,32 @@ export async function GET(req: NextRequest): Promise<Response> {
       };
 
       while (!closed && !req.signal.aborted && Date.now() - startedAt < STREAM_MAX_LIFETIME_MS) {
+        let emittedThisTick = false;
         try {
-          // Tail the event log (append-only JSONL; `i` is 1-based) — the
-          // execution's OWN log when exec-scoped, the legacy shared log
-          // otherwise.
-          let text = "";
-          try {
-            text = await sandbox.files.read(streamEventsPath, { format: "text" });
-          } catch {
-            // No events file yet (pre-start) — nothing to forward.
-          }
+          // Tail the event log + read status/meta in parallel to halve RTT.
+          const [text, metaOrStatus] = await Promise.all([
+            sandbox.files.read(streamEventsPath, { format: "text" }).catch(() => ""),
+            readJsonFile(sandbox, streamMetaPath).catch(() => null),
+          ]);
           const lines = text ? text.split("\n").filter((l) => l.trim()) : [];
-          // Forward every event STRICTLY AFTER the cursor (the client's last
-          // processed 1-based event id — the same value the SSE id: field
-          // carries and Last-Event-ID/after= return). The old loop treated
-          // the cursor as a 0-based line index while sending 1-based ids in
-          // id: — every cursor replay SKIPPED the first event after the
-          // cursor (one dropped delta/tool event per reconnect). A torn
-          // trailing write (the runner mid-append when this poll read) stops
-          // the walk WITHOUT advancing the cursor — the completed line
-          // re-reads on the next poll.
           const step = advanceEventCursor(lines, after);
+          if (step.events.length > 0) emittedThisTick = true;
           for (const ev of step.events) {
             send(`id: ${ev.id}\nevent: agent\ndata: ${ev.line}\n\n`);
             after = ev.id;
           }
 
-          // Status snapshot + terminal detection. Exec-scoped streams read
-          // the per-execution meta record (state: completed/failed/
-          // cancelled); legacy streams read agent_status.json. The stream
-          // NEVER decides completion on its own — only the execution's own
-          // terminal record does (PRD: "Never report an execution as
-          // completed when only the frontend stream has ended").
           let terminal = false;
           let terminalState: string | null = null;
           if (execScoped) {
-            const meta = (await readJsonFile(sandbox, streamMetaPath)) as
-              | { state?: string }
-              | null;
+            const meta = metaOrStatus as { state?: string } | null;
             terminalState = meta?.state ?? null;
             terminal =
               terminalState === "completed" ||
               terminalState === "failed" ||
               terminalState === "cancelled";
           } else {
-            const status = (await readJsonFile(sandbox, streamMetaPath)) as
-              | { status?: string }
-              | null;
+            const status = metaOrStatus as { status?: string } | null;
             terminalState = status?.status ?? null;
             terminal =
               terminalState === "completed" ||
@@ -1951,9 +1967,6 @@ export async function GET(req: NextRequest): Promise<Response> {
             lastBeatAt = now;
             send(`: heartbeat ${now}\n\n`);
           }
-          // MID-RUN KEEP-ALIVE — the sanctioned lifecycle extension: the
-          // explicit setTimeout pushes E2B's inactivity/timeout pause point
-          // out (up to the 24h cap) while anyone is watching the run.
           if (now - lastKeepaliveAt >= STREAM_KEEPALIVE_MS) {
             lastKeepaliveAt = now;
             try {
@@ -1970,7 +1983,9 @@ export async function GET(req: NextRequest): Promise<Response> {
           // A poll failed (sandbox pausing, network blip) — back off briefly
           // and retry; only the terminal/done or the cap closes the stream.
         }
-        await new Promise((r) => setTimeout(r, STREAM_POLL_MS));
+        await new Promise((r) =>
+          setTimeout(r, emittedThisTick ? STREAM_POLL_ACTIVE_MS : STREAM_POLL_IDLE_MS),
+        );
       }
       if (!closed) {
         try {
@@ -3866,13 +3881,90 @@ export async function POST(req: NextRequest) {
 
       case "exec_pause": {
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        // Best-effort pre-pause verified workspace backup (PRD §9) if configured.
+        const prePauseAdapter = resolveConfiguredBackupAdapter();
+        let backupResult = null;
+        if (prePauseAdapter) {
+          const workspaceKey = sanitizeWorkspaceKey(
+            sandboxMode === "separate" && conversationId ? `conv_${conversationId}` : "shared_workspace",
+          );
+          backupResult = await backupSandboxWorkspace(sandbox, workspaceKey, "pre_pause", prePauseAdapter).catch(
+            () => null,
+          );
+        }
         const result = await execPause(sandbox, args as { executionId: string });
         if (result.ok && result.paused) {
           // Release this instance's SDK handle WITHOUT killing — the paused
           // sandbox keeps its full state and resumes on any later connect.
           dropCacheEntriesForSandbox(sandbox.sandboxId);
         }
+        return NextResponse.json({
+          ...result,
+          ...(backupResult ? { backup: backupResult } : {}),
+        });
+      }
+
+      case "backup_snapshot": {
+        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (!sandbox) {
+          return NextResponse.json({
+            ok: false,
+            configured: Boolean(resolveConfiguredBackupAdapter()),
+            error: "No active sandbox found to back up.",
+            noSandbox: true,
+          });
+        }
+        const workspaceKey = sanitizeWorkspaceKey(
+          typeof args.workspaceKey === "string" && args.workspaceKey.trim()
+            ? args.workspaceKey
+            : sandboxMode === "separate" && conversationId
+              ? `conv_${conversationId}`
+              : "shared_workspace",
+        );
+        const trigger: BackupTrigger =
+          args.trigger === "checkpoint" ||
+          args.trigger === "pre_pause" ||
+          args.trigger === "pre_rotate" ||
+          args.trigger === "pre_reset" ||
+          args.trigger === "periodic"
+            ? args.trigger
+            : "manual";
+        const result = await backupSandboxWorkspace(sandbox, workspaceKey, trigger);
         return NextResponse.json(result);
+      }
+
+      case "backup_status": {
+        const workspaceKey = sanitizeWorkspaceKey(
+          typeof args.workspaceKey === "string" && args.workspaceKey.trim()
+            ? args.workspaceKey
+            : sandboxMode === "separate" && conversationId
+              ? `conv_${conversationId}`
+              : "shared_workspace",
+        );
+        const status = await getBackupStatus({
+          adapter: resolveConfiguredBackupAdapter(),
+          workspaceKey,
+        });
+        return NextResponse.json(status);
+      }
+
+      case "backup_restore": {
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const workspaceKey = sanitizeWorkspaceKey(
+          typeof args.workspaceKey === "string" && args.workspaceKey.trim()
+            ? args.workspaceKey
+            : sandboxMode === "separate" && conversationId
+              ? `conv_${conversationId}`
+              : "shared_workspace",
+        );
+        const result = await restoreSandboxWorkspace(sandbox, workspaceKey, {
+          snapshotId: typeof args.snapshotId === "string" ? args.snapshotId : null,
+          forceOverwrite: args.forceOverwrite === true,
+        });
+        return NextResponse.json({
+          sandboxId: sandbox.sandboxId,
+          ...result,
+        });
       }
 
       case "exec_resume": {

@@ -23,6 +23,10 @@ interface ResearchState {
   setCurrentTurnId: (turnId: string | null) => void;
   /** Replace the agent todos for a turn. */
   setAgentTodos: (turnId: string, todos: Todo[]) => void;
+  /** Move any todos recorded under `fromId` (e.g. "default") into `toId`
+   *  when a brand-new conversation gets its id mid-turn. Returns the migrated
+   *  list (or empty array if nothing existed under `fromId`). */
+  migrateTurn: (fromId: string, toId: string) => Todo[];
   dismiss: () => void;
   reset: (turnId?: string) => void;
 }
@@ -50,6 +54,28 @@ export const useResearchStore = create<ResearchState>((set, get) => ({
         },
       };
     });
+  },
+
+  migrateTurn: (fromId, toId) => {
+    if (!fromId || !toId || fromId === toId) return [];
+    const fromTurn = get().byTurn[fromId];
+    const fromTodos = fromTurn?.agentTodos;
+    if (!fromTodos || fromTodos.length === 0) return [];
+    set((state) => {
+      const source = state.byTurn[fromId];
+      if (!source?.agentTodos?.length) return state;
+      const existing = state.byTurn[toId]?.agentTodos ?? [];
+      const merged = existing.length > 0 ? existing : source.agentTodos;
+      const next = { ...state.byTurn };
+      delete next[fromId];
+      next[toId] = {
+        ...state.byTurn[toId],
+        agentTodos: merged,
+        dismissed: source.dismissed ?? false,
+      };
+      return { byTurn: next };
+    });
+    return get().byTurn[toId]?.agentTodos ?? [];
   },
 
   dismiss: () => {

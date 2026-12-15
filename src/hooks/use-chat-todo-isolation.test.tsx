@@ -89,4 +89,14 @@ describe("useChat — prompt-box todo dock isolation (PRD §10)", () => {
     const bucket = useResearchStore.getState().byTurn["chat_A"]?.agentTodos ?? [];
     expect(bucket).toEqual([expect.objectContaining({ title: "live-A" })]);
   });
+
+  it("migrateTurn moves live new-chat todos from default into newly created conversation id", () => {
+    useResearchStore.getState().setAgentTodos("default", [TODO("draft-step")]);
+    const migrated = useResearchStore.getState().migrateTurn("default", "conv_created");
+    expect(migrated).toEqual([expect.objectContaining({ title: "draft-step" })]);
+    expect(useResearchStore.getState().byTurn["default"]).toBeUndefined();
+    expect(useResearchStore.getState().byTurn["conv_created"]?.agentTodos).toEqual([
+      expect.objectContaining({ title: "draft-step" }),
+    ]);
+  });
 });

@@ -434,9 +434,22 @@ export function useChat(options: UseChatOptions = {}) {
   // (Dexie todo_lists stays untouched — it is the model's own cross-refresh
   // plan state for its manage_todo rounds, and the message-embedded
   // TodoPreview tables render from their own per-message snapshots.)
+  const prevTodoTurnRef = useRef<string | null>(null);
   useEffect(() => {
     const turnId = currentConversationIdFromStore ?? conversationId ?? null;
+    const prevTurnId = prevTodoTurnRef.current;
+    prevTodoTurnRef.current = turnId;
     setCurrentTodoTurnId(turnId);
+    if (turnId && prevTurnId === null) {
+      const migrated = useResearchStore.getState().migrateTurn("default", turnId);
+      const active = executionHub.getFor(turnId);
+      if (active?.status === "running" || migrated.length > 0) {
+        return;
+      }
+    }
+    if (turnId && executionHub.getFor(turnId)?.status === "running") {
+      return;
+    }
     resetTodoTurn(turnId ?? undefined);
   }, [currentConversationIdFromStore, conversationId, setCurrentTodoTurnId, resetTodoTurn]);
 
@@ -1263,7 +1276,10 @@ export function useChat(options: UseChatOptions = {}) {
         });
       }
       if (!convId) {
-        const conv = await conversationService.create(userId, "");
+        const collapsed = content.replace(/\s+/g, " ").trim();
+        const finalTitle =
+          collapsed.length > 60 ? `${collapsed.slice(0, 60)}…` : collapsed;
+        const conv = await conversationService.create(userId, finalTitle);
         convId = conv.id;
         // The pre-created conversation is what this turn runs against
         // (buildTurnOptions read the conversation id from the RENDER scope,
@@ -1277,11 +1293,6 @@ export function useChat(options: UseChatOptions = {}) {
           type: "conversation_created",
           data: { conversation_id: conv.id },
         });
-
-        const collapsed = content.replace(/\s+/g, " ").trim();
-        const finalTitle =
-          collapsed.length > 60 ? `${collapsed.slice(0, 60)}…` : collapsed;
-        await conversationService.update(conv.id, { title: finalTitle });
         // Sidebar + subheader re-render with the new title (React Query
         // refetch via the conversations-changed event).
         notifyConversationsChanged();
@@ -1735,47 +1746,51 @@ export function useChat(options: UseChatOptions = {}) {
           }
         }
         if (liveRow || fallbackRef) {
-          // WINDOWED FETCH: the orphan scan only needs the newest streaming
-          // assistant row — any live checkpoint bubble sits inside the tail.
-          // A full-thread fetch here re-materialized the whole conversation
-          // on every reattach check (app-lag on large chats).
-          const rows = await conversationService.getMessagesTail(turnId, 60, userId);
+          // IMMEDIATE RESTORATION (PRD §5): parallelize the tail read, dynamic
+          // imports, and optional bridge key lookup so persisted messages and
+          // tool cards paint immediately and SSE reconnection starts without
+          // waiting on a sequential waterfall.
+          const [
+            rows,
+            { conversationMessageToChatMessage },
+            { sandboxEventFeeder },
+            { makeBridgeDispatcher },
+            reattachAiKey,
+          ] = await Promise.all([
+            conversationService.getMessagesTail(turnId, 60, userId),
+            import("@/lib/conversation-to-chat"),
+            import("@/lib/agent/sandbox-stream-events"),
+            import("@/lib/agent/bridge-dispatch"),
+            Promise.race<string | null>([
+              (async () => {
+                try {
+                  const providers = await listUsableProviders(userId);
+                  const active = providers.find((p) => p.is_active) ?? providers[0];
+                  return active ? ((await aiProviderService.getDecryptedApiKey(active.id)) ?? null) : null;
+                } catch {
+                  return null;
+                }
+              })(),
+              new Promise<null>((r) => setTimeout(() => r(null), 200)),
+            ]),
+          ]);
           const streamingRows = rows.filter(
             (r) =>
               r.role === "assistant" &&
               (r as { is_streaming?: boolean }).is_streaming === true,
           );
           const bubble = streamingRows[streamingRows.length - 1] ?? null;
-          // NO PLACEHOLDER TEXT IN THE ROW (PRD §3): the old liveness line
-          // ("Onyx is still working — the live stream is reconnecting…")
-          // was written INTO the message row — the SSE replay then kept it
-          // as persisted content, and it could linger where the real
-          // response should be. The row stays EMPTY here; the ActivityBar's
-          // live caption narrates the reconnect instead (Working… /
-          // Continuing…), and the replay + checkpointer rebuild the real
-          // content on top of nothing.
-          await refreshConversationRows(turnId, userId);
 
-          // RESUME EXECUTION — register a background execution for the
-          // live run so the reattach renders the SAME real-time stream a
-          // live send does.
+          // RESUME EXECUTION — register and seed immediately BEFORE opening
+          // the background SSE bridge so the user sees persisted content +
+          // active lifecycle status right away.
           const execution = executionHub.createExecution({
             conversationId: turnId,
             mode: "background",
             trigger: "resume",
           });
-          // DETERMINISTIC SEED (PRD §10 recovery priority 1–2): the exec
-          // store starts as the conversation's OWN DB rows — fetched one
-          // step above, no sessionStorage/global-store race — so the
-          // history + the checkpointed bubble render immediately while the
-          // bridge warms up. The old createExecution seed depended on
-          // getPersistedConversationId() matching at effect time; on a
-          // cold reload that race could seed EMPTY (the user message
-          // vanished until landing) or with a stale painted view.
+          executionHub.setLifecycleState(execution.id, "RECONNECTING", "reconnecting");
           try {
-            const { conversationMessageToChatMessage } = await import(
-              "@/lib/conversation-to-chat"
-            );
             execution.store.getState().replaceAllMessages(
               rows.map((r) =>
                 conversationMessageToChatMessage({
@@ -1801,52 +1816,24 @@ export function useChat(options: UseChatOptions = {}) {
               ),
             );
           } catch {
-            // best-effort — an unseeded store still renders via the
-            // global-store fallback until the first replayed event lands
+            // best-effort — global store fallback remains active
           }
-          // ADOPT THE BUBBLE (V2 PRD §6/§7 "one continuous response"): the
-          // processor CLAIMS the checkpointed bubble row as its streaming
-          // message — the run's generation id keys the adoption so every
-          // replayed event appends into the SAME message (no second bubble
-          // next to the frozen checkpoint). The SSE bridge below opens
-          // with NO cursor (after=-1) and the server replays the FULL
-          // event log from event 1 — reasoning deltas, tool calls,
-          // results and text rebuild the timeline exactly as it happened
-          // (duplicates are impossible: the adoption resets the message
-          // to an empty slate first, and within the connection the
-          // server's Last-Event-ID semantics never resend a delivered
-          // id), then the live tail continues where the run actually is.
-          // ONE generation identity for the adoption AND the feeder — if
-          // they ever diverge the processor treats the first replayed
-          // model_request_start as a new generation and abandons the
-          // claimed bubble (the double-bubble bug).
+          // Non-blocking background sync of global rows (never delays SSE open)
+          void refreshConversationRows(turnId, userId).catch(() => undefined);
+
           const resumeGenerationId =
             liveRow?.exec_id ?? liveRow?.id ?? fallbackRef?.runId ?? `resume_${turnId}`;
           if (bubble) {
-            // HYDRATION MODE (the no-recap reattach): the replayed
-            // historical events RECONSTRUCT the original message state —
-            // restored reasoning blocks, tool cards and text — without
-            // presenting them as newly generated activity (no word-fade
-            // timelapse, no re-running pill). The processor flips to real
-            // streaming at the live edge; events after that stream normally.
             execution.processor.adoptStreamingMessage(bubble.id, resumeGenerationId, {
               hydrate: true,
             });
           }
-          const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
           const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);
-          // INCREMENTAL CHECKPOINT (PRD §3) — same throttled persistence the
-          // live send lane uses, so the reattached replay checkpoints too.
           const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, turnId);
-          // FINALIZING (the missing-tail fix) — same drain + final
-          // checkpoint contract the live send lane uses.
           const flushBeforeLand = async () => {
             execution.processor.flush();
             await checkpointStreamed.flushNow(bubble?.id ?? null);
           };
-          // LIVE-STATE SOURCE (the 0.5s-wipe fix) — same contract as the
-          // live send lane: the landing reads the replayed in-memory
-          // streamed message as independent landing evidence.
           const getLiveStreamedState = () => {
             const msgs = execution.store.getState().messages;
             const mine = [...msgs].reverse().find((m) => m.role === "assistant");
@@ -1857,22 +1844,6 @@ export function useChat(options: UseChatOptions = {}) {
               parts: (mine.parts ?? []) as import("@/types").MessagePart[],
             };
           };
-          // BROWSER BRIDGE on reattach: a bridged call the model made before
-          // the refresh (an ask_user mid-question) replays through the SSE
-          // stream — the executor's dedup skips answered calls, unanswered
-          // ones re-execute here (the card re-renders) and the SAME run
-          // resumes with the answer in context.
-          const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
-          let reattachAiKey: string | null = null;
-          try {
-            const providers = await listUsableProviders(userId);
-            const active = providers.find((p) => p.is_active) ?? providers[0];
-            if (active) {
-              reattachAiKey = (await aiProviderService.getDecryptedApiKey(active.id)) ?? null;
-            }
-          } catch {
-            // bridge-dispatch will also lazily retry if needed
-          }
           const bridgeDispatch = makeBridgeDispatcher({
             userId,
             conversationId: turnId,

@@ -23,6 +23,7 @@ import {
 } from "@/components/assistant-ui/elements";
 import { ChatControls } from "./chat-controls";
 import { useDictation } from "@/hooks/use-dictation";
+import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { useQuoteStore } from "@/stores";
 
 interface ChatInputProps {
@@ -96,8 +97,10 @@ export const ChatInput = memo(function ChatInput({
   const [uploadingCount, setUploadingCount] = useState(0);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [sendPulse, setSendPulse] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const { isKeyboardActive: mobileKeyboardOpen } = useMobileKeyboard(formRef);
 
   // QUOTED REPLY (assistant-ui "Quote" element flow): text quoted from an
   // assistant message rides above the composer until sent (or dismissed).
@@ -332,9 +335,10 @@ export const ChatInput = memo(function ChatInput({
   }, []);
 
   const canSend = message.trim().length > 0 || attachedFiles.length > 0;
+  const isStopMode = Boolean((bgExecutionPhase === "running" || isProcessing) && onStop);
 
   return (
-    <form onSubmit={handleSubmit} className={cn("relative", sendPulse && "mb-send-pulse")}>
+    <form ref={formRef} onSubmit={handleSubmit} className={cn("relative", sendPulse && "mb-send-pulse")}>
       <input
         ref={fileInputRef}
         type="file"
@@ -428,48 +432,71 @@ export const ChatInput = memo(function ChatInput({
         />
       )}
 
-      {/* BOTTOM CONTROL BAR (§5.3): attachments + voice on the left, the
-          model selector + send/stop on the right. Consistent icon sizes,
-          one row, no separators. */}
-      <div className="flex items-center gap-1 pt-1.5">
+      {/* BOTTOM CONTROL BAR (§5.3): attachments + voice on the left, model
+          selector + send/stop on the right. On mobile keyboard focus, Upload &
+          Send smoothly expand into labeled rounded rectangles while secondary
+          controls softly fade out. */}
+      <div className="flex items-center gap-1.5 pt-1.5">
         <Button
           type="button"
-          size="icon"
+          size="sm"
           variant="ghost"
           onClick={() => fileInputRef.current?.click()}
           disabled={disabled || uploadingCount > 0}
-          className="text-muted-foreground hover:text-foreground hover:bg-muted/60 h-8 w-8 shrink-0 rounded-lg"
+          className={cn(
+            "inline-flex shrink-0 items-center justify-center gap-0 overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+            mobileKeyboardOpen
+              ? "border-border/75 bg-muted/65 text-foreground hover:bg-muted h-9 min-w-9 rounded-xl border px-3 shadow-xs"
+              : "text-muted-foreground hover:text-foreground hover:bg-muted/60 h-8 min-w-8 rounded-lg px-2",
+          )}
           title="Attach file"
           aria-label="Attach file"
         >
           {uploadingCount > 0 ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
           ) : (
-            <Paperclip className="h-4 w-4" />
+            <Paperclip className="h-4 w-4 shrink-0" />
           )}
+          <span
+            className={cn(
+              "overflow-hidden whitespace-nowrap text-xs font-medium tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              mobileKeyboardOpen ? "ml-1.5 max-w-[64px] opacity-100" : "ml-0 max-w-0 opacity-0",
+            )}
+            aria-hidden={!mobileKeyboardOpen}
+          >
+            Upload
+          </span>
         </Button>
 
-        {/* Mic hidden entirely where the Web Speech API is absent
-            (PRD §24 approved behavior — nothing to explain). While a
-            session is LIVE the stop button is NEVER disabled — the user
-            must always be able to stop a recording (a socket drop or a
-            pending question must not lock the waveform in place). */}
         {dictation.supported && (
-          <ComposerVoiceButton
-            active={dictation.active}
-            onClick={dictation.active ? dictation.stop : dictation.start}
-            disabled={disabled && !dictation.active}
-            aria-label={dictation.active ? "Stop dictation" : "Start voice dictation"}
-          />
+          <div
+            aria-hidden={mobileKeyboardOpen || undefined}
+            className={cn(
+              "inline-flex shrink-0 items-center overflow-hidden transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              mobileKeyboardOpen
+                ? "pointer-events-none max-w-0 scale-95 opacity-0"
+                : "max-w-[44px] scale-100 opacity-100",
+            )}
+          >
+            <ComposerVoiceButton
+              active={dictation.active}
+              onClick={dictation.active ? dictation.stop : dictation.start}
+              disabled={(disabled && !dictation.active) || mobileKeyboardOpen}
+              aria-label={dictation.active ? "Stop dictation" : "Start voice dictation"}
+            />
+          </div>
         )}
 
-        {/* OFFLINE CHIP — the only connection surface left (§5.1 removed
-            the always-on "Live" pill): appears ONLY when the socket is
-            down, so the state can never hide in plain sight. */}
         {!isConnected && (
           <span
             role="status"
-            className="text-destructive ml-1 inline-flex min-w-0 items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-[10px] font-medium tracking-wide"
+            aria-hidden={mobileKeyboardOpen || undefined}
+            className={cn(
+              "text-destructive inline-flex min-w-0 items-center gap-1.5 overflow-hidden rounded-full border border-destructive/30 bg-destructive/10 text-[10px] font-medium tracking-wide transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              mobileKeyboardOpen
+                ? "pointer-events-none ml-0 max-w-0 border-0 px-0 opacity-0"
+                : "ml-1 max-w-[100px] px-2 py-0.5 opacity-100",
+            )}
           >
             <span className="bg-destructive inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full" />
             Offline
@@ -477,24 +504,30 @@ export const ChatInput = memo(function ChatInput({
         )}
 
         <div className="ml-auto flex min-w-0 shrink items-center gap-1.5">
-          {/* MODEL SELECTOR (§5.4) — shows the active model; the popover
-              keeps provider + routing, temperature and effort. */}
-          <ChatControls
-            onModelChange={onModelChange}
-            onProviderSelect={onProviderSelect}
-            onTemperatureChange={onTemperatureChange}
-            onThinkingEffortChange={onThinkingEffortChange}
-          />
+          <div
+            aria-hidden={mobileKeyboardOpen || undefined}
+            className={cn(
+              "inline-flex min-w-0 items-center overflow-hidden transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              mobileKeyboardOpen
+                ? "pointer-events-none max-w-0 scale-95 opacity-0"
+                : "max-w-[240px] scale-100 opacity-100",
+            )}
+          >
+            <ChatControls
+              onModelChange={onModelChange}
+              onProviderSelect={onProviderSelect}
+              onTemperatureChange={onTemperatureChange}
+              onThinkingEffortChange={onThinkingEffortChange}
+            />
+          </div>
 
-          {/* SEND ⇄ STOP MORPH (§5.4): one fixed slot, key-swapped glyph —
-              the icon-swap-in cross-fade morphs idle → active → generating
-              instead of abruptly replacing buttons. */}
-          <span className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center">
-            {/* STOP ONLY (user directive: "remove pause button next to stop
-                button in prompt box"): the sandbox execution phase and the
-                foreground generation both show one Stop square. Pause/Resume
-                live in Settings → E2B, not here. */}
-            {(bgExecutionPhase === "running" || isProcessing) && onStop ? (
+          <span
+            className={cn(
+              "relative inline-flex h-9 shrink-0 items-center justify-center transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              mobileKeyboardOpen && !isStopMode ? "min-w-[80px]" : "min-w-9",
+            )}
+          >
+            {isStopMode ? (
               <Button
                 key="stop"
                 type="button"
@@ -510,16 +543,26 @@ export const ChatInput = memo(function ChatInput({
               <RainbowButton
                 key="send"
                 type="submit"
-                size="icon"
+                size="default"
                 disabled={disabled || !canSend}
                 className={cn(
-                  "icon-swap-in h-9 w-9 rounded-full",
+                  "icon-swap-in h-9 min-w-9 gap-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  mobileKeyboardOpen ? "rounded-xl px-3.5" : "rounded-full px-2.5",
                   canSend && !disabled && "shadow-sm",
                 )}
                 title="Send message"
                 aria-label="Send message"
               >
-                <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
+                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />
+                <span
+                  className={cn(
+                    "overflow-hidden whitespace-nowrap text-xs font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    mobileKeyboardOpen ? "ml-1.5 max-w-[48px] opacity-100" : "ml-0 max-w-0 opacity-0",
+                  )}
+                  aria-hidden={!mobileKeyboardOpen}
+                >
+                  Send
+                </span>
               </RainbowButton>
             )}
           </span>

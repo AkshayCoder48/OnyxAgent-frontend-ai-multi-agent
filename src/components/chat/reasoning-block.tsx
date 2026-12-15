@@ -16,12 +16,8 @@ interface Props {
 }
 
 export function ReasoningBlock({ content, isStreaming, variant = "reasoning" }: Props) {
-  const [open, setOpen] = React.useState(!!isStreaming);
+  const [open, setOpen] = React.useState(false);
   const label = variant === "thinking" ? "Thinking" : "Reasoning";
-
-  React.useEffect(() => {
-    if (isStreaming) setOpen(true);
-  }, [isStreaming]);
 
   if (!content) return null;
 

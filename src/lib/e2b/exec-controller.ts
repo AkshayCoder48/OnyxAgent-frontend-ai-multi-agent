@@ -272,15 +272,21 @@ export async function execCreate(
   const dir = execDir(executionId);
   const config = { ...(args.config ?? {}), exec_id: executionId };
 
-  // 24H WINDOW FROM EXECUTION START (same rule as agent_start).
-  try {
-    await sandbox.setTimeout(24 * 60 * 60 * 1000);
-  } catch {
-    await sandbox.setTimeout(60 * 60 * 1000).catch(() => {});
-  }
+  const cfg = config as Record<string, unknown>;
+  const userId = String(cfg.user_id ?? "");
+
+  // Run independent pre-flight reads & runner deploy in parallel to cut cold-turn RTT.
+  const [, existingMeta, counts, deployRes] = await Promise.all([
+    sandbox
+      .setTimeout(24 * 60 * 60 * 1000)
+      .catch(() => sandbox.setTimeout(60 * 60 * 1000).catch(() => {})),
+    readJson(sandbox, `${dir}/meta.json`).then((m) => m as ExecutionMeta | null),
+    countLiveExecs(sandbox).catch(() => null),
+    deployHeadlessRunner(sandbox).catch(() => false),
+  ]);
+  void deployRes;
 
   // Idempotent launch: non-terminal meta + live runner process → no-op.
-  const existingMeta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
   if (existingMeta && !TERMINAL_STATES.has(String(existingMeta.state))) {
     let alive = false;
     try {
@@ -295,9 +301,6 @@ export async function execCreate(
     if (alive) {
       return { executionId, sandboxId: sandbox.sandboxId, started: true, already: "running" };
     }
-    // A stale non-terminal exec (crashed runner) → this create is a RESUME
-    // of the same exec id, not a duplicate: the runner re-reads its own
-    // persisted state. Record the recovery state (PRD: recovering).
     try {
       const nextFence = (typeof existingMeta.fencing_token === "number" ? existingMeta.fencing_token : 0) + 1;
       const nextRecoveries = (typeof existingMeta.recovery_attempts === "number" ? existingMeta.recovery_attempts : 0) + 1;
@@ -319,56 +322,37 @@ export async function execCreate(
     }
   }
 
-  // CONCURRENCY CAPS (the execution-queue PRD §9): count live chat execs
-  // per user + globally. Over a cap the execution is persisted as QUEUED
-  // (run.json + association already durable BEFORE this point) and the
-  // sandbox daemon's monitor spawns it the moment a slot frees — the
-  // dispatch still returns immediately (fire-and-forget is preserved).
-  const cfg = config as Record<string, unknown>;
-  const userId = String(cfg.user_id ?? "");
   let spawnNow = true;
-  try {
-    const counts = await countLiveExecs(sandbox);
+  if (counts) {
     const perUser = userId ? (counts.byUser[userId] ?? 0) : 0;
     if (perUser >= MAX_CONCURRENT_PER_USER || counts.global >= MAX_CONCURRENT_GLOBAL) {
       spawnNow = false;
     }
-  } catch {
-    // best-effort — an uncountable queue never blocks dispatch
   }
 
-  // Early durable writes BEFORE the slower deploy (the refresh-race fix
-  // from agent_start, generalized to per-exec dirs). The FULL association
-  // tuple (PRD §7): userId + conversationId + messageId + executionId +
-  // sandboxId — every later read can validate ownership.
   await sandbox.files.makeDir(dir).catch(() => {});
-  await sandbox.files.write(
-    `${dir}/meta.json`,
-    JSON.stringify({
-      exec_id: executionId,
-      state: spawnNow ? "starting" : "queued",
-      stage: spawnNow ? "starting" : "queued",
-      state_ts: spawnNow ? { starting: Date.now() } : { queued: Date.now() },
-      created_at: Date.now(),
-      updated_at: Date.now(),
-      heartbeat_at: Date.now(),
-      exec_type: cfg.exec_type ?? "background",
-      user_id: cfg.user_id ?? "",
-      conversation_id: cfg.conversation_id ?? "",
-      message_id: cfg.message_id ?? "",
-      sandbox_id: sandbox.sandboxId,
-      lease_owner: sandbox.sandboxId,
-      lease_expires_at: Date.now() + EXECUTION_TIMEOUTS.workerLeaseMs,
-      fencing_token: (typeof existingMeta?.fencing_token === "number" ? existingMeta.fencing_token : 0) + 1,
-      recovery_attempts: typeof existingMeta?.recovery_attempts === "number" ? existingMeta.recovery_attempts : 0,
-      attempts: (typeof existingMeta?.attempts === "number" ? existingMeta.attempts : 0),
-    }),
-  );
+  const metaJson = JSON.stringify({
+    exec_id: executionId,
+    state: spawnNow ? "starting" : "queued",
+    stage: spawnNow ? "starting" : "queued",
+    state_ts: spawnNow ? { starting: Date.now() } : { queued: Date.now() },
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    heartbeat_at: Date.now(),
+    exec_type: cfg.exec_type ?? "background",
+    user_id: cfg.user_id ?? "",
+    conversation_id: cfg.conversation_id ?? "",
+    message_id: cfg.message_id ?? "",
+    sandbox_id: sandbox.sandboxId,
+    lease_owner: sandbox.sandboxId,
+    lease_expires_at: Date.now() + EXECUTION_TIMEOUTS.workerLeaseMs,
+    fencing_token: (typeof existingMeta?.fencing_token === "number" ? existingMeta.fencing_token : 0) + 1,
+    recovery_attempts: typeof existingMeta?.recovery_attempts === "number" ? existingMeta.recovery_attempts : 0,
+    attempts: (typeof existingMeta?.attempts === "number" ? existingMeta.attempts : 0),
+  });
+
   if (!spawnNow) {
-    // The queued job needs a WORKER: ensure the sandbox daemon (the same
-    // one that drives scheduled tasks) is deployed + armed — it spawns the
-    // job the moment a slot frees. Without this, a queued job on a sandbox
-    // with no scheduled tasks never ran at all.
+    await sandbox.files.write(`${dir}/meta.json`, metaJson);
     try {
       const { ensureSchedDaemon } = await import("./sched-daemon");
       await ensureSchedDaemon(sandbox);
@@ -380,19 +364,21 @@ export async function execCreate(
     );
     return { executionId, sandboxId: sandbox.sandboxId, started: false, queued: true };
   }
-  const configRaw = JSON.stringify(config);
-  await sandbox.files.write(`${dir}/run.json`, configRaw);
-  await sandbox.commands.run(`chmod 600 ${dir}/run.json`).catch(() => {});
 
-  // Deploy the runner (version-stamped, cheap when current) BEFORE launch.
-  await deployHeadlessRunner(sandbox);
+  const configRaw = JSON.stringify(config);
+  await Promise.all([
+    sandbox.files.write(`${dir}/meta.json`, metaJson),
+    sandbox.files.write(`${dir}/run.json`, configRaw),
+  ]);
+
   try {
+    const spawnCmd = buildDetachedSpawnCommand({
+      cwd: "/home/user",
+      argv: ["python3", RUNNER_PATH, `${dir}/run.json`],
+      logPath: `${dir}/runner.log`,
+    });
     const result = await sandbox.commands.run(
-      buildDetachedSpawnCommand({
-        cwd: "/home/user",
-        argv: ["python3", RUNNER_PATH, `${dir}/run.json`],
-        logPath: `${dir}/runner.log`,
-      }) + " && echo started",
+      `chmod 600 ${dir}/run.json && ${spawnCmd} && echo started`,
       { cwd: "/home/user", timeoutMs: 15_000 },
     );
     const started = (result.stdout ?? "").includes("started") && (result.exitCode ?? 0) === 0;

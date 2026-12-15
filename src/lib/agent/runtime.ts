@@ -752,6 +752,19 @@ function nextFreeAccumulatorKey(entries: readonly AccumulatedToolCallEntry[]): n
   return k;
 }
 
+/** Merge a streamed tool-name fragment with the accumulated name:
+ *  handles repeated full names ('run_terminal' + 'run_terminal'),
+ *  cumulative prefixes ('run_' + 'run_terminal'), and split chunks
+ *  ('run_' + 'terminal') without overwriting or duplicating. */
+export function mergeStreamedToolName(existing: string, incoming: string): string {
+  if (!incoming) return existing;
+  if (!existing) return incoming;
+  if (incoming === existing) return existing;
+  if (incoming.startsWith(existing)) return incoming;
+  if (existing.startsWith(incoming)) return existing;
+  return existing + incoming;
+}
+
 /** Resolve which accumulator slot a streamed tool-call delta belongs to. */
 export function resolveToolCallAccumulatorKey(
   tc: { index?: number; id?: string; name?: string; arguments?: string },
@@ -1692,11 +1705,11 @@ async function streamRound(
             // minted at pre-emit / finalization instead.
             const existing = toolCallAccumulator.get(slot) ?? {
               id: tc.id ?? "",
-              name: tc.name ?? "",
+              name: "",
               args: "",
             };
             if (tc.id) existing.id = tc.id;
-            if (tc.name) existing.name = tc.name;
+            if (tc.name) existing.name = mergeStreamedToolName(existing.name, tc.name);
             if (tc.arguments) existing.args += tc.arguments;
             toolCallAccumulator.set(slot, existing);
           }

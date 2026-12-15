@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 12;
+export const HEADLESS_RUNNER_VERSION = 15;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -152,6 +152,7 @@ export const HEADLESS_RUNNER_PY = String.raw`#!/usr/bin/env python3
 # ============================================================================
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import re as _re
@@ -173,18 +174,22 @@ EVENTS_PATH = HOME + "/agent_events.jsonl"
 META_PATH = None        # per-execution record (v8; None = legacy run)
 RESULT_PATH = None      # per-execution terminal result (v8)
 CANCEL_PATH = None      # per-execution cooperative-cancel flag (v8)
+CHECKPOINT_PATH = HOME + "/.onyx/agent/checkpoint.json"
+CHECKPOINT_PREV_PATH = HOME + "/.onyx/agent/checkpoint.prev.json"
+TOOL_LEDGER_PATH = HOME + "/.onyx/agent/tool_ledger.json"
+CHECKPOINT_SEQ = 0
+TOOL_LEDGER = {}
 EXEC_ID = ""            # "" = legacy single-run mode (old paths)
 EXEC_DIR = ""           # /home/user/.onyx/exec/<exec_id> when set
 
 
 def configure_paths(cfg):
-    """v8: route a run that carries exec_id into its OWN directory under
-    .onyx/exec/ — every state/event/history/result write lands inside it, so
-    concurrent executions in one sandbox are fully isolated. Runs without
-    exec_id keep the legacy shared paths (byte-compatible with the deployed
-    clients, tests and the landing code)."""
+    """v8/v14: route a run that carries exec_id into its OWN directory under
+    .onyx/exec/ — every state/event/history/checkpoint/ledger/result write lands
+    inside it, so concurrent executions in one sandbox are fully isolated."""
     global EXEC_ID, EXEC_DIR, HISTORY_PATH, STATUS_PATH, EVENTS_PATH
     global META_PATH, RESULT_PATH, CANCEL_PATH, CONFIG_PATH
+    global CHECKPOINT_PATH, CHECKPOINT_PREV_PATH, TOOL_LEDGER_PATH
     exec_id = str(cfg.get("exec_id") or "").strip()
     if not exec_id:
         return False
@@ -197,13 +202,16 @@ def configure_paths(cfg):
     META_PATH = EXEC_DIR + "/meta.json"
     RESULT_PATH = EXEC_DIR + "/result.json"
     CANCEL_PATH = EXEC_DIR + "/cancel"
+    CHECKPOINT_PATH = EXEC_DIR + "/checkpoint.json"
+    CHECKPOINT_PREV_PATH = EXEC_DIR + "/checkpoint.prev.json"
+    TOOL_LEDGER_PATH = EXEC_DIR + "/tool_ledger.json"
     try:
         os.makedirs(EXEC_DIR, exist_ok=True)
     except Exception:
         pass
     return True
 
-RUNNER_VERSION = 8
+RUNNER_VERSION = 15
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -316,17 +324,21 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "manage_todo",
-            "description": "Manage the run's todo list (persisted to /home/user/todos.json). Actions: list, add {title, description?}, update {id, status: not_planned|in_progress|done|not_done, title?, description?}, remove {id}.",
+            "description": "Manage the run's todo list (persisted to /home/user/todos.json and synced live to the UI). Action is optional and inferred when omitted: {title} creates a todo, {id, status} updates status, {id} removes, {} lists, {action: 'clear'} clears all. Status: not_planned | in_progress | done | not_done.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "add", "update", "remove"]},
+                    "action": {"type": "string", "enum": ["list", "add", "create", "update", "remove", "delete", "clear"]},
+                    "operation": {"type": "string", "description": "Alias for action."},
                     "id": {"type": "string", "description": "Todo id (for update/remove)."},
-                    "title": {"type": "string", "description": "Title (for add/update)."},
+                    "todo_id": {"type": "string", "description": "Alias for id."},
+                    "todoId": {"type": "string", "description": "Alias for id."},
+                    "title": {"type": "string", "description": "Title (for add/create/update)."},
+                    "content": {"type": "string", "description": "Alias for title."},
                     "description": {"type": "string", "description": "Optional details."},
-                    "status": {"type": "string", "enum": ["not_planned", "in_progress", "done", "not_done"]},
+                    "status": {"type": "string", "description": "Status: not_planned | in_progress | done | not_done (common aliases like pending/completed accepted)."},
                 },
-                "required": ["action"],
+                "required": [],
             },
         },
     },
@@ -751,11 +763,100 @@ def write_meta(state, stage=None, **extra):
             "runner_alive": True,
             "cancel_requested": CANCEL_NOTICED,
             "last_event_seq": EVENT_SEQ,
+            "checkpoint_seq": CHECKPOINT_SEQ,
+            "completed_tools_count": len(TOOL_LEDGER),
         })
         meta.update(extra)
         write_json(META_PATH, meta)
     except Exception:
         pass  # the meta record is diagnostic — never fatal
+
+def _sha256_json(obj):
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+def load_tool_ledger():
+    """v14: load persisted tool idempotency ledger so resumed runs never
+    re-execute already-completed tool calls."""
+    global TOOL_LEDGER
+    TOOL_LEDGER = {}
+    try:
+        if TOOL_LEDGER_PATH and os.path.exists(TOOL_LEDGER_PATH):
+            with open(TOOL_LEDGER_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                TOOL_LEDGER = data
+    except Exception:
+        TOOL_LEDGER = {}
+
+def record_tool_ledger(call_id, tool_execution_id, name, result, ok, duration_ms):
+    """v14: atomically record a completed tool result in the idempotency ledger."""
+    if not call_id or not TOOL_LEDGER_PATH:
+        return
+    try:
+        TOOL_LEDGER[call_id] = {
+            "call_id": call_id,
+            "tool_execution_id": tool_execution_id,
+            "name": name,
+            "ok": bool(ok),
+            "duration_ms": int(duration_ms or 0),
+            "result": str(result or ""),
+            "completed_at": int(now() * 1000),
+        }
+        write_json(TOOL_LEDGER_PATH, TOOL_LEDGER)
+    except Exception:
+        pass
+
+def write_checkpoint(round_no, stage, messages):
+    """v14 (PRD §7): atomic dual-slot checkpoint with SHA-256 checksum.
+    Rotates the previous valid checkpoint into checkpoint.prev.json before
+    atomically replacing checkpoint.json via temp+os.replace."""
+    global CHECKPOINT_SEQ
+    if not CHECKPOINT_PATH:
+        return
+    try:
+        CHECKPOINT_SEQ += 1
+        body = {
+            "version": 1,
+            "seq": CHECKPOINT_SEQ,
+            "exec_id": EXEC_ID,
+            "run_id": RUN_ID,
+            "round": int(round_no or 0),
+            "stage": str(stage or "running"),
+            "last_event_seq": EVENT_SEQ,
+            "message_count": len(messages or []),
+            "completed_tool_ids": list(TOOL_LEDGER.keys()),
+            "saved_at": int(now() * 1000),
+        }
+        envelope = {"payload": body, "sha256": _sha256_json(body)}
+        os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
+        # Preserve previous valid checkpoint before replacing current
+        if os.path.exists(CHECKPOINT_PATH) and CHECKPOINT_PREV_PATH:
+            try:
+                with open(CHECKPOINT_PATH, "r", encoding="utf-8") as cur_f:
+                    cur_raw = cur_f.read()
+                parsed = json.loads(cur_raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("payload"), dict):
+                    if _sha256_json(parsed["payload"]) == parsed.get("sha256"):
+                        prev_tmp = CHECKPOINT_PREV_PATH + ".tmp"
+                        with open(prev_tmp, "w", encoding="utf-8") as pf:
+                            pf.write(cur_raw)
+                        os.replace(prev_tmp, CHECKPOINT_PREV_PATH)
+            except Exception:
+                pass
+        tmp = CHECKPOINT_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(envelope, f, ensure_ascii=False)
+        os.replace(tmp, CHECKPOINT_PATH)
+        emit_event("checkpoint.saved", {
+            "seq": CHECKPOINT_SEQ,
+            "round": int(round_no or 0),
+            "stage": str(stage or "running"),
+            "completed_tools": len(TOOL_LEDGER),
+            "sha256": envelope["sha256"][:16],
+        })
+    except Exception:
+        pass
 
 def cancel_requested():
     """True once the controller's cancel flag exists (checked cooperatively;
@@ -832,7 +933,7 @@ class DeltaBatcher:
     def add(self, text):
         self.buf.append(text)
         self.size += len(text)
-        if self.size >= 160 or (now() - self.last_flush) >= 0.35:
+        if self.size >= 16 or (now() - self.last_flush) >= 0.04:
             self.flush()
 
     def flush(self):
@@ -1169,85 +1270,175 @@ def save_todos(todos):
     write_json(TODOS_PATH, todos)
 
 TODO_STATUSES = ("not_planned", "in_progress", "done", "not_done")
+_TODO_LOCK = threading.Lock()
+
+_TODO_ACTION_ALIASES = {
+    "add": "create",
+    "new": "create",
+    "make": "create",
+    "insert": "create",
+    "set": "update",
+    "set_status": "update",
+    "mark": "update",
+    "rename": "update",
+    "change": "update",
+    "edit": "update",
+    "complete": "update",
+    "remove": "delete",
+    "destroy": "delete",
+    "get": "list",
+    "show": "list",
+    "read": "list",
+    "all": "list",
+    "reset": "clear",
+    "clear_all": "clear",
+    "clear_todos": "clear",
+    "delete_all": "clear",
+    "wipe": "clear",
+}
+
+def _normalize_todo_status(raw):
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if s in TODO_STATUSES:
+        return s
+    if s in ("pending", "planned", "todo"):
+        return "not_planned"
+    if s in ("active", "working", "doing"):
+        return "in_progress"
+    if s in ("completed", "complete", "finished"):
+        return "done"
+    if s in ("failed", "incomplete", "cancelled", "canceled"):
+        return "not_done"
+    return None
+
+def _infer_todo_action(args):
+    explicit = str(args.get("action") or args.get("operation") or args.get("op") or args.get("mode") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if explicit:
+        return _TODO_ACTION_ALIASES.get(explicit, explicit)
+    has_id = bool(str(args.get("todo_id") or args.get("todoId") or args.get("id") or "").strip())
+    has_title = bool(str(args.get("title") or args.get("content") or "").strip())
+    has_desc = args.get("description") is not None
+    if has_id and (args.get("status") is not None or has_title or has_desc):
+        return "update"
+    if has_id:
+        return "delete"
+    if has_title and args.get("status") is not None:
+        return "update"
+    if has_title:
+        return "create"
+    return "list"
 
 def _todo_wire(t):
-    """A sandbox todo in the todo_event wire shape — the new shape (title +
-    the 4 Todo statuses) the app's live todo panel renders directly."""
-    return {
+    """A sandbox todo in the todo_event wire shape — matches the TypeScript
+    Todo contract (id, title, status, createdAt, updatedAt) plus legacy keys."""
+    title = str(t.get("title") or t.get("content") or "")
+    raw_c = t.get("createdAt") or t.get("created_at")
+    raw_u = t.get("updatedAt") or t.get("updated_at")
+    now_ms = int(now() * 1000)
+    created_ms = int(raw_c * 1000) if isinstance(raw_c, (int, float)) and raw_c < 10_000_000_000 else (int(raw_c) if isinstance(raw_c, (int, float)) else now_ms)
+    updated_ms = int(raw_u * 1000) if isinstance(raw_u, (int, float)) and raw_u < 10_000_000_000 else (int(raw_u) if isinstance(raw_u, (int, float)) else now_ms)
+    out = {
         "id": str(t.get("id") or ""),
-        "title": str(t.get("title") or ""),
-        "content": str(t.get("title") or ""),
-        "status": t.get("status") if t.get("status") in TODO_STATUSES else "not_planned",
-        "active_form": str(t.get("title") or ""),
+        "title": title,
+        "content": title,
+        "status": _normalize_todo_status(t.get("status")) or "not_planned",
+        "createdAt": created_ms,
+        "updatedAt": updated_ms,
+        "active_form": title,
         "parent_id": None,
         "depends_on": [],
     }
+    if t.get("description") is not None:
+        out["description"] = str(t.get("description"))
+    return out
 
-def _emit_todo_event(event_type):
-    """Push the CURRENT todo list to the app's live todo panel (the same
-    todo_event the in-browser runtime emits) — every mutation shows up
-    immediately, not just at the landing."""
+def _emit_todo_event(event_type, todos=None):
+    """Push the CURRENT todo list to the app's live todo panel."""
     try:
+        snapshot = todos if todos is not None else load_todos()
         emit_event("todo_event", {
             "event_type": event_type,
             "todo": None,
-            "all_todos": [_todo_wire(t) for t in load_todos()],
+            "all_todos": [_todo_wire(t) for t in snapshot],
         })
     except Exception:
-        pass  # the panel sync is best-effort — the todos file stays truth
+        pass
 
 def tool_manage_todo(args):
-    # "operation" is accepted as an alias for "action" (models mix the two);
-    # create/add and delete/remove are both valid; todo_id/todoId/id all work.
-    action = str(args.get("action") or args.get("operation") or "list").strip().lower()
+    args = args if isinstance(args, dict) else {}
+    action = _infer_todo_action(args)
     def tid():
-        return str(args.get("todo_id") or args.get("todoId") or args.get("id") or "")
-    todos = load_todos()
-    if action in ("list", "read"):
-        if not todos:
-            return "(no todos)"
-        return json.dumps(todos, ensure_ascii=False)
-    if action in ("add", "create"):
-        title = str(args.get("title") or "").strip()
-        if not title:
-            return "error: title is required for add"
-        todo = {
-            "id": "todo-%d-%04d" % (int(now() * 1000), len(todos) % 10000),
-            "title": title,
-            "description": args.get("description"),
-            "status": "not_planned",
-            "created_at": int(now()),
-            "updated_at": int(now()),
-        }
-        todos.append(todo)
-        save_todos(todos)
-        _emit_todo_event("created")
-        return json.dumps(todo, ensure_ascii=False)
-    if action == "update":
-        target = tid()
-        for todo in todos:
-            if todo.get("id") == target:
-                if args.get("title") is not None:
-                    todo["title"] = str(args.get("title"))
-                if args.get("description") is not None:
-                    todo["description"] = args.get("description")
-                status = args.get("status")
-                if status in TODO_STATUSES:
-                    todo["status"] = status
-                todo["updated_at"] = int(now())
-                save_todos(todos)
-                _emit_todo_event("updated")
-                return json.dumps(todo, ensure_ascii=False)
-        return "error: todo not found: " + target
-    if action in ("remove", "delete"):
-        target = tid()
-        remaining = [t for t in todos if t.get("id") != target]
-        if len(remaining) == len(todos):
-            return "error: todo not found: " + target
-        save_todos(remaining)
-        _emit_todo_event("removed")
-        return "removed " + target
-    return "error: unknown action: " + action
+        return str(args.get("todo_id") or args.get("todoId") or args.get("id") or "").strip()
+    with _TODO_LOCK:
+        todos = load_todos()
+        if action == "list":
+            wired = [_todo_wire(t) for t in todos]
+            return json.dumps({"success": True, "output": {"todos": wired}}, ensure_ascii=False)
+        if action == "create":
+            title = str(args.get("title") or args.get("content") or "").strip()
+            if not title:
+                return "error: title is required for create"
+            init_status = _normalize_todo_status(args.get("status")) or "not_planned"
+            ts_ms = int(now() * 1000)
+            todo = {
+                "id": "todo_%04x" % ((int(now() * 1000000) + len(todos)) & 0xFFFF),
+                "title": title,
+                "description": str(args.get("description")) if args.get("description") is not None else None,
+                "status": init_status,
+                "createdAt": ts_ms,
+                "updatedAt": ts_ms,
+            }
+            todos.append(todo)
+            save_todos(todos)
+            _emit_todo_event("created", todos)
+            wired = [_todo_wire(t) for t in todos]
+            return json.dumps({"success": True, "output": {"todo": _todo_wire(todo), "total": len(todos), "todos": wired}}, ensure_ascii=False)
+        if action == "update":
+            target = tid()
+            matched = None
+            for todo in todos:
+                if target and todo.get("id") == target:
+                    matched = todo
+                    break
+            if matched is None:
+                by_title = str(args.get("title") or args.get("content") or "").strip().lower()
+                if by_title:
+                    matches = [t for t in todos if str(t.get("title") or "").strip().lower() == by_title]
+                    if len(matches) == 1:
+                        matched = matches[0]
+            if matched is None:
+                return "error: todo not found: " + (target or "(missing id)")
+            new_title = str(args.get("title") or args.get("content") or "").strip()
+            if new_title:
+                matched["title"] = new_title
+            if args.get("description") is not None:
+                matched["description"] = str(args.get("description"))
+            if args.get("status") is not None:
+                norm = _normalize_todo_status(args.get("status"))
+                if not norm:
+                    return "error: invalid status: " + str(args.get("status"))
+                matched["status"] = norm
+            matched["updatedAt"] = int(now() * 1000)
+            save_todos(todos)
+            _emit_todo_event("status_changed", todos)
+            wired = [_todo_wire(t) for t in todos]
+            return json.dumps({"success": True, "output": {"todo": _todo_wire(matched), "todos": wired}}, ensure_ascii=False)
+        if action == "delete":
+            target = tid()
+            remaining = [t for t in todos if t.get("id") != target]
+            if len(remaining) == len(todos):
+                return "error: todo not found: " + target
+            save_todos(remaining)
+            _emit_todo_event("deleted", remaining)
+            wired = [_todo_wire(t) for t in remaining]
+            return json.dumps({"success": True, "output": {"deleted": target, "todos": wired}}, ensure_ascii=False)
+        if action == "clear":
+            save_todos([])
+            _emit_todo_event("cleared", [])
+            return json.dumps({"success": True, "output": {"cleared": True, "todos": []}}, ensure_ascii=False)
+        return "error: unknown action: " + action
 
 # ---------------------------------------------------------------------------
 # NATIVE WEB TOOLS — run INSIDE the sandbox with NO browser connected.
@@ -1497,6 +1688,7 @@ TOOL_HANDLERS = {
     "edit_file": tool_edit_file,
     "list_folder": tool_list_folder,
     "manage_todo": tool_manage_todo,
+    "manage_todos": tool_manage_todo,
     "web_search": tool_web_search,
     "web_fetch": tool_web_fetch,
 }
@@ -1597,24 +1789,186 @@ STREAM_MODE = "on"
 MODEL_TRIES = set()
 
 
+def _merge_streamed_name(existing, incoming):
+    """Merge streamed tool-name chunks safely across provider behaviors:
+    - Repeated full name on every chunk ('run_terminal' + 'run_terminal') -> 'run_terminal'
+    - Cumulative prefix chunks ('run_' + 'run_terminal') -> 'run_terminal'
+    - Split partial chunks ('run_' + 'terminal') -> 'run_terminal'"""
+    cur = str(existing or "")
+    inc = str(incoming or "")
+    if not inc:
+        return cur
+    if not cur:
+        return inc
+    if inc == cur:
+        return cur
+    if inc.startswith(cur):
+        return inc
+    if cur.startswith(inc):
+        return cur
+    return cur + inc
+
+
+def _wire_safe_args_str(raw_args):
+    """Ensure replayed tool_calls[i].function.arguments is ALWAYS valid JSON so
+    strict OpenAI-compatible gateways never return HTTP 400 on round N+1."""
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, dict):
+        try:
+            return json.dumps(raw_args, ensure_ascii=False)
+        except Exception:
+            return "{}"
+    text = str(raw_args).strip()
+    if not text:
+        return "{}"
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return text
+        return json.dumps({"value": parsed}, ensure_ascii=False)
+    except Exception:
+        return json.dumps({"_malformed_arguments": text[:2000]}, ensure_ascii=False)
+
+
+def _extract_fallback_tool_calls(text, round_no=0):
+    """Extract tool calls emitted inline in text when a gateway strips or lacks
+    native delta.tool_calls: DSML tags, fenced tool_call JSON blocks, or Qwen
+    <tool_call> XML tags. Uses chr(96) * 3 for fences so no backtick appears
+    in the TypeScript template literal."""
+    if not isinstance(text, str) or not text:
+        return [], text or ""
+
+    extracted = []
+    clean = text
+    idx = 0
+
+    def _push(name, raw_args, prefix):
+        nonlocal idx
+        nm = str(name or "").strip()
+        if not nm:
+            return
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        else:
+            try:
+                args_str = json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+            except Exception:
+                args_str = "{}"
+        cid = "call_%s_%s_r%d_%d" % (prefix, RUN_ID or "run", int(round_no or 0), idx)
+        extracted.append({
+            "id": cid,
+            "type": "function",
+            "function": {"name": nm, "arguments": args_str or "{}"},
+        })
+        idx += 1
+
+    # 1. DSML <｜｜DSML｜｜tool_calls>...</｜｜DSML｜｜tool_calls>
+    if "DSML" in clean:
+        dsml_bar = "\uff5c\uff5cDSML\uff5c\uff5c"
+        dsml_block_re = _re.compile(
+            r"<" + dsml_bar + r"tool_calls>([\s\S]*?)(?:</" + dsml_bar + r"tool_calls>|$)"
+        )
+        invoke_re = _re.compile(
+            r"<" + dsml_bar + r'invoke\s+name="([^"]+)">([\s\S]*?)(?:</' + dsml_bar + r"invoke>|$)"
+        )
+        param_re = _re.compile(
+            r"<" + dsml_bar + r'parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</' + dsml_bar + r"parameter>"
+        )
+        m_block = dsml_block_re.search(clean)
+        if m_block:
+            block_body = m_block.group(1) or ""
+            for inv in invoke_re.finditer(block_body):
+                nm = inv.group(1)
+                inv_body = inv.group(2) or ""
+                p_args = {}
+                for pm in param_re.finditer(inv_body):
+                    p_args[pm.group(1)] = (pm.group(2) or "").strip()
+                _push(nm, p_args, "dsml")
+            clean = (clean[:m_block.start()] + clean[m_block.end():]).strip()
+
+    # 2. Fenced tool_call / tool_calls / function_call JSON blocks
+    _bt3 = chr(96) * 3
+    if _bt3 in clean:
+        fence_re = _re.compile(
+            _bt3 + r"(?:tool_calls?|tool-calls?|function[_\s-]*calls?)\s*\n?([\s\S]*?)" + _bt3,
+            _re.IGNORECASE,
+        )
+        matches = list(fence_re.finditer(clean))
+        if matches:
+            for fm in matches:
+                body = (fm.group(1) or "").strip()
+                if not body:
+                    continue
+                try:
+                    parsed = json.loads(body)
+                except Exception:
+                    continue
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                    nm = item.get("name") or fn.get("name")
+                    raw_args = item.get("arguments")
+                    if raw_args is None:
+                        raw_args = fn.get("arguments", {})
+                    _push(nm, raw_args, "fence")
+            clean = fence_re.sub("", clean).strip()
+
+    # 3. Qwen-style <tool_call>{...}</tool_call> XML blocks
+    if "<tool_call>" in clean:
+        xml_re = _re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", _re.IGNORECASE)
+        xml_matches = list(xml_re.finditer(clean))
+        if xml_matches:
+            for xm in xml_matches:
+                body = (xm.group(1) or "").strip()
+                if not body:
+                    continue
+                try:
+                    parsed = json.loads(body)
+                except Exception:
+                    continue
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                    nm = item.get("name") or fn.get("name")
+                    raw_args = item.get("arguments")
+                    if raw_args is None:
+                        raw_args = fn.get("arguments", {})
+                    _push(nm, raw_args, "xml")
+            clean = xml_re.sub("", clean).strip()
+
+    return extracted, clean
+
+
+def _looks_like_action_narration(text):
+    """Detect mid-task narration where the model promises to run/check/edit
+    something without actually emitting a tool call."""
+    t = str(text or "").strip()
+    if not t:
+        return False
+    tail = t[-260:]
+    if _re.search(
+        r"(?:i(?:'ll| will) (?:now )?(?:continue|proceed|do|run|check|verify|search|open|read|write|create|edit|fetch|install|build|inspect|test|execute|call|use|start|begin|retry|launch)|let me (?:now )?(?:check|run|search|open|read|write|create|edit|try|inspect|test|execute|call|use|start|verify)|next step[:\s]|one moment\b)",
+        tail,
+        _re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
 def parse_sse_stream(resp, req_id):
     """SSE-parse a streaming chat completion (OpenAI chunk format).
 
-    Emits batched response.delta AND reasoning.delta events as tokens arrive
-    (DeltaBatcher keeps the event log ~3 lines/second instead of one per
-    token) and accumulates tool_call argument fragments across chunks.
-    Reasoning streams via delta.reasoning_content (DeepSeek-style),
-    delta.reasoning (vLLM relays) or delta.thinking (Anthropic-style) —
-    whichever a gateway uses, the thinking reaches the UI live and lands in
-    history. Returns the same reply dict the non-streaming path builds,
-    plus a "reasoning" field. Raises on a dead stream (no content, no
-    reasoning, no tool calls, no finish) so the retry ladder — not a bogus
-    "budget exhausted" ending — handles empty gateway responses.
-
-    v7 PROOF: the first arrived fragment emits provider.first_token (an
-    OBSERVED event — the gateway delivered bytes), and every fragment
-    stamps PROOF["last_token_at"] so the heartbeat can distinguish "model
-    is thinking/tokens arriving" from "provider stream stalled"."""
+    Emits batched response.delta AND reasoning.delta events as tokens arrive,
+    accumulates tool_call (and legacy delta.function_call) fragments across
+    chunks with safe name merging, preserves raw malformed JSON arguments so
+    strict pre-dispatch validation rejects them cleanly, and extracts inline
+    DSML / fenced / XML fallback tool calls when a gateway lacks native
+    delta.tool_calls support."""
     content_parts = []
     reasoning_parts = []
     tool_acc = {}
@@ -1638,9 +1992,6 @@ def parse_sse_stream(resp, req_id):
             })
 
     for raw in resp:
-        # v8 COOPERATIVE CANCEL between stream chunks — a user pressing Stop
-        # mid-generation is honored within one chunk instead of running to
-        # the end of the response (completed rounds stay persisted).
         if cancel_requested():
             batcher.flush()
             think_batcher.flush()
@@ -1666,7 +2017,6 @@ def parse_sse_stream(resp, req_id):
             content_parts.append(text)
             batcher.add(text)
             mark_fragment("content")
-        # Thinking-model chain-of-thought — every known field name, one batcher.
         thought = None
         for key in ("reasoning_content", "reasoning", "thinking"):
             candidate = delta.get(key)
@@ -1677,41 +2027,148 @@ def parse_sse_stream(resp, req_id):
             reasoning_parts.append(thought)
             think_batcher.add(thought)
             mark_fragment("reasoning")
-        for tc in (delta.get("tool_calls") or []):
+        raw_tcs = delta.get("tool_calls") or []
+        if not raw_tcs:
+            legacy_fc = delta.get("function_call")
+            if isinstance(legacy_fc, dict) and (legacy_fc.get("name") or legacy_fc.get("arguments")):
+                raw_tcs = [{"index": 0, "function": legacy_fc}]
+        if raw_tcs:
+            batcher.flush()
+            think_batcher.flush()
+        for tc in raw_tcs:
             mark_fragment("tool_call")
             try:
                 idx = int(tc.get("index") or 0)
             except Exception:
                 idx = 0
-            slot = tool_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
+            default_cid = "call_%s_r%d_%d" % (RUN_ID or "run", PROOF.get("round") or 0, idx)
+            slot = tool_acc.setdefault(idx, {
+                "id": "",
+                "name": "",
+                "args": "",
+                "emit_id": "",
+                "preemitted": False,
+                "sent_args_len": 0,
+                "last_arg_flush": now(),
+            })
             if tc.get("id"):
                 slot["id"] = str(tc["id"])
             fn = tc.get("function") or {}
             if fn.get("name"):
-                slot["name"] += str(fn["name"])
+                slot["name"] = _merge_streamed_name(slot["name"], str(fn["name"]))
             if fn.get("arguments"):
                 slot["args"] += str(fn["arguments"])
-        if choice.get("finish_reason"):
-            finish_reason = choice.get("finish_reason")
+            if not slot["preemitted"] and (slot["name"] or slot["id"] or slot["args"]):
+                slot["emit_id"] = slot["id"] or default_cid
+                slot["preemitted"] = True
+                emit_event("tool.preemit", {
+                    "index": idx,
+                    "call_id": slot["emit_id"],
+                    "name": slot["name"] or ("pending-%d" % idx),
+                })
+            pending_len = len(slot["args"]) - slot["sent_args_len"]
+            if pending_len > 0 and (pending_len >= 32 or (now() - slot["last_arg_flush"]) >= 0.045):
+                emit_event("tool.delta", {
+                    "index": idx,
+                    "call_id": slot["id"] or slot["emit_id"] or default_cid,
+                    "name": slot["name"],
+                    "arguments": slot["args"][slot["sent_args_len"]:],
+                })
+                slot["sent_args_len"] = len(slot["args"])
+                slot["last_arg_flush"] = now()
+        fr = choice.get("finish_reason") or choice.get("stop_reason")
+        if fr:
+            finish_reason = fr
     batcher.flush()
     think_batcher.flush()
+    for idx in sorted(tool_acc):
+        slot = tool_acc[idx]
+        if len(slot["args"]) > slot["sent_args_len"]:
+            default_cid = "call_%s_r%d_%d" % (RUN_ID or "run", PROOF.get("round") or 0, idx)
+            emit_event("tool.delta", {
+                "index": idx,
+                "call_id": slot["id"] or slot["emit_id"] or default_cid,
+                "name": slot["name"],
+                "arguments": slot["args"][slot["sent_args_len"]:],
+            })
+            slot["sent_args_len"] = len(slot["args"])
     PROOF["stream_state"] = "idle"
     if not content_parts and not tool_acc and not reasoning_parts:
         raise LlmError("empty streaming response from the model gateway", None, "empty_response")
     tool_calls = []
     for idx in sorted(tool_acc):
         slot = tool_acc[idx]
+        raw_args = slot["args"]
         tool_calls.append({
             "id": slot["id"] or ("call_%s_r%d_%d" % (RUN_ID or "run", PROOF.get("round") or 0, idx)),
             "type": "function",
-            "function": {"name": slot["name"], "arguments": slot["args"] or "{}"},
+            "function": {
+                "name": slot["name"].strip(),
+                "arguments": raw_args if raw_args != "" else "{}",
+            },
         })
+    content_text = "".join(content_parts)
+    if not tool_calls and content_text:
+        fallback_calls, cleaned_text = _extract_fallback_tool_calls(content_text, PROOF.get("round") or 0)
+        if fallback_calls:
+            tool_calls = fallback_calls
+            content_text = cleaned_text
     return {
-        "content": "".join(content_parts),
+        "content": content_text,
         "reasoning": "".join(reasoning_parts),
         "tool_calls": tool_calls,
         "finish_reason": finish_reason,
     }
+
+
+def strip_wire_metadata(messages):
+    """ALWAYS sanitize messages before sending to the provider (even when
+    WIRE_SANITIZE is False):
+      1. Strip internal persisted 'reasoning' keys from assistant entries so
+         strict OpenAI-compatible gateways never reject unknown fields with
+         HTTP 400 (which previously cascaded into DEGRADED=True tools-off).
+      2. Sanitize replayed tool_calls entries so every entry has valid JSON
+         arguments, type='function', and non-empty id/name."""
+    out = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            clean_m = {"role": "assistant", "content": m.get("content") or ""}
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                safe_tcs = []
+                for i, spec in enumerate(tcs):
+                    if not isinstance(spec, dict):
+                        continue
+                    fn = spec.get("function") if isinstance(spec.get("function"), dict) else {}
+                    safe_tcs.append({
+                        "id": str(spec.get("id") or ("call_replay_%d" % i)),
+                        "type": "function",
+                        "function": {
+                            "name": str(fn.get("name") or "unknown_tool").strip() or "unknown_tool",
+                            "arguments": _wire_safe_args_str(fn.get("arguments")),
+                        },
+                    })
+                if safe_tcs:
+                    clean_m["tool_calls"] = safe_tcs
+            out.append(clean_m)
+        elif role == "tool":
+            clean_t = {
+                "role": "tool",
+                "tool_call_id": str(m.get("tool_call_id") or "call_unknown"),
+                "content": str(m.get("content") or ""),
+            }
+            if m.get("name"):
+                clean_t["name"] = str(m["name"])
+            out.append(clean_t)
+        else:
+            out.append({
+                "role": str(role or "user"),
+                "content": str(m.get("content") or ""),
+            })
+    return out
 
 
 def sanitize_messages_for_gateway(messages):
@@ -1719,10 +2176,10 @@ def sanitize_messages_for_gateway(messages):
 
     Strict gateways 400 on role:"tool" entries and on tool_calls blocks.
     Tool results become user-role '[tool result | name]' lines; assistant
-    tool_calls become '[used tool …]' text. The model still sees the full
+    tool_calls become '[used tool ...]' text. The model still sees the full
     conversation, just in plain-chat shape."""
     out = []
-    for m in messages:
+    for m in strip_wire_metadata(messages):
         role = m.get("role")
         if role == "tool":
             name = m.get("name") or m.get("tool_call_id") or "tool"
@@ -1739,10 +2196,6 @@ def sanitize_messages_for_gateway(messages):
                 parts.append("[used tool %s with args %s]" % (
                     fn.get("name") or "?", fn.get("arguments") or "{}"))
             out.append({"role": "assistant", "content": "\n".join(parts)})
-        elif role == "assistant" and m.get("reasoning"):
-            # Persisted thinking is for the UI/history — strict gateways can
-            # 400 on unknown message fields, so it never goes back on the wire.
-            out.append({"role": "assistant", "content": m.get("content") or ""})
         else:
             out.append(m)
     return out
@@ -1758,8 +2211,9 @@ def llm_chat(cfg, messages, use_tools):
         api_key = api_keys[KEY_INDEX % len(api_keys)]
     model = str(cfg.get("model") or "")
 
-    # Wire-compat: flatten tool-role traffic for gateways that reject it.
-    send_messages = sanitize_messages_for_gateway(messages) if WIRE_SANITIZE else messages
+    # Wire-compat: ALWAYS strip internal metadata (reasoning, malformed replayed args);
+    # also flatten tool-role traffic when WIRE_SANITIZE is enabled.
+    send_messages = sanitize_messages_for_gateway(messages) if WIRE_SANITIZE else strip_wire_metadata(messages)
 
     body = {
         "model": model,
@@ -1897,11 +2351,29 @@ def llm_chat(cfg, messages, use_tools):
             if isinstance(candidate, str) and candidate:
                 reasoning = candidate
                 break
+        content_text = message.get("content") or ""
+        raw_tcs = message.get("tool_calls") or []
+        if not raw_tcs and isinstance(message.get("function_call"), dict):
+            fc = message["function_call"]
+            if fc.get("name"):
+                raw_tcs = [{
+                    "id": "call_%s_r%d_0" % (RUN_ID or "run", PROOF.get("round") or 0),
+                    "type": "function",
+                    "function": {
+                        "name": str(fc.get("name") or "").strip(),
+                        "arguments": fc.get("arguments") if isinstance(fc.get("arguments"), str) else json.dumps(fc.get("arguments") or {}, ensure_ascii=False),
+                    },
+                }]
+        if not raw_tcs and content_text:
+            fb_calls, cleaned_text = _extract_fallback_tool_calls(content_text, PROOF.get("round") or 0)
+            if fb_calls:
+                raw_tcs = fb_calls
+                content_text = cleaned_text
         return {
-            "content": message.get("content") or "",
+            "content": content_text,
             "reasoning": reasoning,
-            "tool_calls": message.get("tool_calls") or [],
-            "finish_reason": choice.get("finish_reason"),
+            "tool_calls": raw_tcs,
+            "finish_reason": choice.get("finish_reason") or choice.get("stop_reason"),
         }
     except (KeyError, IndexError, TypeError) as exc:
         raise LlmError("malformed gateway response: " + str(exc))
@@ -2188,6 +2660,8 @@ def main():
 
     # Fresh replay stream + run-start marker for the SSE bridge.
     reset_events()
+    load_tool_ledger()
+    write_checkpoint(0, "initialized", messages)
     MODEL_TRIES.clear()
     MODEL_TRIES.add(str(cfg.get("model") or ""))
     emit_event("run.started", {
@@ -2207,6 +2681,8 @@ def main():
     failure = None
     failure_code = None
     cancelled = False
+    narration_challenges = 0
+    MAX_NARRATION_CHALLENGES = 2
     # Tool-Execution PRD (2026-11-28): the run-scoped retry budget.
     retry_budget = RetryBudget()
 
@@ -2251,10 +2727,34 @@ def main():
         tool_calls = reply.get("tool_calls") or []
         if tool_calls:
             entry["tool_calls"] = tool_calls
+            narration_challenges = 0
         messages.append(entry)
         write_json(HISTORY_PATH, messages)
 
         if not tool_calls:
+            if (
+                use_tools
+                and not DEGRADED
+                and narration_challenges < MAX_NARRATION_CHALLENGES
+                and round_no < total_rounds
+                and _looks_like_action_narration(entry["content"])
+            ):
+                narration_challenges += 1
+                emit_event("provider.narration_challenged", {
+                    "round": round_no,
+                    "challenge": narration_challenges,
+                    "max_challenges": MAX_NARRATION_CHALLENGES,
+                })
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[RUNTIME ENFORCEMENT] You described an action without issuing a tool call. "
+                        "Execute the required tool call NOW using the tool-calling interface — do not narrate it. "
+                        "If no further tool action is needed, provide the final completed answer directly."
+                    ),
+                })
+                write_json(HISTORY_PATH, messages)
+                continue
             final_text = entry["content"]
             break
 
@@ -2280,10 +2780,29 @@ def main():
             call_id = str((spec or {}).get("id") or ("call_%d" % int(now() * 1000)))
             fn = (spec or {}).get("function") or {}
             name = str(fn.get("name") or "")
-            # IDEMPOTENCY KEY (PRD §4): run_id + the provider's call_id — a
-            # reconnect/replay never re-executes a tool; the key identifies
-            # THIS dispatch in every event, status field and the history.
+            # IDEMPOTENCY KEY (PRD §4/§11): run_id + the provider's call_id — a
+            # reconnect/replay/recovery NEVER re-executes an already-completed tool.
             tool_execution_id = "texec_" + (call_id or ("cx_%d" % int(now() * 1000)))
+            cached_ledger_entry = TOOL_LEDGER.get(call_id)
+            if isinstance(cached_ledger_entry, dict) and "result" in cached_ledger_entry:
+                cached_result = truncate(str(cached_ledger_entry.get("result") or ""), TOOL_RESULT_MAX_CHARS)
+                emit_event("tool.result", {
+                    "call_id": call_id,
+                    "name": name,
+                    "tool_execution_id": tool_execution_id,
+                    "dispatched": False,
+                    "replayed": True,
+                    "duration_ms": int(cached_ledger_entry.get("duration_ms") or 0),
+                    "ok": bool(cached_ledger_entry.get("ok", True)),
+                    "result": cached_result[:4000],
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": cached_result,
+                })
+                continue
             try:
                 call_args = json.loads(fn.get("arguments") or "{}")
                 if not isinstance(call_args, dict):
@@ -2330,19 +2849,37 @@ def main():
             PROOF["tool_name"] = name
             dispatch_started = now()
 
-            # ARGUMENT VALIDATION (Tool-Execution PRD Issue 4): check the
-            # call against the tool's declared schema BEFORE dispatch. A
-            # missing/empty required field or a wrong type is refused with
-            # a structured INVALID_ARGUMENTS result — never executed, never
-            # counted as executed, with the exact field named so the model
-            # can fix the call in one round.
+            # STRICT PRE-DISPATCH VALIDATION (P0 Tool-Calling Reliability):
+            # 1. Empty/missing tool name -> INVALID_TOOL_NAME (never dispatch)
+            # 2. Malformed JSON arguments -> MALFORMED_TOOL_ARGUMENTS (never dispatch)
+            # 3. Schema mismatch -> INVALID_ARGUMENTS (never dispatch)
             args_ok = True
             args_issue = None
-            if call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
+            if name.strip() and call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
                 schema_target = native_name if (handler is not None and native_name in _TOOL_SCHEMAS) else name
                 args_for_validation = effective_args if schema_target == native_name else call_args
                 args_ok, args_issue = _validate_tool_args(schema_target, args_for_validation)
-            if not args_ok:
+
+            if not name.strip():
+                result = json.dumps({
+                    "error": {
+                        "code": "INVALID_TOOL_NAME",
+                        "tool": name,
+                        "message": "Tool call is missing a valid tool name. The call was NOT executed. Re-issue with a registered tool name.",
+                    }
+                }, ensure_ascii=False)
+                dispatched = False
+            elif call_args is None:
+                result = json.dumps({
+                    "error": {
+                        "code": "MALFORMED_TOOL_ARGUMENTS",
+                        "tool": name,
+                        "message": "Tool arguments were not valid JSON. The call was NOT executed. Re-issue with a valid JSON object matching the tool schema.",
+                    }
+                }, ensure_ascii=False)
+                dispatched = False
+                retry_budget.record_failure(name, {"_malformed": str(fn.get("arguments") or "")[:200]})
+            elif not args_ok:
                 invalid = {
                     "error": {
                         "code": args_issue.get("code", "INVALID_ARGUMENTS"),
@@ -2450,9 +2987,6 @@ def main():
                     else:
                         retry_budget.record_success(
                             name, call_args if isinstance(call_args, dict) else {})
-            if call_args is None:
-                result = "error: tool arguments were not valid JSON"
-                dispatched = False
             duration_ms = int((now() - dispatch_started) * 1000)
 
             if not isinstance(result, str):
@@ -2461,13 +2995,15 @@ def main():
                 except Exception:
                     result = str(result)
             result = truncate(result, TOOL_RESULT_MAX_CHARS)
+            tool_ok = not str(result).startswith("error:")
+            record_tool_ledger(call_id, tool_execution_id, name, result, tool_ok, duration_ms)
             emit_event("tool.result", {
                 "call_id": call_id,
                 "name": name,
                 "tool_execution_id": tool_execution_id,
                 "dispatched": dispatched,
                 "duration_ms": duration_ms,
-                "ok": not str(result).startswith("error:"),
+                "ok": tool_ok,
                 "result": str(result)[:4000],
             })
             PROOF["tool_execution_id"] = None
@@ -2480,8 +3016,9 @@ def main():
             })
 
         # Persist after EVERY round — a pause/kill mid-run still leaves a
-        # consistent history + a resumable status on disk.
+        # consistent history + atomic dual-slot checkpoint on disk.
         write_json(HISTORY_PATH, messages)
+        write_checkpoint(round_no, "post_tools", messages)
         write_status("running", stage="thinking", round_no=round_no, total_rounds=total_rounds,
                      prompt_preview=prompt_preview)
         if cancelled:

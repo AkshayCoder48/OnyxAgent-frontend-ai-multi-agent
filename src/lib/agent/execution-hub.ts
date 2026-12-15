@@ -16,6 +16,14 @@ import type { AgentTurnOptions } from "@/lib/agent/runtime";
 import { runAgentTurn } from "@/lib/agent/runtime";
 import { AgentEventProcessor } from "@/lib/agent/event-processor";
 import { isAbortLikeError } from "@/lib/agent/stream-guards";
+import {
+  type ExecutionLifecycleState,
+  lifecycleToHubStatus,
+  persistExecutionRecord,
+  reconcileStopVsCompletion,
+  transitionLifecycle,
+  type PersistentExecutionRecord,
+} from "@/lib/agent/execution-lifecycle";
 
 /**
  * ExecutionHub — the module-level agent-execution registry.
@@ -35,7 +43,9 @@ import { isAbortLikeError } from "@/lib/agent/stream-guards";
  *   - a HEADLESS chat store (message parts / tool calls / rounds — the exact
  *     shapes the UI renders) that ANY mounted UI can subscribe to,
  *   - an AgentEventProcessor (the old 868-line handleAgentEvent, extracted),
- *   - the turn's abort controller.
+ *   - the turn's abort controller,
+ *   - explicit unified lifecycle states (QUEUED..CANCELLED) mirrored to a fast
+ *     local record so returning tabs render accurate state immediately.
  *
  * Cancellation is EXPLICIT ONLY: hub.stopExecution() (the Stop button).
  * Nothing that happens to the React tree ever stops an execution.
@@ -50,12 +60,15 @@ export interface ExecutionSummary {
   conversationId: string | null;
   mode: ExecutionMode;
   status: ExecutionStatus;
+  lifecycleState: ExecutionLifecycleState;
+  stage?: string | null;
   trigger: ExecutionTrigger;
   startedAt: number;
 }
 
 export interface ExecutionRecord extends ExecutionSummary {
   finishedAt?: number;
+  stopRequestedAt?: number | null;
   store: ExecutionChatStore;
   processor: AgentEventProcessor;
   abortController: AbortController | null;
@@ -124,9 +137,43 @@ function recordToSummary(r: ExecutionRecord): ExecutionSummary {
     conversationId: r.conversationId,
     mode: r.mode,
     status: r.status,
+    lifecycleState: r.lifecycleState,
+    stage: r.stage ?? null,
     trigger: r.trigger,
     startedAt: r.startedAt,
   };
+}
+
+function mirrorHubRecordToCache(r: ExecutionRecord): void {
+  if (!r.conversationId) return;
+  const now = Date.now();
+  const snapshot: PersistentExecutionRecord = {
+    executionId: r.id,
+    runId: null,
+    taskId: null,
+    conversationId: r.conversationId,
+    messageId: null,
+    mode: r.mode,
+    lifecycleState: r.lifecycleState,
+    stage: r.stage ?? null,
+    provider: null,
+    model: null,
+    sandboxId: null,
+    startedAt: r.startedAt,
+    updatedAt: now,
+    lastHeartbeatAt: now,
+    lastEventSeq: 0,
+    lastCheckpointSeq: 0,
+    completedTools: 0,
+    pendingTools: 0,
+    retryCount: 0,
+    recoveryAttempts: 0,
+    failureStage: r.lifecycleState === "FAILED" ? (r.stage ?? "runtime") : null,
+    failureMessage: null,
+    stopRequestedAt: r.lifecycleState === "CANCELLED" ? now : null,
+    workspaceBackup: null,
+  };
+  persistExecutionRecord(snapshot);
 }
 
 /** Fallback store for the optional-subscription hook below. */
@@ -178,6 +225,18 @@ export const executionHub = {
      *  refreshes the conversation list etc. The hub's own re-key always runs. */
     onConversationCreated?: (conversationId: string) => void;
   }): ExecutionRecord {
+    // SINGLE-AUTHORITATIVE-EXECUTION GUARD: a duplicate reconnect/resume trigger
+    // for a conversation that already has a live running execution returns the
+    // existing record instead of spawning a second competing stream/processor.
+    if (opts.trigger === "resume" && opts.conversationId) {
+      const existingSummary = useHubStore.getState().byConversation[opts.conversationId];
+      if (existingSummary && existingSummary.status === "running") {
+        const existingRecord = records.get(existingSummary.id);
+        if (existingRecord && existingRecord.status === "running") {
+          return existingRecord;
+        }
+      }
+    }
     const id = `exec_${nanoid(8)}`;
     // NOTE: the closures below capture `record` before it is initialized —
     // they only ever RUN after the initializer completes, so the TDZ is never
@@ -204,6 +263,8 @@ export const executionHub = {
       conversationId: opts.conversationId,
       mode: opts.mode,
       status: "running",
+      lifecycleState: opts.trigger === "resume" ? "RECONNECTING" : "INITIALIZING",
+      stage: opts.trigger === "resume" ? "reconnecting" : "initializing",
       trigger: opts.trigger ?? "user",
       startedAt: Date.now(),
       store,
@@ -225,8 +286,36 @@ export const executionHub = {
     );
     records.set(id, record);
     useHubStore.getState().upsert(recordToSummary(record));
+    mirrorHubRecordToCache(record);
     store.getState().setProcessing(true);
     return record;
+  },
+
+  /** Transition an execution through the unified lifecycle state machine
+   *  (terminal states are immutable). Mirrors the new state to fast cache
+   *  for immediate UI restoration. */
+  setLifecycleState(
+    executionId: string,
+    nextLifecycle: ExecutionLifecycleState,
+    stage?: string | null,
+  ): boolean {
+    const r = records.get(executionId);
+    if (!r) return false;
+    const verdict = transitionLifecycle(r.lifecycleState, nextLifecycle);
+    if (!verdict.ok) return false;
+    r.lifecycleState = verdict.state;
+    if (stage !== undefined) r.stage = stage;
+    const hubStatus = lifecycleToHubStatus(verdict.state);
+    if (hubStatus !== "running" && r.status === "running") {
+      this.finishExecution(executionId, hubStatus);
+      return true;
+    }
+    useHubStore.getState().patch(executionId, {
+      lifecycleState: r.lifecycleState,
+      stage: r.stage ?? null,
+    });
+    mirrorHubRecordToCache(r);
+    return true;
   },
 
   /** The processor's event sink (fg runtime + bg consumer both use this). */
@@ -255,6 +344,7 @@ export const executionHub = {
   runForeground(executionId: string, opts: AgentTurnOptions): void {
     const r = records.get(executionId);
     if (!r) return;
+    this.setLifecycleState(executionId, "RUNNING", "running");
     const final = this.buildOptions(executionId, opts);
     void runAgentTurn(final).catch((err) => {
       // ABORT ≠ ERROR: the Stop button (or a race between the stop path
@@ -273,6 +363,7 @@ export const executionHub = {
   stopExecution(executionId: string): void {
     const r = records.get(executionId);
     if (!r || r.status !== "running") return;
+    r.stopRequestedAt = Date.now();
     r.processor.markStoppedByUser();
     r.abortController?.abort();
     r.abortController = null;
@@ -291,9 +382,30 @@ export const executionHub = {
   // ── FINISH ─────────────────────────────────────────────────────────────
   finishExecution(executionId: string, status: ExecutionStatus): void {
     const r = records.get(executionId);
-    if (!r || r.status !== "running") return; // idempotent
-    r.status = status;
-    r.finishedAt = Date.now();
+    if (!r || r.status !== "running") return; // terminal immutability (idempotent)
+    const now = Date.now();
+    let finalLifecycle: ExecutionLifecycleState;
+    if (status === "failed") {
+      finalLifecycle = "FAILED";
+    } else {
+      const reconciled = reconcileStopVsCompletion({
+        currentState: r.lifecycleState,
+        stopRequestedAt: status === "stopped" ? (r.stopRequestedAt ?? now) : (r.stopRequestedAt ?? null),
+        completedAt: status === "completed" ? now : null,
+        hasFinalOutput: r.store.getState().messages.some((m) => m.role === "assistant" && (m.content?.length ?? 0) > 0),
+      });
+      finalLifecycle =
+        reconciled.finalState === "COMPLETED" || reconciled.finalState === "CANCELLED"
+          ? reconciled.finalState
+          : status === "completed"
+            ? "COMPLETED"
+            : "CANCELLED";
+    }
+    const finalStatus = lifecycleToHubStatus(finalLifecycle);
+    r.status = finalStatus;
+    r.lifecycleState = finalLifecycle;
+    r.stage = finalStatus;
+    r.finishedAt = now;
     r.processor.flush();
     r.store.getState().finishExecution();
     // Sync back to the global UI store when the user is still viewing this
@@ -306,12 +418,17 @@ export const executionHub = {
       setPersistedConversationId(r.conversationId);
       persistChatSnapshot(finalMessages);
     }
-    useHubStore.getState().patch(executionId, { status });
+    useHubStore.getState().patch(executionId, {
+      status: finalStatus,
+      lifecycleState: r.lifecycleState,
+      stage: r.stage,
+    });
+    mirrorHubRecordToCache(r);
     // Unregister on the next macrotask — subscribers flip to the global
     // store (or Dexie) with the final content already in place.
     setTimeout(() => {
       const rec = records.get(executionId);
-      if (!rec || rec.status === status) {
+      if (!rec || rec.status === finalStatus) {
         rec?.processor.dispose();
         records.delete(executionId);
         useHubStore.getState().remove(executionId);

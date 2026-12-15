@@ -22,6 +22,8 @@ import { conversationMessageToChatMessage } from "@/lib/conversation-to-chat";
 import { genuiPerfLog } from "@/lib/genui/perf";
 import { executionHub } from "@/lib/agent/execution-hub";
 import { ArrowDown, Hourglass } from "lucide-react";
+import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
+import { cn } from "@/lib/utils";
 // PROJECTS (Task 1-b) — minimal, surgical additions: the project empty state
 // swaps in for the generic one while a project workspace is open, and a
 // conversation the RUNTIME creates mid-turn is claimed for the active
@@ -1007,6 +1009,7 @@ function ChatUI({
   // to the live composer-stack height so scrolled content never hides
   // beneath the dock, and the jump pill floats just above it.
   const composerUnderlayRef = useRef<HTMLDivElement>(null);
+  const { keyboardOffset } = useMobileKeyboard(composerUnderlayRef);
   useEffect(() => {
     const el = composerUnderlayRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -1119,38 +1122,66 @@ function ChatUI({
               switch to a blank MessageList. */}
           <div ref={messagesEndRef} />
         </div>
-        {/* JUMP TO LATEST (scroll owner rev 2) — the explicit re-engage
-            affordance while auto-follow is disengaged. The unread dot marks
-            content that arrived while the view was parked; clicking smooth
-            scrolls to the very bottom and re-engages the follow. Floats
-            just ABOVE the composer overlay (driven by --chat-underlay-h). */}
-        {showJumpToLatest && onJumpToLatest && (
+        {/* JUMP TO LATEST — smoothly animates in/out with fade, scale, and slide,
+            plus unread pulse + live activity accent when new content streams below. */}
+        {onJumpToLatest && messages.length > 0 && (
           <button
             type="button"
             onClick={onJumpToLatest}
             aria-label="Jump to the latest messages"
-            style={{ bottom: "calc(var(--chat-underlay-h, 168px) + 12px)" }}
-            className="border-border bg-background/85 text-foreground/85 hover:bg-accent hover:text-foreground absolute left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur transition-colors"
+            aria-hidden={!showJumpToLatest}
+            tabIndex={showJumpToLatest ? 0 : -1}
+            style={{
+              bottom: `calc(var(--chat-underlay-h, 168px) + ${keyboardOffset + 12}px)`,
+            }}
+            className={cn(
+              "glass-float border-border/80 bg-background/85 text-foreground/90 hover:bg-accent/95 hover:border-primary/40 hover:text-foreground absolute left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-[0_8px_24px_-6px_rgba(0,0,0,0.22)] backdrop-blur-md transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              (hasNewBelow || isProcessing) && "border-primary/35 ring-primary/20 ring-1",
+              showJumpToLatest
+                ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
+                : "pointer-events-none translate-y-3 scale-95 opacity-0",
+            )}
           >
-            <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
-            <span className="whitespace-nowrap">Jump to latest</span>
-            {hasNewBelow && (
-              <span
-                className="bg-primary h-1.5 w-1.5 shrink-0 rounded-full"
+            <span
+              className={cn(
+                "flex h-4 w-4 shrink-0 items-center justify-center rounded-full",
+                hasNewBelow ? "bg-primary/15 text-primary" : "bg-foreground/8 text-foreground/80",
+              )}
+            >
+              <ArrowDown
+                className={cn("h-3 w-3", hasNewBelow && showJumpToLatest && "animate-bounce")}
                 aria-hidden
               />
+            </span>
+            <span className="whitespace-nowrap">
+              {hasNewBelow ? "New activity · Jump to latest" : "Jump to latest"}
+            </span>
+            {hasNewBelow && (
+              <span className="relative flex h-2 w-2 shrink-0" aria-hidden>
+                <span className="bg-primary absolute inline-flex h-full w-full animate-ping rounded-full opacity-75" />
+                <span className="bg-primary relative inline-flex h-2 w-2 rounded-full" />
+              </span>
             )}
           </button>
         )}
         {/* COMPOSER UNDERLAY — the overlay stack: confirmations, queued
             messages and the prompt dock itself float above the scroll
-            area. The dock is TRUE GLASS (.composer-dock): the live chat
-            shows through its backdrop blur; no white outline, no prebuilt
-            opaque fill. */}
+            area. Lifts smoothly above mobile software keyboards. */}
         <div
           ref={composerUnderlayRef}
-          className="absolute inset-x-0 bottom-0 z-10 px-2 pb-2 sm:px-4 sm:pb-4"
+          style={
+            keyboardOffset > 0
+              ? { transform: `translate3d(0, -${keyboardOffset}px, 0)` }
+              : undefined
+          }
+          className="absolute inset-x-0 bottom-0 z-10 px-2 pb-2 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] sm:px-4 sm:pb-4"
         >
+          {/* Soft bottom gradient prevents scrolled chat lines from bleeding
+              below the floating composer dock behind the disclaimer copy. */}
+          <div
+            className="from-background via-background/90 pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-10 bg-gradient-to-t to-transparent sm:h-12"
+            aria-hidden
+          />
           {/* Pollinations media_generation two-step confirmation — the tool
               BLOCKS until this dialog dispatches a response (same mount slot
               as QuestionPrompt; self-subscribes to the Pollinations store). */}
@@ -1217,7 +1248,7 @@ function ChatUI({
             </div>
           </div>
           {/* Centered disclaimer below the composer card (Terra spec). */}
-          <p className="text-muted-foreground/80 mt-2 text-center text-[11px]">
+          <p className="text-muted-foreground/80 relative z-[2] mt-2 text-center text-[11px]">
             OnyxAgent can make mistakes. Double-check important information.
           </p>
         </div>{" "}

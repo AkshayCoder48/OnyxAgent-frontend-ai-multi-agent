@@ -1,24 +1,18 @@
 /**
- * TURN LATENCY INSTRUMENTATION — Real-Time Performance PRD (2026-12-08) §9.
+ * TURN LATENCY INSTRUMENTATION — Real-Time Performance PRD §9 + Master PRD §23.
  *
- * Console only — NEVER surfaced in the UI. Enable with
- * `localStorage.setItem("onyx:perf", "1")` (reload afterwards), or bake it
- * on for a deployment with NEXT_PUBLIC_ONYX_PERF=1.
+ * Captures the full end-to-end latency breakdown:
+ *   - requestStart / apiProcessingMs (context & payload prep)
+ *   - providerConnectMs (request start → stream/socket connected)
+ *   - ttftMs (request start → first streamed delta token)
+ *   - toolGenerationMs (first tool-arg delta → tool dispatch start)
+ *   - toolExecutionMs (first tool_call → last tool_result)
+ *   - followUpMs (last tool_result → completion of follow-up round)
+ *   - totalMs (end-to-end turn duration)
  *
- * ONE summary line per turn, printed when the turn ends:
- *   [onyx:perf] turn ok 12.4s | prep 312ms | rounds 3 (ttft 3.2s/2.9s/1.1s) | tools 2→2 (1.8s)
- *
- * The metrics follow the PRD table:
- *   - `prep` = request start → context ready (provider config, tool
- *     registry, system prompt, history — everything BEFORE the first
- *     provider request; Onyx's own overhead, isolated from provider time)
- *   - per-round TTFT = provider request start → first streamed delta
- *     event of that round (text / thinking / reasoning / tool-arg)
- *   - tools = count started→completed + wall time from the first
- *     tool_call event to the last tool_result event (parallel phase)
- *
- * Everything is a Date.now() stamp — cheap enough that the checks run even
- * when disabled are a single boolean test.
+ * Console output stays gated behind `onyx:perf` / `NEXT_PUBLIC_ONYX_PERF=1`.
+ * Pure breakdown snapshots are also available via `snapshot()` for the
+ * dev-mode Execution Diagnostics Dashboard (never exposed to end users).
  */
 
 const STORAGE_KEY = "onyx:perf";
@@ -55,14 +49,29 @@ const FIRST_TOKEN_EVENTS = new Set([
 
 interface RoundTiming {
   startedAt: number;
+  connectedAt: number | null;
   firstTokenAt: number | null;
   endedAt: number | null;
 }
 
+export interface TurnPerfBreakdown {
+  requestStart: number;
+  apiProcessingMs: number | null;
+  providerConnectMs: number | null;
+  ttftMs: number | null;
+  perRoundTtftMs: Array<number | null>;
+  toolGenerationMs: number | null;
+  toolExecutionMs: number | null;
+  followUpMs: number | null;
+  totalMs: number;
+  rounds: number;
+  toolsStarted: number;
+  toolsEnded: number;
+}
+
 /**
- * One instance per agent turn. Every method is a no-op when
- * instrumentation is disabled, so the wiring in runtime.ts is
- * unconditional.
+ * One instance per agent turn. Cheap `Date.now()` stamps so unconditional
+ * wiring in runtime.ts has negligible overhead.
  */
 export class TurnPerf {
   private readonly on: boolean;
@@ -71,20 +80,20 @@ export class TurnPerf {
   private rounds: RoundTiming[] = [];
   private toolsStarted = 0;
   private toolsEnded = 0;
+  private firstToolDeltaAt: number | null = null;
   private firstToolAt: number | null = null;
   private lastToolAt: number | null = null;
+  private finishedAt: number | null = null;
   private finished = false;
 
-  constructor() {
+  constructor(now = Date.now()) {
     this.on = perfEnabled();
-    this.t0 = Date.now();
+    this.t0 = now;
   }
 
   /**
    * Wrap the turn's emit — stamps first-token / tool / finish times by
-   * OBSERVING events without altering them. `complete` and `error`
-   * auto-finish the summary, so every terminal path (including aborts and
-   * surfaced provider blockers) reports without extra call sites.
+   * OBSERVING events without altering them.
    */
   instrumented<E extends { type: string }>(emit: (event: E) => unknown): (event: E) => unknown {
     if (!this.on) return emit;
@@ -94,48 +103,104 @@ export class TurnPerf {
     };
   }
 
-  private onEvent(type: string): void {
+  onEvent(type: string, now = Date.now()): void {
     const current = this.rounds[this.rounds.length - 1];
     if (current && current.firstTokenAt === null && FIRST_TOKEN_EVENTS.has(type)) {
-      current.firstTokenAt = Date.now();
+      current.firstTokenAt = now;
+      if (current.connectedAt === null) current.connectedAt = now;
+    }
+    if ((type === "tool_call_delta" || type === "tool_args_delta") && this.firstToolDeltaAt === null) {
+      this.firstToolDeltaAt = now;
     }
     if (type === "tool_call") {
       this.toolsStarted += 1;
-      if (this.firstToolAt === null) this.firstToolAt = Date.now();
+      if (this.firstToolAt === null) this.firstToolAt = now;
     } else if (type === "tool_result") {
       this.toolsEnded += 1;
-      this.lastToolAt = Date.now();
+      this.lastToolAt = now;
     }
-    if (type === "complete" || type === "error") this.finish(type === "complete");
+    if (type === "complete" || type === "error") this.finish(type === "complete", now);
   }
 
   /** Everything before the first provider request is built (context ready). */
-  markContextReady(): void {
-    if (this.on && this.contextReadyAt === null) this.contextReadyAt = Date.now();
+  markContextReady(now = Date.now()): void {
+    if (this.contextReadyAt === null) this.contextReadyAt = now;
   }
 
   /** A provider request for the next round is about to go out. */
-  roundStart(): void {
-    if (this.on) this.rounds.push({ startedAt: Date.now(), firstTokenAt: null, endedAt: null });
+  roundStart(now = Date.now()): void {
+    this.rounds.push({ startedAt: now, connectedAt: null, firstTokenAt: null, endedAt: null });
+  }
+
+  /** Provider HTTP stream headers received / connected. */
+  markProviderConnected(now = Date.now()): void {
+    const current = this.rounds[this.rounds.length - 1];
+    if (current && current.connectedAt === null) current.connectedAt = now;
   }
 
   /** The provider request came back (stream fully read for this round). */
-  roundEnd(): void {
-    if (!this.on) return;
+  roundEnd(now = Date.now()): void {
     const current = this.rounds[this.rounds.length - 1];
-    if (current && current.endedAt === null) current.endedAt = Date.now();
+    if (current && current.endedAt === null) current.endedAt = now;
   }
 
-  finish(ok: boolean): void {
-    if (!this.on || this.finished) return;
+  /** Return structured PRD §23 latency breakdown snapshot (no secrets). */
+  snapshot(now = Date.now()): TurnPerfBreakdown {
+    const end = this.finishedAt ?? now;
+    const firstRound = this.rounds[0];
+    const perRoundTtftMs = this.rounds.map((r) =>
+      r.firstTokenAt !== null ? Math.max(0, r.firstTokenAt - r.startedAt) : null,
+    );
+    const apiProcessingMs =
+      this.contextReadyAt !== null ? Math.max(0, this.contextReadyAt - this.t0) : null;
+    const providerConnectMs =
+      firstRound && firstRound.connectedAt !== null
+        ? Math.max(0, firstRound.connectedAt - firstRound.startedAt)
+        : null;
+    const ttftMs = perRoundTtftMs[0] ?? null;
+    const toolGenerationMs =
+      this.firstToolDeltaAt !== null && this.firstToolAt !== null
+        ? Math.max(0, this.firstToolAt - this.firstToolDeltaAt)
+        : null;
+    const toolExecutionMs =
+      this.firstToolAt !== null && this.lastToolAt !== null
+        ? Math.max(0, this.lastToolAt - this.firstToolAt)
+        : null;
+    const followUpMs =
+      this.lastToolAt !== null && this.finishedAt !== null && this.finishedAt >= this.lastToolAt
+        ? Math.max(0, this.finishedAt - this.lastToolAt)
+        : null;
+
+    return {
+      requestStart: this.t0,
+      apiProcessingMs,
+      providerConnectMs,
+      ttftMs,
+      perRoundTtftMs,
+      toolGenerationMs,
+      toolExecutionMs,
+      followUpMs,
+      totalMs: Math.max(0, end - this.t0),
+      rounds: this.rounds.length,
+      toolsStarted: this.toolsStarted,
+      toolsEnded: this.toolsEnded,
+    };
+  }
+
+  finish(ok: boolean, now = Date.now()): void {
+    if (this.finished) return;
     this.finished = true;
-    const ttfts = this.rounds.map((r) => (r.firstTokenAt !== null ? r.firstTokenAt - r.startedAt : null));
-    const tools =
-      this.firstToolAt !== null && this.lastToolAt !== null ? this.lastToolAt - this.firstToolAt : null;
+    this.finishedAt = now;
+    if (!this.on) return;
+    const snap = this.snapshot(now);
     console.info(
-      `[onyx:perf] turn ${ok ? "ok" : "err"} ${fmtMs(Date.now() - this.t0)} | prep ${fmtMs(
-        this.contextReadyAt !== null ? this.contextReadyAt - this.t0 : null,
-      )} | rounds ${this.rounds.length} (ttft ${ttfts.map(fmtMs).join("/")}) | tools ${this.toolsStarted}→${this.toolsEnded} (${fmtMs(tools)})`,
+      `[onyx:perf] turn ${ok ? "ok" : "err"} ${fmtMs(snap.totalMs)} | prep ${fmtMs(
+        snap.apiProcessingMs,
+      )} | conn ${fmtMs(snap.providerConnectMs)} | rounds ${snap.rounds} (ttft ${snap.perRoundTtftMs
+        .map(fmtMs)
+        .join("/")}) | tools ${snap.toolsStarted}→${snap.toolsEnded} (gen ${fmtMs(
+        snap.toolGenerationMs,
+      )}, exec ${fmtMs(snap.toolExecutionMs)}) | follow ${fmtMs(snap.followUpMs)}`,
     );
   }
 }

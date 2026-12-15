@@ -44,17 +44,37 @@ export type MappedProcessorEvent =
       data: { index: number; content: string; ts: number };
     }
   | {
+      type: "tool_call_delta";
+      data: {
+        tool_calls: Array<{
+          index: number;
+          id?: string;
+          name?: string;
+          arguments?: string;
+        }>;
+      };
+    }
+  | {
       type: "tool_call";
       data: {
         tool_call_id: string;
         tool_name: string;
         args: Record<string, unknown>;
+        _preemit?: boolean;
         ts: number;
       };
     }
   | {
       type: "tool_result";
       data: { tool_call_id: string; content: string; ts: number };
+    }
+  | {
+      type: "todo_event";
+      data: {
+        event_type: string;
+        todo: unknown;
+        all_todos: unknown[];
+      };
     };
 
 /** Map ONE sandbox stream event onto the processor vocabulary, or null when
@@ -106,6 +126,40 @@ export function mapSandboxStreamEvent(
         data: { index: 0, content: text, ts: ev.ts },
       };
     }
+    case "tool.preemit": {
+      const toolCallId = String(ev.data?.call_id ?? "");
+      const toolName = String(ev.data?.name ?? "");
+      if (!toolCallId) return null;
+      return {
+        type: "tool_call",
+        data: {
+          tool_call_id: toolCallId,
+          tool_name: toolName || "pending-0",
+          args: {},
+          _preemit: true,
+          ts: ev.ts,
+        },
+      };
+    }
+    case "tool.delta": {
+      const idx = Number(ev.data?.index ?? 0);
+      const id = typeof ev.data?.call_id === "string" ? ev.data.call_id : undefined;
+      const name = typeof ev.data?.name === "string" ? ev.data.name : undefined;
+      const args = typeof ev.data?.arguments === "string" ? ev.data.arguments : "";
+      return {
+        type: "tool_call_delta",
+        data: {
+          tool_calls: [
+            {
+              index: Number.isFinite(idx) ? idx : 0,
+              ...(id ? { id } : {}),
+              ...(name ? { name } : {}),
+              arguments: args,
+            },
+          ],
+        },
+      };
+    }
     case "tool.started":
       return {
         type: "tool_call",
@@ -125,6 +179,18 @@ export function mapSandboxStreamEvent(
           ts: ev.ts,
         },
       };
+    case "todo_event": {
+      const allTodos = ev.data?.all_todos;
+      if (!Array.isArray(allTodos)) return null;
+      return {
+        type: "todo_event",
+        data: {
+          event_type: typeof ev.data?.event_type === "string" ? ev.data.event_type : "updated",
+          todo: ev.data?.todo ?? null,
+          all_todos: allTodos,
+        },
+      };
+    }
     default:
       return null;
   }

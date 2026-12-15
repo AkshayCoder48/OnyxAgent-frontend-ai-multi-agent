@@ -22,23 +22,24 @@ describe("mapSandboxStreamEvent", () => {
   it("maps run.started to a round-1 model_request_start carrying the model", () => {
     expect(mapSandboxStreamEvent(GEN, ev("run.started", { model: "kilo-auto/free" }))).toEqual({
       type: "model_request_start",
-      data: { round: 1, generation_id: GEN, model: "kilo-auto/free" },
+      data: { round: 1, generation_id: GEN, model: "kilo-auto/free", ts: 1794750000001 },
     });
   });
 
   it("v7 EXECUTION-PROOF events map to null — telemetry, never message content", () => {
     // The proof vocabulary (provider.request_started / first_token /
-    // stream_connected / response_received / request_failed / request_retry /
+    // stream_connected / response_received / request_failed /
     // model_fallback / compatibility / continuation_started and
     // tool.dispatched) is diagnostics-only: it must flow to the
     // execution-proof store, never render or duplicate into the message.
+    // provider.request_retry maps to round_retry so aborted partial tokens
+    // are discarded before the retry streams.
     for (const type of [
       "provider.request_started",
       "provider.stream_connected",
       "provider.first_token",
       "provider.response_received",
       "provider.request_failed",
-      "provider.request_retry",
       "provider.model_fallback",
       "provider.compatibility",
       "provider.continuation_started",
@@ -46,26 +47,30 @@ describe("mapSandboxStreamEvent", () => {
     ]) {
       expect(mapSandboxStreamEvent(GEN, ev(type, { request_id: "req_x" }))).toBeNull();
     }
+    expect(mapSandboxStreamEvent(GEN, ev("provider.request_retry", { request_id: "req_x" }))).toEqual({
+      type: "round_retry",
+      data: {},
+    });
   });
 
   it("maps run.started without a model string (no model field)", () => {
     expect(mapSandboxStreamEvent(GEN, ev("run.started", { model: 42 }))).toEqual({
       type: "model_request_start",
-      data: { round: 1, generation_id: GEN },
+      data: { round: 1, generation_id: GEN, ts: 1794750000001 },
     });
   });
 
   it("maps round.started with the round number", () => {
     expect(mapSandboxStreamEvent(GEN, ev("round.started", { round: 4, total_rounds: 400 }, 7))).toEqual({
       type: "model_request_start",
-      data: { round: 4, generation_id: GEN },
+      data: { round: 4, generation_id: GEN, ts: 1794750000007 },
     });
   });
 
   it("falls back to round 1 on a malformed round number", () => {
     expect(mapSandboxStreamEvent(GEN, ev("round.started", { round: "oops" }))).toEqual({
       type: "model_request_start",
-      data: { round: 1, generation_id: GEN },
+      data: { round: 1, generation_id: GEN, ts: 1794750000001 },
     });
   });
 
@@ -163,5 +168,47 @@ describe("kiloAnonProvider", () => {
   it("uses distinct fallback ids (no degenerate retry loop)", () => {
     const ids = [KILO_ANON_DEFAULT_MODEL, ...KILO_ANON_FALLBACK_MODELS];
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("mapSandboxStreamEvent — incremental tool streaming & todos", () => {
+  it("maps tool.preemit to a _preemit tool_call placeholder", () => {
+    expect(
+      mapSandboxStreamEvent(GEN, ev("tool.preemit", { index: 0, call_id: "call_1", name: "web_search" }, 5)),
+    ).toEqual({
+      type: "tool_call",
+      data: {
+        tool_call_id: "call_1",
+        tool_name: "web_search",
+        args: {},
+        _preemit: true,
+        ts: 1794750000005,
+      },
+    });
+  });
+
+  it("maps tool.delta to tool_call_delta", () => {
+    expect(
+      mapSandboxStreamEvent(
+        GEN,
+        ev("tool.delta", { index: 0, call_id: "call_1", name: "web_search", arguments: '{"query":' }, 6),
+      ),
+    ).toEqual({
+      type: "tool_call_delta",
+      data: {
+        tool_calls: [{ index: 0, id: "call_1", name: "web_search", arguments: '{"query":' }],
+      },
+    });
+  });
+
+  it("maps todo_event with all_todos array and drops invalid payloads", () => {
+    const todos = [{ id: "todo_1", title: "Verify UI", status: "in_progress" }];
+    expect(
+      mapSandboxStreamEvent(GEN, ev("todo_event", { event_type: "created", todo: null, all_todos: todos }, 9)),
+    ).toEqual({
+      type: "todo_event",
+      data: { event_type: "created", todo: null, all_todos: todos },
+    });
+    expect(mapSandboxStreamEvent(GEN, ev("todo_event", { event_type: "created" }, 10))).toBeNull();
   });
 });

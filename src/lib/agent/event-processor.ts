@@ -721,6 +721,10 @@ export class AgentEventProcessor {
           (msg) => !msg.conversationId,
           (msg) => ({ ...msg, conversationId: conversation_id }),
         );
+        const migratedTodos = useResearchStore.getState().migrateTurn("default", conversation_id);
+        if (migratedTodos.length > 0) {
+          void persistTodos(conversation_id, migratedTodos).catch(() => {});
+        }
         this.opts.onConversationCreated?.(conversation_id);
         break;
       }
@@ -973,23 +977,27 @@ export class AgentEventProcessor {
           const toolCalls = data.tool_calls ?? [];
           for (const tc of toolCalls) {
             const existing = this.toolArgBuffer.get(tc.index);
-            if (tc.name) {
+            const isSameSlot =
+              Boolean(existing) &&
+              (!tc.id ||
+                tc.id === existing!.id ||
+                existing!.id.startsWith("pending-"));
+            if (!isSameSlot) {
               this.toolArgBuffer.set(tc.index, {
-                id: tc.id || existing?.id || `pending-${tc.index}`,
-                name: tc.name,
+                id: tc.id || `pending-${tc.index}`,
+                name: tc.name || "",
                 args: tc.arguments || "",
               });
-            } else if (tc.id && tc.id !== existing?.id && !existing) {
-              this.toolArgBuffer.set(tc.index, {
-                id: tc.id,
-                name: "",
-                args: tc.arguments || "",
-              });
-            } else if (tc.id && tc.id !== existing?.id && existing) {
-              existing.id = tc.id;
+            } else if (existing) {
+              if (tc.id) existing.id = tc.id;
+              if (tc.name) {
+                if (!existing.name || tc.name.startsWith(existing.name)) {
+                  existing.name = tc.name;
+                } else if (!existing.name.startsWith(tc.name)) {
+                  existing.name += tc.name;
+                }
+              }
               if (tc.arguments) existing.args += tc.arguments;
-            } else if (tc.arguments && existing) {
-              existing.args += tc.arguments;
             }
           }
           if (!this.toolArgTimer) {
@@ -1126,6 +1134,9 @@ export class AgentEventProcessor {
 
         if (resolution.action === "update") {
           const existing = toolParts.find((p) => p.toolCall.id === tool_call_id)!;
+          if (!isPreemit) {
+            this.preemitPartIds = this.preemitPartIds.filter((id) => id !== existing.partId);
+          }
           const hasStreamingArgs =
             (existing.toolCall.args as { _streaming?: string } | undefined)?._streaming !== undefined;
           store.updateToolCallPart(this.currentMessageId, tool_call_id, {
@@ -1470,7 +1481,24 @@ export class AgentEventProcessor {
 
         let todos: Todo[];
         if (isNewShape) {
-          todos = all_todos as unknown as Todo[];
+          todos = (all_todos as Array<Record<string, unknown>>)
+            .filter((t) => t && typeof t === "object" && (t.title || t.content))
+            .map((t) => {
+              const rawStatus = typeof t.status === "string" ? t.status : "not_planned";
+              const status: Todo["status"] =
+                rawStatus === "in_progress" || rawStatus === "done" || rawStatus === "not_done"
+                  ? rawStatus
+                  : "not_planned";
+              const nowMs = Date.now();
+              return {
+                id: String(t.id ?? ""),
+                title: String(t.title ?? t.content ?? "Task"),
+                ...(typeof t.description === "string" && t.description ? { description: t.description } : {}),
+                status,
+                createdAt: typeof t.createdAt === "number" ? t.createdAt : nowMs,
+                updatedAt: typeof t.updatedAt === "number" ? t.updatedAt : nowMs,
+              };
+            });
         } else {
           // Legacy shape → mapped onto the Todo contract (statuses folded
           // onto the 4 user-facing ones; subtask/dependency fields dropped).

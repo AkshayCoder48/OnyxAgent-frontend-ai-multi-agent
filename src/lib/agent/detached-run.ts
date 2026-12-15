@@ -48,6 +48,10 @@ import { clearDetachedActive, markDetachedActive } from "@/lib/agent/detached-ac
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { notifyConversationsChanged } from "@/lib/chat-events";
 import { logInfo } from "@/lib/client-logger";
+import {
+  normalizeLifecycleState,
+  persistExecutionRecord,
+} from "@/lib/agent/execution-lifecycle";
 
 // ---------------------------------------------------------------------------
 // Run config (what gets written to /home/user/.onyx/agent/run.json)
@@ -1109,6 +1113,70 @@ export function execGetToStatusResponse(
  *  retries while the adoption loop polls, terminal `done` never reopens,
  *  and the closer stops everything. The status-poll watchdog (the adoption
  *  loop) remains the source of truth regardless of the live view. */
+export interface ParsedSseBlock {
+  eventName: string;
+  id: number | null;
+  data: string;
+}
+
+/**
+ * Pure UTF-8 + CRLF-safe SSE chunk decoder (PRD §15).
+ * Safely handles multi-byte UTF-8 sequences split across chunks, multiple
+ * events packed into one chunk, `\r\n\r\n` vs `\n\n` delimiters, and trailing
+ * bytes flushed at EOF.
+ */
+export function createSseBlockDecoder(onBlock: (block: ParsedSseBlock) => void): {
+  push: (chunk: Uint8Array) => void;
+  flush: () => void;
+} {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let buf = "";
+
+  const emitRaw = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let eventName = "";
+    let id: number | null = null;
+    const dataLines: string[] = [];
+    for (const line of raw.split("\n")) {
+      if (line.startsWith(":")) continue; // SSE comment / heartbeat
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("id:")) {
+        const parsed = Number.parseInt(line.slice(3).trim(), 10);
+        if (Number.isFinite(parsed)) id = parsed;
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (!eventName && dataLines.length === 0 && id === null) return;
+    onBlock({ eventName, id, data: dataLines.join("\n") });
+  };
+
+  const drain = () => {
+    let idx: number;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      emitRaw(block);
+    }
+  };
+
+  return {
+    push(chunk: Uint8Array) {
+      buf += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, "\n");
+      drain();
+    },
+    flush() {
+      buf += decoder.decode().replace(/\r\n/g, "\n");
+      drain();
+      if (buf.trim()) {
+        emitRaw(buf);
+        buf = "";
+      }
+    },
+  };
+}
+
 export function openExecEventStream(
   input: { userId: string; conversationId: string; sandboxId?: string | null },
   runId: string | null,
@@ -1146,47 +1214,42 @@ export function openExecEventStream(
       });
       if (input.sandboxId) params.set("sandboxId", input.sandboxId);
       if (lastId >= 0) params.set("after", String(lastId));
+      const headers: Record<string, string> = { "x-e2b-key": key };
+      if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
       const resp = await fetch(`/api/sandbox?${params.toString()}`, {
-        headers: { "x-e2b-key": key },
+        headers,
         // The reader loop below is the cancellation handle.
         signal: undefined,
       });
       if (!resp.ok || !resp.body) throw new Error(`bridge HTTP ${resp.status}`);
       const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
 
       let sawDone = false; // a `done` block ends this CONNECTION — the
       // server closes after done, so the end-of-stream reopen below must
       // not fire on top of the done-triggered reopen (the double-reopen
       // fix; EventSource semantics: done is one event, not two).
-      const handleBlock = (block: string) => {
-        let eventName = "";
-        const dataLines: string[] = [];
-        for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) eventName = line.slice(6).trim();
-          else if (line.startsWith("id:")) {
-            const id = Number.parseInt(line.slice(3).trim(), 10);
-            if (Number.isFinite(id)) lastId = Math.max(lastId, id);
-          } else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-        }
-        const data = dataLines.join("\n");
+      const sseDecoder = createSseBlockDecoder(({ eventName, id, data }) => {
         if (eventName === "agent") {
           retryDelayMs = 500; // events are flowing — reset the backoff floor
           try {
             const ev = JSON.parse(data) as SandboxStreamEvent;
+            const seq = typeof ev.i === "number" ? ev.i : id;
+            // Strict sequence deduplication (PRD §14): never re-deliver
+            // an already-processed event during reconnect replay.
+            if (typeof seq === "number" && seq <= lastId) return;
+            if (typeof seq === "number" && seq > lastId) lastId = seq;
             onEvent(ev);
-            if (typeof ev.i === "number" && ev.i > lastId) lastId = ev.i;
             writeStreamRef(input.conversationId, {
               runId,
               sandboxId: input.sandboxId ?? null,
-              lastEventId: ev.i,
+              lastEventId: typeof seq === "number" ? seq : lastId,
             });
           } catch {
             // torn line — the next poll re-forwards it
           }
         } else if (eventName === "done") {
           sawDone = true;
+          if (typeof id === "number" && id > lastId) lastId = id;
           let payload: { noSandbox?: boolean } = {};
           try {
             payload = JSON.parse(data) as { noSandbox?: boolean };
@@ -1198,9 +1261,10 @@ export function openExecEventStream(
           } else {
             sawTerminalDone = true; // terminal — never reopen
           }
+        } else if (typeof id === "number" && id > lastId) {
+          lastId = id;
         }
-        // heartbeats (`: heartbeat`) and anything else — ignored.
-      };
+      });
 
       for (;;) {
         if (closed) {
@@ -1208,14 +1272,11 @@ export function openExecEventStream(
           return;
         }
         const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          if (block.trim()) handleBlock(block);
+        if (done) {
+          sseDecoder.flush();
+          break;
         }
+        if (value) sseDecoder.push(value);
       }
       // Stream ended (serverless lifetime cap / connection drop): reopen on
       // the backoff ladder unless a `done` block already handled it (the
@@ -1376,6 +1437,49 @@ export async function adoptDetachedRun(
   //       unthrottled checkpoint. Without it the settle-in-place path kept
   //       the ≤2.5s-stale throttled checkpoint — the final paragraphs of
   //       the answer never reached the persisted row.
+  const mirrorRecord = (
+    rawState: string,
+    stage: string | null,
+    opts?: {
+      error?: string | null;
+      completedAt?: number | null;
+      lastEventSeq?: number;
+      heartbeatAt?: number | null;
+      lastProgressAt?: number | null;
+    },
+  ) => {
+    const nowMs = Date.now();
+    const lifecycleState = normalizeLifecycleState(rawState);
+    persistExecutionRecord({
+      executionId: row.exec_id ?? row.id,
+      conversationId: input.conversationId,
+      assistantMessageId: row.assistant_message_id ?? null,
+      lifecycleState,
+      stage: stage ?? rawState,
+      provider: null,
+      model: row.model ?? null,
+      sandboxId: input.sandboxId ?? row.sandbox_id ?? null,
+      attemptCount: 1,
+      maxRetries: 5,
+      checkpointSeq: 0,
+      lastEventSeq: opts?.lastEventSeq ?? 0,
+      completedToolsCount: 0,
+      pendingToolsCount: 0,
+      heartbeatAt: opts?.heartbeatAt ?? nowMs,
+      lastProgressAt: opts?.lastProgressAt ?? nowMs,
+      startedAt: row.started_at ?? nowMs,
+      updatedAt: nowMs,
+      completedAt: opts?.completedAt ?? null,
+      recoveryAttempts: 0,
+      failureStage: lifecycleState === "FAILED" ? (stage ?? "error") : null,
+      failureReason: opts?.error ?? null,
+      backupStatus: "idle",
+      lastVerifiedBackupId: null,
+    });
+  };
+
+  mirrorRecord(row.status || "running", "reconnecting");
+
   const finishLanding = async (
     status: "completed" | "failed" | "stopped",
     error: string | null,
@@ -1393,6 +1497,10 @@ export async function adoptDetachedRun(
     } catch {
       // best-effort — the landing's evidence chain still protects content
     }
+    mirrorRecord(status, status, {
+      error,
+      completedAt: sandboxCompletedAt ?? Date.now(),
+    });
     return await landDetachedRun(input, row, status, error, sandboxCompletedAt ?? null);
   };
 
@@ -1495,6 +1603,15 @@ export async function adoptDetachedRun(
             res.status?.last_progress_at ?? res.status?.updated_at ?? null,
           );
         }
+        mirrorRecord(
+          res.status?.stage === "tool" ? "WAITING_FOR_TOOL" : "RUNNING",
+          res.status?.stage ?? "running",
+          {
+            lastEventSeq: res.status?.last_event_id ?? 0,
+            heartbeatAt: res.status?.updated_at ?? Date.now(),
+            lastProgressAt: res.status?.last_progress_at ?? Date.now(),
+          },
+        );
         input.onProgress?.(res.status!);
         continue;
       }
