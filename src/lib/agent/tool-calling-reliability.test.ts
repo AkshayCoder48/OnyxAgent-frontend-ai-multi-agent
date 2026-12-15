@@ -58,12 +58,12 @@ class FakeResp:
         return iter(self._lines)
 
 sse_lines = [
-    'data: {"choices":[{"delta":{"content":"Let me inspect."}}]}',
-    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"run_","arguments":"{\\"command\\":"}}]}}]}',
-    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"terminal","arguments":" \\"pwd\\"}"}}]}}]}',
-    'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"read_file","arguments":"{\\"path\\": \\"broken"}}]}}]}',
-    'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"read_file"}}]},"stop_reason":"tool_calls"}]}',
-    'data: [DONE]',
+    "data: " + json.dumps({"choices": [{"delta": {"content": "Let me inspect."}}]}),
+    "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "run_", "arguments": '{"command":'}}]}}]}),
+    "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "terminal", "arguments": ' "pwd"}'}}]}}]}),
+    "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "call_2", "function": {"name": "read_file", "arguments": '{"path": "broken'}}]}}]}),
+    "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "read_file"}}]}, "stop_reason": "tool_calls"}]}),
+    "data: [DONE]",
 ]
 parsed = ns["parse_sse_stream"](FakeResp(sse_lines), "req_test")
 assert parsed["finish_reason"] == "tool_calls"
@@ -75,8 +75,8 @@ assert parsed["tool_calls"][1]["function"]["arguments"] == '{"path": "broken', "
 
 # Legacy delta.function_call
 legacy_lines = [
-    'data: {"choices":[{"delta":{"function_call":{"name":"list_folder","arguments":"{\\"path\\":\\".\\"}"}},"finish_reason":"function_call"}]}',
-    'data: [DONE]',
+    "data: " + json.dumps({"choices": [{"delta": {"function_call": {"name": "list_folder", "arguments": '{"path":"."}'}}, "finish_reason": "function_call"}]}),
+    "data: [DONE]",
 ]
 legacy = ns["parse_sse_stream"](FakeResp(legacy_lines), "req_legacy")
 assert len(legacy["tool_calls"]) == 1
@@ -84,7 +84,7 @@ assert legacy["tool_calls"][0]["function"]["name"] == "list_folder"
 
 # 4. Fallback tool call extraction (fenced + XML + DSML)
 bt3 = chr(96) * 3
-fenced_text = "Checking files.\\n" + bt3 + "tool_call\\n" + '{"name":"list_folder","arguments":{"path":"."}}' + "\\n" + bt3
+fenced_text = "Checking files." + chr(10) + bt3 + "tool_call" + chr(10) + '{"name":"list_folder","arguments":{"path":"."}}' + chr(10) + bt3
 fb_calls, fb_clean = ns["_extract_fallback_tool_calls"](fenced_text, 1)
 assert len(fb_calls) == 1
 assert fb_calls[0]["function"]["name"] == "list_folder"

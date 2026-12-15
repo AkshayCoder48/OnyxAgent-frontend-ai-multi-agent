@@ -1452,29 +1452,29 @@ export async function adoptDetachedRun(
     const lifecycleState = normalizeLifecycleState(rawState);
     persistExecutionRecord({
       executionId: row.exec_id ?? row.id,
+      runId: row.id ?? null,
+      taskId: null,
       conversationId: input.conversationId,
-      assistantMessageId: row.assistant_message_id ?? null,
+      messageId: row.message_id ?? null,
+      mode: "background",
       lifecycleState,
       stage: stage ?? rawState,
       provider: null,
-      model: row.model ?? null,
+      model: null,
       sandboxId: input.sandboxId ?? row.sandbox_id ?? null,
-      attemptCount: 1,
-      maxRetries: 5,
-      checkpointSeq: 0,
-      lastEventSeq: opts?.lastEventSeq ?? 0,
-      completedToolsCount: 0,
-      pendingToolsCount: 0,
-      heartbeatAt: opts?.heartbeatAt ?? nowMs,
-      lastProgressAt: opts?.lastProgressAt ?? nowMs,
       startedAt: row.started_at ?? nowMs,
       updatedAt: nowMs,
-      completedAt: opts?.completedAt ?? null,
+      lastHeartbeatAt: opts?.heartbeatAt ?? nowMs,
+      lastEventSeq: opts?.lastEventSeq ?? 0,
+      lastCheckpointSeq: 0,
+      completedTools: 0,
+      pendingTools: 0,
+      retryCount: 0,
       recoveryAttempts: 0,
       failureStage: lifecycleState === "FAILED" ? (stage ?? "error") : null,
-      failureReason: opts?.error ?? null,
-      backupStatus: "idle",
-      lastVerifiedBackupId: null,
+      failureMessage: opts?.error ?? null,
+      stopRequestedAt: lifecycleState === "CANCELLED" ? nowMs : null,
+      workspaceBackup: null,
     });
   };
 
@@ -1592,7 +1592,7 @@ export async function adoptDetachedRun(
           return await finishLanding(
             "failed",
             "The sandbox runner process stopped mid-run (its status still said 'running'). Here is the work it completed before it stopped.",
-            res.status?.finished_at ?? res.status?.updated_at ?? null,
+            res.status?.finished_at ?? res.status?.last_update ?? null,
           );
         }
         deadStreak = 0;
@@ -1600,7 +1600,7 @@ export async function adoptDetachedRun(
           return await finishLanding(
             "failed",
             "The execution stopped making progress (its runner was alive but no longer advancing — a dead connection or a hung operation). Here is the work it completed before it stalled.",
-            res.status?.last_progress_at ?? res.status?.updated_at ?? null,
+            res.status?.last_progress_at ?? res.status?.last_update ?? null,
           );
         }
         mirrorRecord(
@@ -1608,7 +1608,7 @@ export async function adoptDetachedRun(
           res.status?.stage ?? "running",
           {
             lastEventSeq: res.status?.last_event_id ?? 0,
-            heartbeatAt: res.status?.updated_at ?? Date.now(),
+            heartbeatAt: res.status?.last_update ?? Date.now(),
             lastProgressAt: res.status?.last_progress_at ?? Date.now(),
           },
         );
@@ -1619,7 +1619,7 @@ export async function adoptDetachedRun(
         return await finishLanding(
           st,
           res.status?.error ?? null,
-          res.status?.finished_at ?? res.status?.updated_at ?? null,
+          res.status?.finished_at ?? res.status?.last_update ?? null,
         );
       }
 
@@ -2115,7 +2115,7 @@ async function landDetachedRun(
           sandboxTodos = full.sandboxTodos;
           const cand =
             normalizeTsMs(full.status?.finished_at) ??
-            normalizeTsMs(full.status?.updated_at);
+            normalizeTsMs(full.status?.last_update);
           if (cand !== null) sandboxCompletedAt = cand;
         }
         if (history.length > 0 || finalStatus !== "completed" || attempt === 2) break;

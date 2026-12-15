@@ -1481,7 +1481,7 @@ export class AgentEventProcessor {
 
         let todos: Todo[];
         if (isNewShape) {
-          todos = (all_todos as Array<Record<string, unknown>>)
+          todos = (all_todos as unknown as Array<Record<string, unknown>>)
             .filter((t) => t && typeof t === "object" && (t.title || t.content))
             .map((t) => {
               const rawStatus = typeof t.status === "string" ? t.status : "not_planned";
