@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 16;
+export const HEADLESS_RUNNER_VERSION = 17;
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -165,7 +165,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HOME = "/home/user"
+HOME = os.environ.get("ONYX_HOME") or "/home/user"
 CONFIG_PATH = HOME + "/.onyx/agent/run.json"
 HISTORY_PATH = HOME + "/chat_history.json"
 STATUS_PATH = HOME + "/agent_status.json"
@@ -181,15 +181,20 @@ CHECKPOINT_SEQ = 0
 TOOL_LEDGER = {}
 EXEC_ID = ""            # "" = legacy single-run mode (old paths)
 EXEC_DIR = ""           # /home/user/.onyx/exec/<exec_id> when set
+CONVERSATION_ID = ""
+SANDBOX_ID = ""
 
 
 def configure_paths(cfg):
-    """v8/v14: route a run that carries exec_id into its OWN directory under
+    """v8/v14/v17: route a run that carries exec_id into its OWN directory under
     .onyx/exec/ — every state/event/history/checkpoint/ledger/result write lands
     inside it, so concurrent executions in one sandbox are fully isolated."""
     global EXEC_ID, EXEC_DIR, HISTORY_PATH, STATUS_PATH, EVENTS_PATH
     global META_PATH, RESULT_PATH, CANCEL_PATH, CONFIG_PATH
     global CHECKPOINT_PATH, CHECKPOINT_PREV_PATH, TOOL_LEDGER_PATH
+    global CONVERSATION_ID, SANDBOX_ID
+    CONVERSATION_ID = str(cfg.get("conversation_id") or "")
+    SANDBOX_ID = str(cfg.get("sandbox_id") or os.environ.get("E2B_SANDBOX_ID") or "")
     exec_id = str(cfg.get("exec_id") or "").strip()
     if not exec_id:
         return False
@@ -211,7 +216,7 @@ def configure_paths(cfg):
         pass
     return True
 
-RUNNER_VERSION = 15
+RUNNER_VERSION = 17
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -807,8 +812,131 @@ def record_tool_ledger(call_id, tool_execution_id, name, result, ok, duration_ms
     except Exception:
         pass
 
-def write_checkpoint(round_no, stage, messages):
-    """v14 (PRD §7): atomic dual-slot checkpoint with SHA-256 checksum.
+def load_existing_event_seq():
+    """v17: scan existing events.jsonl on checkpoint resume so EVENT_SEQ continues
+    monotonically without wiping or duplicating prior event IDs."""
+    global EVENT_SEQ
+    max_seq = 0
+    try:
+        if EVENTS_PATH and os.path.exists(EVENTS_PATH):
+            with open(EVENTS_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    t = line.strip()
+                    if not t:
+                        continue
+                    try:
+                        obj = json.loads(t)
+                        seq = int(obj.get("i") or 0)
+                        if seq > max_seq:
+                            max_seq = seq
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    EVENT_SEQ = max_seq
+    return max_seq
+
+
+def _read_verified_checkpoint_file(path):
+    """Verify SHA-256 integrity of a checkpoint envelope and return its payload."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not isinstance(parsed, dict):
+            return None
+        payload = parsed.get("payload")
+        sha = parsed.get("sha256")
+        if isinstance(payload, dict) and isinstance(sha, str):
+            if _sha256_json(payload) == sha:
+                return payload
+            return None
+        # Legacy unwrapped checkpoint dict fallback
+        if "exec_id" in parsed or "execution_id" in parsed:
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
+def load_valid_checkpoint():
+    """v17: load latest verified checkpoint (falling back to checkpoint.prev.json
+    if the primary slot was torn during a sandbox crash)."""
+    global CHECKPOINT_SEQ
+    payload = _read_verified_checkpoint_file(CHECKPOINT_PATH)
+    if payload is None:
+        payload = _read_verified_checkpoint_file(CHECKPOINT_PREV_PATH)
+    if isinstance(payload, dict):
+        try:
+            CHECKPOINT_SEQ = max(CHECKPOINT_SEQ, int(payload.get("seq") or 0))
+        except Exception:
+            pass
+    return payload
+
+
+_READ_ONLY_TOOLS = {
+    "read_file", "list_files", "search_files", "verify_path", "find_files",
+    "grep_files", "stat_file", "web_fetch", "web_search", "read_todos",
+    "list_skills", "read_skill", "list_directory",
+}
+_READ_ONLY_FILES_ACTIONS = {"read", "read_file", "list", "list_files", "search", "search_files", "verify_path", "stat"}
+_READ_ONLY_TERMINAL_PREFIX_RE = _re.compile(
+    r"^\s*(?:ls|cat|head|tail|pwd|whoami|uname|which|find|grep|rg|wc|stat|file|env|printenv|echo|git\s+(?:status|log|diff|branch|show)|python3?\s+--version|node\s+--version)\b"
+)
+_MUTATING_SHELL_TOKENS_RE = _re.compile(r"(?:>|>>|\brm\b|\bmv\b|\bcp\b|\bchmod\b|\bchown\b|\btee\b|\bsed\s+-i|\bmkdir\b|\btouch\b|\bnpm\s+install|\bpip\s+install|\bcurl\b.*-X\s*(?:POST|PUT|DELETE|PATCH))")
+
+
+def _is_idempotent_tool(name, call_args):
+    """v17: classify whether a tool invocation is read-only / idempotently safe to
+    retry after a sandbox reset without risking duplicate side effects."""
+    nm = str(name or "").strip().lower()
+    if nm in _READ_ONLY_TOOLS:
+        return True
+    if nm == "files" and isinstance(call_args, dict):
+        return str(call_args.get("action") or "").strip().lower() in _READ_ONLY_FILES_ACTIONS
+    if nm == "web" and isinstance(call_args, dict):
+        return str(call_args.get("action") or "").strip().lower() in {"web_fetch", "web_search"}
+    if nm in {"run_terminal", "code_exec"} and isinstance(call_args, dict):
+        cmd = str(call_args.get("command") or "")
+        if cmd and _READ_ONLY_TERMINAL_PREFIX_RE.search(cmd) and not _MUTATING_SHELL_TOKENS_RE.search(cmd):
+            return True
+    return False
+
+
+def _serialize_completed_tools():
+    out = []
+    for cid, rec in TOOL_LEDGER.items():
+        if not isinstance(rec, dict):
+            continue
+        out.append({
+            "call_id": str(rec.get("call_id") or cid),
+            "name": str(rec.get("name") or ""),
+            "ok": bool(rec.get("ok", True)),
+            "duration_ms": int(rec.get("duration_ms") or 0),
+            "completed_at": int(rec.get("completed_at") or 0),
+        })
+    return out
+
+
+def write_checkpoint(
+    round_no,
+    stage,
+    messages,
+    status="running",
+    model_request_id=None,
+    pending_tool_calls=None,
+    active_tool_call=None,
+):
+    """v17 (E2B Recovery PRD): atomic dual-slot structured checkpoint with SHA-256
+    checksum at all 7 execution boundaries:
+      1. model_request_started
+      2. model_response_saved
+      3. tool_dispatched
+      4. tool_executed
+      5. tool_result_saved
+      6. model_continuation_ready
+      7. iteration_completed
     Rotates the previous valid checkpoint into checkpoint.prev.json before
     atomically replacing checkpoint.json via temp+os.replace."""
     global CHECKPOINT_SEQ
@@ -816,17 +944,40 @@ def write_checkpoint(round_no, stage, messages):
         return
     try:
         CHECKPOINT_SEQ += 1
+        now_ms = int(now() * 1000)
+        ckpt_id = "ckpt_%d_%s" % (CHECKPOINT_SEQ, EXEC_ID or RUN_ID or "run")
+        pending_list = []
+        for item in (pending_tool_calls or []):
+            if isinstance(item, dict):
+                pending_list.append({
+                    "call_id": str(item.get("call_id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "idempotent": bool(item.get("idempotent", False)),
+                })
+        req_id = model_request_id if model_request_id is not None else PROOF.get("request_id")
         body = {
-            "version": 1,
+            "version": 2,
+            "checkpoint_id": ckpt_id,
             "seq": CHECKPOINT_SEQ,
+            "execution_id": EXEC_ID or RUN_ID,
             "exec_id": EXEC_ID,
             "run_id": RUN_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sandbox_id": SANDBOX_ID,
+            "status": str(status or "running"),
+            "agent_iteration": int(round_no or 0),
             "round": int(round_no or 0),
             "stage": str(stage or "running"),
+            "last_completed_step": str(stage or "running"),
+            "model_request_id": str(req_id) if req_id else None,
+            "pending_tool_calls": pending_list,
+            "active_tool_call": active_tool_call if isinstance(active_tool_call, dict) else None,
+            "completed_tool_calls": _serialize_completed_tools(),
+            "completed_tool_ids": list(TOOL_LEDGER.keys()),
             "last_event_seq": EVENT_SEQ,
             "message_count": len(messages or []),
-            "completed_tool_ids": list(TOOL_LEDGER.keys()),
-            "saved_at": int(now() * 1000),
+            "updated_at": now_ms,
+            "saved_at": now_ms,
         }
         envelope = {"payload": body, "sha256": _sha256_json(body)}
         os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
@@ -849,9 +1000,14 @@ def write_checkpoint(round_no, stage, messages):
             json.dump(envelope, f, ensure_ascii=False)
         os.replace(tmp, CHECKPOINT_PATH)
         emit_event("checkpoint.saved", {
+            "checkpoint_id": ckpt_id,
             "seq": CHECKPOINT_SEQ,
             "round": int(round_no or 0),
+            "agent_iteration": int(round_no or 0),
             "stage": str(stage or "running"),
+            "last_completed_step": str(stage or "running"),
+            "model_request_id": str(req_id) if req_id else None,
+            "pending_tools": len(pending_list),
             "completed_tools": len(TOOL_LEDGER),
             "sha256": envelope["sha256"][:16],
         })
@@ -2200,7 +2356,7 @@ def sanitize_messages_for_gateway(messages):
             out.append(m)
     return out
 
-def llm_chat(cfg, messages, use_tools):
+def llm_chat(cfg, messages, use_tools, request_id=None):
     url = str(cfg.get("chat_url") or "")
     if not url:
         raise LlmError("run config is missing chat_url", None, "config_error")
@@ -2231,7 +2387,9 @@ def llm_chat(cfg, messages, use_tools):
         if TOOLS_WIRE_MODE == "full":
             body["tool_choice"] = "auto"
 
-    headers = {"Content-Type": "application/json"}
+    # v7/v17 PROOF: stable request identity passed from checkpoint or minted here
+    req_id = str(request_id or "").strip() or new_request_id()
+    headers = {"Content-Type": "application/json", "X-Onyx-Request-Id": req_id}
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
 
@@ -2241,10 +2399,6 @@ def llm_chat(cfg, messages, use_tools):
         headers=headers,
         method="POST",
     )
-    # v7 PROOF: an OBSERVED request lifecycle — the id is generated here, the
-    # connected/failed events fire on real socket outcomes. No keys, no
-    # message content — just the facts an outside watchdog needs.
-    req_id = new_request_id()
     PROOF["request_id"] = req_id
     PROOF["stream_state"] = "connecting"
     PROOF["first_token_at"] = None
@@ -2425,7 +2579,7 @@ def _classify_llm_error(exc):
         return "server"
     return None
 
-def llm_chat_with_retries(cfg, messages, use_tools):
+def llm_chat_with_retries(cfg, messages, use_tools, request_id=None):
     """Retry transient failures (429/5xx/network) with backoff. Structured
     400/404 handling walks the GATEWAY COMPATIBILITY LADDER (mirrors the app
     runtime's wire-compat; the old behavior degraded SILENTLY to a text-only
@@ -2450,7 +2604,7 @@ def llm_chat_with_retries(cfg, messages, use_tools):
     rotations = 0
     for attempt in range(1, LLM_RETRIES + 1):
         try:
-            return llm_chat(cfg, messages, use_tools)
+            return llm_chat(cfg, messages, use_tools, request_id=request_id if attempt == 1 else None)
         except LlmError as exc:
             last_error = exc
             # rung 0 — missing/rotated model: try the next fallback id once.
@@ -2674,6 +2828,415 @@ def resolve_config_path():
     return CONFIG_PATH
 
 
+def _build_pending_tool_summary(tool_calls, skip_ids=None):
+    skip = skip_ids or set()
+    pending = []
+    for spec in (tool_calls or []):
+        if not isinstance(spec, dict):
+            continue
+        cid = str(spec.get("id") or "")
+        if cid and cid in skip:
+            continue
+        fn = spec.get("function") or {}
+        nm = str(fn.get("name") or "")
+        try:
+            parsed_args = json.loads(fn.get("arguments") or "{}")
+            if not isinstance(parsed_args, dict):
+                parsed_args = {}
+        except Exception:
+            parsed_args = {}
+        pending.append({
+            "call_id": cid,
+            "name": nm,
+            "idempotent": _is_idempotent_tool(nm, parsed_args),
+        })
+    return pending
+
+
+def _execute_tool_batch(
+    tool_calls,
+    messages,
+    round_no,
+    total_rounds,
+    prompt_preview,
+    retry_budget,
+    interrupted_active_call_id=None,
+):
+    """v17: execute a batch of tool calls with per-tool structured checkpointing
+    (tool_dispatched -> tool_executed -> tool_result_saved), idempotent ledger
+    replay, and honest reconciliation of interrupted non-idempotent tools."""
+    cancelled = False
+    existing_tool_msg_ids = {
+        str(m.get("tool_call_id") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id")
+    }
+    first_name = ""
+    for spec in tool_calls:
+        fn = (spec or {}).get("function") or {}
+        first_name = first_name or str(fn.get("name") or "")
+    write_status("running", stage="tool", round_no=round_no, total_rounds=total_rounds,
+                 current_tool=first_name or None, prompt_preview=prompt_preview)
+    set_meta_state("executing_tools", first_name or None)
+    write_meta("executing_tools", stage=first_name or None, round_no=round_no,
+               tool_batch=len(tool_calls))
+    log("round %d/%d — %d tool call(s), first: %s" % (round_no, total_rounds, len(tool_calls), first_name))
+
+    done_in_batch = set(existing_tool_msg_ids)
+
+    for spec in tool_calls:
+        if cancel_requested():
+            cancelled = True
+            break
+        call_id = str((spec or {}).get("id") or ("call_%d" % int(now() * 1000)))
+        if call_id in existing_tool_msg_ids:
+            continue
+        fn = (spec or {}).get("function") or {}
+        name = str(fn.get("name") or "")
+        tool_execution_id = "texec_" + (call_id or ("cx_%d" % int(now() * 1000)))
+
+        # IDEMPOTENCY LEDGER REPLAY: already-completed tool results NEVER re-execute.
+        cached_ledger_entry = TOOL_LEDGER.get(call_id)
+        if isinstance(cached_ledger_entry, dict) and "result" in cached_ledger_entry:
+            cached_result = truncate(str(cached_ledger_entry.get("result") or ""), TOOL_RESULT_MAX_CHARS)
+            emit_event("tool.reconciled", {
+                "call_id": call_id,
+                "name": name,
+                "action": "replayed_from_ledger",
+                "reexecuted": False,
+            })
+            emit_event("tool.result", {
+                "call_id": call_id,
+                "name": name,
+                "tool_execution_id": tool_execution_id,
+                "dispatched": False,
+                "replayed": True,
+                "duration_ms": int(cached_ledger_entry.get("duration_ms") or 0),
+                "ok": bool(cached_ledger_entry.get("ok", True)),
+                "result": cached_result[:4000],
+            })
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": name,
+                "content": cached_result,
+            })
+            done_in_batch.add(call_id)
+            write_json(HISTORY_PATH, messages)
+            write_checkpoint(
+                round_no,
+                "tool_result_saved",
+                messages,
+                pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+            )
+            continue
+
+        try:
+            call_args = json.loads(fn.get("arguments") or "{}")
+            if not isinstance(call_args, dict):
+                call_args = {"value": call_args}
+        except Exception:
+            call_args = None
+
+        # INTERRUPTED IN-FLIGHT RECONCILIATION (E2B Recovery PRD):
+        # If this exact tool was in flight when the sandbox died and is NOT
+        # idempotent/read-only, do NOT blindly re-execute it. Inject an honest
+        # structured reconciliation result so the model verifies state first.
+        if interrupted_active_call_id and call_id == interrupted_active_call_id:
+            if not _is_idempotent_tool(name, call_args):
+                reconcile_payload = json.dumps({
+                    "status": "interrupted_by_sandbox_reset",
+                    "outcome_uncertain": True,
+                    "tool": name,
+                    "call_id": call_id,
+                    "reexecuted": False,
+                    "message": (
+                        "This non-idempotent tool was in flight when the E2B sandbox reset. "
+                        "Its side effects may or may not have completed before the interruption. "
+                        "Inspect the workspace state before deciding whether to retry or continue."
+                    ),
+                }, ensure_ascii=False)
+                emit_event("tool.reconciled", {
+                    "call_id": call_id,
+                    "name": name,
+                    "action": "marked_uncertain_no_blind_retry",
+                    "reexecuted": False,
+                })
+                record_tool_ledger(call_id, tool_execution_id, name, reconcile_payload, False, 0)
+                emit_event("tool.result", {
+                    "call_id": call_id,
+                    "name": name,
+                    "tool_execution_id": tool_execution_id,
+                    "dispatched": False,
+                    "reconciled": True,
+                    "duration_ms": 0,
+                    "ok": False,
+                    "result": reconcile_payload[:4000],
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": reconcile_payload,
+                })
+                done_in_batch.add(call_id)
+                write_json(HISTORY_PATH, messages)
+                write_checkpoint(
+                    round_no,
+                    "tool_result_saved",
+                    messages,
+                    pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+                )
+                continue
+            emit_event("tool.reconciled", {
+                "call_id": call_id,
+                "name": name,
+                "action": "retrying_idempotent_read_tool",
+                "reexecuted": True,
+            })
+
+        handler = TOOL_HANDLERS.get(name)
+        native_name = name
+        effective_args = call_args
+        if isinstance(call_args, dict):
+            if name == "files":
+                sub = str(call_args.get("action") or "").strip()
+                if sub in SANDBOX_FILE_HANDLERS:
+                    native_name = sub
+                    effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                    handler = SANDBOX_FILE_HANDLERS[sub]
+            elif name == "web":
+                sub = str(call_args.get("action") or "").strip()
+                if sub == "web_fetch":
+                    native_name = "web_fetch"
+                    effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                    handler = tool_web_fetch
+                elif sub == "web_search" and str((RUN_CONFIG or {}).get("app_url") or "").strip():
+                    native_name = "web_search"
+                    effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                    handler = tool_web_search
+            elif name == "code_exec":
+                sub = str(call_args.get("action") or "").strip()
+                if sub == "run_terminal" and not call_args.get("background"):
+                    native_name = "run_terminal"
+                    effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                    handler = tool_run_terminal
+            elif handler is None and name in SANDBOX_FILE_HANDLERS:
+                handler = SANDBOX_FILE_HANDLERS[name]
+
+        emit_event("tool.started", {
+            "call_id": call_id,
+            "name": name,
+            "tool_execution_id": tool_execution_id,
+            "args": call_args if isinstance(call_args, dict) else None,
+        })
+        PROOF["tool_execution_id"] = tool_execution_id
+        PROOF["tool_name"] = name
+        dispatch_started = now()
+
+        args_ok = True
+        args_issue = None
+        if name.strip() and call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
+            schema_target = native_name if (handler is not None and native_name in _TOOL_SCHEMAS) else name
+            args_for_validation = effective_args if schema_target == native_name else call_args
+            args_ok, args_issue = _validate_tool_args(schema_target, args_for_validation)
+
+        if not name.strip():
+            result = json.dumps({
+                "error": {
+                    "code": "INVALID_TOOL_NAME",
+                    "tool": name,
+                    "message": "Tool call is missing a valid tool name. The call was NOT executed. Re-issue with a registered tool name.",
+                }
+            }, ensure_ascii=False)
+            dispatched = False
+        elif call_args is None:
+            result = json.dumps({
+                "error": {
+                    "code": "MALFORMED_TOOL_ARGUMENTS",
+                    "tool": name,
+                    "message": "Tool arguments were not valid JSON. The call was NOT executed. Re-issue with a valid JSON object matching the tool schema.",
+                }
+            }, ensure_ascii=False)
+            dispatched = False
+            retry_budget.record_failure(name, {"_malformed": str(fn.get("arguments") or "")[:200]})
+        elif not args_ok:
+            invalid = {
+                "error": {
+                    "code": args_issue.get("code", "INVALID_ARGUMENTS"),
+                    "field": args_issue.get("field", ""),
+                    "tool": name,
+                    "message": (args_issue.get("message") or "Invalid arguments.")
+                               + " The call was NOT executed. Re-issue it with corrected arguments.",
+                }
+            }
+            result = json.dumps(invalid, ensure_ascii=False)
+            dispatched = False
+            retry_budget.record_failure(name, call_args if isinstance(call_args, dict) else {})
+        elif handler is None and name not in BRIDGE_TOOL_NAMES:
+            result = "error: unknown tool: " + name
+            dispatched = False
+        elif handler is not None:
+            verdict, budget_msg = retry_budget.check(
+                name, call_args if isinstance(call_args, dict) else {})
+            if verdict == "block":
+                blocked = {
+                    "error": {
+                        "code": "REPETITION_BLOCKED",
+                        "tool": name,
+                        "message": budget_msg,
+                        "blocked": True,
+                    }
+                }
+                result = json.dumps(blocked, ensure_ascii=False)
+                dispatched = False
+            else:
+                dispatched = True
+                # Boundary 3: checkpoint BEFORE tool dispatch
+                write_checkpoint(
+                    round_no,
+                    "tool_dispatched",
+                    messages,
+                    pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+                    active_tool_call={
+                        "call_id": call_id,
+                        "name": name,
+                        "tool_execution_id": tool_execution_id,
+                        "idempotent": _is_idempotent_tool(name, call_args),
+                    },
+                )
+                emit_event("tool.dispatched", {
+                    "tool_execution_id": tool_execution_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "dispatch_confirmed": True,
+                })
+                try:
+                    deadline = _tool_deadline_seconds(effective_args)
+                    result = TOOL_DISPATCH_POOL.submit(
+                        handler, effective_args if isinstance(effective_args, dict) else {}).result(timeout=deadline)
+                except concurrent.futures.TimeoutError:
+                    result = "error: tool timed out after %ds" % (
+                        _tool_deadline_seconds(effective_args))
+                    mark_progress()
+                except Exception as exc:
+                    result = "error: " + str(exc)
+                if str(result).startswith("error:") or _result_is_error(result):
+                    retry_budget.record_failure(
+                        name, call_args if isinstance(call_args, dict) else {})
+                    if verdict == "advise" and budget_msg:
+                        result = str(result) + "\n\n" + budget_msg
+                else:
+                    retry_budget.record_success(
+                        name, call_args if isinstance(call_args, dict) else {})
+        elif name in BRIDGE_TOOL_NAMES:
+            verdict, budget_msg = retry_budget.check(
+                name, call_args if isinstance(call_args, dict) else {})
+            if verdict == "block":
+                blocked = {
+                    "error": {
+                        "code": "REPETITION_BLOCKED",
+                        "tool": name,
+                        "message": budget_msg,
+                        "blocked": True,
+                    }
+                }
+                result = json.dumps(blocked, ensure_ascii=False)
+                dispatched = False
+            else:
+                dispatched = True
+                # Boundary 3: checkpoint BEFORE bridged tool dispatch
+                write_checkpoint(
+                    round_no,
+                    "tool_dispatched",
+                    messages,
+                    pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+                    active_tool_call={
+                        "call_id": call_id,
+                        "name": name,
+                        "tool_execution_id": tool_execution_id,
+                        "idempotent": _is_idempotent_tool(name, call_args),
+                        "bridged": True,
+                    },
+                )
+                emit_event("tool.dispatched", {
+                    "tool_execution_id": tool_execution_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "dispatch_confirmed": True,
+                    "bridged": True,
+                })
+                mark_progress()
+                try:
+                    result = tool_bridge(
+                        name, call_args if isinstance(call_args, dict) else {}, call_id)
+                except Exception as exc:
+                    result = "error: " + str(exc)
+                if str(result).startswith("error:") or _result_is_error(result):
+                    retry_budget.record_failure(
+                        name, call_args if isinstance(call_args, dict) else {})
+                    if verdict == "advise" and budget_msg:
+                        result = str(result) + "\n\n" + budget_msg
+                else:
+                    retry_budget.record_success(
+                        name, call_args if isinstance(call_args, dict) else {})
+        duration_ms = int((now() - dispatch_started) * 1000)
+
+        if not isinstance(result, str):
+            try:
+                result = json.dumps(result, ensure_ascii=False)
+            except Exception:
+                result = str(result)
+        result = truncate(result, TOOL_RESULT_MAX_CHARS)
+        tool_ok = not str(result).startswith("error:")
+
+        # Boundary 4: persist to idempotency ledger + checkpoint tool_executed
+        record_tool_ledger(call_id, tool_execution_id, name, result, tool_ok, duration_ms)
+        write_checkpoint(
+            round_no,
+            "tool_executed",
+            messages,
+            pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+            active_tool_call=None,
+        )
+
+        emit_event("tool.result", {
+            "call_id": call_id,
+            "name": name,
+            "tool_execution_id": tool_execution_id,
+            "dispatched": dispatched,
+            "duration_ms": duration_ms,
+            "ok": tool_ok,
+            "result": str(result)[:4000],
+        })
+        PROOF["tool_execution_id"] = None
+        PROOF["tool_name"] = None
+        messages.append({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": name,
+            "content": result,
+        })
+        done_in_batch.add(call_id)
+        # Boundary 5: persist updated history + checkpoint tool_result_saved
+        write_json(HISTORY_PATH, messages)
+        write_checkpoint(
+            round_no,
+            "tool_result_saved",
+            messages,
+            pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+        )
+
+    # Boundary 6: all tool results saved -> model_continuation_ready
+    write_json(HISTORY_PATH, messages)
+    write_checkpoint(round_no, "model_continuation_ready", messages, pending_tool_calls=[])
+    write_status("running", stage="thinking", round_no=round_no, total_rounds=total_rounds,
+                 prompt_preview=prompt_preview)
+    if not cancelled:
+        set_meta_state("thinking", "thinking")
+    return cancelled
+
+
 def main():
     global RUN_ID, STARTED_AT
 
@@ -2685,128 +3248,240 @@ def main():
 
     RUN_ID = str(cfg.get("run_id") or "")
     STARTED_AT = now()
-    # v8: per-execution isolation (no-op for legacy runs without exec_id).
+    # v8/v17: per-execution isolation (no-op for legacy runs without exec_id).
     configure_paths(cfg)
     cleanup_stale_bridge_files(900)
-    set_meta_state("starting", "starting")
-    write_meta("starting", stage="starting", prompt_preview=str(cfg.get("prompt") or "")[:160],
-               exec_type=str(cfg.get("exec_type") or "background"),
-               attempt=int(cfg.get("attempt") or 1))
     prompt_preview = str(cfg.get("prompt") or "")[:160]
     total_rounds = int(cfg.get("max_rounds") or MAX_ROUNDS_DEFAULT)
 
-    # Native handlers read app_url from the module-level config; the
-    # bridge tool surface merges the app-serialized registry tools into
-    # the model's tool surface (schemas intact).
     global RUN_CONFIG
     RUN_CONFIG = cfg
     load_bridge_tools(cfg)
 
-    messages = []
-    seed = cfg.get("seed_messages")
-    if isinstance(seed, list):
-        for m in seed:
-            if isinstance(m, dict) and isinstance(m.get("content"), str):
-                messages.append({"role": m.get("role") or "user", "content": m["content"]})
-    if not messages:
-        messages = [{"role": "user", "content": str(cfg.get("prompt"))}]
-
-    # EXECUTION DISCIPLINE (Tool-Execution PRD §4, 2026-11-28): the seed
-    # system prompt comes from the app, but the runner is a separate
-    # execution environment — its dispatch loop enforces argument
-    # validation and a repetition budget, and the model must KNOW that so
-    # it self-corrects in one round instead of guessing. Prepend (not
-    # replace) so the app's system prompt keeps priority in tone and
-    # identity; this block only adds the execution contract.
-    _EXECUTION_RULES = (
-        "EXECUTION DISCIPLINE — evidence over narration (runtime-enforced):\n"
-        "1. Execute, don't pretend: CALL the tool. Narrating what you would do without the call accomplishes nothing.\n"
-        "2. No fabricated results: never report an HTTP status, install output, or API response unless the actual tool result containing it is in this conversation. Say 'not verified' when you lack evidence.\n"
-        "3. No premature completion: before your final answer, compare the ORIGINAL request against what actually ran. Label the outcome COMPLETED / PARTIALLY_COMPLETED / BLOCKED / FAILED — never COMPLETED with unexecuted or unverified steps.\n"
-        "4. Recover intelligently: read each error, classify it, change strategy. Calls with invalid arguments are refused with the exact field named — fix the arguments, do not repeat the call. An identical failing call is blocked after 3 attempts.\n"
-        "5. Investigate before asking: discover missing information (request shapes, page controls, payloads) with run_terminal/use_browser — ask the user only for auth, irreversible approvals, or genuinely undiscoverable inputs.\n"
-        "6. HTTP 200 is not functional success: verify the response structure and that returned data corresponds to your submitted input.\n"
-        "7. Method provenance: if the user named an execution method, report honestly if you had to fall back to another.\n"
-        "8. Milestones only: brief notes at real milestones; never a narration message that substitutes for the tool call.\n\n"
-        "AUTONOMOUS PROBLEM SOLVING — the obstacle is input, not output:\n"
-        "9. Solve the OBJECTIVE, not just the requested method: genuinely try a named method (check, install, start, verify, connect) before any DISCLOSED fallback — never silently substitute.\n"
-        "10. Missing dependency = solvable: detect it, identify the environment (OS/arch/runtime), use the OFFICIAL install method (pip/npm/apt/vendor script), verify the install, retry the task.\n"
-        "11. Discover your environment before declaring a capability absent: check what's installed (which, ls, pip list, npm ls), what engines run (the browser reports every rung tried), whether the capability can be ADDED.\n"
-        "12. Research unfamiliar failures (official docs, GitHub issues) and APPLY the fix — research ends in an attempted solution, not a list.\n"
-        "13. Build temporary workarounds when needed (scripts, harnesses, clients) — validated, cleaned up, and only when fixing the existing path is impractical.\n"
-        "14. No permission-seeking for ordinary reversible work (sandbox installs, temp scripts, restarting your own browser, diagnostics) — do it. Ask only for money, production changes, data deletion, permission changes, or irreversible actions, naming the specific blocker.\n"
-        "15. Forbidden passive exits: 'not available' (before investigating why), 'I'll use the default' (before trying the requested method), 'cannot execute' (undiagnosed), 'package missing' (before installing), 'environment unsupported' (before checking), 'would you like me to try another approach?' (try the best safe alternative yourself), 'I don't know the payload' (capture the real requests and find out)."
-    )
-    if messages and messages[0].get("role") == "system":
-        messages[0]["content"] = _EXECUTION_RULES + "\n\n" + str(messages[0].get("content") or "")
-    else:
-        messages.insert(0, {"role": "system", "content": _EXECUTION_RULES})
-
-    write_status("running", stage="thinking", round_no=0, total_rounds=total_rounds,
-                 prompt_preview=prompt_preview)
-    set_meta_state("running", "thinking")
-    write_meta("running", stage="thinking", total_rounds=total_rounds,
-               seed_count=len(messages))
-    log("run %s starting — %d seed messages, model=%s" % (RUN_ID, len(messages), cfg.get("model")))
-    write_json(HISTORY_PATH, messages)
-
-    # Fresh replay stream + run-start marker for the SSE bridge.
-    reset_events()
+    # v17 CHECKPOINT-RESUME DETECTION (E2B Auto-Stop & Recovery PRD):
+    # When relaunched inside the same sandbox or a replacement E2B sandbox
+    # after an interruption, restore persisted history + tool_ledger +
+    # verified checkpoint instead of resetting the execution from round 1.
     load_tool_ledger()
-    write_checkpoint(0, "initialized", messages)
-    MODEL_TRIES.clear()
-    MODEL_TRIES.add(str(cfg.get("model") or ""))
-    emit_event("run.started", {
-        "prompt_preview": prompt_preview,
-        "model": str(cfg.get("model") or ""),
-        "fallback_models": [str(m) for m in (cfg.get("fallback_models") or []) if str(m)],
-        "max_rounds": total_rounds,
-        "seed_count": len(messages),
-    })
-    # v7: the heartbeat keeps agent_status.json fresh every 10s for the whole
-    # run (long tools no longer freeze last_update) and carries the proof
-    # fields — the outside watchdog can see a live process + token activity.
-    start_heartbeat()
+    existing_ckpt = load_valid_checkpoint()
+    existing_history = read_json(HISTORY_PATH, None)
+    can_resume = (
+        isinstance(existing_ckpt, dict)
+        and str(existing_ckpt.get("status") or "") not in ("completed", "cancelled")
+        and isinstance(existing_history, list)
+        and len(existing_history) > 0
+        and (
+            bool(cfg.get("resume_from_checkpoint"))
+            or int(existing_ckpt.get("seq") or 0) > 0
+        )
+    )
+
+    start_round = 1
+    retry_budget = RetryBudget()
+    resumed_run = False
+
+    if can_resume:
+        resumed_run = True
+        messages = existing_history
+        load_existing_event_seq()
+        ckpt_round = int(existing_ckpt.get("agent_iteration") or existing_ckpt.get("round") or 0)
+        last_step = str(existing_ckpt.get("last_completed_step") or existing_ckpt.get("stage") or "initialized")
+        prev_sandbox = str(existing_ckpt.get("sandbox_id") or cfg.get("previous_sandbox_id") or "")
+        prev_req_id = existing_ckpt.get("model_request_id")
+        active_tool = existing_ckpt.get("active_tool_call") if isinstance(existing_ckpt.get("active_tool_call"), dict) else None
+
+        set_meta_state("recovering", "Continuing execution")
+        write_meta("recovering", stage="Continuing execution",
+                   prompt_preview=prompt_preview,
+                   exec_type=str(cfg.get("exec_type") or "background"),
+                   attempt=int(cfg.get("attempt") or 1),
+                   recovery_attempt=int(cfg.get("recovery_attempt") or 1),
+                   previous_sandbox_id=prev_sandbox,
+                   sandbox_id=SANDBOX_ID,
+                   resumed_from_step=last_step,
+                   total_rounds=total_rounds)
+        write_status("running", stage="continuing_execution", round_no=ckpt_round,
+                     total_rounds=total_rounds, prompt_preview=prompt_preview)
+        MODEL_TRIES.clear()
+        MODEL_TRIES.add(str(cfg.get("model") or ""))
+        emit_event("recovery.resumed", {
+            "execution_id": EXEC_ID or RUN_ID,
+            "previous_sandbox_id": prev_sandbox,
+            "sandbox_id": SANDBOX_ID,
+            "last_completed_step": last_step,
+            "agent_iteration": ckpt_round,
+            "previous_model_request_id": prev_req_id,
+            "completed_tools": len(TOOL_LEDGER),
+            "message_count": len(messages),
+            "recovery_attempt": int(cfg.get("recovery_attempt") or 1),
+        })
+        log("run %s RESUMING from checkpoint step=%s round=%d (%d msgs, %d ledger tools)" % (
+            RUN_ID, last_step, ckpt_round, len(messages), len(TOOL_LEDGER)))
+        start_heartbeat()
+
+        # Reconcile interrupted in-flight operations cleanly before entering loop
+        if last_step == "model_request_started":
+            emit_event("model.request_reconciled", {
+                "previous_model_request_id": prev_req_id,
+                "agent_iteration": ckpt_round,
+                "outcome": "uncertain_interrupted",
+                "action": "continue_from_last_saved_history",
+            })
+            start_round = max(1, ckpt_round)
+        else:
+            # Check whether the latest assistant message has unresolved tool_calls
+            last_asst = None
+            last_asst_idx = -1
+            for idx_m in range(len(messages) - 1, -1, -1):
+                if isinstance(messages[idx_m], dict) and messages[idx_m].get("role") == "assistant":
+                    last_asst = messages[idx_m]
+                    last_asst_idx = idx_m
+                    break
+            asst_tool_calls = (last_asst.get("tool_calls") or []) if isinstance(last_asst, dict) else []
+            if asst_tool_calls:
+                answered_ids = {
+                    str(m.get("tool_call_id") or "")
+                    for m in messages[last_asst_idx + 1:]
+                    if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id")
+                }
+                unresolved = [
+                    spec for spec in asst_tool_calls
+                    if str((spec or {}).get("id") or "") not in answered_ids
+                ]
+                if unresolved:
+                    interrupted_cid = (
+                        str(active_tool.get("call_id") or "")
+                        if (last_step == "tool_dispatched" and isinstance(active_tool, dict))
+                        else None
+                    )
+                    resume_round = max(1, ckpt_round)
+                    cancelled_during_resume = _execute_tool_batch(
+                        asst_tool_calls,
+                        messages,
+                        resume_round,
+                        total_rounds,
+                        prompt_preview,
+                        retry_budget,
+                        interrupted_active_call_id=interrupted_cid,
+                    )
+                    write_checkpoint(resume_round, "iteration_completed", messages, pending_tool_calls=[])
+                    if cancelled_during_resume:
+                        start_round = total_rounds + 1
+                    else:
+                        start_round = resume_round + 1
+                else:
+                    start_round = max(1, ckpt_round + 1)
+            else:
+                if last_step in ("model_continuation_ready", "iteration_completed", "post_tools"):
+                    start_round = max(1, ckpt_round + 1)
+                else:
+                    start_round = max(1, ckpt_round)
+        set_meta_state("running", "thinking")
+        write_meta("running", stage="thinking", round_no=start_round, total_rounds=total_rounds)
+    else:
+        set_meta_state("starting", "starting")
+        write_meta("starting", stage="starting", prompt_preview=prompt_preview,
+                   exec_type=str(cfg.get("exec_type") or "background"),
+                   attempt=int(cfg.get("attempt") or 1),
+                   sandbox_id=SANDBOX_ID)
+
+        messages = []
+        seed = cfg.get("seed_messages")
+        if isinstance(seed, list):
+            for m in seed:
+                if isinstance(m, dict) and isinstance(m.get("content"), str):
+                    messages.append({"role": m.get("role") or "user", "content": m["content"]})
+        if not messages:
+            messages = [{"role": "user", "content": str(cfg.get("prompt"))}]
+
+        _EXECUTION_RULES = (
+            "EXECUTION DISCIPLINE — evidence over narration (runtime-enforced):\n"
+            "1. Execute, don't pretend: CALL the tool. Narrating what you would do without the call accomplishes nothing.\n"
+            "2. No fabricated results: never report an HTTP status, install output, or API response unless the actual tool result containing it is in this conversation. Say 'not verified' when you lack evidence.\n"
+            "3. No premature completion: before your final answer, compare the ORIGINAL request against what actually ran. Label the outcome COMPLETED / PARTIALLY_COMPLETED / BLOCKED / FAILED — never COMPLETED with unexecuted or unverified steps.\n"
+            "4. Recover intelligently: read each error, classify it, change strategy. Calls with invalid arguments are refused with the exact field named — fix the arguments, do not repeat the call. An identical failing call is blocked after 3 attempts.\n"
+            "5. Investigate before asking: discover missing information (request shapes, page controls, payloads) with run_terminal/use_browser — ask the user only for auth, irreversible approvals, or genuinely undiscoverable inputs.\n"
+            "6. HTTP 200 is not functional success: verify the response structure and that returned data corresponds to your submitted input.\n"
+            "7. Method provenance: if the user named an execution method, report honestly if you had to fall back to another.\n"
+            "8. Milestones only: brief notes at real milestones; never a narration message that substitutes for the tool call.\n\n"
+            "AUTONOMOUS PROBLEM SOLVING — the obstacle is input, not output:\n"
+            "9. Solve the OBJECTIVE, not just the requested method: genuinely try a named method (check, install, start, verify, connect) before any DISCLOSED fallback — never silently substitute.\n"
+            "10. Missing dependency = solvable: detect it, identify the environment (OS/arch/runtime), use the OFFICIAL install method (pip/npm/apt/vendor script), verify the install, retry the task.\n"
+            "11. Discover your environment before declaring a capability absent: check what's installed (which, ls, pip list, npm ls), what engines run (the browser reports every rung tried), whether the capability can be ADDED.\n"
+            "12. Research unfamiliar failures (official docs, GitHub issues) and APPLY the fix — research ends in an attempted solution, not a list.\n"
+            "13. Build temporary workarounds when needed (scripts, harnesses, clients) — validated, cleaned up, and only when fixing the existing path is impractical.\n"
+            "14. No permission-seeking for ordinary reversible work (sandbox installs, temp scripts, restarting your own browser, diagnostics) — do it. Ask only for money, production changes, data deletion, permission changes, or irreversible actions, naming the specific blocker.\n"
+            "15. Forbidden passive exits: 'not available' (before investigating why), 'I'll use the default' (before trying the requested method), 'cannot execute' (undiagnosed), 'package missing' (before installing), 'environment unsupported' (before checking), 'would you like me to try another approach?' (try the best safe alternative yourself), 'I don't know the payload' (capture the real requests and find out)."
+        )
+        if messages and messages[0].get("role") == "system":
+            messages[0]["content"] = _EXECUTION_RULES + "\n\n" + str(messages[0].get("content") or "")
+        else:
+            messages.insert(0, {"role": "system", "content": _EXECUTION_RULES})
+
+        write_status("running", stage="thinking", round_no=0, total_rounds=total_rounds,
+                     prompt_preview=prompt_preview)
+        set_meta_state("running", "thinking")
+        write_meta("running", stage="thinking", total_rounds=total_rounds,
+                   seed_count=len(messages), sandbox_id=SANDBOX_ID)
+        log("run %s starting — %d seed messages, model=%s" % (RUN_ID, len(messages), cfg.get("model")))
+        write_json(HISTORY_PATH, messages)
+
+        reset_events()
+        write_checkpoint(0, "initialized", messages)
+        MODEL_TRIES.clear()
+        MODEL_TRIES.add(str(cfg.get("model") or ""))
+        emit_event("run.started", {
+            "prompt_preview": prompt_preview,
+            "model": str(cfg.get("model") or ""),
+            "fallback_models": [str(m) for m in (cfg.get("fallback_models") or []) if str(m)],
+            "max_rounds": total_rounds,
+            "seed_count": len(messages),
+        })
+        start_heartbeat()
 
     use_tools = True
     final_text = ""
     failure = None
     failure_code = None
-    cancelled = False
+    cancelled = cancel_requested()
     narration_challenges = 0
     MAX_NARRATION_CHALLENGES = 2
     evidence_challenges = 0
     MAX_EVIDENCE_CHALLENGES = 2
-    # Tool-Execution PRD (2026-11-28): the run-scoped retry budget.
-    retry_budget = RetryBudget()
+    round_no = max(0, start_round - 1)
 
-    for round_no in range(1, total_rounds + 1):
-        # v8 COOPERATIVE CANCEL before each round — completed rounds are
-        # already persisted; stopping here preserves them exactly (PRD §7:
-        # never blindly rerun a whole response after a cancellation).
+    for round_no in range(start_round, total_rounds + 1):
         if cancel_requested():
-            raise CancelledError("cancelled by user before round %d" % round_no)
+            cancelled = True
+            break
         PROOF["round"] = round_no
-        emit_event("round.started", {"round": round_no, "total_rounds": total_rounds})
+        emit_event("round.started", {"round": round_no, "total_rounds": total_rounds, "resumed": resumed_run})
         if round_no > 1:
-            # CONTINUATION PROOF: this round only runs because the previous
-            # round's tool results were appended to the context and sent back
-            # to the provider — the counts prove the loop, not a restart.
             emit_event("provider.continuation_started", {
                 "round": round_no,
                 "tool_results_in_context": sum(1 for m in messages if m.get("role") == "tool"),
                 "message_count": len(messages),
             })
+
+        # Boundary 1: checkpoint BEFORE model API request (preserving request identity)
+        round_request_id = new_request_id()
+        PROOF["request_id"] = round_request_id
+        write_checkpoint(
+            round_no,
+            "model_request_started",
+            messages,
+            model_request_id=round_request_id,
+        )
         try:
-            reply = llm_chat_with_retries(cfg, messages, use_tools)
+            reply = llm_chat_with_retries(cfg, messages, use_tools, request_id=round_request_id)
         except CancelledError:
-            cancelled = True  # cooperative stop — land the cancelled result below
+            cancelled = True
             break
         except LlmError as exc:
             failure = str(exc)
             failure_code = getattr(exc, "code", None) or "provider_error"
             break
-        except Exception as exc:  # never let one bad round kill the status file
+        except Exception as exc:
             failure = str(exc)
             failure_code = "runner_error"
             break
@@ -2814,9 +3489,6 @@ def main():
         entry = {"role": "assistant", "content": reply.get("content") or ""}
         reasoning = str(reply.get("reasoning") or "")
         if reasoning:
-            # Preserve the model's thinking in history — the landing converts
-            # it into the message's thinking UI ("not even showing full
-            # thinking" fix) and future rounds re-read it as context.
             entry["reasoning"] = reasoning
         tool_calls = reply.get("tool_calls") or []
         if tool_calls:
@@ -2824,6 +3496,15 @@ def main():
             narration_challenges = 0
         messages.append(entry)
         write_json(HISTORY_PATH, messages)
+
+        # Boundary 2: checkpoint IMMEDIATELY AFTER model response is saved
+        write_checkpoint(
+            round_no,
+            "model_response_saved",
+            messages,
+            model_request_id=PROOF.get("request_id") or round_request_id,
+            pending_tool_calls=_build_pending_tool_summary(tool_calls),
+        )
 
         if not tool_calls:
             if (
@@ -2848,6 +3529,7 @@ def main():
                     ),
                 })
                 write_json(HISTORY_PATH, messages)
+                write_checkpoint(round_no, "iteration_completed", messages)
                 continue
             evidence_issues = _audit_claims_against_evidence(entry["content"], messages)
             if evidence_issues:
@@ -2873,6 +3555,7 @@ def main():
                         ),
                     })
                     write_json(HISTORY_PATH, messages)
+                    write_checkpoint(round_no, "iteration_completed", messages)
                     continue
                 notice = (
                     "\n\n---\n**Evidence Integrity Notice (Unverified Claims Detected):** "
@@ -2883,283 +3566,28 @@ def main():
                 messages[-1]["content"] = entry["content"]
                 write_json(HISTORY_PATH, messages)
             final_text = entry["content"]
+            write_checkpoint(round_no, "iteration_completed", messages, status="completed")
             break
 
-        first_name = ""
-        for spec in tool_calls:
-            fn = (spec or {}).get("function") or {}
-            first_name = first_name or str(fn.get("name") or "")
-        write_status("running", stage="tool", round_no=round_no, total_rounds=total_rounds,
-                     current_tool=first_name or None, prompt_preview=prompt_preview)
-        set_meta_state("executing_tools", first_name or None)
-        write_meta("executing_tools", stage=first_name or None, round_no=round_no,
-                   tool_batch=len(tool_calls))
-        log("round %d/%d — %d tool call(s), first: %s" % (round_no, total_rounds, len(tool_calls), first_name))
-
-        for spec in tool_calls:
-            # v8 COOPERATIVE CANCEL before each tool dispatch — completed
-            # tool results (and their history entries) are preserved; the
-            # PRD's "4th operation fails after 3 completed" rule generalizes:
-            # cancellation never re-executes the completed three.
-            if cancel_requested():
-                cancelled = True
-                break
-            call_id = str((spec or {}).get("id") or ("call_%d" % int(now() * 1000)))
-            fn = (spec or {}).get("function") or {}
-            name = str(fn.get("name") or "")
-            # IDEMPOTENCY KEY (PRD §4/§11): run_id + the provider's call_id — a
-            # reconnect/replay/recovery NEVER re-executes an already-completed tool.
-            tool_execution_id = "texec_" + (call_id or ("cx_%d" % int(now() * 1000)))
-            cached_ledger_entry = TOOL_LEDGER.get(call_id)
-            if isinstance(cached_ledger_entry, dict) and "result" in cached_ledger_entry:
-                cached_result = truncate(str(cached_ledger_entry.get("result") or ""), TOOL_RESULT_MAX_CHARS)
-                emit_event("tool.result", {
-                    "call_id": call_id,
-                    "name": name,
-                    "tool_execution_id": tool_execution_id,
-                    "dispatched": False,
-                    "replayed": True,
-                    "duration_ms": int(cached_ledger_entry.get("duration_ms") or 0),
-                    "ok": bool(cached_ledger_entry.get("ok", True)),
-                    "result": cached_result[:4000],
-                })
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": name,
-                    "content": cached_result,
-                })
-                continue
-            try:
-                call_args = json.loads(fn.get("arguments") or "{}")
-                if not isinstance(call_args, dict):
-                    call_args = {"value": call_args}
-            except Exception:
-                call_args = None
-
-            handler = TOOL_HANDLERS.get(name)
-            native_name = name
-            effective_args = call_args
-            if isinstance(call_args, dict):
-                if name == "files":
-                    sub = str(call_args.get("action") or "").strip()
-                    if sub in SANDBOX_FILE_HANDLERS:
-                        native_name = sub
-                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                        handler = SANDBOX_FILE_HANDLERS[sub]
-                elif name == "web":
-                    sub = str(call_args.get("action") or "").strip()
-                    if sub == "web_fetch":
-                        native_name = "web_fetch"
-                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                        handler = tool_web_fetch
-                    elif sub == "web_search" and str((RUN_CONFIG or {}).get("app_url") or "").strip():
-                        native_name = "web_search"
-                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                        handler = tool_web_search
-                elif name == "code_exec":
-                    sub = str(call_args.get("action") or "").strip()
-                    if sub == "run_terminal" and not call_args.get("background"):
-                        native_name = "run_terminal"
-                        effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                        handler = tool_run_terminal
-                elif handler is None and name in SANDBOX_FILE_HANDLERS:
-                    handler = SANDBOX_FILE_HANDLERS[name]
-
-            emit_event("tool.started", {
-                "call_id": call_id,
-                "name": name,
-                "tool_execution_id": tool_execution_id,
-                "args": call_args if isinstance(call_args, dict) else None,
-            })
-            PROOF["tool_execution_id"] = tool_execution_id
-            PROOF["tool_name"] = name
-            dispatch_started = now()
-
-            # STRICT PRE-DISPATCH VALIDATION (P0 Tool-Calling Reliability):
-            # 1. Empty/missing tool name -> INVALID_TOOL_NAME (never dispatch)
-            # 2. Malformed JSON arguments -> MALFORMED_TOOL_ARGUMENTS (never dispatch)
-            # 3. Schema mismatch -> INVALID_ARGUMENTS (never dispatch)
-            args_ok = True
-            args_issue = None
-            if name.strip() and call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
-                schema_target = native_name if (handler is not None and native_name in _TOOL_SCHEMAS) else name
-                args_for_validation = effective_args if schema_target == native_name else call_args
-                args_ok, args_issue = _validate_tool_args(schema_target, args_for_validation)
-
-            if not name.strip():
-                result = json.dumps({
-                    "error": {
-                        "code": "INVALID_TOOL_NAME",
-                        "tool": name,
-                        "message": "Tool call is missing a valid tool name. The call was NOT executed. Re-issue with a registered tool name.",
-                    }
-                }, ensure_ascii=False)
-                dispatched = False
-            elif call_args is None:
-                result = json.dumps({
-                    "error": {
-                        "code": "MALFORMED_TOOL_ARGUMENTS",
-                        "tool": name,
-                        "message": "Tool arguments were not valid JSON. The call was NOT executed. Re-issue with a valid JSON object matching the tool schema.",
-                    }
-                }, ensure_ascii=False)
-                dispatched = False
-                retry_budget.record_failure(name, {"_malformed": str(fn.get("arguments") or "")[:200]})
-            elif not args_ok:
-                invalid = {
-                    "error": {
-                        "code": args_issue.get("code", "INVALID_ARGUMENTS"),
-                        "field": args_issue.get("field", ""),
-                        "tool": name,
-                        "message": (args_issue.get("message") or "Invalid arguments.")
-                                   + " The call was NOT executed. Re-issue it with corrected arguments.",
-                    }
-                }
-                result = json.dumps(invalid, ensure_ascii=False)
-                dispatched = False
-                retry_budget.record_failure(name, call_args if isinstance(call_args, dict) else {})
-            elif handler is None and name not in BRIDGE_TOOL_NAMES:
-                result = "error: unknown tool: " + name
-                dispatched = False
-            elif handler is not None:
-                # RETRY BUDGET (Tool-Execution PRD Issue 3): gate literal
-                # repetition of a failing call BEFORE dispatch.
-                verdict, budget_msg = retry_budget.check(
-                    name, call_args if isinstance(call_args, dict) else {})
-                if verdict == "block":
-                    blocked = {
-                        "error": {
-                            "code": "REPETITION_BLOCKED",
-                            "tool": name,
-                            "message": budget_msg,
-                            "blocked": True,
-                        }
-                    }
-                    result = json.dumps(blocked, ensure_ascii=False)
-                    dispatched = False
-                else:
-                    # DISPATCH CONFIRMED (PRD §4): this event fires immediately
-                    # before the handler runs — a tool card may only claim
-                    # "executing" from this moment on, and tool.result carries
-                    # the measured duration of the REAL execution.
-                    dispatched = True
-                    emit_event("tool.dispatched", {
-                        "tool_execution_id": tool_execution_id,
-                        "call_id": call_id,
-                        "name": name,
-                        "dispatch_confirmed": True,
-                    })
-                    try:
-                        deadline = _tool_deadline_seconds(effective_args)
-                        result = TOOL_DISPATCH_POOL.submit(
-                            handler, effective_args if isinstance(effective_args, dict) else {}).result(timeout=deadline)
-                    except concurrent.futures.TimeoutError:
-                        result = "error: tool timed out after %ds" % (
-                            _tool_deadline_seconds(effective_args))
-                        mark_progress()
-                    except Exception as exc:
-                        result = "error: " + str(exc)
-                    # Budget bookkeeping: a failure in this class escalates
-                    # the next identical call; a success resets it. The
-                    # advice note rides the result the model actually sees.
-                    if str(result).startswith("error:") or _result_is_error(result):
-                        retry_budget.record_failure(
-                            name, call_args if isinstance(call_args, dict) else {})
-                        if verdict == "advise" and budget_msg:
-                            result = str(result) + "\n\n" + budget_msg
-                    else:
-                        retry_budget.record_success(
-                            name, call_args if isinstance(call_args, dict) else {})
-            elif name in BRIDGE_TOOL_NAMES:
-                # BROWSER BRIDGE: the call executes in the user's open app
-                # session (the REAL registry handler — approvals and
-                # ask_user's interactive card included) while the runner
-                # polls for the result file. Runs INLINE (not in the
-                # dispatch pool) so cooperative cancellation + the
-                # bridge's own deadline are honored.
-                verdict, budget_msg = retry_budget.check(
-                    name, call_args if isinstance(call_args, dict) else {})
-                if verdict == "block":
-                    blocked = {
-                        "error": {
-                            "code": "REPETITION_BLOCKED",
-                            "tool": name,
-                            "message": budget_msg,
-                            "blocked": True,
-                        }
-                    }
-                    result = json.dumps(blocked, ensure_ascii=False)
-                    dispatched = False
-                else:
-                    dispatched = True
-                    emit_event("tool.dispatched", {
-                        "tool_execution_id": tool_execution_id,
-                        "call_id": call_id,
-                        "name": name,
-                        "dispatch_confirmed": True,
-                        "bridged": True,
-                    })
-                    mark_progress()
-                    try:
-                        result = tool_bridge(
-                            name, call_args if isinstance(call_args, dict) else {}, call_id)
-                    except Exception as exc:
-                        result = "error: " + str(exc)
-                    if str(result).startswith("error:") or _result_is_error(result):
-                        retry_budget.record_failure(
-                            name, call_args if isinstance(call_args, dict) else {})
-                        if verdict == "advise" and budget_msg:
-                            result = str(result) + "\n\n" + budget_msg
-                    else:
-                        retry_budget.record_success(
-                            name, call_args if isinstance(call_args, dict) else {})
-            duration_ms = int((now() - dispatch_started) * 1000)
-
-            if not isinstance(result, str):
-                try:
-                    result = json.dumps(result, ensure_ascii=False)
-                except Exception:
-                    result = str(result)
-            result = truncate(result, TOOL_RESULT_MAX_CHARS)
-            tool_ok = not str(result).startswith("error:")
-            record_tool_ledger(call_id, tool_execution_id, name, result, tool_ok, duration_ms)
-            emit_event("tool.result", {
-                "call_id": call_id,
-                "name": name,
-                "tool_execution_id": tool_execution_id,
-                "dispatched": dispatched,
-                "duration_ms": duration_ms,
-                "ok": tool_ok,
-                "result": str(result)[:4000],
-            })
-            PROOF["tool_execution_id"] = None
-            PROOF["tool_name"] = None
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "name": name,
-                "content": result,
-            })
-
-        # Persist after EVERY round — a pause/kill mid-run still leaves a
-        # consistent history + atomic dual-slot checkpoint on disk.
-        write_json(HISTORY_PATH, messages)
-        write_checkpoint(round_no, "post_tools", messages)
-        write_status("running", stage="thinking", round_no=round_no, total_rounds=total_rounds,
-                     prompt_preview=prompt_preview)
+        # Boundaries 3, 4, 5, 6 inside _execute_tool_batch
+        cancelled = _execute_tool_batch(
+            tool_calls,
+            messages,
+            round_no,
+            total_rounds,
+            prompt_preview,
+            retry_budget,
+        )
+        # Boundary 7: checkpoint AFTER completed agent iteration
+        write_checkpoint(round_no, "iteration_completed", messages, pending_tool_calls=[])
         if cancelled:
             break
-        set_meta_state("thinking", "thinking")
 
     if cancelled:
-        # v8 COOPERATIVE CANCELLATION — the user stopped the run: all
-        # completed rounds + tool results are already persisted in
-        # history.json; the terminal record says "cancelled", never "failed"
-        # (the PRD's disconnect≠cancel rule cuts both ways).
         stop_heartbeat()
+        write_checkpoint(round_no, "cancelled", messages, status="cancelled")
         emit_event("run.cancelled", {"round": round_no,
-                                     "completed_rounds": round_no - 1})
+                                     "completed_rounds": max(0, round_no - 1)})
         write_status("stopped", stage="cancelled", round_no=round_no,
                      total_rounds=total_rounds, prompt_preview=prompt_preview,
                      finished=True)
@@ -3168,13 +3596,14 @@ def main():
         write_result("cancelled", final_text=final_text,
                      error_code="cancelled",
                      error="cancelled by user (completed rounds preserved)",
-                     rounds=round_no - 1,
+                     rounds=max(0, round_no - 1),
                      tool_count=sum(1 for m in messages if m.get("role") == "tool"))
-        log("run %s cancelled by user after round %d" % (RUN_ID, round_no - 1))
+        log("run %s cancelled by user after round %d" % (RUN_ID, max(0, round_no - 1)))
         return 130
 
     if failure is not None:
         stop_heartbeat()
+        write_checkpoint(round_no, "failed", messages, status="failed")
         emit_event("run.failed", {"error": failure, "code": failure_code,
                                    "round": round_no})
         write_status("failed", stage="error", round_no=round_no, total_rounds=total_rounds,
@@ -3189,8 +3618,6 @@ def main():
         return 1
 
     if not final_text:
-        # Round budget exhausted with tool calls still coming — close out
-        # honestly instead of hanging forever.
         failure_code = "round_budget"
         messages.append({
             "role": "assistant",
@@ -3200,10 +3627,6 @@ def main():
         write_json(HISTORY_PATH, messages)
 
     if DEGRADED and final_text and messages and messages[-1].get("role") == "assistant":
-        # LOUD degradation — a one-round text answer must never land as a
-        # silent mystery ("it's saving one round only"). The note rides the
-        # final message content, so every landing path (live adoption,
-        # reattach-on-return, append) shows it with zero client changes.
         note = ("\n\n_(Background-run note: the model gateway rejected tool calls for this"
                 " run, so it could only answer as plain text — no sandbox tools were executed."
                 " For full background runs, use a provider/model that supports function calling.)_")
@@ -3212,6 +3635,7 @@ def main():
         write_json(HISTORY_PATH, messages)
 
     stop_heartbeat()
+    write_checkpoint(round_no, "completed", messages, status="completed")
     emit_event("response.completed", {
         "content": final_text,
         "degraded": DEGRADED,

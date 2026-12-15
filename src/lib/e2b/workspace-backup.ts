@@ -966,9 +966,11 @@ print(json.dumps({"fileCount": len(files), "files": files}))
 `;
 
   try {
-    const cmd = await sandbox.commands.run(`python3 -c ${JSON.stringify(pyScript)}`, {
-      timeoutMs: 45_000,
-    });
+    const encodedPy = Buffer.from(pyScript, "utf8").toString("base64");
+    const cmd = await sandbox.commands.run(
+      `python3 -c "import base64; exec(base64.b64decode('${encodedPy}').decode('utf-8'))"`,
+      { timeoutMs: 45_000 },
+    );
     if (cmd.exitCode !== 0) {
       return {
         ok: false,
@@ -1104,17 +1106,22 @@ print(json.dumps(out))'`,
   }
 
   try {
+    const exactArchiveBuf = verification.archiveBytes.buffer.slice(
+      verification.archiveBytes.byteOffset,
+      verification.archiveBytes.byteOffset + verification.archiveBytes.byteLength,
+    ) as ArrayBuffer;
     await sandbox.files.write(
       "/tmp/onyx_workspace_restore.tar.gz",
-      verification.archiveBytes.buffer as ArrayBuffer,
+      exactArchiveBuf,
     );
     const allowedSet = verification.filesToRestore;
     const extractScript = `
 import json, os, tarfile
-ROOT = "/home/user"
+ROOT = os.environ.get("ONYX_HOME") or "/home/user"
+ARCHIVE = os.environ.get("ONYX_RESTORE_ARCHIVE") or "/tmp/onyx_workspace_restore.tar.gz"
 ALLOWED = set(${JSON.stringify(allowedSet)})
 restored = 0
-with tarfile.open("/tmp/onyx_workspace_restore.tar.gz", "r:gz") as tf:
+with tarfile.open(ARCHIVE, "r:gz") as tf:
     for member in tf.getmembers():
         if not member.isfile():
             continue
@@ -1131,12 +1138,14 @@ with tarfile.open("/tmp/onyx_workspace_restore.tar.gz", "r:gz") as tf:
         with open(dest, "wb") as out_f:
             out_f.write(src.read())
         restored += 1
-os.remove("/tmp/onyx_workspace_restore.tar.gz")
+os.remove(ARCHIVE)
 print(json.dumps({"restored": restored}))
 `;
-    const res = await sandbox.commands.run(`python3 -c ${JSON.stringify(extractScript)}`, {
-      timeoutMs: 45_000,
-    });
+    const encodedExtract = Buffer.from(extractScript, "utf8").toString("base64");
+    const res = await sandbox.commands.run(
+      `python3 -c "import base64; exec(base64.b64decode('${encodedExtract}').decode('utf-8'))"`,
+      { timeoutMs: 45_000 },
+    );
     if (res.exitCode !== 0) {
       return {
         ok: false,

@@ -88,6 +88,11 @@ import {
   schedTick,
   EXEC_ROOT,
 } from "@/lib/e2b/exec-controller";
+import {
+  globalExecCheckpointMirror,
+  globalExecutionDiagnostics,
+  recoverExecutionInE2B,
+} from "@/lib/e2b/exec-recovery-manager";
 // (The retired use_browser tool's driver/boot.sh deploy lived here — the
 // browser now runs through the cloak-browser skill via run_python /
 // run_terminal; only the detached-spawn launcher below remains, used by
@@ -429,7 +434,7 @@ async function isAlive(sandbox: Sandbox): Promise<boolean> {
   try {
     const ping = sandbox.files.list(DEFAULT_CWD);
     const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("ping timeout")), 3000),
+      setTimeout(() => reject(new Error("ping timeout")), 8_000),
     );
     await Promise.race([ping, timeout]);
     return true;
@@ -949,13 +954,15 @@ async function performRotation(
   if (oldSandbox) {
     try {
       const bgProbe = await oldSandbox.commands.run(
-        `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; crontab -l 2>/dev/null | grep -q '/home/user' && echo CRON; true`,
+        `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; ` +
+          `out=$(grep -lE '"state": *"(queued|initializing|starting|running|thinking|executing_tools|waiting_tool|waiting_for_tool|checkpointing|reconnecting|recovering|cancel_requested)"' /home/user/.onyx/exec/*/meta.json 2>/dev/null | head -1); [ -n "$out" ] && echo EXEC_LIVE; ` +
+          `crontab -l 2>/dev/null | grep -q '/home/user' && echo CRON; true`,
         { timeoutMs: 10_000 },
       );
       const bgOut = bgProbe.stdout ?? "";
-      if (bgOut.includes("RUNNER") || bgOut.includes("CRON")) {
+      if (bgOut.includes("RUNNER") || bgOut.includes("EXEC_LIVE") || bgOut.includes("CRON")) {
         console.log(
-          `[sandbox] rotation SKIPPED — ${bgOut.includes("RUNNER") ? "detached agent run" : "cron schedules"} active on ${oldSandbox.sandboxId}; the sandbox pauses at the E2B timeout instead and auto-resumes on next use`,
+          `[sandbox] rotation SKIPPED — ${bgOut.includes("RUNNER") || bgOut.includes("EXEC_LIVE") ? "detached agent run" : "cron schedules"} active on ${oldSandbox.sandboxId}; the sandbox pauses at the E2B timeout instead and auto-resumes on next use`,
         );
         const liveBg = cached?.sandbox && oldSandbox === cached.sandbox ? cached.sandbox : oldSandbox;
         const bgEntry: CacheEntry = {
@@ -1461,8 +1468,9 @@ async function getSandbox(
       getCache(mode).set(key, resumedEntry);
       return resumed;
     } catch {
-      // Dead — evict and fall through.
-      evictCacheEntry(mode, key);
+      // Unreachable — drop from local cache WITHOUT calling kill() so a busy
+      // sandbox experiencing a transient blip is never destroyed mid-execution.
+      getCache(mode).delete(key);
     }
   }
 
@@ -1620,7 +1628,7 @@ function resolveApiKey(clientKey: unknown, req?: Request): string {
       if (!appToken) return envKey;
       return k;
     }
-    const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";
+    const host = req?.headers.get("x-forwarded-host") ?? req?.headers.get("host") ?? "";
     const self = new Set([`https://${host}`, `http://${host}`]);
     const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
     if (appUrl) self.add(appUrl);
@@ -1899,7 +1907,8 @@ export async function GET(req: NextRequest): Promise<Response> {
   // its status-poll watchdog (which owns the vanished-sandbox grace).
   const sandbox = await resolveExistingSandbox(apiKey, conversationId, mode, clientSandboxId);
   if (!sandbox) {
-    const body = `event: done\ndata: ${JSON.stringify({ noSandbox: true })}\n\n`;
+    const canRecover = execScoped ? globalExecCheckpointMirror.hasRecoverableBundle(execScoped) : false;
+    const body = `event: done\ndata: ${JSON.stringify({ noSandbox: true, canRecover })}\n\n`;
     return new Response(body, { status: 200, headers: sseHeaders });
   }
 
@@ -1957,7 +1966,15 @@ export async function GET(req: NextRequest): Promise<Response> {
               terminalState === "failed" ||
               terminalState === "stopped";
           }
+          if (execScoped && emittedThisTick) {
+            // Keep external checkpoint mirror fresh while streaming (throttled
+            // internally) so permanent sandbox loss preserves recent checkpoints.
+            void globalExecCheckpointMirror.syncFromSandbox(sandbox, execScoped).catch(() => {});
+          }
           if (terminal) {
+            if (execScoped) {
+              void globalExecCheckpointMirror.syncFromSandbox(sandbox, execScoped, { force: true }).catch(() => {});
+            }
             send(`event: done\ndata: ${JSON.stringify({ status: terminalState })}\n\n`);
             break;
           }
@@ -2982,7 +2999,7 @@ export async function POST(req: NextRequest) {
         // skip.
         try {
           const execProbe = await sandbox.commands.run(
-            `out=$(grep -lE '"state": *"(queued|starting|running|thinking|executing_tools|waiting_tool|reconnecting|recovering)"' ` +
+            `out=$(grep -lE '"state": *"(queued|initializing|starting|running|thinking|executing_tools|waiting_tool|waiting_for_tool|checkpointing|reconnecting|recovering|cancel_requested)"' ` +
               `/home/user/.onyx/exec/*/meta.json 2>/dev/null | head -1); ` +
               `[ -n "$out" ] && echo LIVE; true`,
             { timeoutMs: 15_000 },
@@ -3189,20 +3206,34 @@ export async function POST(req: NextRequest) {
             // best-effort — the liveness touch below still helps
           }
         }
-        // Touch the sandbox by listing /home/user (cheap operation).
+        // Touch the sandbox safely. CRITICAL (E2B Auto-Stop fix): NEVER call
+        // evictCacheEntry() / sandbox.kill() from keepalive on an isAlive
+        // timeout — a sandbox busy running a heavy AI tool can take >3s to
+        // answer files.list, and killing it here destroys active orchestration!
         const alive = await isAlive(sandbox);
         if (!alive) {
-          // Sandbox is dead — evict + create a fresh one so the next real
-          // action doesn't have to pay the recovery cost.
-          const key = cacheKey(apiKey, conversationId, sandboxMode);
-          evictCacheEntry(sandboxMode, key);
-          const fresh = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
-          return NextResponse.json({
-            ok: true,
-            sandboxId: fresh.sandboxId,
-            timestamp: Date.now(),
-            recovered: true,
-          });
+          try {
+            const reconnected = await Sandbox.connect(sandbox.sandboxId, { apiKey });
+            await reconnected.setTimeout(SANDBOX_TIMEOUT_MS).catch(() =>
+              reconnected.setTimeout(SANDBOX_TIMEOUT_FALLBACK_MS).catch(() => {}),
+            );
+            return NextResponse.json({
+              ok: true,
+              sandboxId: reconnected.sandboxId,
+              timestamp: Date.now(),
+              reconnected: true,
+            });
+          } catch {
+            // Drop stale handle WITHOUT killing — let exec_recover or the next
+            // creating call handle permanent replacement cleanly.
+            dropCacheEntriesForSandbox(sandbox.sandboxId);
+            return NextResponse.json({
+              ok: false,
+              sandboxId: sandbox.sandboxId,
+              timestamp: Date.now(),
+              unreachable: true,
+            });
+          }
         }
         return NextResponse.json({
           ok: true,
@@ -3815,19 +3846,40 @@ export async function POST(req: NextRequest) {
       // ═══════════════════════════════════════════════════════════════════
 
       case "exec_create": {
-        // DEAD-SANDBOX RECOVERY at dispatch (PRD §2 — the reported
-        // "Sandbox run failed to start: The sandbox was not found: This
-        // error is likely due to sandbox timeout"): E2B returns HTTP 502
-        // with a "was not found" body for an evicted sandbox (the SDK
-        // surfaces it as a timeout-class error), and this instance's
-        // 2-minute liveness fast path can hand the controller a handle
-        // that dies seconds later — the controller then throws and the
-        // turn START died. A start must NEVER fail on a stale handle:
-        // evict the entry, create a GUARANTEED-FRESH sandbox, retry the
-        // launch once. execCreate is idempotent per execution id, so the
-        // retry can never double-launch.
-        const launchOn = (sb: Sandbox) =>
-          execCreate(sb, args as { executionId?: string; config: Record<string, unknown> });
+        const execArgs = args as { executionId?: string; config: Record<string, unknown> };
+        const launchOn = async (sb: Sandbox) => {
+          const enrichedConfig = {
+            ...(execArgs.config ?? {}),
+            sandbox_id: sb.sandboxId,
+          };
+          const created = await execCreate(sb, {
+            executionId: execArgs.executionId,
+            config: enrichedConfig,
+          });
+          const createdExecId = String(created.executionId ?? execArgs.executionId ?? "");
+          if (createdExecId) {
+            try {
+              globalExecCheckpointMirror.saveInitialRun({
+                executionId: createdExecId,
+                conversationId,
+                sandboxMode,
+                sandboxId: sb.sandboxId,
+                runConfig: enrichedConfig,
+                meta: {
+                  exec_id: createdExecId,
+                  sandbox_id: sb.sandboxId,
+                  conversation_id: conversationId ?? "",
+                  state: created.queued ? "queued" : "starting",
+                  created_at: Date.now(),
+                  updated_at: Date.now(),
+                },
+              });
+            } catch {
+              // best-effort mirror — never blocks execution launch
+            }
+          }
+          return created;
+        };
         try {
           const sandbox = await getSandbox(
             apiKey,
@@ -3840,9 +3892,9 @@ export async function POST(req: NextRequest) {
         } catch (e) {
           if (!isDeadSandboxError(e)) throw e;
           console.warn(
-            `[sandbox] exec_create: dead sandbox handle (${e instanceof Error ? e.message : String(e)}) — evicting the entry and retrying on a fresh sandbox`,
+            `[sandbox] exec_create: dead sandbox handle (${e instanceof Error ? e.message : String(e)}) — dropping entry and retrying on a fresh sandbox`,
           );
-          evictCacheEntry(sandboxMode, cacheKey(apiKey, conversationId, sandboxMode));
+          getCache(sandboxMode).delete(cacheKey(apiKey, conversationId, sandboxMode));
           const fresh = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
           return NextResponse.json(await launchOn(fresh));
         }
@@ -3850,30 +3902,109 @@ export async function POST(req: NextRequest) {
 
       case "exec_get": {
         // NON-CREATING: an execution query must never mint a sandbox.
+        const execId = String(args.executionId ?? "");
         const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         if (!sandbox) {
-          return NextResponse.json({ executionId: args.executionId, notFound: true, noSandbox: true });
+          return NextResponse.json({
+            executionId: execId,
+            notFound: true,
+            noSandbox: true,
+            canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
+            mirroredSummary: execId ? globalExecCheckpointMirror.getSanitizedSummary(execId) : null,
+          });
         }
         const result = await execGet(
           sandbox,
           args as { executionId: string; includeHistory?: boolean },
         );
-        return NextResponse.json(result);
+        if (execId && !result.notFound) {
+          void globalExecCheckpointMirror.syncFromSandbox(sandbox, execId).catch(() => {});
+        }
+        return NextResponse.json({
+          ...result,
+          sandboxId: sandbox.sandboxId,
+          canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
+        });
       }
 
       case "exec_events": {
+        const execId = String(args.executionId ?? "");
         const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         if (!sandbox) {
-          return NextResponse.json({ executionId: args.executionId, events: [], cursor: -1, noSandbox: true, terminal: false });
+          return NextResponse.json({
+            executionId: execId,
+            events: [],
+            cursor: -1,
+            noSandbox: true,
+            canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
+            terminal: false,
+          });
         }
         const result = await execEvents(sandbox, args as { executionId: string; after?: number });
+        if (execId) {
+          void globalExecCheckpointMirror.syncFromSandbox(sandbox, execId).catch(() => {});
+        }
         return NextResponse.json(result);
       }
 
+      case "exec_recover": {
+        const execId = String(args.executionId ?? "");
+        const lastSandboxId =
+          typeof args.lastSandboxId === "string" && args.lastSandboxId.trim()
+            ? args.lastSandboxId.trim()
+            : clientSandboxId ?? null;
+        const recovery = await recoverExecutionInE2B({
+          executionId: execId,
+          lastSandboxId,
+          conversationId,
+          sandboxMode,
+          fallbackRunConfig:
+            args.fallbackRunConfig && typeof args.fallbackRunConfig === "object"
+              ? (args.fallbackRunConfig as Record<string, unknown>)
+              : null,
+          maxRecoveryAttempts:
+            typeof args.maxRecoveryAttempts === "number" ? args.maxRecoveryAttempts : undefined,
+          connectSandbox: async (sid: string) => {
+            try {
+              const sb = await Sandbox.connect(sid, { apiKey });
+              const key = cacheKey(apiKey, conversationId, sandboxMode);
+              getCache(sandboxMode).set(key, {
+                sandbox: sb,
+                apiKey,
+                createdAt: Date.now(),
+                key,
+                verifiedAliveAt: Date.now(),
+              });
+              return sb;
+            } catch {
+              return null;
+            }
+          },
+          createReplacementSandbox: async () => {
+            getCache(sandboxMode).delete(cacheKey(apiKey, conversationId, sandboxMode));
+            return await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
+          },
+        });
+        return NextResponse.json(recovery);
+      }
+
+      case "exec_diagnostics": {
+        const execId = String(args.executionId ?? "");
+        return NextResponse.json({
+          executionId: execId,
+          summary: execId ? globalExecCheckpointMirror.getSanitizedSummary(execId) : null,
+          diagnostics: execId ? globalExecutionDiagnostics.list(execId) : [],
+        });
+      }
+
       case "exec_cancel": {
+        const execId = String(args.executionId ?? "");
         const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        if (execId) {
+          globalExecCheckpointMirror.markUserCancelled(execId, sandbox?.sandboxId ?? clientSandboxId ?? null);
+        }
         if (!sandbox) {
-          return NextResponse.json({ executionId: args.executionId, cancelled: false, noSandbox: true });
+          return NextResponse.json({ executionId: execId, cancelled: true, noSandbox: true });
         }
         const result = await execCancel(sandbox, args as { executionId: string; force?: boolean });
         return NextResponse.json(result);

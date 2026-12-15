@@ -1178,7 +1178,12 @@ export function createSseBlockDecoder(onBlock: (block: ParsedSseBlock) => void):
 }
 
 export function openExecEventStream(
-  input: { userId: string; conversationId: string; sandboxId?: string | null },
+  input: {
+    userId: string;
+    conversationId: string;
+    sandboxId?: string | null;
+    sandboxIdRef?: { current: string | null };
+  },
   runId: string | null,
   execId: string,
   onEvent: (ev: SandboxStreamEvent) => void,
@@ -1190,6 +1195,7 @@ export function openExecEventStream(
   let lastId = -1;
   let sawTerminalDone = false;
   let retryDelayMs = 500;
+  const currentSandboxId = () => input.sandboxIdRef?.current ?? input.sandboxId ?? null;
   const backoff = () => {
     const d = retryDelayMs;
     retryDelayMs = Math.min(15_000, Math.floor(retryDelayMs * 1.5));
@@ -1199,49 +1205,42 @@ export function openExecEventStream(
   const open = async () => {
     if (closed) return;
     try {
-      // Network diagnostics: every (re)open of the live event stream is
-      // noted — a reconnect storm shows up instantly in __onyxNetStats().
       const { noteNet } = await import("@/lib/e2b/net-log");
       noteNet("sse_open", 0, 0, 0);
       const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;
+      const sid = currentSandboxId();
       const params = new URLSearchParams({
         stream: "1",
         exec: execId,
         conversationId: input.conversationId,
         mode: "shared",
       });
-      if (input.sandboxId) params.set("sandboxId", input.sandboxId);
+      if (sid) params.set("sandboxId", sid);
       if (lastId >= 0) params.set("after", String(lastId));
       const headers: Record<string, string> = { "x-e2b-key": key };
       if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
       const resp = await fetch(`/api/sandbox?${params.toString()}`, {
         headers,
-        // The reader loop below is the cancellation handle.
         signal: undefined,
       });
       if (!resp.ok || !resp.body) throw new Error(`bridge HTTP ${resp.status}`);
       const reader = resp.body.getReader();
 
-      let sawDone = false; // a `done` block ends this CONNECTION — the
-      // server closes after done, so the end-of-stream reopen below must
-      // not fire on top of the done-triggered reopen (the double-reopen
-      // fix; EventSource semantics: done is one event, not two).
+      let sawDone = false;
       const sseDecoder = createSseBlockDecoder(({ eventName, id, data }) => {
         if (eventName === "agent") {
-          retryDelayMs = 500; // events are flowing — reset the backoff floor
+          retryDelayMs = 500;
           try {
             const ev = JSON.parse(data) as SandboxStreamEvent;
             const seq = typeof ev.i === "number" ? ev.i : id;
-            // Strict sequence deduplication (PRD §14): never re-deliver
-            // an already-processed event during reconnect replay.
             if (typeof seq === "number" && seq <= lastId) return;
             if (typeof seq === "number" && seq > lastId) lastId = seq;
             onEvent(ev);
             writeStreamRef(input.conversationId, {
               runId,
-              sandboxId: input.sandboxId ?? null,
+              sandboxId: currentSandboxId(),
               lastEventId: typeof seq === "number" ? seq : lastId,
             });
           } catch {
@@ -1397,6 +1396,7 @@ export async function adoptDetachedRun(
   // runs server-side with zero streaming dependency; the caller just polls
   // exec_get to terminal and lands the durably-persisted result. The
   // legacy/scheduled lanes that DO want events open the bridge here.
+  const activeSandboxIdRef = { current: input.sandboxId ?? row.sandbox_id ?? null };
   let lastEventAt = 0; // the last SSE event arrival — the drain gate below
   const onEventForward = (ev: SandboxStreamEvent) => {
     lastEventAt = Date.now();
@@ -1409,13 +1409,13 @@ export async function adoptDetachedRun(
   const closeStream = input.onEvent
     ? row.exec_id
       ? openExecEventStream(
-          { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+          { ...input, sandboxId: activeSandboxIdRef.current, sandboxIdRef: activeSandboxIdRef },
           row.id,
           row.exec_id,
           onEventForward,
         )
       : openAgentEventStream(
-          { ...input, sandboxId: input.sandboxId ?? row.sandbox_id },
+          { ...input, sandboxId: activeSandboxIdRef.current },
           row.id,
           onEventForward,
         )
@@ -1455,7 +1455,7 @@ export async function adoptDetachedRun(
       runId: row.id ?? null,
       taskId: null,
       conversationId: input.conversationId,
-      messageId: row.message_id ?? null,
+      messageId: row.result_message_id ?? null,
       mode: "background",
       lifecycleState,
       stage: stage ?? rawState,
@@ -1508,14 +1508,102 @@ export async function adoptDetachedRun(
   let deadStreak = 0;
   let deadWhileRunningStreak = 0;
   let queuedStreak = 0;
+  let recoveryAttempts = 0;
+  const MAX_CLIENT_RECOVERY_ATTEMPTS = 4;
   let firstPoll = true;
   const stalled = createStallDetector(ADOPT_STALL_GRACE_MS);
+
+  /**
+   * Automatic E2B Sandbox Recovery (E2B Auto-Stop & Recovery PRD):
+   * Invokes server-side exec_recover which:
+   *   1) Attempts to reconnect / auto-resume the existing E2B sandbox first
+   *   2) If permanently destroyed/reset, provisions a replacement E2B sandbox,
+   *      restores verified workspace + mirrored checkpoint/history/tool_ledger,
+   *      and relaunches headless_runner.py v17 inside E2B.
+   * Updates activeSandboxIdRef + Dexie row + localStorage protection flags so
+   * polling and SSE resume cleanly on the recovered/replacement sandbox.
+   */
+  const attemptE2BRecovery = async (
+    triggerReason: "no_sandbox" | "dead_runner",
+  ): Promise<{ recovered: boolean; exhausted: boolean; error?: string }> => {
+    if (!row.exec_id || typeof client.execRecover !== "function") {
+      return { recovered: false, exhausted: true };
+    }
+    if (recoveryAttempts >= MAX_CLIENT_RECOVERY_ATTEMPTS) {
+      return {
+        recovered: false,
+        exhausted: true,
+        error: `Sandbox recovery exhausted after ${recoveryAttempts}/${MAX_CLIENT_RECOVERY_ATTEMPTS} attempts.`,
+      };
+    }
+    recoveryAttempts++;
+    mirrorRecord("RECOVERING", "Recovering sandbox", { heartbeatAt: Date.now() });
+    input.onProgress?.({
+      status: "running",
+      stage: "Recovering sandbox",
+    });
+    try {
+      const rec = await client.execRecover(row.exec_id, {
+        lastSandboxId: activeSandboxIdRef.current,
+        maxRecoveryAttempts: MAX_CLIENT_RECOVERY_ATTEMPTS,
+      });
+      if (rec.recovered) {
+        if (rec.sandboxId && rec.sandboxId !== activeSandboxIdRef.current) {
+          const prevId = activeSandboxIdRef.current;
+          activeSandboxIdRef.current = rec.sandboxId;
+          row.sandbox_id = rec.sandboxId;
+          if (prevId) clearDetachedActive(prevId);
+          markDetachedActive(rec.sandboxId);
+          writeStreamRef(input.conversationId, {
+            runId: row.id,
+            sandboxId: rec.sandboxId,
+            lastEventId: -1,
+          });
+          try {
+            const db = getDB();
+            await db.detached_runs.update(row.id, {
+              sandbox_id: rec.sandboxId,
+              updated_at: Date.now(),
+            });
+          } catch {
+            // best-effort Dexie sandbox_id update
+          }
+        }
+        if (rec.workspaceRestored) {
+          mirrorRecord("RECOVERING", "Restoring workspace", { heartbeatAt: Date.now() });
+          input.onProgress?.({
+            status: "running",
+            stage: "Restoring workspace",
+          });
+        }
+        mirrorRecord("RECOVERING", "Continuing execution", { heartbeatAt: Date.now() });
+        input.onProgress?.({
+          status: "running",
+          stage: "Continuing execution",
+        });
+        logInfo(
+          "detached-run",
+          `E2B recovery succeeded (${rec.mode}, trigger=${triggerReason}, attempt=${rec.recoveryAttempt}, sandbox=${rec.sandboxId ?? "same"})`,
+        );
+        return { recovered: true, exhausted: false };
+      }
+      return {
+        recovered: false,
+        exhausted: rec.exhausted === true || recoveryAttempts >= MAX_CLIENT_RECOVERY_ATTEMPTS || rec.reason === "cancelled_by_user" || rec.reason === "no_persisted_checkpoint",
+        error: rec.error,
+      };
+    } catch (err) {
+      return {
+        recovered: false,
+        exhausted: recoveryAttempts >= MAX_CLIENT_RECOVERY_ATTEMPTS,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
   try {
     for (;;) {
       if (input.isCancelled()) return { status: "completed", cancelled: true };
-      // USER-PAUSED: sleep quietly — no exec_get (any connect auto-resumes
-      // the sandbox, which would defeat the pause), no liveness probing
-      // (a frozen runner is not a dead runner — streaks stay reset).
       if (input.isPaused?.()) {
         noSandboxStreak = 0;
         deadStreak = 0;
@@ -1529,8 +1617,6 @@ export async function adoptDetachedRun(
 
       let res: AgentStatusResponse;
       try {
-        // EXEC LANE: exec_get (non-creating, own event/state dir) projected
-        // onto the legacy status shape — the loop below is lane-agnostic.
         res = row.exec_id
           ? execGetToStatusResponse(
               await client.execGet(row.exec_id, { includeHistory: false }),
@@ -1541,14 +1627,32 @@ export async function adoptDetachedRun(
       }
 
       if (res.noSandbox) {
-        // Sandbox temporarily unreachable / resetting / auto-resuming pause:
-        // emit explicit sandbox_reconnecting state and NEVER drop streamed work.
-        mirrorRecord("RECONNECTING", "sandbox_reconnecting");
+        mirrorRecord("RECONNECTING", "Recovering sandbox");
         input.onProgress?.({
           status: "running",
-          stage: "sandbox_reconnecting",
+          stage: "Recovering sandbox",
         });
-        if (++noSandboxStreak >= ADOPT_NO_SANDBOX_GRACE) {
+        noSandboxStreak++;
+        // Trigger automatic E2B recovery after a brief grace window (2 polls)
+        // instead of letting the execution auto-stop!
+        if (row.exec_id && noSandboxStreak >= 2 && recoveryAttempts < MAX_CLIENT_RECOVERY_ATTEMPTS) {
+          const rec = await attemptE2BRecovery("no_sandbox");
+          if (rec.recovered) {
+            noSandboxStreak = 0;
+            deadWhileRunningStreak = 0;
+            deadStreak = 0;
+            continue;
+          }
+          if (rec.exhausted) {
+            return await finishLanding(
+              "failed",
+              rec.error ??
+                "The sandbox could not be recovered after bounded recovery attempts. Any completed work above has been preserved.",
+              Date.now(),
+            );
+          }
+        }
+        if (noSandboxStreak >= ADOPT_NO_SANDBOX_GRACE) {
           return await finishLanding(
             "failed",
             "The sandbox could not be reached after reconnection attempts — it may have reset or expired. Any completed work above has been preserved.",
@@ -1561,11 +1665,6 @@ export async function adoptDetachedRun(
 
       const st = res.status?.status ?? null;
       if (st === "running" || st === "starting") {
-        // QUEUED (the refresh-auto-stop fix): a cap-queued job has NO
-        // process yet by design — the daemon owns it. It must never
-        // accumulate dead-streak evidence ("runner stopped mid-run" was a
-        // fabricated landing for a healthy queued job), but it must also
-        // never wait FOREVER (a stalled queue lands honestly at 15 min).
         if (res.status?.stage === "queued") {
           deadWhileRunningStreak = 0;
           deadStreak = 0;
@@ -1580,26 +1679,41 @@ export async function adoptDetachedRun(
           input.onProgress?.(res.status!);
           continue;
         }
-        // DEAD-WHILE-RUNNING (PRD §7 / Test F): the status FILE still says
-        // "running" but pgrep says the process is gone. The old loop polled
-        // FOREVER here — a killed/OOM'd runner left a fabricated running
-        // state (spinner forever, never landing). Land an honest failure
-        // with the partial work after the grace period.
         queuedStreak = 0;
-        // During active sandbox recovery / workspace restoration, the old runner
-        // PID is expected to be gone while the replacement sandbox restores and
-        // relaunches — never declare "runner stopped mid-run" mid-recovery.
         const isRecoveringStage =
           typeof res.status?.stage === "string" &&
-          /recover|relaunch|restor/i.test(res.status.stage);
+          /recover|relaunch|restor|continuing/i.test(res.status.stage);
         if (res.runnerAlive || isRecoveringStage) {
           deadWhileRunningStreak = 0;
-        } else if (++deadWhileRunningStreak >= ADOPT_DEAD_WHILE_RUNNING_GRACE) {
-          return await finishLanding(
-            "failed",
-            "The sandbox runner process stopped mid-run (its status still said 'running'). Here is the work it completed before it stopped.",
-            res.status?.finished_at ?? res.status?.last_update ?? null,
-          );
+        } else {
+          deadWhileRunningStreak++;
+          if (
+            row.exec_id &&
+            deadWhileRunningStreak >= 2 &&
+            recoveryAttempts < MAX_CLIENT_RECOVERY_ATTEMPTS
+          ) {
+            const rec = await attemptE2BRecovery("dead_runner");
+            if (rec.recovered) {
+              deadWhileRunningStreak = 0;
+              deadStreak = 0;
+              continue;
+            }
+            if (rec.exhausted) {
+              return await finishLanding(
+                "failed",
+                rec.error ??
+                  "The sandbox runner process stopped mid-run and recovery attempts were exhausted. Here is the work completed before it stopped.",
+                res.status?.finished_at ?? res.status?.last_update ?? null,
+              );
+            }
+          }
+          if (deadWhileRunningStreak >= ADOPT_DEAD_WHILE_RUNNING_GRACE) {
+            return await finishLanding(
+              "failed",
+              "The sandbox runner process stopped mid-run (its status still said 'running'). Here is the work it completed before it stopped.",
+              res.status?.finished_at ?? res.status?.last_update ?? null,
+            );
+          }
         }
         deadStreak = 0;
         if (stalled(res.status?.last_progress_at ?? null)) {

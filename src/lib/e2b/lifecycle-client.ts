@@ -188,12 +188,17 @@ const KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
 
 async function keepaliveKnownSandboxes(): Promise<void> {
   if (!cachedKey) return;
-  if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-  for (const sandboxId of knownSandboxIds()) {
+  const isVisible =
+    typeof document === "undefined" || document.visibilityState === "visible";
+  // When hidden / backgrounded / in Android floating window, NEVER hold idle
+  // sandboxes awake — ONLY extend timeout windows for sandboxes actively
+  // running a protected detached execution so E2B doesn't prematurely pause/expire.
+  const protectedIds = frontendProtectedSandboxIds();
+  const targets = isVisible
+    ? knownSandboxIds()
+    : knownSandboxIds().filter((id) => protectedIds.has(id));
+  for (const sandboxId of targets) {
     try {
-      // Fire-and-forget POST — the server connect + setTimeout resets the
-      // E2B 1h window (see the keepalive action). Errors are silently
-      // ignored: a dead sandbox heals on its next real use.
       await fetch("/api/sandbox", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

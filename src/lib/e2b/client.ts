@@ -396,9 +396,25 @@ export class E2BClient {
     // fresh create + retry). This client-side retry is a second line of
     // defense for the case where the server's recovery also failed (e.g.
     // Sandbox.create itself failed due to a transient E2B API issue).
+    const NON_CREATING_EXEC_ACTIONS = new Set([
+      "exec_get",
+      "exec_events",
+      "exec_cancel",
+      "exec_recover",
+      "exec_operations",
+      "exec_list",
+      "exec_diagnostics",
+      "agent_status",
+      "agent_stop",
+    ]);
     const errMsg = (data as { error?: string })?.error ?? "";
     const isDeadSandbox = /not running|probably not|no such|not found|sandbox.*not|unavailable/i.test(errMsg);
-    if (isDeadSandbox && action !== "restart" && action !== "reset") {
+    if (
+      isDeadSandbox &&
+      action !== "restart" &&
+      action !== "reset" &&
+      !NON_CREATING_EXEC_ACTIONS.has(action)
+    ) {
       console.warn(`[e2b] sandbox dead (${errMsg}), clearing cache and retrying...`);
       // Clear the stored sandbox ID so the retry creates a new one.
       this.sandboxId = null;
@@ -467,6 +483,19 @@ export class E2BClient {
    *  up before replacing it (PRD §9–10: never lose the live workspace). */
   peekSandboxId(): string | null {
     return this.sandboxId;
+  }
+
+  /** Adopt a recovered / replacement sandbox ID and persist it locally. */
+  setSandboxId(sandboxId: string | null): void {
+    this.sandboxId = sandboxId;
+    if (typeof window !== "undefined") {
+      try {
+        if (sandboxId) window.localStorage.setItem(this.sandboxIdKey(), sandboxId);
+        else window.localStorage.removeItem(this.sandboxIdKey());
+      } catch {
+        // ignore storage quota errors
+      }
+    }
   }
 
   async deleteSandbox(): Promise<void> {
@@ -1024,6 +1053,89 @@ export class E2BClient {
     notFound?: boolean;
   }> {
     return await this.call("exec_operations", { executionId });
+  }
+
+  /** Recover an interrupted E2B execution: reconnects existing sandbox first
+   *  (auto-resuming paused sandboxes), or provisions a replacement E2B sandbox,
+   *  restores verified workspace + mirrored checkpoint, and resumes the runner
+   *  inside E2B without duplicating completed steps. */
+  async execRecover(
+    executionId: string,
+    opts?: {
+      lastSandboxId?: string | null;
+      fallbackRunConfig?: Record<string, unknown> | null;
+      maxRecoveryAttempts?: number;
+    },
+  ): Promise<{
+    recovered: boolean;
+    mode:
+      | "reconnected_live"
+      | "relaunched_in_same_sandbox"
+      | "restored_in_replacement_sandbox"
+      | "already_completed"
+      | "failed";
+    executionId: string;
+    sandboxId: string | null;
+    previousSandboxId: string | null;
+    resumedInPlace?: boolean;
+    resumedFromCheckpoint?: boolean;
+    runnerAlive?: boolean;
+    terminal?: boolean;
+    exhausted?: boolean;
+    recoveryAttempt: number;
+    maxRecoveryAttempts: number;
+    lastCompletedStep?: string | null;
+    workspaceRestored?: boolean;
+    restoredFileCount?: number;
+    snapshotId?: string | null;
+    reason?: string;
+    error?: string;
+  }> {
+    const res = await this.call<{
+      recovered: boolean;
+      mode:
+        | "reconnected_live"
+        | "relaunched_in_same_sandbox"
+        | "restored_in_replacement_sandbox"
+        | "already_completed"
+        | "failed";
+      executionId: string;
+      sandboxId: string | null;
+      previousSandboxId: string | null;
+      resumedInPlace?: boolean;
+      resumedFromCheckpoint?: boolean;
+      runnerAlive?: boolean;
+      terminal?: boolean;
+      exhausted?: boolean;
+      recoveryAttempt: number;
+      maxRecoveryAttempts: number;
+      lastCompletedStep?: string | null;
+      workspaceRestored?: boolean;
+      restoredFileCount?: number;
+      snapshotId?: string | null;
+      reason?: string;
+      error?: string;
+    }>("exec_recover", {
+      executionId,
+      lastSandboxId: opts?.lastSandboxId ?? this.sandboxId,
+      ...(opts?.fallbackRunConfig ? { fallbackRunConfig: opts.fallbackRunConfig } : {}),
+      ...(typeof opts?.maxRecoveryAttempts === "number"
+        ? { maxRecoveryAttempts: opts.maxRecoveryAttempts }
+        : {}),
+    });
+    if (res.recovered && res.sandboxId) {
+      this.setSandboxId(res.sandboxId);
+    }
+    return res;
+  }
+
+  /** Fetch secret-free diagnostics and checkpoint summary for an execution. */
+  async execDiagnostics(executionId: string): Promise<{
+    executionId: string;
+    summary: Record<string, unknown> | null;
+    diagnostics: Array<Record<string, unknown>>;
+  }> {
+    return await this.call("exec_diagnostics", { executionId });
   }
 
   /** List executions (optionally filtered by conversation). */
