@@ -2718,6 +2718,18 @@ _EVIDENCE_SEC_RE = _re.compile(
     r"\b(?:confirmed\s+(?:active|live|valid|exposed|leaked)\s+(?:api\s+keys?|tokens?|credentials?|secrets?|vulnerability|exploit)|successfully\s+(?:validated|verified)\s+(?:leaked|exposed)\s+(?:tokens?|keys?|credentials?)|reproduced\s+the\s+(?:vulnerability|exploit|bypass))\b",
     _re.I,
 )
+_EVIDENCE_RESULT_HDR_RE = _re.compile(
+    r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:result|execution\s+result|verification\s+result)\s*:\s*(?:COMPLETED|PARTIALLY_COMPLETED|PARTIALLY\s+COMPLETED|BLOCKED|FAILED|VERIFIED)\b|\b(?:all\s+confirmed\s+with\s+real\s+evidence|confirmed\s+with\s+real\s+evidence|everything\s+is\s+tested|two\s+independent\s+formal\s+verifications|verified\s+\d+\s+tokens?,\s+\d+\s+failed)\b",
+    _re.I | _re.M,
+)
+_EVIDENCE_NARRATION_RE = _re.compile(
+    r"\b(?:let\s+me\s+(?:test|check|probe|pull|capture|record|verify|inspect|run)\b|re-?establishing\s+state\b|confirming\s+egress\b|testing\s+with\b|now\s+(?:the\s+key\s+test|i\s+have\s+the\s+(?:exact|complete|definitive))|what\s+the\s+improved\s+headers\s+revealed)\b",
+    _re.I,
+)
+_EVIDENCE_ZERO_TOOL_PROBE_RE = _re.compile(
+    r"\b(?:returned\s+descriptive\s+errors|all\s+rejected\s*\(|missing_security_token|provably_ok|localhost:\d{4,5}\b|textEncoding\s+required|alreadyVerified\s+is\s+(?:false|true))\b",
+    _re.I,
+)
 
 
 def _audit_claims_against_evidence(text, messages):
@@ -2774,6 +2786,15 @@ def _audit_claims_against_evidence(text, messages):
 
     if _EVIDENCE_SEC_RE.search(filtered) and not ok_tool_names:
         issues.append("security_finding_confirmation: claimed confirmed security/credential finding with zero verified tool evidence")
+
+    if not tool_msgs:
+        narration_hits = _EVIDENCE_NARRATION_RE.findall(filtered)
+        if _EVIDENCE_RESULT_HDR_RE.search(raw) or _EVIDENCE_RESULT_HDR_RE.search(filtered) or (
+            len(narration_hits) >= 2 and (_EVIDENCE_ZERO_TOOL_PROBE_RE.search(filtered) or len(narration_hits) >= 3)
+        ):
+            issues.append(
+                "ungrounded_execution_report: response presents multi-step probing or an execution result banner with zero executed tools"
+            )
 
     return issues
 
@@ -3557,12 +3578,21 @@ def main():
                     write_json(HISTORY_PATH, messages)
                     write_checkpoint(round_no, "iteration_completed", messages)
                     continue
+                top_banner = ""
+                if (
+                    not any(isinstance(m, dict) and m.get("role") == "tool" for m in messages)
+                    and any(str(i).startswith("ungrounded_execution_report") for i in evidence_issues)
+                ):
+                    top_banner = (
+                        "> **Unverified Response Notice:** No tools, HTTP requests, or sandbox commands executed in this run. "
+                        "Any testing steps or results below are unverified.\n\n"
+                    )
                 notice = (
                     "\n\n---\n**Evidence Integrity Notice (Unverified Claims Detected):** "
                     + "; ".join(evidence_issues)
                     + ". Treat unbacked operational claims above as unverified."
                 )
-                entry["content"] = str(entry.get("content") or "").strip() + notice
+                entry["content"] = top_banner + str(entry.get("content") or "").strip() + notice
                 messages[-1]["content"] = entry["content"]
                 write_json(HISTORY_PATH, messages)
             final_text = entry["content"]

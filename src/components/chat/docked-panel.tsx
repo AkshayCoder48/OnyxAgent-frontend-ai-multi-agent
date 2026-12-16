@@ -1,9 +1,11 @@
 "use client";
 
 import {
+  createContext,
   memo,
   startTransition,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -12,6 +14,15 @@ import { ChevronsRight, X } from "lucide-react";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { useResizableSidebar } from "@/components/ui/resize-handle";
 import { cn } from "@/lib/utils";
+
+/** Provided inside DockedPanel's mobile Sheet so panel headers can render an
+ *  inline close button next to their actions instead of a floating corner X
+ *  that overlaps header buttons on narrow screens. */
+const MobilePanelCloseContext = createContext<(() => void) | null>(null);
+
+export function useMobilePanelClose(): (() => void) | null {
+  return useContext(MobilePanelCloseContext);
+}
 
 /**
  * DockedPanel — a right-hand panel that is a REAL part of the layout, not a
@@ -324,7 +335,9 @@ export const DockedPanel = memo(function DockedPanel({
                 <X className="h-4 w-4" />
               </button>
             )}
-            {contentVisible ? children : null}
+            <MobilePanelCloseContext.Provider value={onClose}>
+              {contentVisible ? children : null}
+            </MobilePanelCloseContext.Provider>
           </SheetContent>
         </Sheet>
       )}

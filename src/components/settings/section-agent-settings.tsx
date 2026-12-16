@@ -1,8 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Loader2, Plus, Save, Trash2 } from "lucide-react";
+import { EyeOff, Loader2, Plus, Save, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,9 +19,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
+import { useConversations } from "@/hooks";
 import { useSettings } from "@/hooks/use-data";
 import { useAuthStore } from "@/stores";
+import { ROUTES } from "@/lib/constants";
 import type { UserSettings } from "@/types";
+import { HiddenChatsDialog } from "@/components/chat/hidden-chats-dialog";
 import { MoreOptions } from "@/components/settings/more-options";
 import { SystemPromptEditor } from "@/components/settings/system-prompt-editor";
 
@@ -61,8 +65,17 @@ function rowsToEnvVars(rows: EnvRow[]): Record<string, string> {
  *  env var (the service flags KEY-named vars as secrets). */
 
 export function SectionAgentSettings() {
+  const router = useRouter();
   const { settings, loading, update } = useSettings();
+  const {
+    hiddenConversations,
+    currentConversationId,
+    selectConversation,
+    unhideConversation,
+    deleteConversation,
+  } = useConversations();
 
+  const [hiddenOpen, setHiddenOpen] = React.useState(false);
   const [defaultModel, setDefaultModel] = React.useState("");
   const [temperature, setTemperature] = React.useState(0.7);
   const [thinkingEnabled, setThinkingEnabled] = React.useState(false);
@@ -207,6 +220,47 @@ export function SectionAgentSettings() {
           />
         </div>
       </section>
+
+      <Separator />
+
+      {/* ── Privacy & Hidden Chats (discreet access — never in regular sidebar) ── */}
+      <section className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <Label>Privacy &amp; Hidden Chats</Label>
+          <p className="text-muted-foreground text-xs">
+            View, search, unhide, or permanently delete hidden conversations.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setHiddenOpen(true)}
+          className="gap-2"
+        >
+          <EyeOff className="size-4" aria-hidden />
+          <span>Manage Hidden Chats</span>
+          {hiddenConversations.length > 0 && (
+            <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+              ({hiddenConversations.length})
+            </span>
+          )}
+        </Button>
+      </section>
+
+      <HiddenChatsDialog
+        open={hiddenOpen}
+        onOpenChange={setHiddenOpen}
+        hiddenConversations={hiddenConversations}
+        currentConversationId={currentConversationId}
+        onSelect={(id) => {
+          setHiddenOpen(false);
+          void selectConversation(id);
+          router.push(`${ROUTES.CHAT}?id=${id}`);
+        }}
+        onUnhide={(id) => void unhideConversation(id)}
+        onDelete={(id) => void deleteConversation(id)}
+      />
 
       <Separator />
 

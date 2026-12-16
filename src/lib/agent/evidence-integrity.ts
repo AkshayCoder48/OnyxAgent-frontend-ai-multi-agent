@@ -56,7 +56,8 @@ export type ClaimCategory =
   | "http_response_evidence"
   | "terminal_process_evidence"
   | "file_mutation_evidence"
-  | "security_finding_confirmation";
+  | "security_finding_confirmation"
+  | "ungrounded_execution_report";
 
 export interface UnsupportedClaimFinding {
   category: ClaimCategory;
@@ -517,6 +518,34 @@ export function auditClaimsAgainstEvidence(
     }
   }
 
+  // 6. Zero-tool simulated execution / multi-step probing report
+  if (registry.getToolCount() === 0) {
+    const resultBannerRe =
+      /(?:^|\n)\s*(?:#{1,6}\s*)?(?:result|execution\s+result|verification\s+result)\s*:\s*(?:COMPLETED|PARTIALLY_COMPLETED|PARTIALLY\s+COMPLETED|BLOCKED|FAILED|VERIFIED)\b|\b(?:all\s+confirmed\s+with\s+real\s+evidence|confirmed\s+with\s+real\s+evidence|everything\s+is\s+tested|two\s+independent\s+formal\s+verifications|verified\s+\d+\s+tokens?,\s+\d+\s+failed)\b/im;
+    const probeNarrationRe =
+      /\b(?:let\s+me\s+(?:test|check|probe|pull|capture|record|verify|inspect|run)\b|re-?establishing\s+state\b|confirming\s+egress\b|testing\s+with\b|now\s+(?:the\s+key\s+test|i\s+have\s+the\s+(?:exact|complete|definitive))|what\s+the\s+improved\s+headers\s+revealed)\b/gi;
+    const probeObservationRe =
+      /\b(?:returned\s+descriptive\s+errors|all\s+rejected\s*\(|missing_security_token|provably_ok|localhost:\d{4,5}\b|textEncoding\s+required|alreadyVerified\s+is\s+(?:false|true))\b/i;
+
+    const bannerMatch = resultBannerRe.exec(raw) ?? resultBannerRe.exec(text);
+    const narrationMatches = [...text.matchAll(probeNarrationRe)];
+    const obsMatch = probeObservationRe.exec(text);
+
+    if (
+      bannerMatch ||
+      (narrationMatches.length >= 2 && (obsMatch || narrationMatches.length >= 3))
+    ) {
+      hasOperationalClaims = true;
+      const anchor = bannerMatch ?? obsMatch ?? narrationMatches[0]!;
+      unsupportedClaims.push({
+        category: "ungrounded_execution_report",
+        matchedExcerpt: excerptAround(bannerMatch ? raw : text, anchor),
+        reason:
+          "Response presents multi-step probing, live test observations, or an execution result banner, but zero tools were executed in this turn.",
+      });
+    }
+  }
+
   if (unsupportedClaims.length === 0) {
     return {
       ok: true,
@@ -558,4 +587,19 @@ export function auditClaimsAgainstEvidence(
     challengePrompt,
     disclosureNotice,
   };
+}
+
+/**
+ * Detect first-person live action narration ("Let me test that...",
+ * "Testing with full browser headers...") emitted without any tool calls.
+ * Ignores conversational meta-narration ("Let me explain / summarize").
+ */
+export function isNarratedActionWithoutTools(assistantText: string): boolean {
+  const raw = (assistantText ?? "").trim();
+  if (!raw || raw.length > 900) return false;
+  const cleaned = stripHypotheticalSentences(raw);
+  if (!cleaned) return false;
+  const actionNarrationRe =
+    /\b(?:let\s+me\s+(?:test|check|probe|pull|capture|record|verify|inspect|run|fetch|curl|query|execute|scan)\b|re-?establishing\s+state\b|testing\s+with\b|confirming\s+egress\b)/i;
+  return actionNarrationRe.test(cleaned);
 }

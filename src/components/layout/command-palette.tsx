@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Command } from "cmdk";
 import {
   ArrowRight,
   BookOpen,
   Database,
+  EyeOff,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -24,11 +25,13 @@ import type { LucideIcon } from "lucide-react";
 
 import { useAuth, useConversations } from "@/hooks";
 import { ROUTES } from "@/lib/constants";
+import { openHiddenChats } from "@/lib/chat-events";
 import { startNewChatSession, startTemporaryChatSession } from "@/lib/chat/new-chat";
 import { filterNormalConversations } from "@/lib/chat/privacy";
 
 export function CommandPalette() {
   const router = useRouter();
+  const pathname = usePathname();
   const t = useTranslations("nav");
   const { logout } = useAuth();
   const { conversations: rawConversations, selectConversation } = useConversations();
@@ -102,6 +105,19 @@ export function CommandPalette() {
             onSelect={() => {
               startTemporaryChatSession();
               go(ROUTES.CHAT);
+            }}
+          />
+          <PaletteItem
+            icon={EyeOff}
+            label="Open hidden chats"
+            onSelect={() => {
+              setOpen(false);
+              if (pathname?.startsWith(ROUTES.CHAT)) {
+                openHiddenChats();
+              } else {
+                router.push(ROUTES.CHAT);
+                window.setTimeout(() => openHiddenChats(), 250);
+              }
             }}
           />
           <PaletteItem

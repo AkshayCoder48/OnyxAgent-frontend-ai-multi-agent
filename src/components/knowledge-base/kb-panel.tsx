@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { useMobilePanelClose } from "@/components/chat/docked-panel";
 import { IconButton } from "@/components/ui/icon-button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -85,6 +86,7 @@ export function KnowledgeBasePanel() {
   const { user } = useAuth();
   const authResolved = useAuthStore((s) => s.authResolved);
   const userId = user?.id ?? null;
+  const closeMobilePanel = useMobilePanelClose();
 
   const [clients, setClients] = React.useState<KBClients | null>(null);
   const [resolving, setResolving] = React.useState(true);
@@ -294,6 +296,19 @@ export function KnowledgeBasePanel() {
               </Button>
             </>
           )}
+          {closeMobilePanel && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={closeMobilePanel}
+              className="text-muted-foreground hover:text-foreground hover:bg-foreground/5 h-8 w-8 rounded-lg md:hidden"
+              title="Close Knowledge Base"
+              aria-label="Close Knowledge Base"
+            >
+              <X aria-hidden className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </div>
 
@@ -302,10 +317,10 @@ export function KnowledgeBasePanel() {
       {configured && (
         <div className="space-y-2.5 border-b border-border/70 bg-muted/25 px-3 py-2.5">
           <Tabs value={view} onValueChange={(v) => setView(v as KBView)}>
-            <TabsList className="h-9 grid w-full grid-cols-2 gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
+            <TabsList className="grid h-auto min-h-9 w-full grid-cols-2 items-stretch gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
               <TabsTrigger
                 value="knowledge"
-                className="gap-1.5 rounded-full text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                className="h-auto min-h-7 gap-1.5 rounded-full py-1.5 text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
               >
                 <LibraryBig aria-hidden className="h-3.5 w-3.5" />
                 Knowledge
@@ -315,7 +330,7 @@ export function KnowledgeBasePanel() {
               </TabsTrigger>
               <TabsTrigger
                 value="files"
-                className="gap-1.5 rounded-full text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                className="h-auto min-h-7 gap-1.5 rounded-full py-1.5 text-[11.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
               >
                 <Paperclip aria-hidden className="h-3.5 w-3.5" />
                 Files
@@ -486,17 +501,17 @@ function KnowledgeRow({ item, hit, onOpen, onEdit, onDelete }: KnowledgeRowProps
           type="button"
           onClick={() => onOpen(item)}
           aria-label={`Open “${item.title}”`}
-          className="min-w-0 flex w-full cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="no-glass flex min-w-0 w-full cursor-pointer flex-col items-start gap-0.5 rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
-          <h4 className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-foreground">
+          <h4 className="flex w-full min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold text-foreground">
             <span className="truncate">{item.title}</span>
           </h4>
           {hit?.excerpt ? (
-            <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
+            <p className="mt-0.5 w-full line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
               {hit.excerpt}
             </p>
           ) : null}
-          <p className="text-muted-foreground/80 mt-0.5 flex items-center gap-1.5 truncate text-[10.5px]">
+          <p className="text-muted-foreground/80 flex w-full min-w-0 items-center gap-1.5 truncate text-[10.5px]">
             {hit ? (
               <CitationMeta hit={hit} />
             ) : (

@@ -19,7 +19,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useChatSidebarStore, useConversationStore, useAuthStore } from "@/stores";
+import { useChatSidebarStore, useConversationStore, useAuthStore, useChatStore } from "@/stores";
 import { useConversations } from "@/hooks";
 import { useSettings } from "@/hooks/use-data";
 import { useLogStore } from "@/stores/log-store";
@@ -35,15 +35,27 @@ import {
   EyeOff,
   FileDown,
   FileUp,
+  FolderInput,
   FolderOpen,
   LibraryBig,
   ListTree,
   Menu,
   MessageSquareDashed,
   ScrollText,
+  X,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { executionHub } from "@/lib/agent/execution-hub";
+import { shouldProtectTemporaryDiscard } from "@/lib/chat/privacy";
 import { useActiveProject } from "@/lib/projects/store";
-import { ProjectChrome } from "@/components/projects/project-chrome";
+import {
+  ProjectHeaderActions,
+  ProjectHeaderBackButton,
+  ProjectHeaderSubheader,
+  useProjectActivity,
+} from "@/components/projects/project-chrome";
+import { accentAlpha, normalizeAccent } from "@/components/projects/project-identity";
+import { MoveToProjectDialog } from "@/components/projects/move-to-project-dialog";
 import { ProjectHistoryDrawer } from "@/components/projects/project-history-drawer";
 import { useProjectSelectionSync } from "@/components/projects/project-conversations";
 import { prewarmSandbox } from "@/lib/e2b/sandbox-rotation";
@@ -163,13 +175,19 @@ export function ChatWorkspace() {
     startNewChat,
     hideConversation,
     unhideConversation,
+    discardTemporaryConversation,
   } = useConversations();
+  const projectActive = useProjectActivity(activeProject?.id ?? null);
+  const projectAccent = activeProject ? normalizeAccent(activeProject.accent_color) : null;
+  const currentConversation = currentConversationId
+    ? conversations.find((c) => c.id === currentConversationId) ?? null
+    : null;
   const currentHiddenConversation = currentConversationId
     ? hiddenConversations.find((c) => c.id === currentConversationId) ?? null
     : null;
   const conversationTitle = isTemporaryMode
     ? "Temporary Chat"
-    : (conversations.find((c) => c.id === currentConversationId)?.title ??
+    : (currentConversation?.title ??
         currentHiddenConversation?.title ??
         null);
 
@@ -179,8 +197,9 @@ export function ChatWorkspace() {
     useActivityBarStore.getState().closeAll();
   }, [currentConversationId]);
 
-  // Export conversation dialog (PRD §12) — opened from the chat top bar.
+  // Export & Move to project dialogs (opened from the chat top bar).
   const [exportOpen, setExportOpen] = useState(false);
+  const [moveProjectOpen, setMoveProjectOpen] = useState(false);
   const importChatInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
@@ -413,65 +432,85 @@ export function ChatWorkspace() {
       <ConversationSidebar />
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Glass top bar (Terra spec): serif conversation title on the left,
-            panel toggles on the right, over a hairline. Chat history lives
-            in the conversation sidebar (left rail + its mobile sheet), not
-            here (PRD §11). */}
-        <div className="glass-header flex h-12 shrink-0 items-center justify-between border-b px-2 sm:px-4">
-          <div className="flex min-w-0 items-center gap-1.5">
+            project subheader integrated cleanly inside the header when a
+            project workspace is active, and panel toggles on the right. */}
+        <div
+          data-project-chrome={activeProject?.id}
+          className={cn(
+            "glass-header flex shrink-0 items-center justify-between gap-2 border-b px-2 sm:px-4",
+            activeProject ? "min-h-12 py-1.5" : "h-12",
+          )}
+          style={
+            projectAccent
+              ? {
+                  borderColor: accentAlpha(projectAccent, 0.28),
+                  backgroundColor: accentAlpha(projectAccent, 0.05),
+                }
+              : undefined
+          }
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <Button
               variant="ghost"
               size="sm"
               onClick={openChatSidebar}
-              className="animate-press fluid-chip h-8 w-8 p-0 md:hidden"
+              className="animate-press fluid-chip h-8 w-8 shrink-0 p-0 md:hidden"
               title="Open conversations"
               aria-label="Open conversations"
             >
               <Menu className="h-4 w-4" />
             </Button>
-            {!titleHydrated ? (
-              /* Pre-hydration frame: the deterministic server shape. */
-              <h1 className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg">
-                {"New conversation"}
-              </h1>
-            ) : isTemporaryMode ? (
-              <div className="flex min-w-0 items-center gap-2">
-                <MessageSquareDashed className="text-primary h-4 w-4 shrink-0" aria-hidden />
-                <h1 className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg">
-                  Temporary Chat
+            {activeProject && <ProjectHeaderBackButton />}
+            <div className="flex min-w-0 flex-1 flex-col justify-center">
+              {activeProject && (
+                <ProjectHeaderSubheader project={activeProject} projectActive={projectActive} />
+              )}
+              {!titleHydrated ? (
+                /* Pre-hydration frame: the deterministic server shape. */
+                <h1 className="title-reveal font-display truncate text-[17px] leading-tight font-medium tracking-tight sm:text-lg">
+                  {"New conversation"}
                 </h1>
-                <span className="border-primary/35 bg-primary/10 text-primary hidden shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium sm:inline-flex">
-                  Not saved
-                </span>
-              </div>
-            ) : currentConversationId && !conversationTitle ? (
-              /* PRD §12 — the naming call is in flight: a shimmer skeleton
-                 holds the empty title space (no layout jump when the title
-                 lands). */
-              <span
-                aria-hidden
-                className="shimmer mt-0.5 h-4 w-28 rounded-sm sm:h-5 sm:w-36"
-              />
-            ) : (
-              /* The title reveals with a fade/slide/blur-to-sharp settle
-                 (keyed on the text so the generated title, renames, and
-                 chat switches all animate in seamlessly). */
-              <div className="flex min-w-0 items-center gap-2">
-                <h1
-                  key={conversationTitle ?? "new"}
-                  className="title-reveal font-display truncate text-[17px] font-medium tracking-tight sm:text-lg"
-                >
-                  {conversationTitle || "New conversation"}
-                </h1>
-                {currentHiddenConversation && (
-                  <span className="border-border bg-muted/80 text-muted-foreground inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium">
-                    <EyeOff className="h-2.5 w-2.5" aria-hidden />
-                    Hidden
+              ) : isTemporaryMode ? (
+                <div className="flex min-w-0 items-center gap-2">
+                  <MessageSquareDashed className="text-primary h-4 w-4 shrink-0" aria-hidden />
+                  <h1 className="title-reveal font-display truncate text-[17px] leading-tight font-medium tracking-tight sm:text-lg">
+                    Temporary Chat
+                  </h1>
+                  <span className="border-primary/35 bg-primary/10 text-primary hidden shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium sm:inline-flex">
+                    Not saved
                   </span>
-                )}
-              </div>
-            )}
+                </div>
+              ) : currentConversationId && !conversationTitle ? (
+                /* PRD §12 — the naming call is in flight: a shimmer skeleton
+                   holds the empty title space (no layout jump when the title
+                   lands). */
+                <span
+                  aria-hidden
+                  className="shimmer mt-0.5 h-4 w-28 rounded-sm sm:h-5 sm:w-36"
+                />
+              ) : (
+                /* The title reveals with a fade/slide/blur-to-sharp settle
+                   (keyed on the text so the generated title, renames, and
+                   chat switches all animate in seamlessly). */
+                <div className="flex min-w-0 items-center gap-2">
+                  <h1
+                    key={conversationTitle ?? "new"}
+                    className="title-reveal font-display truncate text-[17px] leading-tight font-medium tracking-tight sm:text-lg"
+                  >
+                    {conversationTitle || "New conversation"}
+                  </h1>
+                  {currentHiddenConversation && (
+                    <span className="border-border bg-muted/80 text-muted-foreground inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium">
+                      <EyeOff className="h-2.5 w-2.5" aria-hidden />
+                      Hidden
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
+            {activeProject && <ProjectHeaderActions project={activeProject} />}
 
             {/* THE ONE HEADER OPTION (user directive 2026-10-21): every other
                 chat-header button collapsed into a single ⋮ control that
@@ -503,6 +542,16 @@ export function ChatWorkspace() {
                     <span className="flex-1">Export conversation</span>
                   </DropdownMenuItem>
                 )}
+                {/* Move conversation to a project (or back to general chats). */}
+                {currentConversationId && !isTemporaryMode && (
+                  <DropdownMenuItem
+                    onClick={() => setMoveProjectOpen(true)}
+                    className="gap-2.5"
+                  >
+                    <FolderInput className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="flex-1">Move to project</span>
+                  </DropdownMenuItem>
+                )}
                 {/* Hide / Unhide conversation (for saved non-temporary chats). */}
                 {currentConversationId && !isTemporaryMode && (
                   <DropdownMenuItem
@@ -524,6 +573,27 @@ export function ChatWorkspace() {
                         <span className="flex-1">Hide Chat</span>
                       </>
                     )}
+                  </DropdownMenuItem>
+                )}
+                {/* Close / discard Temporary Chat from the header menu. */}
+                {isTemporaryMode && (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      const runningTemp = Boolean(
+                        useChatStore.getState().isStreaming ||
+                          (currentConversationId &&
+                            executionHub.getFor(currentConversationId)?.status === "running"),
+                      );
+                      if (shouldProtectTemporaryDiscard(runningTemp)) {
+                        toast.message("Stop the active temporary execution before discarding this chat.");
+                        return;
+                      }
+                      void discardTemporaryConversation(currentConversationId);
+                    }}
+                    className="gap-2.5"
+                  >
+                    <X className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="flex-1">Close Temporary Chat</span>
                   </DropdownMenuItem>
                 )}
                 {/* Import chat from Markdown, PDF, DOCX, TXT, or JSON. */}
@@ -586,11 +656,6 @@ export function ChatWorkspace() {
             </DropdownMenu>
           </div>
         </div>
-        {/* PROJECT CHROME (PRD §6.2): the persistent project identity bar —
-            icon, name, live activity dot, Chat History / settings / back-to-
-            general — shown only while a project workspace is open. The drawer
-            is a portal dialog, mounted alongside. */}
-        {activeProject && <ProjectChrome project={activeProject} />}
         <div className="min-h-0 flex-1 overflow-hidden">
           <ChatContainer />
         </div>
@@ -611,7 +676,6 @@ export function ChatWorkspace() {
         defaultWidth={380}
         minWidth={300}
         maxWidth={640}
-        sheetCloseButton
         sheetClassName="w-[88vw] max-w-sm"
       >
         <KnowledgeBasePanel />
@@ -627,7 +691,6 @@ export function ChatWorkspace() {
         defaultWidth={360}
         minWidth={280}
         maxWidth={640}
-        sheetCloseButton
         sheetClassName="w-[90vw] max-w-sm"
       >
         <PlatformsSidebar />
@@ -642,7 +705,6 @@ export function ChatWorkspace() {
         defaultWidth={320}
         minWidth={240}
         maxWidth={600}
-        sheetCloseButton
         sheetClassName="w-[85vw] max-w-sm"
       >
         <FileSidebar />
@@ -703,6 +765,15 @@ export function ChatWorkspace() {
         conversationId={currentConversationId}
         open={exportOpen}
         onOpenChange={setExportOpen}
+      />
+
+      {/* Move conversation to project dialog (top-bar entry point). */}
+      <MoveToProjectDialog
+        open={moveProjectOpen}
+        onOpenChange={setMoveProjectOpen}
+        conversationId={currentConversationId}
+        conversationTitle={conversationTitle}
+        currentProjectId={currentConversation?.project_id ?? activeProject?.id ?? null}
       />
 
       {/* Project chat-history drawer (PRD §6) — a portal dialog; renders

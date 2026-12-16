@@ -57,6 +57,7 @@ import {
   ArrowLeft,
   Bot,
   Clock3,
+  FolderInput,
   Hash,
   Loader2,
   MessageSquare,
@@ -111,6 +112,7 @@ import {
   getLastProjectConversation,
 } from "./project-identity";
 import { useProjectConversations } from "./project-conversations";
+import { MoveToProjectDialog } from "./move-to-project-dialog";
 
 // ---------------------------------------------------------------------------
 // Date grouping (drawer-flavored: Today / Yesterday / Earlier)
@@ -145,6 +147,7 @@ interface DrawerRowProps {
   onRename: (id: string, title: string) => void;
   onDelete: (conv: Conversation) => void;
   onTogglePin: (id: string) => void;
+  onMoveToProject: (conv: Conversation) => void;
 }
 
 const DrawerRow = memo(function DrawerRow({
@@ -156,6 +159,7 @@ const DrawerRow = memo(function DrawerRow({
   onRename,
   onDelete,
   onTogglePin,
+  onMoveToProject,
 }: DrawerRowProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editTitle, setEditTitle] = useState(conversation.title || "");
@@ -241,6 +245,9 @@ const DrawerRow = memo(function DrawerRow({
                   <Pin className="h-4 w-4" aria-hidden /> Pin
                 </>
               )}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => onMoveToProject(conversation)}>
+              <FolderInput className="h-4 w-4" aria-hidden /> Move to project
             </DropdownMenuItem>
             <DropdownMenuItem
               className="text-destructive focus:text-destructive"
@@ -552,6 +559,7 @@ function DrawerPortalBody({
   const [visibleCount, setVisibleCount] = useState(LAZY_PAGE);
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<Conversation | null>(null);
+  const [movingConv, setMovingConv] = useState<Conversation | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   // Focus the panel on open; trap Tab; Escape closes.
@@ -917,6 +925,7 @@ function DrawerPortalBody({
                         onRename={handleRename}
                         onDelete={setDeleting}
                         onTogglePin={handleTogglePin}
+                        onMoveToProject={setMovingConv}
                       />
                     ))}
                   </div>
@@ -942,6 +951,7 @@ function DrawerPortalBody({
                           onRename={handleRename}
                           onDelete={setDeleting}
                           onTogglePin={handleTogglePin}
+                          onMoveToProject={setMovingConv}
                         />
                       ))}
                     </div>
@@ -1069,6 +1079,16 @@ function DrawerPortalBody({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <MoveToProjectDialog
+        open={movingConv !== null}
+        onOpenChange={(o) => {
+          if (!o) setMovingConv(null);
+        }}
+        conversationId={movingConv?.id ?? null}
+        conversationTitle={movingConv?.title}
+        currentProjectId={movingConv?.project_id ?? project.id}
+        onMoved={() => reload()}
+      />
     </>,
     document.body,
   );

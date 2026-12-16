@@ -481,6 +481,42 @@ export const conversationService = {
   },
 
   /**
+   * Move an existing saved (non-temporary) conversation into a project
+   * (`projectId`) or back to general chats (`null`), keeping Dexie and the
+   * message search index synchronized.
+   */
+  async moveToProject(
+    id: string,
+    projectId: string | null,
+  ): Promise<{ previousProjectId: string | null; conversation: Conversation } | null> {
+    const existing = await db.conversations.get(id);
+    if (!existing || existing.is_temporary) return null;
+    const previousProjectId = existing.project_id ?? null;
+    const nextProjectId = projectId?.trim() || null;
+    const ts = nowISO();
+    await db.conversations.update(id, {
+      project_id: nextProjectId,
+      updated_at: ts,
+    });
+    try {
+      await db.message_search_index
+        .where("conversation_id")
+        .equals(id)
+        .modify({ project_id: nextProjectId, updated_at: ts });
+    } catch {
+      // Index project_id propagation is best-effort.
+    }
+    return {
+      previousProjectId,
+      conversation: toConversation({
+        ...existing,
+        project_id: nextProjectId,
+        updated_at: ts,
+      }),
+    };
+  },
+
+  /**
    * Discard a Temporary Chat completely: removes its conversation row,
    * messages, tool calls, ratings, charts, attachment registry rows, shares,
    * and any search index entries so it never lingers or converts to permanent.

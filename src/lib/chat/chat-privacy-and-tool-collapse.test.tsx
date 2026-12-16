@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import React from "react";
 import { db } from "@/lib/db";
 import { conversationService } from "@/lib/services";
+import { createProject } from "@/lib/projects/service";
 import { searchChats } from "@/lib/search/search";
 import { indexConversationMessages } from "@/lib/search/indexer";
 import { useConversationStore } from "@/stores/conversation-store";
@@ -19,10 +22,16 @@ import {
   isPrivateKeyboardChat,
   shouldProtectTemporaryDiscard,
 } from "./privacy";
+import { AutoFadingPrivacyNotice } from "@/components/chat/chat-container";
 import { ChatInput } from "@/components/chat/chat-input";
 import { HiddenChatsDialog } from "@/components/chat/hidden-chats-dialog";
 import { ToolCallCard } from "@/components/chat/tool-call-card";
-import type { ToolCall } from "@/types";
+import {
+  ProjectHeaderActions,
+  ProjectHeaderBackButton,
+  ProjectHeaderSubheader,
+} from "@/components/projects/project-chrome";
+import type { Project, ToolCall } from "@/types";
 
 vi.mock("@/hooks/use-data", () => ({
   useProviders: () => ({ providers: [] }),
@@ -283,5 +292,143 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     useToolDisplayStore.getState().setMode("simple");
     render(<ToolCallCard toolCall={webSearchCompleted} />);
     expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("moves an existing conversation into a project and back to general chats while blocking temporary chats", async () => {
+    await db.projects.clear();
+    const project = await createProject({
+      user_id: USER_ID,
+      name: "Launch Plan",
+      goal: "Ship release notes safely",
+    });
+    const conv = await conversationService.create(USER_ID, "Release Readiness");
+    await conversationService.addMessage(conv.id, USER_ID, {
+      role: "user",
+      content: "Check rollout metrics",
+    });
+    await indexConversationMessages(conv.id);
+
+    const movedTo = await conversationService.moveToProject(conv.id, project.id);
+    expect(movedTo?.previousProjectId).toBeNull();
+    expect(movedTo?.conversation.project_id).toBe(project.id);
+    expect((await db.conversations.get(conv.id))?.project_id).toBe(project.id);
+    const indexRowsAfterMove = await db.message_search_index
+      .where("conversation_id")
+      .equals(conv.id)
+      .toArray();
+    expect(indexRowsAfterMove.every((r) => r.project_id === project.id)).toBe(true);
+
+    const movedBack = await conversationService.moveToProject(conv.id, null);
+    expect(movedBack?.previousProjectId).toBe(project.id);
+    expect(movedBack?.conversation.project_id ?? null).toBeNull();
+
+    const tempConv = await conversationService.create(USER_ID, "Temp", undefined, {
+      isTemporary: true,
+    });
+    expect(await conversationService.moveToProject(tempConv.id, project.id)).toBeNull();
+  });
+
+  it("renders AutoFadingPrivacyNotice as a spaced borderless strip that fades out automatically", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(
+        <AutoFadingPrivacyNotice privacyMode="hidden" onUnhideChat={vi.fn()} fadeDelayMs={3200} />,
+      );
+      const notice = screen.getByTestId("privacy-auto-notice");
+      expect(notice.getAttribute("data-faded")).toBe("false");
+      expect(notice.textContent).toContain("Hidden Chat · Kept out of regular history");
+      expect(notice.className).not.toContain("rounded-");
+      expect(notice.className).toContain("border-b");
+
+      act(() => {
+        vi.advanceTimersByTime(3250);
+      });
+      expect(notice.getAttribute("data-faded")).toBe("true");
+      expect(notice.getAttribute("aria-hidden")).toBe("true");
+
+      rerender(
+        <AutoFadingPrivacyNotice
+          key="temp"
+          privacyMode="temporary"
+          onCloseTemporaryChat={vi.fn()}
+          fadeDelayMs={3200}
+        />,
+      );
+      const tempNotice = screen.getByTestId("privacy-auto-notice");
+      expect(tempNotice.textContent).toContain("Temporary Chat · Not saved to history");
+      expect(tempNotice.getAttribute("data-faded")).toBe("false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("integrates project subheader & actions inside chat header without direct Hidden Chats button in sidebar or mobile KB overlaps", () => {
+    const sampleProject: Project = {
+      id: "proj_hdr_1",
+      user_id: USER_ID,
+      name: "Onyx Research",
+      description: null,
+      goal: "Verify header layout",
+      instructions: "",
+      instructions_history: [],
+      icon: "folder",
+      accent_color: "#D97757",
+      memory_settings: {
+        enabled: true,
+        cross_chat_retrieval: true,
+        automatic_updates: true,
+        context_budget_chars: 4000,
+      },
+      model_preferences: { preferred_model: null },
+      resources: [],
+      is_archived: false,
+      pinned: false,
+      sort_order: 0,
+      last_activity_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    render(
+      <div>
+        <ProjectHeaderBackButton />
+        <ProjectHeaderSubheader project={sampleProject} projectActive />
+        <ProjectHeaderActions project={sampleProject} />
+      </div>,
+    );
+    expect(screen.getByText("Onyx Research")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Back to general chats" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open Onyx Research chat history" })).toBeTruthy();
+
+    const sidebarSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/conversation-sidebar.tsx"),
+      "utf8",
+    );
+    const cmdPaletteSrc = readFileSync(
+      join(process.cwd(), "src/components/layout/command-palette.tsx"),
+      "utf8",
+    );
+    const agentSettingsSrc = readFileSync(
+      join(process.cwd(), "src/components/settings/section-agent-settings.tsx"),
+      "utf8",
+    );
+    const workspaceSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/chat-workspace.tsx"),
+      "utf8",
+    );
+    const kbPanelSrc = readFileSync(
+      join(process.cwd(), "src/components/knowledge-base/kb-panel.tsx"),
+      "utf8",
+    );
+
+    expect(sidebarSrc).not.toContain(">Hidden Chats<");
+    expect(sidebarSrc).toContain("Move to project");
+    expect(cmdPaletteSrc).toContain("Open hidden chats");
+    expect(agentSettingsSrc).toContain("Manage Hidden Chats");
+    expect(workspaceSrc).toContain("<ProjectHeaderSubheader");
+    expect(workspaceSrc).not.toContain("<ProjectChrome");
+    expect(kbPanelSrc).toContain("useMobilePanelClose()");
+    expect(kbPanelSrc).toContain("grid h-auto min-h-9 w-full grid-cols-2");
+    expect(kbPanelSrc).toContain("flex min-w-0 w-full cursor-pointer flex-col items-start");
   });
 });

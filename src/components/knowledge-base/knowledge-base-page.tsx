@@ -299,10 +299,10 @@ export function KnowledgeBasePage() {
             <StorageStrip itemCount={allItems.length} usage={usage} spaceCount={spaceCount} />
 
             <Tabs value={view} onValueChange={(v) => setView(v as typeof view)}>
-              <TabsList className="h-10 inline-flex w-auto gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
+              <TabsList className="inline-flex h-auto min-h-10 w-auto items-stretch gap-1 rounded-full border-0 bg-foreground/[0.05] p-1">
                 <TabsTrigger
                   value="knowledge"
-                  className="gap-1.5 rounded-full px-4 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                  className="h-auto min-h-8 gap-1.5 rounded-full px-4 py-1.5 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
                 >
                   <LibraryBig aria-hidden className="h-4 w-4" />
                   Knowledge
@@ -312,7 +312,7 @@ export function KnowledgeBasePage() {
                 </TabsTrigger>
                 <TabsTrigger
                   value="files"
-                  className="gap-1.5 rounded-full px-4 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
+                  className="h-auto min-h-8 gap-1.5 rounded-full px-4 py-1.5 text-[12.5px] font-medium data-[state=active]:bg-card data-[state=active]:shadow-sm"
                 >
                   <Paperclip aria-hidden className="h-4 w-4" />
                   Files
@@ -490,7 +490,7 @@ function KnowledgeItemCard({
           type="button"
           onClick={() => onOpen(item)}
           aria-label={`Open “${item.title}”`}
-          className="min-w-0 flex w-full cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+          className="no-glass min-w-0 flex w-full cursor-pointer rounded-md text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
         >
           <h3 className="flex items-center gap-1.5 truncate text-[15px] font-semibold text-foreground">
             <span className="truncate">{item.title}</span>

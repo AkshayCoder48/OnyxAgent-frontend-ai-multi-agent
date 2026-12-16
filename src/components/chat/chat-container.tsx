@@ -1095,6 +1095,94 @@ interface ChatUIProps {
   onUnhideChat?: () => void;
 }
 
+export function AutoFadingPrivacyNotice({
+  privacyMode,
+  onCloseTemporaryChat,
+  onUnhideChat,
+  fadeDelayMs = 3200,
+}: {
+  privacyMode: Exclude<ChatPrivacyMode, "normal">;
+  onCloseTemporaryChat?: () => void;
+  onUnhideChat?: () => void;
+  fadeDelayMs?: number;
+}) {
+  const [faded, setFaded] = useState(false);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setFaded(true), fadeDelayMs);
+    return () => window.clearTimeout(t);
+  }, [privacyMode, fadeDelayMs]);
+
+  const isTemp = privacyMode === "temporary";
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-hidden={faded}
+      data-testid="privacy-auto-notice"
+      data-faded={faded ? "true" : "false"}
+      className={cn(
+        "flex items-center justify-between gap-3 border-b border-border/35 px-3 text-xs text-muted-foreground transition-all duration-500 ease-out",
+        faded
+          ? "pointer-events-none max-h-0 overflow-hidden border-b-0 py-0 opacity-0"
+          : "max-h-12 py-1.5 opacity-100",
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        {isTemp ? (
+          <MessageSquareDashed className="text-primary/80 h-3.5 w-3.5 shrink-0" aria-hidden />
+        ) : (
+          <EyeOff className="text-primary/80 h-3.5 w-3.5 shrink-0" aria-hidden />
+        )}
+        <p className="truncate">
+          <span className="font-medium text-foreground/90">
+            {isTemp ? "Temporary Chat" : "Hidden Chat"}
+          </span>
+          <span className="text-muted-foreground/85">
+            {isTemp
+              ? " · Not saved to history · Private keyboard on"
+              : " · Kept out of regular history · Private keyboard on"}
+          </span>
+        </p>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {isTemp && onCloseTemporaryChat && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={onCloseTemporaryChat}
+            className="h-6 px-2 text-[11px] font-medium"
+          >
+            Exit
+          </Button>
+        )}
+        {!isTemp && onUnhideChat && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={onUnhideChat}
+            className="h-6 px-2 text-[11px] font-medium"
+          >
+            <Eye className="mr-1 h-3 w-3" aria-hidden />
+            Unhide
+          </Button>
+        )}
+        <button
+          type="button"
+          onClick={() => setFaded(true)}
+          aria-label="Dismiss privacy notice"
+          className="hover:bg-foreground/8 inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground"
+        >
+          <X className="h-3 w-3" aria-hidden />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function ChatUI({
   messages,
   onLoadEarlier,
@@ -1189,62 +1277,15 @@ function ChatUI({
           companion is the INLINE cursor riding the response stream
           (CompanionCursor in markdown-content) — no floating pet. */}
       <div className="mx-auto flex h-full w-full max-w-[760px] min-w-0 flex-1 flex-col">
-        {/* Temporary Chat / Hidden Chat indicator banner */}
-        {privacyMode === "temporary" && (
-          <div
-            data-testid="temporary-chat-banner"
-            className="border-primary/25 bg-primary/[0.06] mx-2 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs sm:mx-4"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <MessageSquareDashed className="text-primary h-4 w-4 shrink-0" aria-hidden />
-              <div className="min-w-0">
-                <span className="text-foreground font-medium">Temporary Chat</span>
-                <span className="text-muted-foreground ml-1.5">
-                  Not saved to regular history or Hidden Chats. Private keyboard enabled.
-                </span>
-              </div>
-            </div>
-            {onCloseTemporaryChat && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={onCloseTemporaryChat}
-                className="text-muted-foreground hover:text-foreground h-7 shrink-0 gap-1 rounded-lg px-2 text-xs"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden />
-                <span>Close</span>
-              </Button>
-            )}
-          </div>
-        )}
-        {privacyMode === "hidden" && (
-          <div
-            data-testid="hidden-chat-banner"
-            className="border-border/80 bg-muted/45 mx-2 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs sm:mx-4"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <EyeOff className="text-muted-foreground h-4 w-4 shrink-0" aria-hidden />
-              <div className="min-w-0">
-                <span className="text-foreground font-medium">Hidden Chat</span>
-                <span className="text-muted-foreground ml-1.5">
-                  Hidden from regular history · Private keyboard enabled.
-                </span>
-              </div>
-            </div>
-            {onUnhideChat && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={onUnhideChat}
-                className="text-muted-foreground hover:text-foreground h-7 shrink-0 gap-1 rounded-lg px-2 text-xs"
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden />
-                <span>Unhide</span>
-              </Button>
-            )}
-          </div>
+        {/* Auto-fading inline notice for Temporary / Hidden Chats (lightweight
+            whisper strip, no persistent bulky rounded box). */}
+        {(privacyMode === "temporary" || privacyMode === "hidden") && (
+          <AutoFadingPrivacyNotice
+            key={`${privacyMode}:${conversationId ?? "new"}`}
+            privacyMode={privacyMode}
+            onCloseTemporaryChat={onCloseTemporaryChat}
+            onUnhideChat={onUnhideChat}
+          />
         )}
         {/* Relative wrapper hosts BOTH the scroll area (absolute, full
             height — the chat runs UNDER the composer) and the composer

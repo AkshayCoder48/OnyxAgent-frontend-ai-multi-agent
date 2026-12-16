@@ -23,6 +23,7 @@ import {
   ChevronRight,
   Download,
   EyeOff,
+  FolderInput,
   LibraryBig,
   MessageSquare,
   MessageSquareDashed,
@@ -40,11 +41,13 @@ import type { Conversation } from "@/types";
 import {
   CONVERSATIONS_CHANGED_EVENT,
   OPEN_CONVERSATION_EVENT,
+  OPEN_HIDDEN_CHATS_EVENT,
 } from "@/lib/chat-events";
 import { ShareDialog } from "./share-dialog";
 import { RunningExecutionsSection } from "./running-executions";
 import { HiddenChatsDialog } from "./hidden-chats-dialog";
 import { ExportDialog } from "@/components/export/export-dialog";
+import { MoveToProjectDialog } from "@/components/projects/move-to-project-dialog";
 import { ProjectSection, useGeneralConversations } from "@/components/projects/project-section";
 // SEMANTIC SEARCH (Task 2-b) — the "Search all messages" affordance opens the
 // global hybrid-search dialog; delete/rename propagate to the message index.
@@ -113,6 +116,7 @@ interface ConversationItemProps {
   onArchive: (id: string) => void;
   onUnarchive: (id: string) => void;
   onHide: (id: string) => void;
+  onMoveToProject: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onShare: (id: string) => void;
   onExport: (id: string) => void;
@@ -126,6 +130,7 @@ const ConversationItem = memo(function ConversationItem({
   onArchive,
   onUnarchive,
   onHide,
+  onMoveToProject,
   onRename,
   onShare,
   onExport,
@@ -180,7 +185,7 @@ const ConversationItem = memo(function ConversationItem({
       return;
     }
     const MENU_W = 176; // w-44
-    const MENU_H = 312; // 6 items ≈ 6×48 + padding
+    const MENU_H = 360; // 7 items ≈ 7×48 + padding
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let left = rect.right - MENU_W;
@@ -232,6 +237,7 @@ const ConversationItem = memo(function ConversationItem({
   }> = conversation.is_archived
     ? [
         { key: "rename", icon: Pencil, label: t("rename"), run: () => setIsEditing(true) },
+        { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
         { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
@@ -240,6 +246,7 @@ const ConversationItem = memo(function ConversationItem({
       ]
     : [
         { key: "rename", icon: Pencil, label: t("rename"), run: () => setIsEditing(true) },
+        { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
         { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
@@ -424,6 +431,7 @@ const ConversationList = memo(function ConversationList({
   const [view, setView] = useState<ConversationView>("active");
   const [shareConversationId, setShareConversationId] = useState<string | null>(null);
   const [exportConversationId, setExportConversationId] = useState<string | null>(null);
+  const [moveProjectId, setMoveProjectId] = useState<string | null>(null);
   const [hiddenOpen, setHiddenOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [importingChat, setImportingChat] = useState(false);
@@ -431,6 +439,12 @@ const ConversationList = memo(function ConversationList({
   const queryClient = useQueryClient();
   // SEMANTIC SEARCH (Task 2-b): opens the global message-content search dialog.
   const openGlobalSearch = useGlobalSearchStore((s) => s.openDialog);
+
+  useEffect(() => {
+    const onOpenHidden = () => setHiddenOpen(true);
+    window.addEventListener(OPEN_HIDDEN_CHATS_EVENT, onOpenHidden);
+    return () => window.removeEventListener(OPEN_HIDDEN_CHATS_EVENT, onOpenHidden);
+  }, []);
 
   const handleImportChatFile = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -515,6 +529,11 @@ const ConversationList = memo(function ConversationList({
   // the SAME references — the row threads its own conversation.id through.
   const handleShare = useCallback((id: string) => setShareConversationId(id), []);
   const handleExport = useCallback((id: string) => setExportConversationId(id), []);
+  const handleMoveToProject = useCallback((id: string) => setMoveProjectId(id), []);
+  const moveTargetConv = useMemo(
+    () => (moveProjectId ? all.find((c) => c.id === moveProjectId) ?? null : null),
+    [all, moveProjectId],
+  );
 
   const handleNewChat = () => {
     onNewChat();
@@ -625,7 +644,7 @@ const ConversationList = memo(function ConversationList({
         </div>
       </div>
 
-      <div className="space-y-1.5 px-3 pb-2">
+      <div className="px-3 pb-2">
         <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
           <ViewTab
             label="Active"
@@ -640,23 +659,6 @@ const ConversationList = memo(function ConversationList({
             onClick={() => setView("archived")}
           />
         </div>
-        {/* Dedicated Hidden Chats entry inside chat management */}
-        <button
-          type="button"
-          onClick={() => setHiddenOpen(true)}
-          className="border-border/60 bg-background/70 text-muted-foreground hover:bg-accent/70 hover:text-foreground flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
-          aria-label="Open Hidden Chats"
-        >
-          <span className="inline-flex items-center gap-2">
-            <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden />
-            <span>Hidden Chats</span>
-          </span>
-          {hiddenConversations.length > 0 && (
-            <span className="bg-muted text-foreground/75 rounded-md px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
-              {hiddenConversations.length}
-            </span>
-          )}
-        </button>
       </div>
 
       <div
@@ -731,6 +733,7 @@ const ConversationList = memo(function ConversationList({
                         onArchive={onArchive}
                         onUnarchive={onUnarchive}
                         onHide={onHide}
+                        onMoveToProject={handleMoveToProject}
                         onRename={onRename}
                         onShare={handleShare}
                         onExport={handleExport}
@@ -751,6 +754,15 @@ const ConversationList = memo(function ConversationList({
         onSelect={handleSelect}
         onUnhide={onUnhide}
         onDelete={onDelete}
+      />
+      <MoveToProjectDialog
+        open={!!moveProjectId}
+        onOpenChange={(open) => {
+          if (!open) setMoveProjectId(null);
+        }}
+        conversationId={moveProjectId}
+        conversationTitle={moveTargetConv?.title}
+        currentProjectId={moveTargetConv?.project_id ?? null}
       />
       {shareConversationId && (
         <ShareDialog

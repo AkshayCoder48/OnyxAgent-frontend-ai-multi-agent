@@ -37,7 +37,7 @@
    ALL pointers: `position: relative` is layout-neutral without the glint
    and keeps absolutely-positioned children anchored identically.) */
 :root:not(.exp-glass)
-  button:not(.absolute):not(.fixed):not(.sticky):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip) {
+  button:not([role="tab"]):not(.no-glass):not(.absolute):not(.fixed):not(.sticky):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip) {
   position: relative;
 }
 
@@ -47,7 +47,7 @@
    Hover-capable pointers only. */
 @media (hover: hover) and (pointer: fine) {
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip)::before {
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip)::before {
     content: "";
     position: absolute;
     inset: 0;
@@ -74,9 +74,9 @@
   }
 
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):hover::before,
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):hover::before,
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):focus-visible::before {
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):focus-visible::before {
     opacity: 1;
     background-position: 100% 0;
   }
@@ -85,13 +85,13 @@
 /* Reduced motion — no sweep at all. */
 @media (prefers-reduced-motion: reduce) {
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip)::before,
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip)::before,
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):hover::before,
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):hover::before,
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):focus-visible::before,
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):focus-visible::before,
   :root:not(.exp-glass)
-    button:not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):active::before {
+    button:not([role="tab"]):not(.no-glass):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):active::before {
     opacity: 0;
     transition: none;
   }

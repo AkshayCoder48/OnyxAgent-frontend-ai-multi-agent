@@ -31,11 +31,13 @@ import {
   RefreshCw,
   Search,
   SearchX,
+  X,
   XCircle,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useMobilePanelClose } from "@/components/chat/docked-panel";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -359,6 +361,8 @@ export function PlatformsSidebar() {
 
   // ── render ──────────────────────────────────────────────────────────────
 
+  const closeMobilePanel = useMobilePanelClose();
+
   return (
     <div className="bg-card flex h-full min-h-0 flex-col" aria-label="Composio platforms">
       {/* Header */}
@@ -373,17 +377,32 @@ export function PlatformsSidebar() {
               </span>
             )}
           </h3>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void handleRefresh()}
-            disabled={catalogLoading}
-            className="h-8 w-8 p-0"
-            title="Refresh platforms"
-            aria-label="Refresh platforms"
-          >
-            <RefreshCw className={cn("h-4 w-4", catalogLoading && "animate-spin")} />
-          </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void handleRefresh()}
+              disabled={catalogLoading}
+              className="h-8 w-8 p-0"
+              title="Refresh platforms"
+              aria-label="Refresh platforms"
+            >
+              <RefreshCw className={cn("h-4 w-4", catalogLoading && "animate-spin")} />
+            </Button>
+            {closeMobilePanel && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={closeMobilePanel}
+                className="text-muted-foreground hover:text-foreground h-8 w-8 p-0 md:hidden"
+                title="Close Platforms"
+                aria-label="Close Platforms"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            )}
+          </div>
         </div>
 
         {/* Search (server-side) */}

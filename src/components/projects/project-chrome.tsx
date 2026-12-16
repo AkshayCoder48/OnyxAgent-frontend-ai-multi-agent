@@ -29,21 +29,126 @@ import { useProjectConversations, resetToNewChatState } from "./project-conversa
 import { CreateProjectDialog } from "./create-project-dialog";
 import type { Project } from "@/types";
 
+export function useProjectActivity(projectId: string | null) {
+  const running = useRunningExecutions();
+  const { conversations } = useProjectConversations(projectId);
+  return useMemo(() => {
+    if (!projectId || running.length === 0) return false;
+    const ids = new Set(conversations.map((c) => c.id));
+    return running.some((e) => e.conversationId != null && ids.has(e.conversationId));
+  }, [projectId, running, conversations]);
+}
+
+export function ProjectHeaderBackButton() {
+  const closeProject = useProjectsStore((s) => s.closeProject);
+  const handleBackToGeneral = () => {
+    closeProject();
+    resetToNewChatState();
+  };
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      onClick={handleBackToGeneral}
+      className="text-muted-foreground hover:text-foreground h-8 w-8 shrink-0 rounded-lg p-0"
+      title="Back to general chats"
+      aria-label="Back to general chats"
+    >
+      <ArrowLeft className="h-4 w-4" aria-hidden />
+    </Button>
+  );
+}
+
+export function ProjectHeaderSubheader({
+  project,
+  projectActive,
+}: {
+  project: Project;
+  projectActive: boolean;
+}) {
+  const accent = normalizeAccent(project.accent_color);
+  const reduceMotion = useReducedMotion();
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 leading-none">
+      <ProjectGlyph
+        iconKey={project.icon}
+        accent={project.accent_color}
+        size={15}
+        className="shrink-0 rounded-[4px]"
+      />
+      <span
+        className="truncate text-[11px] font-semibold tracking-tight"
+        style={{ color: accent }}
+      >
+        {project.name}
+      </span>
+      <span
+        className={cn(
+          "flex shrink-0 items-center gap-1 text-[10px] font-medium",
+          !projectActive && "sr-only",
+        )}
+        style={{ color: accent }}
+        role="status"
+        aria-label={projectActive ? "Agent working in this project" : undefined}
+      >
+        <span
+          aria-hidden
+          className={cn(
+            "inline-block h-1.5 w-1.5 rounded-full",
+            projectActive && !reduceMotion && "animate-pulse",
+          )}
+          style={{ backgroundColor: accent }}
+        />
+        {projectActive && <span className="hidden sm:inline">active</span>}
+      </span>
+    </div>
+  );
+}
+
+export function ProjectHeaderActions({ project }: { project: Project }) {
+  const setHistoryDrawerOpen = useProjectsStore((s) => s.setHistoryDrawerOpen);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const accent = normalizeAccent(project.accent_color);
+
+  return (
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => setHistoryDrawerOpen(true)}
+        className="h-8 shrink-0 gap-1.5 rounded-lg px-2 text-xs sm:px-2.5"
+        style={{ color: accent }}
+        title="Project chat history"
+        aria-label={`Open ${project.name} chat history`}
+        aria-expanded={false}
+      >
+        <History className="h-4 w-4" aria-hidden />
+        <span className="hidden sm:inline">Chat History</span>
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => setSettingsOpen(true)}
+        className="text-muted-foreground hover:text-foreground h-8 w-8 shrink-0 rounded-lg p-0"
+        title="Project settings"
+        aria-label={`Open ${project.name} settings`}
+      >
+        <Settings2 className="h-4 w-4" aria-hidden />
+      </Button>
+      <CreateProjectDialog open={settingsOpen} onOpenChange={setSettingsOpen} project={project} />
+    </>
+  );
+}
+
 export function ProjectChrome({ project }: { project: Project }) {
   const closeProject = useProjectsStore((s) => s.closeProject);
   const setHistoryDrawerOpen = useProjectsStore((s) => s.setHistoryDrawerOpen);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // REAL activity: a running execution whose conversation belongs to this
-  // project. (RunningExecutionsSection in the sidebar uses the same source.)
-  const running = useRunningExecutions();
-  const { conversations } = useProjectConversations(project.id);
-  const projectActive = useMemo(() => {
-    if (running.length === 0) return false;
-    const ids = new Set(conversations.map((c) => c.id));
-    return running.some((e) => e.conversationId != null && ids.has(e.conversationId));
-  }, [running, conversations]);
-
+  const projectActive = useProjectActivity(project.id);
   const accent = normalizeAccent(project.accent_color);
   const reduceMotion = useReducedMotion();
 

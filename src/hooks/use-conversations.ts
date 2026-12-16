@@ -7,6 +7,11 @@ import { conversationService } from "@/lib/services";
 import { db } from "@/lib/db";
 import { executionHub } from "@/lib/agent/execution-hub";
 import { touchProjectActivity } from "@/lib/projects/service";
+import { useProjectsStore } from "@/lib/projects/store";
+import {
+  getLastProjectConversation,
+  setLastProjectConversation,
+} from "@/components/projects/project-identity";
 import { useAuthStore } from "@/stores";
 import { qk } from "@/lib/query-keys";
 import { getErrorMessage, setUrlParam } from "@/lib/utils";
@@ -594,6 +599,59 @@ export function useConversations() {
     [writeCache, writeHiddenCache, setError],
   );
 
+  const moveConversationToProject = useCallback(
+    async (id: string, projectId: string | null) => {
+      const nextProjectId = projectId?.trim() || null;
+      try {
+        const res = await conversationService.moveToProject(id, nextProjectId);
+        if (!res) {
+          toast.error("This conversation cannot be moved to a project.");
+          return null;
+        }
+        const { previousProjectId, conversation: updated } = res;
+        writeCache((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, ...updated } : c)),
+        );
+        writeHiddenCache((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, ...updated } : c)),
+        );
+        if (previousProjectId && previousProjectId !== nextProjectId) {
+          if (getLastProjectConversation(previousProjectId) === id) {
+            setLastProjectConversation(previousProjectId, null);
+          }
+        }
+        if (nextProjectId) {
+          setLastProjectConversation(nextProjectId, id);
+          try {
+            await touchProjectActivity(nextProjectId);
+          } catch {
+            // opportunistic — ignore
+          }
+        }
+        // Keep active project context in sync when moving the currently open chat.
+        if (useConversationStore.getState().currentConversationId === id) {
+          const projectStore = useProjectsStore.getState();
+          if (nextProjectId) {
+            if (projectStore.activeProjectId !== nextProjectId) {
+              projectStore.openProject(nextProjectId);
+            }
+          } else if (projectStore.activeProjectId !== null) {
+            projectStore.closeProject();
+          }
+        }
+        notifyConversationsChanged();
+        toast.success(nextProjectId ? "Chat moved to project" : "Chat moved to general history");
+        return updated;
+      } catch (err) {
+        const message = getErrorMessage(err, "Failed to move conversation");
+        setError(message);
+        toast.error(message);
+        return null;
+      }
+    },
+    [writeCache, writeHiddenCache, setError],
+  );
+
   const updateActiveKBs = useCallback(
     async (conversationId: string, kbIds: string[]) => {
       writeCache((prev) =>
@@ -652,6 +710,7 @@ export function useConversations() {
     unhideConversation,
     deleteConversation,
     renameConversation,
+    moveConversationToProject,
     startNewChat,
     startTemporaryChat,
     discardTemporaryConversation,

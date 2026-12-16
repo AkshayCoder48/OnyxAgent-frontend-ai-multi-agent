@@ -59,6 +59,7 @@ import { ExecutionLedger } from "@/lib/tools/execution-ledger";
 import {
   EvidenceRegistry,
   auditClaimsAgainstEvidence,
+  isNarratedActionWithoutTools,
 } from "@/lib/agent/evidence-integrity";
 import {
   classifyFailure,
@@ -3587,17 +3588,21 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // ordinary, reversible troubleshooting needs NO user permission.
       const passiveExit =
         sawToolActivity && isPassiveFailureResponse(roundResult.content);
+      const narratedNoTool =
+        !sawToolActivity && isNarratedActionWithoutTools(roundResult.content);
       // EVIDENCE INTEGRITY GATE (Master Engineering PRD): even when
       // sawToolActivity is FALSE, if the assistant's text claims empirical
       // operational results (GitHub search findings, HTTP 200/401/403 codes,
       // terminal command/process kills, file mutations, confirmed security
-      // leaks) without backing tool evidence, challenge before finishing!
+      // leaks, or multi-step simulated probing) without backing tool evidence,
+      // challenge before finishing!
       const evidenceFailed = !evidenceAudit.ok;
       if (
         !loopStopped &&
         !roundResult.aborted &&
         completionChallenges < 2 &&
         (evidenceFailed ||
+          narratedNoTool ||
           (sawToolActivity &&
             (!looksLikeFinalAnswer(roundResult.content) || ledgerDisagrees || passiveExit)))
       ) {
@@ -3609,7 +3614,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             attempt: completionChallenges,
             reason: evidenceFailed
               ? "verifying operational claims against real tool evidence"
-              : "verifying the task is fully complete before finishing",
+              : narratedNoTool
+                ? "requiring real tool execution instead of narration"
+                : "verifying the task is fully complete before finishing",
           },
           timestamp: nowISO(),
         });
@@ -3622,7 +3629,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           content:
             (evidenceFailed && evidenceAudit.challengePrompt
               ? `${evidenceAudit.challengePrompt}\n\n`
-              : "") +
+              : narratedNoTool
+                ? "RUNTIME ENFORCEMENT: You narrated an investigative action (e.g., testing endpoints, checking headers, pulling tokens) WITHOUT invoking any tool call. Call the real tool NOW (web_fetch, run_terminal, run_python, web_search) — never narrate simulated test steps.\n\n"
+                : "") +
             "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. " +
             `The execution ledger for this turn says: ${ledgerVerdict.completion} — ${ledgerVerdict.summary}. ` +
             (passiveExit
@@ -3651,7 +3660,21 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       let auditedContent =
         roundResult.content || lastAssistantContent || (roundResult.aborted ? "" : "");
       if (!roundResult.aborted && evidenceFailed && evidenceAudit.disclosureNotice && auditedContent) {
-        auditedContent = `${auditedContent.trim()}${evidenceAudit.disclosureNotice}`;
+        const zeroToolLead =
+          evidenceRegistry.getToolCount() === 0 &&
+          evidenceAudit.unsupportedClaims.some((u) => u.category === "ungrounded_execution_report")
+            ? "> **Unverified Response Notice:** No tools, HTTP requests, or sandbox commands executed in this turn. Any testing steps or results below are unverified.\n\n"
+            : "";
+        auditedContent = `${zeroToolLead}${auditedContent.trim()}${evidenceAudit.disclosureNotice}`;
+        if (zeroToolLead) {
+          assistantParts.unshift({
+            id: `p-evidence-lead-${Date.now()}-${round}`,
+            type: "text",
+            content: zeroToolLead.trim(),
+            round,
+            roundStartedAt: roundStartTimes[round] ?? Date.now(),
+          });
+        }
         assistantParts.push({
           id: `p-evidence-${Date.now()}-${round}`,
           type: "text",

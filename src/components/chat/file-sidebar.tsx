@@ -28,8 +28,10 @@ import {
   File as FileIcon,
   Music,
   Video,
+  X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { useMobilePanelClose } from "@/components/chat/docked-panel";
 import Link from "next/link";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -65,6 +67,24 @@ function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function MobileFilesCloseButton() {
+  const closeMobilePanel = useMobilePanelClose();
+  if (!closeMobilePanel) return null;
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="ghost"
+      onClick={closeMobilePanel}
+      className="text-muted-foreground hover:text-foreground h-8 w-8 p-0 md:hidden"
+      title="Close Files"
+      aria-label="Close Files"
+    >
+      <X className="h-4 w-4" />
+    </Button>
+  );
 }
 
 function fileExtension(name: string): string {
@@ -611,6 +631,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
             >
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
             </Button>
+            <MobileFilesCloseButton />
           </div>
         </div>
         <div className="relative">

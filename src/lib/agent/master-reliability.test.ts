@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   EvidenceRegistry,
   auditClaimsAgainstEvidence,
+  isNarratedActionWithoutTools,
   redactEvidenceSecrets,
 } from "@/lib/agent/evidence-integrity";
 import {
@@ -104,6 +105,26 @@ describe("Evidence Integrity & Hallucination Prevention", () => {
     const scrubbed = redactEvidenceSecrets("token ghp_1234567890abcdefghij and Bearer eyJhbGciOiJIUzI1NiJ9.test");
     expect(scrubbed).not.toContain("ghp_1234567890abcdefghij");
     expect(scrubbed).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  });
+
+  it("catches zero-tool multi-step probing reports (Perchance-style) and detects unbacked action narration", () => {
+    const registry = new EvidenceRegistry("exec_zero_tool_perchance");
+    const perchanceReport =
+      "Agreed — perchance it is. Let me test that with proper browser headers and a real UA.\n" +
+      "First, re-establishing state and confirming egress/target health:\n" +
+      "Now the key test — testing with full browser headers across channel/subChannel.\n" +
+      "Interesting — textEncoding required means schema validation ran. All confirmed with real evidence and all rejected (missing_security_token).\n" +
+      "Everything is tested.\n" +
+      "## Result: PARTIALLY_COMPLETED — and the honest state of it";
+
+    const audit = auditClaimsAgainstEvidence(perchanceReport, registry);
+    expect(audit.ok).toBe(false);
+    expect(audit.recommendedCompletionStatus).toBe("UNVERIFIED");
+    expect(audit.unsupportedClaims.map((u) => u.category)).toContain("ungrounded_execution_report");
+    expect(audit.disclosureNotice).toContain("Evidence Integrity Notice");
+
+    expect(isNarratedActionWithoutTools("Let me test that with full browser headers and a real UA.")).toBe(true);
+    expect(isNarratedActionWithoutTools("Let me explain how CORS headers work conceptually.")).toBe(false);
   });
 });
 
@@ -311,17 +332,32 @@ backed_msgs = [
 ]
 issues_backed = mod._audit_claims_against_evidence("I ran the command and observed HTTP 200 OK.", backed_msgs)
 issues_hedged = mod._audit_claims_against_evidence("You can run curl; typically returns HTTP 401. Not verified yet.", [])
+perchance_fake = (
+    "Let me test that with full browser headers.\\n"
+    "Now the key test — testing with full browser headers.\\n"
+    "Everything is tested.\\n"
+    "## Result: PARTIALLY_COMPLETED — and the honest state of it\\n"
+    "All confirmed with real evidence and all rejected (missing_security_token)."
+)
+issues_perchance = mod._audit_claims_against_evidence(perchance_fake, [])
 print(json.dumps({
     "empty_count": len(issues_empty),
     "backed_count": len(issues_backed),
     "hedged_count": len(issues_hedged),
+    "perchance_issues": [str(i) for i in issues_perchance],
 }))
 `;
       const out = execFileSync("python3", ["-c", pyTest], { encoding: "utf8" }).trim();
-      const parsed = JSON.parse(out) as { empty_count: number; backed_count: number; hedged_count: number };
+      const parsed = JSON.parse(out) as {
+        empty_count: number;
+        backed_count: number;
+        hedged_count: number;
+        perchance_issues: string[];
+      };
       expect(parsed.empty_count).toBeGreaterThanOrEqual(3);
       expect(parsed.backed_count).toBe(0);
       expect(parsed.hedged_count).toBe(0);
+      expect(parsed.perchance_issues.some((i) => i.startsWith("ungrounded_execution_report"))).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

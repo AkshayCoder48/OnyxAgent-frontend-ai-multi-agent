@@ -410,8 +410,8 @@ export class RecallClient {
           id,
           name: str(doc.name) ?? null,
           filename: str(doc.filename) ?? null,
-          size: num(doc.size),
-          chunks: num(doc.chunks ?? doc.chunk_count),
+          size: num(doc.size ?? doc.bytes),
+          chunks: num(doc.chunks ?? doc.chunkCount ?? doc.chunk_count),
           text: str(doc.text ?? doc.content) ?? null,
           spaceId: str(doc.space_id ?? doc.spaceId) ?? null,
           updatedAt: str(doc.updated_at ?? doc.updatedAt) ?? null,
@@ -670,7 +670,9 @@ function parseChunk(raw: unknown): RecallChunk | null {
           ? o.chunk_text
           : typeof o.body === "string"
             ? o.body
-            : "";
+            : typeof o.preview === "string"
+              ? o.preview
+              : "";
   if (!content) return null;
   const score = num(o.score);
   return {
@@ -696,8 +698,8 @@ function parseDocumentObject(raw: unknown): RecallDocument | null {
     id,
     name: str(o.name) ?? null,
     filename: str(o.filename) ?? str(o.name),
-    size: num(o.size),
-    chunks: num(o.chunks ?? o.chunk_count),
+    size: num(o.size ?? o.bytes),
+    chunks: num(o.chunks ?? o.chunkCount ?? o.chunk_count),
     text: str(o.text ?? o.content) ?? null,
     spaceId: str(o.space_id ?? o.spaceId) ?? null,
     updatedAt: str(o.updated_at ?? o.updatedAt) ?? null,
