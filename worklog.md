@@ -1370,3 +1370,21 @@ VERIFICATION (all green):
 - Shell matrix (scripts kept in this sandbox; dash = the sandbox's /bin/sh): normal → "zip" rc0; folder with spaces → "zip" rc0; unreadable member → "tar" rc0 (locked.txt skipped, fine.txt kept); empty folder → "tar" rc0; missing folder → rc42; tar archive content inspected (locked absent, fine present).
 - bunx tsc --noEmit: 132 src/ errors BEFORE == AFTER (git-stash baseline diff identical; zero new; all in untouched files, e.g. line 1587 pre-existing).
 - vitest: 1430 passed | 1 skipped (env-gated live file) across 116 files — includes the updated wiring test asserting --ignore-failed-read, `|| exit 42`, the 42→404 mapping, and last-line marker parsing.
+
+---
+Task ID: 39
+Agent: main (Z.ai Code)
+Task: User batch (16/12 7:31pm + PRD): hide-sidebar button + auto-fade banner, hidden-chats access, OnyxBase 413/chunked upload + unlimited size, KB-save always-failing, analyse_workspace PRD §3, local media toolkit PRD §2, sandbox-still-resetting, Trigger.dev architecture B (PRD §4-5).
+
+Work Log (all committed & pushed: 6f271da, 91dfe58, 805b0de, bf0d717):
+- UI: true HIDE state (distinct from rail collapse) in chat-sidebar-store (persisted) + header button + Ctrl/Cmd+B + workspace show button; AutoFadingPrivacyNotice hover/focus recall + ghost affordance; hidden-chats entry in the tabs row + rail (eye-off + count badge). 9/9 tests.
+- Zero-tool fabricated-report gates verified wired in BOTH lanes (runtime.ts + headless-agent.ts) — done by prior commits 3085455/67bd02b; 13/13 reliability tests.
+- OnyxBase 413 ROOT CAUSE: single multipart POST vs Vercel's ~4.5MB edge body cap. FIX: live chunked protocol (/api/files/upload/init|chunk|complete per live OpenAPI) in files-client.ts — ≥4MB chunked, 413 auto-fallback, abort-on-failure, maxUploadBytes honored, progress. save_file gained sandbox_path (any-size stream from the sandbox via downloadBlob). 5/5 tests.
+- KB-save always-failing: 3 classes fixed — 10s→60s ingest budget; ack-only 2xx = success (was MALFORMED_RESPONSE while the doc WAS saved); 1MB JSON cap measured in real UTF-8 bytes (was UTF-16 chars → 413 on CJK) with auto part-document splitting. 105 onyxbase tests pass.
+- analyse_workspace PRD §3: notes[] ALWAYS first (truncation-proof) + head of summary; NO direct skill listings (counts + list_skill pointer); tool names w/o descriptions; slim rows; max_files 500→200. New list_skill tool (the mandated discovery surface, .md-only rule). runtime.ts startup rule repointed. Labels: real-operation captions (use-status-caption), result-verb rules (tool-stack-summaries), display names. Contract tests rewritten.
+- Media toolkit (media_tools.ts): local_ocr, video_to_frames, video_tools (12 ops), image_tools (info/convert/process×11/compare/contact_sheet) — all LOCAL in the E2B sandbox; deps baked into e2b-template/Dockerfile (tesseract-ocr, ffmpeg, pillow) + on-demand install; outputs registered with the file manager.
+- Sandbox "still resetting": paused sandboxes were orphan-killed after >20h on a cold instance (pause-with-keepMemory IS the persistence mechanism) — now exempt.
+
+NOT DONE (next session): Trigger.dev architecture B (PRD §4-5) — it was fully removed 2026-11-15 and is a full worker/routes/models/creds-UI/handoff resurrection (see the saved continuation guide with the exact resurrection path); remaining sandbox holes (6h ONYX_EXEC_TIMEOUT_MS hard-cancel + 45-min stuck detector configurable, rotation abort on failed backup, WORKSPACE_BACKUP_* docs / OnyxBase default adapter, cold-instance exec_recover mirror); Trigger key live verification (whoami endpoint returned Unexpected Server Error; key saved to gitignored .env.local as TRIGGER_SECRET_KEY, never committed).
+
+Continuation guide for the user: download/SESSION-STATUS-2026-12-17.md (full detail).
