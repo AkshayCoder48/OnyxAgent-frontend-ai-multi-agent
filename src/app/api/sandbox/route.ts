@@ -608,9 +608,15 @@ async function killOrphanedSandboxes(knownApiKey: string): Promise<void> {
     // abandonment (serverless cold start = empty cache). Only age makes a
     // sandbox demonstrably idle-and-doomed.
     const now = Date.now();
+    // PAUSED sandboxes are NEVER orphans (user report: "the sandbox is
+    // still resetting" — pause-with-keepMemory is the WORKSPACE PERSISTENCE
+    // mechanism; killing a >20h paused sandbox destroys the only preserved
+    // copy of an agency-scale workspace). Only RUNNING unknown sandboxes
+    // older than the stale threshold are reclaimable.
     const toKill = page.filter(
       (s) =>
         (s.state as string) !== "closed" &&
+        (s.state as string) !== "paused" &&
         !localIds.has(s.sandboxId) &&
         sandboxAgeMs(s, now) > STALE_SANDBOX_KILL_AGE_MS,
     );
