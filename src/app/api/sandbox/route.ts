@@ -877,6 +877,9 @@ interface RotationResult {
   backedUp: number;
   restored: number;
   skipped?: "running-commands";
+  /** Rotation ABORTED because the backup failed — the OLD sandbox keeps
+   *  running untouched (never destroy a workspace we could not read). */
+  aborted?: "backup-failed";
 }
 
 /** True when a running sandbox process must BLOCK a rotation (killing the
@@ -1058,6 +1061,7 @@ async function performRotation(
   //    rather than killing a live workspace we couldn't read.
   let backupFiles: BackupFile[] = [];
   let backupTar: { bytes: Uint8Array<ArrayBuffer>; files: number } | null = null;
+  let backupFailed = false;
   if (oldSandbox) {
     backupTar = await backupSandboxViaTar(oldSandbox);
     if (backupTar) {
@@ -1069,10 +1073,24 @@ async function performRotation(
         backupFiles = await backupAllFilesFromSandbox(oldSandbox);
         console.log(`[sandbox] rotation: backed up ${backupFiles.length} files from ${oldSandbox.sandboxId}`);
       } catch (err) {
-        // best-effort — if backup fails, continue with empty backup
+        backupFailed = true;
         console.warn(`[sandbox] rotation: backup failed:`, err instanceof Error ? err.message : String(err));
       }
     }
+  }
+
+  // NEVER KILL A WORKSPACE WE COULD NOT READ (user directive 2026-12-17:
+  // the sandbox must never reset while work runs on it — and must never
+  // lose files). The old code "continued with an empty backup", which
+  // destroyed every file on rotation when the backup read failed. Abort
+  // instead: the OLD sandbox stays alive and untouched, and the rotation
+  // retries on a later call. An EMPTY backup (0 files, no error) is a
+  // success and rotates normally.
+  if (oldSandbox && !backupTar && backupFailed) {
+    console.warn(
+      `[sandbox] rotation ABORTED (backup failed) — old sandbox ${oldSandbox.sandboxId} keeps running; retrying on a later rotation`,
+    );
+    return { sandbox: oldSandbox, backedUp: 0, restored: 0, aborted: "backup-failed" };
   }
 
   // 3. Kill the OLD sandbox only (after the backup). Evicting the cache

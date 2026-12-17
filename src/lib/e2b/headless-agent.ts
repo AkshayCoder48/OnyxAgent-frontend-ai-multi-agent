@@ -236,7 +236,12 @@ LLM_RETRIES = 6
 # tool result) the run is a zombie — a hung main thread whose heartbeat
 # thread still beats. The heartbeat watchdog below lands an honest failure
 # at that point; the client's sustained-stall landing is the second line.
-RUN_STALL_LIMIT_SECONDS = 45 * 60
+# NEVER AUTO-STOP AI WORK (user directive 2026-12-17): mark_progress() only
+# fires on events/tool boundaries, so ONE long silent tool (a multi-hour
+# ffmpeg render, a big crawl, training) used to trip the 45-minute stall
+# watchdog and kill the whole run. 4h default (env-overridable) keeps the
+# valve for genuinely hung main threads while leaving real long work alone.
+RUN_STALL_LIMIT_SECONDS = int(os.environ.get("ONYX_RUN_STALL_LIMIT_SECONDS", 4 * 3600))
 TOOL_RESULT_MAX_CHARS = 60000
 READ_CHUNK_CHARS = 24000
 

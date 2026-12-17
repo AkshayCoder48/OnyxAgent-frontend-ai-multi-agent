@@ -311,6 +311,9 @@ async function performRotation(
        *  live process (background run / in-flight exec) is on the sandbox;
        *  the SAME sandbox id is returned untouched. */
       skipped?: string;
+      /** "backup-failed" — the server ABORTED the rotation because the
+       *  pre-kill backup could not be read; the old sandbox keeps running. */
+      aborted?: string;
     };
 
     if (data.sandboxId) {
@@ -332,6 +335,16 @@ async function performRotation(
         setStoredCreatedAt(t, Date.now());
         console.log(
           `[sandbox-rotation] server skipped rotation (${data.skipped}) — a live run keeps this sandbox; it will pause at the E2B timeout and auto-resume instead of being killed`,
+        );
+        return;
+      }
+      // ABORTED rotation (backup failed): the old sandbox is UNTOUCHED and
+      // its caches remain valid. The rotation clock is NOT re-stamped — the
+      // next tool call retries. Never destroy a workspace we could not
+      // read; never auto-stop the AI's work.
+      if (data.aborted) {
+        console.warn(
+          `[sandbox-rotation] server ABORTED rotation (${data.aborted}) — the pre-kill backup failed, so the old sandbox keeps running untouched; retrying on the next tool call`,
         );
         return;
       }

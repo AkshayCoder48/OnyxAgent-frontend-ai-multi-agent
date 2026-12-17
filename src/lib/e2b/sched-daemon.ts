@@ -130,8 +130,15 @@ LEASE_GRACE_MS = 5 * 60 * 1000        # stale heartbeat + dead pid → reclaim
 # timeouts, stuck detection, dead-lettering and the queued-job spawn under
 # the concurrency caps. All evidence-based (heartbeat + /proc), never
 # assumption-based. ──────────────────────────────────────────────────────
-EXEC_TIMEOUT_MS = int(os.environ.get("ONYX_EXEC_TIMEOUT_MS", 6 * 3600 * 1000))
-EXEC_STUCK_MS = int(os.environ.get("ONYX_EXEC_STUCK_MS", 45 * 60 * 1000))
+# NEVER AUTO-STOP AI WORK (user directive 2026-12-17: "sandbox reset can
+# never auto stop ai working, even if things run in the E2B sandbox"):
+# EXEC_TIMEOUT_MS 0 (default) = NO hard runtime cap — agency-scale jobs
+# (renders, crawls, training) run as long as they need. Set the env to a
+# positive ms value only if you explicitly want a cap. EXEC_STUCK_MS stays
+# as the wedge valve (a runner whose heartbeat AND output froze while its
+# pid lingers), now far more patient at 3h.
+EXEC_TIMEOUT_MS = int(os.environ.get("ONYX_EXEC_TIMEOUT_MS", 0))
+EXEC_STUCK_MS = int(os.environ.get("ONYX_EXEC_STUCK_MS", 3 * 60 * 60 * 1000))
 EXEC_MAX_ATTEMPTS = int(os.environ.get("ONYX_EXEC_MAX_ATTEMPTS", 2))
 CHAT_CAP_PER_USER = int(os.environ.get("ONYX_CHAT_CAP_PER_USER", 3))
 CHAT_CAP_GLOBAL = int(os.environ.get("ONYX_CHAT_CAP_GLOBAL", 6))
@@ -1004,7 +1011,7 @@ def monitor_chat_execs():
         # 3. EXECUTION TIMEOUT — running far too long for one turn.
         started = int((meta.get("state_ts") or {}).get("running")
                       or meta.get("created_at") or now_ms())
-        if now_ms() - started > EXEC_TIMEOUT_MS:
+        if EXEC_TIMEOUT_MS > 0 and now_ms() - started > EXEC_TIMEOUT_MS:
             cancel_path = exec_dir + "/cancel.flag"
             if not os.path.exists(cancel_path):
                 try:
