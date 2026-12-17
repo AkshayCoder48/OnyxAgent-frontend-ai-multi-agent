@@ -37,6 +37,7 @@ export const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 
   // ── Merged multi-function families → plain nouns ──────────────────────
   manage_skill: "Skills",
+  list_skill: "Skills",
   manage_mcp: "MCP Servers",
   manage_memory: "Memory",
   manage_env_var: "Environment Variables",

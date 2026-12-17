@@ -87,8 +87,63 @@ function toolCaption(name: string, args: Record<string, unknown> | undefined): s
     case "read_uploaded_file":
     case "list_folder":
     case "list_uploaded_files":
-    case "analyze_workspace":
       return "Working with files";
+    case "analyze_workspace":
+      return "Scanning the workspace";
+    case "list_skill":
+      return "Listing available skills";
+    case "local_ocr":
+      // PRD §3.5: describe the ACTUAL operation, per the documented
+      // example ("Extracting text from image").
+      return "Extracting text from image";
+    case "video_to_frames":
+      return "Extracting video frames";
+    case "video_tools": {
+      // Ongoing labels name the real operation, not "PROCESS".
+      const op = String(args?.operation ?? "");
+      const V: Record<string, string> = {
+        info: "Inspecting the video",
+        trim: "Trimming the video",
+        merge: "Merging videos",
+        compress: "Compressing the video",
+        convert: "Converting the video",
+        resize: "Resizing the video",
+        thumbnail: "Generating a thumbnail",
+        extract_audio: "Extracting audio",
+        remove_audio: "Removing audio",
+        add_audio: "Adding audio",
+        compare: "Comparing videos",
+        contact_sheet: "Building a contact sheet",
+      };
+      return V[op] ?? "Processing the video";
+    }
+    case "image_tools": {
+      const op = String(args?.operation ?? "");
+      const I: Record<string, string> = {
+        info: "Inspecting the image",
+        convert: "Converting the image",
+        compare: "Comparing images",
+        contact_sheet: "Building a contact sheet",
+      };
+      if (I[op]) return I[op];
+      if (op === "process") {
+        const p = String(args?.op ?? "");
+        const P: Record<string, string> = {
+          resize: "Resizing the image",
+          crop: "Cropping the image",
+          rotate: "Rotating the image",
+          flip: "Flipping the image",
+          compress: "Compressing the image",
+          thumbnail: "Generating a thumbnail",
+          strip_metadata: "Removing image metadata",
+          tile: "Tiling the image",
+          split: "Splitting the image",
+          merge: "Merging images",
+        };
+        return P[p] ?? "Processing the image";
+      }
+      return "Processing the image";
+    }
     case "create_chart":
       return "Creating a chart";
     case "preview_image":

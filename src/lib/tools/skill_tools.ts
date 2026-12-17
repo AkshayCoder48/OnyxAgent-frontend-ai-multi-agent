@@ -436,3 +436,66 @@ registerTool(
   false,
   "general",
 );
+
+// ---------------------------------------------------------------------------
+// list_skill — the PRD-mandated dedicated discovery surface.
+//
+// analyze_workspace no longer lists skills directly (PRD §3.3): it points
+// here. This tool is the ONE place the agent enumerates skills — master
+// library + user-installed, names with one-line descriptions, plus the
+// .md-only reading rule (PRD §3.2 NOTE 2).
+// ---------------------------------------------------------------------------
+
+registerTool(
+  "list_skill",
+  `List every available skill — the dedicated skill-discovery tool (analyze_workspace defers to it). Returns the master library (${MASTER_SKILLS_COUNT} skills, already installed in the sandbox at ${MASTER_LIBRARY_PATH}) PLUS the user's app-installed skills: name, one-line description, source, and the exact read_file path. Read ONLY ".md" files when inspecting skill documentation — never other formats, never bulk-read. More community skills: manage_skill action "search_marketplace".`,
+  {
+    type: "object",
+    properties: {
+      include_user_skills: {
+        type: "boolean",
+        description: "Include the user's app-installed skills (default true).",
+        default: true,
+      },
+    },
+    additionalProperties: false,
+  },
+  async (args, ctx): Promise<ToolResult> => {
+    const includeUser = (args.include_user_skills as boolean) ?? true;
+    try {
+      const userSkills = includeUser ? await skillService.list(ctx.userId) : [];
+      return {
+        success: true,
+        output: {
+          note: MASTER_LIBRARY_NOTE,
+          reading_rule:
+            'Read ONLY ".md" files when inspecting skill documentation (SKILL.md / MASTER-INDEX.md). Do not automatically read unrelated files or other formats.',
+          skills: [
+            ...MASTER_SKILLS.map((s) => compactMasterSkill(s.name, s.description)),
+            ...userSkills.map((s) => ({
+              name: s.name,
+              description: s.description,
+              source: "user" as const,
+              is_active: s.is_active,
+            })),
+          ],
+          totals: {
+            master_library: MASTER_SKILLS_COUNT,
+            user_installed: userSkills.length,
+            all: MASTER_SKILLS_COUNT + userSkills.length,
+          },
+          more_in_directory:
+            "Hundreds more community skills: manage_skill action 'search_marketplace' to browse/search, action 'install_from_marketplace' to add one.",
+        },
+      };
+    } catch (err) {
+      return {
+        success: false,
+        output: null,
+        error: `Listing skills failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  },
+  false,
+  "general",
+);

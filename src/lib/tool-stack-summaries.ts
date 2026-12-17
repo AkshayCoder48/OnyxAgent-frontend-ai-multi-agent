@@ -128,9 +128,17 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
 
   // Workspace
   analyze_workspace: rule("Analyzed", "Workspace"),
+  list_skill: rule("Listed", "Skill"),
   security_audit: rule("Ran", "Security Audit", "Security Audits"),
   push_workspace: rule("Synced", "Workspace"),
   retrieve_workspace: rule("Synced", "Workspace"),
+
+  // Local media toolkit (PRD §2) — labels describe the ACTUAL operation
+  // (never generic "PROCESS"); on_done counts come from the stack roll-up.
+  local_ocr: rule("Extracted text from", "Image", "Images"),
+  video_to_frames: rule("Extracted frames from", "Video", "Videos"),
+  video_tools: rule("Processed", "Video"),
+  image_tools: rule("Processed", "Image"),
   env_get: rule("Read", "Env Var", "Env Vars"),
   env_set: rule("Set", "Env Var", "Env Vars"),
   env_list: rule("Listed", "Env Var", "Env Vars"),

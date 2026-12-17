@@ -44,6 +44,7 @@ import "./knowledge_base";
 import "./subagents";
 import "./chat_inspect";
 import "./workspace_analysis";
+import "./media_tools";
 import "./image_preview";
 import "./ocr";
 import "./composio_tools";

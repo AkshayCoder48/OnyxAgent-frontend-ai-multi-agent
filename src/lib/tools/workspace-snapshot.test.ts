@@ -540,12 +540,13 @@ describe("tunables", () => {
 });
 
 // ---------------------------------------------------------------------------
-// End-to-end: the registered analyze_workspace tool (registration intact +
-// legacy output shape, now a superset with `meta`).
+// End-to-end: the registered analyze_workspace tool (PRD §3 contract —
+// compact output, the two mandatory notes ALWAYS first, no direct skill
+// listings, skills discovered via the list_skill tool instead).
 // ---------------------------------------------------------------------------
 
 describe("analyze_workspace tool contract", () => {
-  it("registers unchanged (orchestration, no approval) and returns the legacy shape", async () => {
+  it("registers unchanged (orchestration, no approval) and returns the compact PRD shape", async () => {
     await import("./workspace_analysis");
     const { getTool } = await import("./registry");
     const tool = getTool("analyze_workspace");
@@ -557,9 +558,15 @@ describe("analyze_workspace tool contract", () => {
 
     const result = (await tool!.handler({ max_files: 10 }, makeCtx())) as Record<string, unknown>;
 
-    // Legacy keys — all present, exact set plus the `meta` telemetry, the
-    // master skill library index (master_skill_library), the live skill
-    // directory metadata (skill_marketplace) and mcp_market.
+    // PRD §3.2: the two mandatory notes are ALWAYS the first field — before
+    // any workspace information, immune to truncation.
+    expect(Object.keys(result)[0]).toBe("notes");
+    expect(result.notes).toEqual([
+      'NOTE 1: Always discover and list available skills using the "list_skill" tool. If the tool is unavailable, add or restore it before proceeding.',
+      'NOTE 2: Read only ".md" files when inspecting skill documentation. Do not automatically read unrelated files or other file formats.',
+    ]);
+
+    // Compact shape: workspace data stays; every skill listing is GONE.
     expect(Object.keys(result).sort()).toEqual(
       [
         "available_tools",
@@ -574,6 +581,7 @@ describe("analyze_workspace tool contract", () => {
         "mcp_servers",
         "memories",
         "meta",
+        "notes",
         "skill_marketplace",
         "skills",
         "summary",
@@ -586,15 +594,39 @@ describe("analyze_workspace tool contract", () => {
     expect(result.file_count).toBe(6);
     expect(result.total_size_bytes).toBe(4096 + 548 + 1024 + 220 + 80 + 20000 + 9);
     expect(result.errors).toEqual([]); // 7 entries < max_files 10 → no truncation
-    expect((result.summary as string)).toContain("Files: 6 (1 directories");
-    expect((result.summary as string)).toContain("Node.js"); // package.json detected
-    const msl = result.master_skill_library as { count: number; path: string; index_path: string };
-    expect(msl.count).toBeGreaterThan(50); // the 55-skill master library
+    // The notes lead the summary, then the workspace picture.
+    const summary = result.summary as string;
+    expect(summary.startsWith(String((result.notes as string[])[0]))).toBe(true);
+    expect(summary).toContain(String((result.notes as string[])[1]));
+    expect(summary).toContain("Node.js"); // package.json detected
+
+    // PRD §3.3: skills are COUNTS + a discovery pointer — never listed.
+    const skills = result.skills as { user_installed: number; master_library_count: number; discover_via: string };
+    expect(skills.master_library_count).toBeGreaterThan(50);
+    expect(skills.discover_via).toContain("list_skill");
+    expect(JSON.stringify(result)).not.toContain('"source":"master_library"'); // no per-skill rows
+
+    // The master library block is metadata only — no skills array.
+    const msl = result.master_skill_library as { count: number; path: string; index_path: string; list_via: string; skills?: unknown };
+    expect(msl.count).toBeGreaterThan(50);
     expect(msl.path).toBe("/home/user/skills");
     expect(msl.index_path).toBe("/home/user/skills/MASTER-INDEX.md");
-    const sm = result.skill_marketplace as { id: string; url: string; search_action: string };
-    expect(sm.id).toBe("skillsmp"); // the live skill directory (beyond the library)
-    expect(sm.search_action).toContain("search_marketplace");
+    expect(msl.list_via).toContain("list_skill");
+    expect(msl.skills).toBeUndefined();
+
+    // Marketplace blocks are pointers.
+    const sm = result.skill_marketplace as { url: string; browse_via: string };
+    expect(sm.url).toContain("skillsmp");
+    expect(sm.browse_via).toContain("search_marketplace");
+    const mm = result.mcp_market as { count: number; list_via: string };
+    expect(mm.count).toBeGreaterThan(0);
+    expect(mm.list_via).toContain("market");
+
+    // Tools are names + categories — descriptions were the biggest bloat.
+    const tools = result.available_tools as Array<Record<string, unknown>>;
+    expect(tools.length).toBeGreaterThan(10);
+    for (const t of tools) expect(t.description).toBeUndefined();
+
     const keyFiles = result.key_files as Record<string, unknown>;
     expect(keyFiles.readme).toBe("# Demo\nHello world");
     expect(keyFiles.package_json).toBe('{"name":"demo"}');
@@ -613,5 +645,20 @@ describe("analyze_workspace tool contract", () => {
     expect(result.errors).toEqual([
       "File list truncated at 3 entries — increase max_files for full listing.",
     ]);
+    // Truncation never displaces the notes (PRD §3.2).
+    expect(Object.keys(result)[0]).toBe("notes");
+    expect((result.notes as string[]).length).toBe(2);
+  });
+
+  it("registers the list_skill discovery tool the notes mandate", async () => {
+    await import("./skill_tools");
+    const { getTool } = await import("./registry");
+    const tool = getTool("list_skill");
+    expect(tool).toBeDefined();
+    expect(tool?.requires_approval).toBe(false);
+    const out = (await tool!.handler({ include_user_skills: false }, makeCtx())) as { success: boolean; output?: { skills?: unknown[]; totals?: Record<string, number> } };
+    expect(out.success).toBe(true);
+    expect(out.output!.totals!.master_library).toBeGreaterThan(50);
+    expect(out.output!.skills!.length).toBeGreaterThan(50);
   });
 });

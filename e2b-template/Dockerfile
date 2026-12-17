@@ -70,7 +70,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     fonts-noto-color-emoji \
     fonts-noto-cjk \
+    tesseract-ocr \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
+
+# LOCAL MEDIA TOOLKIT (PRD §2, 2026-12-17): tesseract-ocr + ffmpeg bake in so
+# local_ocr / video_to_frames / video_tools / image_tools run with zero install
+# delay (the tools ALSO install on demand in sandboxes predating this
+# template). Pillow arrives with the pip block below.
 
 # Install the browser runtime, PINNED to the verified version.
 # Keep in sync with PIP_PKGS in src/lib/e2b/browser-session.ts and the pip
@@ -78,7 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # patchright FIRST (the free primary engine); cloakbrowser + playwright ride
 # along so a licensed key upgrades the ladder and stock Chromium stays the
 # last-resort fallback.
-RUN pip install --no-cache-dir patchright==1.64.4 cloakbrowser==0.7.3 "playwright>=1.53,<1.66"
+RUN pip install --no-cache-dir patchright==1.64.4 cloakbrowser==0.7.3 "playwright>=1.53,<1.66" pillow==11.1.0
 
 # Bake the patchright stealth Chromium binary (~200MB) into the image so
 # the first `use_browser` call doesn't pay the download. patchright shares
