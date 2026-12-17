@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useChat } from "@/hooks";
 import { BorderBeam } from "@/components/ui/border-beam";
@@ -931,6 +932,36 @@ export const ChatContainer = memo(function ChatContainer(
     // runs, pasted shorthand, and queued messages).
     generateImage: (prompt: string) => {
       void sendMessage(`/image ${prompt}`);
+    },
+    // `/hide` (user directive 2026-12-17): hiding is a deliberate typed
+    // action — the row-menu option is gone. Hides the CURRENT conversation
+    // and moves the URL to its hidden home (/hiddens/<chatId>) so the
+    // address reflects the privacy state.
+    hideChat: async () => {
+      const convId = currentConversationId;
+      if (!convId) return;
+      try {
+        const { conversationService } = await import("@/lib/services");
+        await conversationService.hide(convId, true);
+        window.dispatchEvent(new Event("onyx:conversations-changed"));
+        router.push(`/en/hiddens/${convId}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to hide the chat");
+      }
+    },
+    // `/unhide` — only meaningful inside a hidden chat (/hiddens/<chatId>):
+    // returns it to the regular list and moves back to the chat page.
+    unhideChat: async () => {
+      const convId = currentConversationId;
+      if (!convId) return;
+      try {
+        const { conversationService } = await import("@/lib/services");
+        await conversationService.hide(convId, false);
+        window.dispatchEvent(new Event("onyx:conversations-changed"));
+        router.push("/en/chat");
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to unhide the chat");
+      }
     },
   }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router]);
 

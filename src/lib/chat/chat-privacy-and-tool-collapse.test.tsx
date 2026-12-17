@@ -24,7 +24,6 @@ import {
 } from "./privacy";
 import { AutoFadingPrivacyNotice } from "@/components/chat/chat-container";
 import { ChatInput } from "@/components/chat/chat-input";
-import { HiddenChatsDialog } from "@/components/chat/hidden-chats-dialog";
 import { ToolCallCard } from "@/components/chat/tool-call-card";
 import {
   ProjectHeaderActions,
@@ -118,60 +117,50 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(await conversationService.listHidden(USER_ID)).toEqual([]);
   });
 
-  it("manages Hidden Chats in the dedicated dialog (search, open, unhide, permanent delete)", async () => {
-    const hidden = [
-      {
-        id: "h1",
-        title: "Private Legal Draft",
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        is_archived: false,
-        is_demo: false,
-        is_hidden: true,
-      },
-      {
-        id: "h2",
-        title: "Medical Checkup Notes",
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        is_archived: false,
-        is_demo: false,
-        is_hidden: true,
-      },
-    ];
-    const onSelect = vi.fn();
-    const onUnhide = vi.fn();
-    const onDelete = vi.fn();
-
-    render(
-      <HiddenChatsDialog
-        open
-        onOpenChange={vi.fn()}
-        hiddenConversations={hidden}
-        currentConversationId={null}
-        onSelect={onSelect}
-        onUnhide={onUnhide}
-        onDelete={onDelete}
-      />,
+  it("exposes Hidden Chats ONLY through the /hiddens route + the /hide and /unhide slash commands", async () => {
+    // (User directive 2026-12-17: no direct option anywhere — viewing is the
+    // /hiddens route, hiding is a deliberate typed slash command.)
+    const hiddensPageSrc = readFileSync(
+      join(process.cwd(), "src/app/[locale]/(dashboard)/hiddens/page.tsx"),
+      "utf8",
+    );
+    const hiddenChatPageSrc = readFileSync(
+      join(process.cwd(), "src/app/[locale]/(dashboard)/hiddens/[chatId]/page.tsx"),
+      "utf8",
+    );
+    const slashSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/slash-commands.ts"),
+      "utf8",
     );
 
-    const searchInput = screen.getByLabelText("Search hidden conversations");
-    expect(searchInput.getAttribute("data-private-keyboard")).toBe("true");
-    expect(searchInput.getAttribute("autocomplete")).toBe("off");
+    // The list route: private-keyboard search, open → /hiddens/<chatId>,
+    // unhide + permanent delete.
+    expect(hiddensPageSrc).toContain("getPrivateKeyboardProps");
+    expect(hiddensPageSrc).toContain("Search hidden conversations");
+    expect(hiddensPageSrc).toContain("`/en/hiddens/${conversation.id}`");
+    expect(hiddensPageSrc).toContain("Unhide");
+    expect(hiddensPageSrc).toContain("Permanently delete");
 
-    expect(screen.getByText("Private Legal Draft")).toBeTruthy();
-    expect(screen.getByText("Medical Checkup Notes")).toBeTruthy();
+    // The chat route: selects the conversation in the shared store and
+    // renders the normal workspace.
+    expect(hiddenChatPageSrc).toContain("selectConversation");
+    expect(hiddenChatPageSrc).toContain("<ChatWorkspace />");
+    expect(hiddenChatPageSrc).toContain("router.replace(\"/en/hiddens\")");
 
-    fireEvent.change(searchInput, { target: { value: "Medical" } });
-    expect(screen.queryByText("Private Legal Draft")).toBeNull();
-    expect(screen.getByText("Medical Checkup Notes")).toBeTruthy();
+    // The commands: /hide + /unhide are the ONLY hide entry points.
+    expect(slashSrc).toContain('name: "hide"');
+    expect(slashSrc).toContain('name: "unhide"');
+    expect(slashSrc).toContain("ctx.hideChat?.()");
+    expect(slashSrc).toContain("ctx.unhideChat?.()");
 
-    fireEvent.click(screen.getByRole("button", { name: "Unhide Medical Checkup Notes" }));
-    expect(onUnhide).toHaveBeenCalledWith("h2");
-
-    fireEvent.click(screen.getByRole("button", { name: "Permanently delete Medical Checkup Notes" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
-    expect(onDelete).toHaveBeenCalledWith("h2");
+    // ChatContainer wires the handlers with the service primitive.
+    const chatContainerSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/chat-container.tsx"),
+      "utf8",
+    );
+    expect(chatContainerSrc).toContain("hideChat: async () => {");
+    expect(chatContainerSrc).toContain("conversationService.hide(convId, true)");
+    expect(chatContainerSrc).toContain("conversationService.hide(convId, false)");
   });
 
   it("isolates Temporary Chats from regular history, Hidden Chats, search, and cleans up safely", async () => {
@@ -444,18 +433,19 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
       "utf8",
     );
 
-    // DESIGN CHANGE (user report: "give me a way to access hidden chat"):
-    // hidden chats used to be reachable ONLY via the command palette and
-    // Settings (privacy-through-obscurity that read as "inaccessible").
-    // The sidebar now carries a discreet eye-off entry — no visible
-    // "Hidden Chats" text label (still unobtrusive), but discoverable.
+    // DESIGN CHANGE (2026-12-17): hidden chats live BEHIND THE /hiddens
+    // ROUTE — the sidebar carries NO hidden-chats control at all (no eye
+    // button, no "Hide Chat" menu item), and the palette/settings entries
+    // navigate to the route.
     expect(sidebarSrc).not.toContain(">Hidden Chats<");
-    expect(sidebarSrc).toContain('title="Hidden chats"');
-    expect(sidebarSrc).toContain("OPEN_HIDDEN_CHATS_EVENT");
-    expect(sidebarSrc).toContain("Open hidden chats");
+    expect(sidebarSrc).not.toContain('title="Hidden chats"');
+    expect(sidebarSrc).not.toContain('"Hide Chat"');
+    expect(sidebarSrc).not.toContain("OPEN_HIDDEN_CHATS_EVENT");
     expect(sidebarSrc).toContain("Move to project");
     expect(cmdPaletteSrc).toContain("Open hidden chats");
+    expect(cmdPaletteSrc).toContain("ROUTES.HIDDENS");
     expect(agentSettingsSrc).toContain("Manage Hidden Chats");
+    expect(agentSettingsSrc).toContain("ROUTES.HIDDENS");
     expect(workspaceSrc).toContain("<ProjectHeaderSubheader");
     expect(workspaceSrc).not.toContain("<ProjectChrome");
     expect(kbPanelSrc).toContain("useMobilePanelClose()");

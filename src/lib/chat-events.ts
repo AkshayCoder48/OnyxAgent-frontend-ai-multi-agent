@@ -18,7 +18,6 @@ export const OPEN_CONVERSATION_EVENT = "onyx:open-conversation";
 
 /** Window event asking the chat sidebar to open the discreet Hidden Chats
  *  management dialog (e.g. triggered from the Command Palette). */
-export const OPEN_HIDDEN_CHATS_EVENT = "onyx:open-hidden-chats";
 
 /** Best-effort notification that conversations changed outside React Query —
  *  the sidebar refetches the list. */
@@ -36,16 +35,6 @@ export function notifyConversationsChanged(): void {
 export function openConversation(chatId: string): boolean {
   try {
     window.dispatchEvent(new CustomEvent(OPEN_CONVERSATION_EVENT, { detail: chatId }));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Ask the mounted chat sidebar to open Hidden Chats management. */
-export function openHiddenChats(): boolean {
-  try {
-    window.dispatchEvent(new CustomEvent(OPEN_HIDDEN_CHATS_EVENT));
     return true;
   } catch {
     return false;

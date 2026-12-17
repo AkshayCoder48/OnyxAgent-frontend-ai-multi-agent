@@ -25,7 +25,6 @@ import type { LucideIcon } from "lucide-react";
 
 import { useAuth, useConversations } from "@/hooks";
 import { ROUTES } from "@/lib/constants";
-import { openHiddenChats } from "@/lib/chat-events";
 import { startNewChatSession, startTemporaryChatSession } from "@/lib/chat/new-chat";
 import { filterNormalConversations } from "@/lib/chat/privacy";
 
@@ -112,12 +111,7 @@ export function CommandPalette() {
             label="Open hidden chats"
             onSelect={() => {
               setOpen(false);
-              if (pathname?.startsWith(ROUTES.CHAT)) {
-                openHiddenChats();
-              } else {
-                router.push(ROUTES.CHAT);
-                window.setTimeout(() => openHiddenChats(), 250);
-              }
+              router.push(ROUTES.HIDDENS);
             }}
           />
           <PaletteItem

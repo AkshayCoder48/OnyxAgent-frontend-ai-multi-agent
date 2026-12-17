@@ -22,7 +22,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  EyeOff,
   FolderInput,
   LibraryBig,
   MessageSquare,
@@ -42,11 +41,9 @@ import type { Conversation } from "@/types";
 import {
   CONVERSATIONS_CHANGED_EVENT,
   OPEN_CONVERSATION_EVENT,
-  OPEN_HIDDEN_CHATS_EVENT,
 } from "@/lib/chat-events";
 import { ShareDialog } from "./share-dialog";
 import { RunningExecutionsSection } from "./running-executions";
-import { HiddenChatsDialog } from "./hidden-chats-dialog";
 import { ExportDialog } from "@/components/export/export-dialog";
 import { MoveToProjectDialog } from "@/components/projects/move-to-project-dialog";
 import { ProjectSection, useGeneralConversations } from "@/components/projects/project-section";
@@ -116,7 +113,6 @@ interface ConversationItemProps {
   onDelete: (id: string) => void;
   onArchive: (id: string) => void;
   onUnarchive: (id: string) => void;
-  onHide: (id: string) => void;
   onMoveToProject: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onShare: (id: string) => void;
@@ -130,7 +126,6 @@ const ConversationItem = memo(function ConversationItem({
   onDelete,
   onArchive,
   onUnarchive,
-  onHide,
   onMoveToProject,
   onRename,
   onShare,
@@ -241,7 +236,6 @@ const ConversationItem = memo(function ConversationItem({
         { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
-        { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
         { key: "restore", icon: ArchiveRestore, label: "Restore", run: () => onUnarchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ]
@@ -250,7 +244,6 @@ const ConversationItem = memo(function ConversationItem({
         { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
-        { key: "hide", icon: EyeOff, label: "Hide Chat", run: () => onHide(conversation.id) },
         { key: "archive", icon: Archive, label: t("archive"), run: () => onArchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ];
@@ -401,8 +394,6 @@ interface ConversationListProps {
   onDelete: (id: string) => void;
   onArchive: (id: string) => void;
   onUnarchive: (id: string) => void;
-  onHide: (id: string) => void;
-  onUnhide: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onNewChat: () => void;
   onTemporaryChat: () => void;
@@ -420,8 +411,6 @@ const ConversationList = memo(function ConversationList({
   onDelete,
   onArchive,
   onUnarchive,
-  onHide,
-  onUnhide,
   onRename,
   onNewChat,
   onTemporaryChat,
@@ -433,19 +422,12 @@ const ConversationList = memo(function ConversationList({
   const [shareConversationId, setShareConversationId] = useState<string | null>(null);
   const [exportConversationId, setExportConversationId] = useState<string | null>(null);
   const [moveProjectId, setMoveProjectId] = useState<string | null>(null);
-  const [hiddenOpen, setHiddenOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [importingChat, setImportingChat] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
   // SEMANTIC SEARCH (Task 2-b): opens the global message-content search dialog.
   const openGlobalSearch = useGlobalSearchStore((s) => s.openDialog);
-
-  useEffect(() => {
-    const onOpenHidden = () => setHiddenOpen(true);
-    window.addEventListener(OPEN_HIDDEN_CHATS_EVENT, onOpenHidden);
-    return () => window.removeEventListener(OPEN_HIDDEN_CHATS_EVENT, onOpenHidden);
-  }, []);
 
   const handleImportChatFile = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -646,44 +628,22 @@ const ConversationList = memo(function ConversationList({
       </div>
 
       <div className="px-3 pb-2">
-        <div className="flex items-center gap-1.5">
-          <div className="bg-background border-border/60 flex min-w-0 flex-1 rounded-lg border p-0.5">
-            <ViewTab
-              label="Active"
-              count={activeCount}
-              active={view === "active"}
-              onClick={() => setView("active")}
-            />
-            <ViewTab
-              label="Archived"
-              count={archivedCount}
-              active={view === "archived"}
-              onClick={() => setView("archived")}
-            />
-          </div>
-          {/* HIDDEN CHATS (user report: "give me a way to access hidden
-              chat") — the feature existed but only through the command
-              palette and Settings, which read as inaccessible. The eye
-              toggle now lives one click from the chat list, with a live
-              count badge. */}
-          <button
-            type="button"
-            onClick={() => setHiddenOpen(true)}
-            title="Hidden chats"
-            aria-label={`Open hidden chats${hiddenConversations.length ? ` (${hiddenConversations.length} hidden)` : ""}`}
-            aria-haspopup="dialog"
-            className={cn(
-              "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors",
-              hiddenConversations.length > 0 && "border-primary/30 text-primary",
-            )}
-          >
-            <EyeOff className="h-3.5 w-3.5" aria-hidden />
-            {hiddenConversations.length > 0 && (
-              <span className="bg-primary text-primary-foreground absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-semibold tabular-nums">
-                {hiddenConversations.length > 99 ? "99+" : hiddenConversations.length}
-              </span>
-            )}
-          </button>
+        {/* HIDDEN CHATS live at the /hiddens route now (user directive
+            2026-12-17) — no eye button here, no row-menu option: hiding is
+            the /hide slash command, viewing is the route. */}
+        <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
+          <ViewTab
+            label="Active"
+            count={activeCount}
+            active={view === "active"}
+            onClick={() => setView("active")}
+          />
+          <ViewTab
+            label="Archived"
+            count={archivedCount}
+            active={view === "archived"}
+            onClick={() => setView("archived")}
+          />
         </div>
       </div>
 
@@ -758,8 +718,7 @@ const ConversationList = memo(function ConversationList({
                         onDelete={onDelete}
                         onArchive={onArchive}
                         onUnarchive={onUnarchive}
-                        onHide={onHide}
-                        onMoveToProject={handleMoveToProject}
+                                        onMoveToProject={handleMoveToProject}
                         onRename={onRename}
                         onShare={handleShare}
                         onExport={handleExport}
@@ -772,15 +731,6 @@ const ConversationList = memo(function ConversationList({
           </div>
         )}
       </div>
-      <HiddenChatsDialog
-        open={hiddenOpen}
-        onOpenChange={setHiddenOpen}
-        hiddenConversations={hiddenConversations}
-        currentConversationId={currentConversationId}
-        onSelect={handleSelect}
-        onUnhide={onUnhide}
-        onDelete={onDelete}
-      />
       <MoveToProjectDialog
         open={!!moveProjectId}
         onOpenChange={(open) => {
@@ -861,8 +811,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
     deleteConversation,
     archiveConversation,
     unarchiveConversation,
-    hideConversation,
-    unhideConversation,
     renameConversation,
     startNewChat,
     startTemporaryChat,
@@ -948,8 +896,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
       onDelete: handleDelete,
       onArchive: archiveConversation,
       onUnarchive: unarchiveConversation,
-      onHide: hideConversation,
-      onUnhide: unhideConversation,
       onRename: handleRename,
       onNewChat: startNewChat,
       onTemporaryChat: startTemporaryChat,
@@ -965,8 +911,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
       handleDelete,
       archiveConversation,
       unarchiveConversation,
-      hideConversation,
-      unhideConversation,
       handleRename,
       startNewChat,
       startTemporaryChat,
@@ -1176,22 +1120,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
             aria-label="Temporary Chat"
           >
             <MessageSquareDashed className="h-4 w-4" aria-hidden />
-          </Button>
-          {/* Hidden chats stay reachable in the rail too — dispatches the
-              same window event the command palette uses. */}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground hover:text-foreground mt-1 h-10 w-10 p-0"
-            onClick={() => {
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(new Event(OPEN_HIDDEN_CHATS_EVENT));
-              }
-            }}
-            title="Hidden chats"
-            aria-label="Open hidden chats"
-          >
-            <EyeOff className="h-4 w-4" aria-hidden />
           </Button>
         </div>
 

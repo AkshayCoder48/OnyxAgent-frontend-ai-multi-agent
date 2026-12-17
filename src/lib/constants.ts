@@ -19,6 +19,7 @@ export const ROUTES = {
   FORGOT_PASSWORD: "/forgot-password",
   DASHBOARD: "/dashboard",
   CHAT: "/chat",
+  HIDDENS: "/hiddens",
   BROWSER: "/browser",
   KNOWLEDGE_BASE: "/knowledge-base",
   PROFILE: "/profile",

@@ -24,7 +24,6 @@ import { useSettings } from "@/hooks/use-data";
 import { useAuthStore } from "@/stores";
 import { ROUTES } from "@/lib/constants";
 import type { UserSettings } from "@/types";
-import { HiddenChatsDialog } from "@/components/chat/hidden-chats-dialog";
 import { MoreOptions } from "@/components/settings/more-options";
 import { SystemPromptEditor } from "@/components/settings/system-prompt-editor";
 
@@ -69,13 +68,8 @@ export function SectionAgentSettings() {
   const { settings, loading, update } = useSettings();
   const {
     hiddenConversations,
-    currentConversationId,
-    selectConversation,
-    unhideConversation,
-    deleteConversation,
   } = useConversations();
 
-  const [hiddenOpen, setHiddenOpen] = React.useState(false);
   const [defaultModel, setDefaultModel] = React.useState("");
   const [temperature, setTemperature] = React.useState(0.7);
   const [thinkingEnabled, setThinkingEnabled] = React.useState(false);
@@ -235,7 +229,7 @@ export function SectionAgentSettings() {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => setHiddenOpen(true)}
+          onClick={() => router.push(ROUTES.HIDDENS)}
           className="gap-2"
         >
           <EyeOff className="size-4" aria-hidden />
@@ -247,20 +241,6 @@ export function SectionAgentSettings() {
           )}
         </Button>
       </section>
-
-      <HiddenChatsDialog
-        open={hiddenOpen}
-        onOpenChange={setHiddenOpen}
-        hiddenConversations={hiddenConversations}
-        currentConversationId={currentConversationId}
-        onSelect={(id) => {
-          setHiddenOpen(false);
-          void selectConversation(id);
-          router.push(`${ROUTES.CHAT}?id=${id}`);
-        }}
-        onUnhide={(id) => void unhideConversation(id)}
-        onDelete={(id) => void deleteConversation(id)}
-      />
 
       <Separator />
 
