@@ -28,6 +28,7 @@ import {
   MessageSquare,
   MessageSquareDashed,
   MoreVertical,
+  PanelLeftClose,
   Pencil,
   Search,
   Settings,
@@ -645,19 +646,44 @@ const ConversationList = memo(function ConversationList({
       </div>
 
       <div className="px-3 pb-2">
-        <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
-          <ViewTab
-            label="Active"
-            count={activeCount}
-            active={view === "active"}
-            onClick={() => setView("active")}
-          />
-          <ViewTab
-            label="Archived"
-            count={archivedCount}
-            active={view === "archived"}
-            onClick={() => setView("archived")}
-          />
+        <div className="flex items-center gap-1.5">
+          <div className="bg-background border-border/60 flex min-w-0 flex-1 rounded-lg border p-0.5">
+            <ViewTab
+              label="Active"
+              count={activeCount}
+              active={view === "active"}
+              onClick={() => setView("active")}
+            />
+            <ViewTab
+              label="Archived"
+              count={archivedCount}
+              active={view === "archived"}
+              onClick={() => setView("archived")}
+            />
+          </div>
+          {/* HIDDEN CHATS (user report: "give me a way to access hidden
+              chat") — the feature existed but only through the command
+              palette and Settings, which read as inaccessible. The eye
+              toggle now lives one click from the chat list, with a live
+              count badge. */}
+          <button
+            type="button"
+            onClick={() => setHiddenOpen(true)}
+            title="Hidden chats"
+            aria-label={`Open hidden chats${hiddenConversations.length ? ` (${hiddenConversations.length} hidden)` : ""}`}
+            aria-haspopup="dialog"
+            className={cn(
+              "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors",
+              hiddenConversations.length > 0 && "border-primary/30 text-primary",
+            )}
+          >
+            <EyeOff className="h-3.5 w-3.5" aria-hidden />
+            {hiddenConversations.length > 0 && (
+              <span className="bg-primary text-primary-foreground absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-semibold tabular-nums">
+                {hiddenConversations.length > 99 ? "99+" : hiddenConversations.length}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -815,6 +841,10 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
   const expand = useChatSidebarStore((s) => s.expand);
   const collapse = useChatSidebarStore((s) => s.collapse);
   const isCollapsed = useChatSidebarStore((s) => s.collapsed);
+  // FULL hide (md+): the whole pane — rail included — collapses to zero
+  // width. Brought back by the workspace header button or Ctrl/Cmd+B.
+  const isHidden = useChatSidebarStore((s) => s.hidden);
+  const hideSidebar = useChatSidebarStore((s) => s.hide);
   const [convSidebarWidth, setConvSidebarWidth] = useResizableSidebar(
     "conversation-sidebar-width",
     256,
@@ -1022,13 +1052,15 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
       <aside
         ref={asideRef}
         data-collapsed={isCollapsed}
+        data-hidden={isHidden}
         data-resizing={resizing}
         aria-label={t("conversations")}
         className={cn(
           "conv-sidebar bg-secondary relative hidden shrink-0 border-r md:flex",
+          isHidden && "pointer-events-none !border-r-0 overflow-hidden opacity-0",
           className,
         )}
-        style={{ width: isCollapsed ? COLLAPSED_RAIL_WIDTH : convSidebarWidth }}
+        style={{ width: isHidden ? 0 : isCollapsed ? COLLAPSED_RAIL_WIDTH : convSidebarWidth }}
       >
         {/* Full sidebar pane — fixed inner width so nothing reflows while
             the outer aside animates; fades out while collapsed. */}
@@ -1040,15 +1072,31 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
         >
           <div className="flex h-11 shrink-0 items-center justify-between px-4 pt-1">
             <h2 className="font-display text-[15px] font-semibold tracking-tight">{t("conversations")}</h2>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-8 w-8 p-0"
-              onClick={collapse}
-              aria-label="Collapse conversations sidebar"
-            >
-              <ChevronLeft className="h-4 w-4" aria-hidden />
-            </Button>
+            <div className="flex items-center gap-0.5">
+              {/* FULL hide — distinct from the rail collapse: the whole
+                  sidebar goes away (Ctrl/Cmd+B or the header button brings
+                  it back). */}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground hover:text-foreground h-8 w-8 p-0"
+                onClick={hideSidebar}
+                title="Hide sidebar (Ctrl/Cmd+B)"
+                aria-label="Hide conversations sidebar"
+              >
+                <PanelLeftClose className="h-4 w-4" aria-hidden />
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 w-8 p-0"
+                onClick={collapse}
+                aria-label="Collapse conversations sidebar to icon rail"
+                title="Collapse to icon rail"
+              >
+                <ChevronLeft className="h-4 w-4" aria-hidden />
+              </Button>
+            </div>
           </div>
           {isDesktop !== false && <ConversationList {...listProps} />}
           {/* Account row pinned to the base (Terra spec): ink initial avatar +
@@ -1128,6 +1176,22 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
             aria-label="Temporary Chat"
           >
             <MessageSquareDashed className="h-4 w-4" aria-hidden />
+          </Button>
+          {/* Hidden chats stay reachable in the rail too — dispatches the
+              same window event the command palette uses. */}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground mt-1 h-10 w-10 p-0"
+            onClick={() => {
+              if (typeof window !== "undefined") {
+                window.dispatchEvent(new Event(OPEN_HIDDEN_CHATS_EVENT));
+              }
+            }}
+            title="Hidden chats"
+            aria-label="Open hidden chats"
+          >
+            <EyeOff className="h-4 w-4" aria-hidden />
           </Button>
         </div>
 

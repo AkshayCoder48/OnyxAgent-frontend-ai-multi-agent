@@ -105,6 +105,23 @@ const REQUEST_TIMEOUT_MS = 30_000;
 /** Bounded retry attempts for the retryable statuses. */
 const MAX_ATTEMPTS = 3;
 
+/**
+ * Single-shot multipart ceiling. OnyxBase runs on Vercel, and the platform
+ * edge rejects request BODIES over ~4.5 MB with a bare 413 — long before
+ * OnyxBase's own 50 MB (cloud Bot API) / 2 GB (self-hosted) per-file limit
+ * applies. That edge 413 on "any file size" is the reported bug: the client
+ * sent every upload as ONE multipart POST. Files at or above this threshold
+ * now go through OnyxBase's chunked protocol (`/api/files/upload/*`), which
+ * keeps every request under the edge limit and has no total-size ceiling of
+ * its own beyond `maxUploadBytes` reported by init.
+ */
+export const SINGLE_SHOT_MAX_BYTES = 4 * 1024 * 1024;
+/** Default chunk size — the OpenAPI example, comfortably under the edge. */
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/** Progress reporter for chunked uploads. */
+export type UploadProgress = (uploadedBytes: number, totalBytes: number) => void;
+
 function normalizeBaseUrl(raw: string): string {
   let url = (raw || ONYXBASE_DEFAULT_BASE_URL).trim();
   if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
@@ -236,16 +253,44 @@ export class OnyxBaseFiles {
   }
 
   /**
-   * Upload a file (multipart). `blob` carries the bytes; `name` sets the
-   * filename; optional `label` is the human-facing label OnyxBase shows.
-   * Returns the created file metadata.
+   * Upload a file. `blob` carries the bytes; `name` sets the filename;
+   * optional `label` is the human-facing label OnyxBase shows.
+   *
+   * SIZE ROUTING (the 413 fix): files ≥ 4 MB use the chunked protocol
+   * (`/api/files/upload/init|chunk|complete`) so no request body ever
+   * approaches the ~4.5 MB Vercel edge limit — which is what 413'd every
+   * non-trivial upload before. Smaller files keep the single multipart
+   * POST, with an automatic chunked retry if the deployment's edge limit
+   * is even lower than assumed. `onProgress` fires per uploaded chunk on
+   * the chunked path.
    */
   async upload(
     blob: Blob,
-    opts?: { name?: string; label?: string; isPublic?: boolean },
+    opts?: { name?: string; label?: string; isPublic?: boolean; onProgress?: UploadProgress },
+  ): Promise<OnyxBaseFile> {
+    const name = opts?.name ?? (blob instanceof File ? blob.name : "file");
+    if (blob.size >= SINGLE_SHOT_MAX_BYTES) {
+      return this.uploadChunked(blob, name, opts);
+    }
+    try {
+      return await this.uploadSingleShot(blob, name, opts);
+    } catch (err) {
+      // Edge limits vary by deployment/plan — a 413 on the small path is
+      // the signal to fall back to chunks rather than fail the upload.
+      if (err instanceof OnyxBaseError && err.status === 413) {
+        return this.uploadChunked(blob, name, opts);
+      }
+      throw err;
+    }
+  }
+
+  /** The original single multipart POST (small files only now). */
+  private async uploadSingleShot(
+    blob: Blob,
+    name: string,
+    opts?: { label?: string; isPublic?: boolean },
   ): Promise<OnyxBaseFile> {
     const fd = new FormData();
-    const name = opts?.name ?? (blob instanceof File ? blob.name : "file");
     try {
       fd.append("file", blob, name);
     } catch {
@@ -267,6 +312,117 @@ export class OnyxBaseFiles {
       throw new OnyxBaseError("SERIALIZATION_FAILED", "OnyxBase returned no file metadata for the upload");
     }
     return file;
+  }
+
+  /**
+   * Chunked upload (OnyxBase `/api/files/upload/init|chunk|complete`, from
+   * the live OpenAPI): init returns an `uploadId` + the server-chosen
+   * `chunkSize`/`chunkCount`; every chunk is a raw octet-stream POST (4 MB —
+   * under any edge body limit); complete assembles the file record from the
+   * staged chunk receipts. On any failure the upload is ABORTED so the
+   * already-staged Telegram documents are freed server-side.
+   */
+  private async uploadChunked(
+    blob: Blob,
+    name: string,
+    opts?: { label?: string; isPublic?: boolean; onProgress?: UploadProgress },
+  ): Promise<OnyxBaseFile> {
+    const size = blob.size;
+    const mimeType = blob.type || "application/octet-stream";
+
+    // 1) Init — the server may override the chunk size.
+    const initR = await this.req<Record<string, unknown>>("POST", "/api/files/upload/init", {
+      body: JSON.stringify({
+        fileName: name,
+        size,
+        mimeType,
+        ...(opts?.label ? { label: opts.label } : {}),
+        ...(opts?.isPublic !== undefined ? { isPublic: opts.isPublic } : {}),
+        chunkSize: DEFAULT_CHUNK_BYTES,
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    if (!initR.ok) throw this.fail(initR, "Starting the chunked upload");
+    const init = initR.data ?? {};
+    const uploadId = typeof init.uploadId === "string" ? init.uploadId : "";
+    if (!uploadId) {
+      throw new OnyxBaseError("SERIALIZATION_FAILED", "OnyxBase did not return an uploadId for the chunked upload");
+    }
+    const maxUpload = typeof init.maxUploadBytes === "number" ? init.maxUploadBytes : 0;
+    if (maxUpload > 0 && size > maxUpload) {
+      throw new OnyxBaseError(
+        "PAYLOAD_TOO_LARGE",
+        `The file is ${formatBytes(size)} but this OnyxBase account accepts up to ${formatBytes(maxUpload)} per file.`,
+        413,
+      );
+    }
+    const chunkSize = typeof init.chunkSize === "number" && init.chunkSize > 0 ? init.chunkSize : DEFAULT_CHUNK_BYTES;
+    const chunkCount =
+      typeof init.chunkCount === "number" && init.chunkCount > 0 ? init.chunkCount : Math.max(1, Math.ceil(size / chunkSize));
+
+    // 2) Chunks — sequential (cheap) so a failure aborts cleanly.
+    const receipts: Array<{ index: number; messageId: number; fileId: string; storageMode: string }> = [];
+    try {
+      for (let i = 0; i < chunkCount; i++) {
+        const slice = blob.slice(i * chunkSize, Math.min((i + 1) * chunkSize, size));
+        const qs = new URLSearchParams({
+          uploadId,
+          index: String(i),
+          chunkCount: String(chunkCount),
+          chunkSize: String(chunkSize),
+          size: String(size),
+        });
+        const cr = await this.req<Record<string, unknown>>("POST", `/api/files/upload/chunk?${qs.toString()}`, {
+          body: slice,
+          headers: { "Content-Type": "application/octet-stream" },
+        });
+        if (!cr.ok) throw this.fail(cr, `Uploading chunk ${i + 1}/${chunkCount}`);
+        const cd = cr.data ?? {};
+        receipts.push({
+          index: i,
+          messageId: typeof cd.messageId === "number" ? cd.messageId : 0,
+          fileId: typeof cd.fileId === "string" ? cd.fileId : "",
+          storageMode: typeof cd.storageMode === "string" ? cd.storageMode : "server",
+        });
+        opts?.onProgress?.(Math.min((i + 1) * chunkSize, size), size);
+      }
+
+      // 3) Complete — assemble the file record from the receipts.
+      const compR = await this.req<Record<string, unknown>>("POST", "/api/files/upload/complete", {
+        body: JSON.stringify({
+          uploadId,
+          fileName: name,
+          mimeType,
+          size,
+          chunkSize,
+          chunkCount,
+          ...(opts?.label !== undefined ? { label: opts.label } : {}),
+          ...(opts?.isPublic !== undefined ? { isPublic: opts.isPublic } : {}),
+          chunks: receipts,
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!compR.ok) throw this.fail(compR, "Completing the chunked upload");
+      const cd = compR.data ?? {};
+      const file = normalizeFile((cd.file ?? cd) as unknown);
+      if (!file) {
+        throw new OnyxBaseError("SERIALIZATION_FAILED", "OnyxBase returned no file metadata for the chunked upload");
+      }
+      return file;
+    } catch (err) {
+      // Free the staged Telegram documents — fire-and-forget, never masks
+      // the original failure.
+      void this
+        .req("POST", "/api/files/upload/abort", {
+          body: JSON.stringify({
+            uploadId,
+            chunks: receipts.map((r) => ({ messageId: r.messageId, storageMode: r.storageMode })),
+          }),
+          headers: { "Content-Type": "application/json" },
+        })
+        .catch(() => undefined);
+      throw err;
+    }
   }
 
   /**

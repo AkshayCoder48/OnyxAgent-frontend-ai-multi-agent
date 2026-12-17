@@ -442,6 +442,11 @@ export class RecallClient {
         filename: (input.filename ?? "").trim() || undefined,
         text: input.text,
       },
+      // Ingest is the heavy Recall call — server-side chunking/embedding
+      // of a potentially large document on a possibly-cold Vercel
+      // instance. The generic 10s default produced false "always
+      // failing" saves; give this path a real budget.
+      timeoutMs: 60_000,
     });
     const unwrapped = unwrapPayload(raw);
     const parsed = parseDocumentObject(unwrapped);
@@ -450,7 +455,8 @@ export class RecallClient {
     // Async/ack-only ingest envelope (HTTP 200/201 with {success: true} / no id):
     // query the space's documents so a persisted doc never surfaces as a false failure.
     const rawObj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-    if (rawObj && rawObj.success !== false && rawObj.ok !== false && !rawObj.error) {
+    const ackOnly = rawObj && rawObj.success !== false && rawObj.ok !== false && !rawObj.error;
+    if (ackOnly) {
       try {
         const docs = await this.listDocuments(input.spaceId);
         const targetName = (input.filename ?? "").trim().toLowerCase();
@@ -459,8 +465,26 @@ export class RecallClient {
           : docs[0];
         if (match) return match;
       } catch {
-        /* fall through to MALFORMED_RESPONSE */
+        /* fall through */
       }
+      // The server ACCEPTED the document (2xx ack, no error) but neither
+      // the response nor the list surface identifies it. Reporting this
+      // as a failure was the "KB save always fails" bug — the document
+      // IS saved. Return a synthetic record (empty id — the caller's
+      // summary stays honest: saved, id unverified) instead of throwing.
+      const fallbackName = (input.filename ?? "").trim() || "knowledge";
+      return {
+        id: "",
+        name: fallbackName,
+        filename: fallbackName,
+        size: input.text.length,
+        chunks: 0,
+        text: null,
+        spaceId: input.spaceId,
+        updatedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+        unverifiedId: true,
+      } as RecallDocument;
     }
     throw new RecallError("MALFORMED_RESPONSE", "Recall's ingest response did not identify the new document.");
   }

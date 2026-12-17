@@ -1107,28 +1107,60 @@ export function AutoFadingPrivacyNotice({
   fadeDelayMs?: number;
 }) {
   const [faded, setFaded] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  const clearFade = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const armFade = useCallback(
+    (delay: number) => {
+      clearFade();
+      timerRef.current = window.setTimeout(() => setFaded(true), delay);
+    },
+    [clearFade],
+  );
 
   useEffect(() => {
-    const t = window.setTimeout(() => setFaded(true), fadeDelayMs);
-    return () => window.clearTimeout(t);
-  }, [privacyMode, fadeDelayMs]);
+    armFade(fadeDelayMs);
+    return clearFade;
+  }, [privacyMode, fadeDelayMs, armFade, clearFade]);
 
   const isTemp = privacyMode === "temporary";
 
+  // RECALL (user report: once faded there was NO way back — the Unhide/
+  // Exit buttons were unreachable and the user had to hunt for the header
+  // menu). Hovering or focusing the notice region re-reveals it; while it
+  // is visible, hovering PAUSES the auto-fade so it never collapses under
+  // the cursor mid-click.
+  const reveal = useCallback(() => {
+    clearFade();
+    setFaded(false);
+  }, [clearFade]);
+
   return (
     <div
-      role="status"
-      aria-live="polite"
-      aria-hidden={faded}
       data-testid="privacy-auto-notice"
       data-faded={faded ? "true" : "false"}
-      className={cn(
-        "flex items-center justify-between gap-3 border-b border-border/35 px-3 text-xs text-muted-foreground transition-all duration-500 ease-out",
-        faded
-          ? "pointer-events-none max-h-0 overflow-hidden border-b-0 py-0 opacity-0"
-          : "max-h-12 py-1.5 opacity-100",
-      )}
+      onMouseEnter={reveal}
+      onMouseLeave={() => armFade(faded ? 800 : 1600)}
+      onFocus={reveal}
+      onBlur={() => armFade(1600)}
     >
+      <div
+        role="status"
+        aria-live="polite"
+        aria-hidden={faded}
+        className={cn(
+          "flex items-center justify-between gap-3 border-b border-border/35 px-3 text-xs text-muted-foreground transition-all duration-500 ease-out",
+          faded
+            ? "max-h-0 overflow-hidden border-b-0 py-0 opacity-0"
+            : "max-h-12 py-1.5 opacity-100",
+        )}
+      >
       <div className="flex min-w-0 items-center gap-2">
         {isTemp ? (
           <MessageSquareDashed className="text-primary/80 h-3.5 w-3.5 shrink-0" aria-hidden />
@@ -1179,6 +1211,17 @@ export function AutoFadingPrivacyNotice({
           <X className="h-3 w-3" aria-hidden />
         </button>
       </div>
+      </div>
+      {/* Faded recall affordance — a slim, ghosted strip that keeps the
+          region hoverable/tappable so the notice can be brought back. */}
+      {faded && (
+        <div className="flex h-4 items-center justify-center" aria-hidden>
+          <span className="text-muted-foreground/0 hover:text-muted-foreground/60 inline-flex items-center gap-1 text-[10px] transition-colors">
+            <EyeOff className="h-2.5 w-2.5" aria-hidden />
+            {isTemp ? "Temporary chat — hover to show" : "Hidden chat — hover to show"}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

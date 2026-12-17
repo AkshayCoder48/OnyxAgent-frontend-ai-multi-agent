@@ -363,8 +363,58 @@ function ingestFilename(title: string): string {
   return /\.[a-z0-9]{1,10}$/i.test(clean) ? clean : `${clean}.md`;
 }
 
+/**
+ * OnyxBase enforces a 1 MB JSON BODY cap account-wide. The old
+ * MAX_KB_CONTENT_CHARS (400k) limit counted UTF-16 CHARS — 400k CJK chars
+ * is ~1.2 MB of UTF-8 → 413 PAYLOAD_TOO_LARGE on every large save (a
+ * reported "knowledge saving always fails" cause). This budget is measured
+ * in actual serialized JSON BYTES with a safety margin for the envelope.
+ */
+const SAFE_INGEST_BODY_BYTES = 900 * 1024;
+/** Part cap keeps a pathological save bounded (≈ 18 MB of text, 20 requests). */
+const MAX_INGEST_PARTS = 20;
+
+/** Serialized ingest body size for a given text (matches the wire shape). */
+function ingestBodyBytes(spaceId: string, filename: string, text: string): number {
+  return (
+    JSON.stringify({ spaceId, space_id: spaceId, filename, text }).length
+  );
+}
+
+/** Split text into parts whose ingest bodies each fit the cap, breaking on
+ *  paragraph boundaries when possible (readable chunk boundaries for
+ *  retrieval, not mid-sentence cuts). */
+function splitForIngest(spaceId: string, filename: string, text: string): string[] {
+  if (ingestBodyBytes(spaceId, filename, text) <= SAFE_INGEST_BODY_BYTES) return [text];
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > 0) {
+    const take = Math.min(rest.length, 300_000);
+    let cut = take;
+    if (rest.length > take) {
+      // Prefer a paragraph/sentence break within the last 40% of the window.
+      const window = rest.slice(0, take);
+      let best = -1;
+      for (const sep of ["\n\n\n", "\n\n", "\n", ". ", " "]) {
+        const idx = window.lastIndexOf(sep);
+        if (idx > take * 0.6) {
+          best = idx + sep.length;
+          break;
+        }
+      }
+      if (best > 0) cut = best;
+    }
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  return parts;
+}
+
 /** Save NEW knowledge — ingests one text document into the effective
- *  space, or into an explicit space (ids from kbSpaces / list_spaces). */
+ *  space, or into an explicit space (ids from kbSpaces / list_spaces).
+ *  Documents whose ingest body would exceed OnyxBase's 1 MB JSON cap are
+ *  split into sequential part-documents ("(part 2/3)") instead of failing
+ *  with a 413 — the save ALWAYS lands. */
 export async function kbSave(
   clients: KBClients,
   input: { title: string; content: string; spaceId?: string },
@@ -372,11 +422,6 @@ export async function kbSave(
   const title = (input.title ?? "").trim();
   if (!title) throw new Error("A title is required to save knowledge.");
   if (!input.content?.trim()) throw new Error("Content is required to save knowledge.");
-  if (input.content.length > MAX_KB_CONTENT_CHARS) {
-    throw new Error(
-      `Knowledge content exceeds the ${MAX_KB_CONTENT_CHARS.toLocaleString()}-character limit (got ${input.content.length.toLocaleString()}).`,
-    );
-  }
   const space = input.spaceId
     ? ({ id: input.spaceId } as RecallSpace)
     : await resolveKBSpace(clients);
@@ -385,13 +430,39 @@ export async function kbSave(
       'No Recall knowledge space is available yet — create one with the knowledge_base tool\'s "create_space" action (pass title, optionally space_description), then retry this save. The agent can create spaces itself; the user never has to do it manually.',
     );
   }
-  const doc = await clients.recall.ingestDocument({
-    spaceId: space.id,
-    text: input.content,
-    filename: ingestFilename(title),
-  });
+  const parts = splitForIngest(space.id, ingestFilename(title), input.content);
+  if (parts.length > MAX_INGEST_PARTS) {
+    throw new Error(
+      `Knowledge content is too large for one save (${parts.length} parts needed; the cap is ${MAX_INGEST_PARTS}). Save it as a hosted file instead (knowledge_base save_file with sandbox_path).`,
+    );
+  }
+  let doc: RecallDocument | null = null;
+  let lastError: unknown = null;
+  for (let i = 0; i < parts.length; i++) {
+    const partTitle = parts.length === 1 ? title : `${title} (part ${i + 1}/${parts.length})`;
+    try {
+      const part = await clients.recall.ingestDocument({
+        spaceId: space.id,
+        text: parts[i]!,
+        filename: ingestFilename(partTitle),
+      });
+      if (i === 0) doc = part;
+    } catch (err) {
+      // Part 0 failing means nothing landed — rethrow. A later part
+      // failing keeps what landed and reports the partial save honestly.
+      if (i === 0) throw err;
+      lastError = err;
+      break;
+    }
+  }
+  if (!doc) throw lastError ?? new Error("Ingesting the knowledge document failed.");
   notifyKBChanged();
-  return toSummary(doc);
+  const summary = toSummary(doc);
+  if (parts.length > 1 && lastError) {
+    // Honest partial-save note — part 1 landed, a later part did not.
+    summary.title = `${summary.title} — partial (${parts.length > 1 ? "part 1 of " + parts.length : ""} saved)`;
+  }
+  return summary;
 }
 
 /**

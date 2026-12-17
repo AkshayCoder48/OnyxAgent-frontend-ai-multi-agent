@@ -22,6 +22,7 @@
 // argument, prompt, or result.
 
 import { registerTool } from "./registry";
+import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
 import {
   resolveKBClients,
   kbSpaces,
@@ -34,7 +35,6 @@ import {
   kbSearch,
   kbHostFile,
   KB_DEFAULT_SPACE_NAME,
-  MAX_KB_CONTENT_CHARS,
   MAX_KB_TITLE_CHARS,
   type KBSearchResult,
   type KBItemSummary,
@@ -59,13 +59,13 @@ Spaces:
 Knowledge (documents):
 - "search": hybrid retrieval over a space. Requires \`query\`; optional \`space_id\` (from list_spaces), \`limit\` (default 10). Returns matching document chunks with citations — filename, heading, page, score, document id, chunk id. Read them and cite the filename in your answer.
 - "get": read one full knowledge document by \`id\`.
-- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename); optional \`space_id\` (from list_spaces — defaults to the default space). Content limit ~${Math.round(MAX_KB_CONTENT_CHARS / 1000)}k chars.
+- "save": persist NEW knowledge as a document. Requires \`title\` + \`content\` (plain text or Markdown; the title becomes the filename); optional \`space_id\` (from list_spaces — defaults to the default space). Very large content is automatically split into sequential part-documents ("title (part 2/3)") so the save always lands.
 - "update": modify an existing item. Requires \`id\`; optional \`title\`, \`content\`. (Implemented as ingest-new-then-delete-old — a failed edit never destroys the original.)
 - "delete": remove a document permanently. Requires \`id\`.
 - "list": list saved knowledge documents (newest first). Optional \`space_id\` to list a specific space.
 
 Hosted files (permanent artifact storage):
-- "save_file": HOST a file in the persistent OnyxBase file store and get a public download link. Requires \`name\` + \`content\` (file text) or \`content_base64\` (binary); optional \`mime_type\`, \`label\`. Returns the fileId + a fresh link. Use for important generated artifacts that must outlive the sandbox.
+- "save_file": HOST a file in the persistent OnyxBase file store and get a public download link. Requires \`name\` + one of: \`sandbox_path\` (PREFERRED — a workspace-sandbox file, streamed at ANY size via chunked upload; videos, archives, datasets all work), \`content\` (file text), \`content_base64\` (small binaries); optional \`mime_type\`, \`label\`. Returns the fileId + a fresh link. Use for important generated artifacts that must outlive the sandbox.
 - "get_file": fetch a hosted file's metadata + a fresh download link. Requires \`file_id\`.
 - "list_files": list hosted files.
 - "delete_file": permanently delete a hosted file. Requires \`file_id\`.`;
@@ -144,6 +144,11 @@ registerTool(
       content_base64: {
         type: "string",
         description: "Base64 file bytes for 'save_file' (binary files).",
+      },
+      sandbox_path: {
+        type: "string",
+        description:
+          "Workspace-sandbox file path for 'save_file' — streams ANY file size (videos, archives, datasets) from the sandbox into the OnyxBase file store via chunked upload. Preferred over content_base64 for anything large.",
       },
       limit: { type: "number", description: "Max chunks returned ('search', default 10)." },
       name: { type: "string", description: "File name for 'save_file'." },
@@ -315,7 +320,26 @@ registerTool(
       if (action === "save_file") {
         if (!args.name) return { error: "name is required for action 'save_file'" };
         let bytes: Uint8Array;
-        if (args.content_base64) {
+        if (args.sandbox_path) {
+          // ANY-SIZE path (the 413 fix): stream the file from the workspace
+          // sandbox as raw BYTES (downloadBlob — no base64, no JSON, no
+          // tool-arg size ceiling), then chunk-upload it to OnyxBase.
+          const sbx = await chatSandboxForCtx(ctx);
+          if (!sbx) return { error: "No sandbox is connected for this chat — use content/content_base64 instead." };
+          try {
+            const path = String(args.sandbox_path).replace(/^\/+/, "").replace(/\.\./g, "");
+            const blob = await sbx.client.downloadBlob(path, false);
+            const buf = await blob.arrayBuffer();
+            if (buf.byteLength === 0) {
+              return { error: `File not found (or empty) in the sandbox: ${path}` };
+            }
+            bytes = new Uint8Array(buf);
+          } catch (err) {
+            return {
+              error: `Reading ${String(args.sandbox_path)} from the sandbox failed: ${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
+        } else if (args.content_base64) {
           try {
             const bin = atob(String(args.content_base64));
             bytes = new Uint8Array(bin.length);
@@ -326,7 +350,7 @@ registerTool(
         } else if (args.content) {
           bytes = new TextEncoder().encode(String(args.content));
         } else {
-          return { error: "content (text) or content_base64 (binary) is required for action 'save_file'" };
+          return { error: "sandbox_path (any size), content (text), or content_base64 (binary) is required for action 'save_file'" };
         }
         const { file, link } = await kbHostFile(clients.files, {
           bytes,

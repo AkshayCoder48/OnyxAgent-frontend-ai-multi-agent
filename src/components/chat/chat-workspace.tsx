@@ -41,6 +41,7 @@ import {
   ListTree,
   Menu,
   MessageSquareDashed,
+  PanelLeftOpen,
   ScrollText,
   X,
 } from "lucide-react";
@@ -403,6 +404,26 @@ export function ChatWorkspace() {
     }
   }, [activeDockedPanel, viewportWidth, convCollapsed, collapseConv, expandConv]);
 
+  // ── HIDE SIDEBAR (user report: "you ignored the hide sidebar button") ──
+  // Ctrl/Cmd+B toggles the FULL hide; the header button (rendered only
+  // while hidden, md+) brings it back. Orthogonal to the icon-rail
+  // collapse above: hidden = the whole pane is gone, collapsed = rail.
+  const convHidden = useChatSidebarStore((s) => s.hidden);
+  const showConv = useChatSidebarStore((s) => s.show);
+  const toggleConvHidden = useChatSidebarStore((s) => s.toggleHidden);
+  const toggleConvHiddenRef = useRef(toggleConvHidden);
+  toggleConvHiddenRef.current = toggleConvHidden;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleConvHiddenRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const closeSidePanel = useCallback(() => setSidePanel(null), []);
 
   const handleBackToFiles = useCallback(() => {
@@ -460,6 +481,20 @@ export function ChatWorkspace() {
             >
               <Menu className="h-4 w-4" />
             </Button>
+            {/* Hidden (fully) on desktop — the only way back besides Ctrl/
+                Cmd+B, so it belongs in the header, always one click away. */}
+            {convHidden && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={showConv}
+                className="animate-press fluid-chip hidden h-8 w-8 shrink-0 p-0 md:inline-flex"
+                title="Show conversations (Ctrl/Cmd+B)"
+                aria-label="Show conversations sidebar"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </Button>
+            )}
             {activeProject && <ProjectHeaderBackButton />}
             <div className="flex min-w-0 flex-1 flex-col justify-center">
               {activeProject && (

@@ -328,23 +328,46 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(await conversationService.moveToProject(tempConv.id, project.id)).toBeNull();
   });
 
-  it("renders AutoFadingPrivacyNotice as a spaced borderless strip that fades out automatically", () => {
+  it("renders AutoFadingPrivacyNotice as a spaced borderless strip that fades out automatically AND recalls on hover", () => {
     vi.useFakeTimers();
     try {
       const { rerender } = render(
         <AutoFadingPrivacyNotice privacyMode="hidden" onUnhideChat={vi.fn()} fadeDelayMs={3200} />,
       );
       const notice = screen.getByTestId("privacy-auto-notice");
+      // The visual strip is the inner element now (the wrapper carries the
+      // hover/focus recall handlers + the faded ghost affordance).
+      const strip = notice.firstElementChild as HTMLElement;
       expect(notice.getAttribute("data-faded")).toBe("false");
       expect(notice.textContent).toContain("Hidden Chat · Kept out of regular history");
-      expect(notice.className).not.toContain("rounded-");
-      expect(notice.className).toContain("border-b");
+      expect(strip.className).not.toContain("rounded-");
+      expect(strip.className).toContain("border-b");
 
       act(() => {
         vi.advanceTimersByTime(3250);
       });
       expect(notice.getAttribute("data-faded")).toBe("true");
-      expect(notice.getAttribute("aria-hidden")).toBe("true");
+      expect(strip.getAttribute("aria-hidden")).toBe("true");
+
+      // RECALL: once faded, hovering the notice region reveals it again —
+      // the Unhide/Exit buttons were previously unreachable after the fade
+      // (the reported complaint).
+      act(() => {
+        fireEvent.mouseEnter(notice);
+      });
+      expect(notice.getAttribute("data-faded")).toBe("false");
+      expect(strip.getAttribute("aria-hidden")).toBe("false");
+      // While revealed, the timer is paused — it does not fade under the
+      // cursor. Leaving re-arms a (short) fade.
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(notice.getAttribute("data-faded")).toBe("false");
+      act(() => {
+        fireEvent.mouseLeave(notice);
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(notice.getAttribute("data-faded")).toBe("true");
 
       rerender(
         <AutoFadingPrivacyNotice
@@ -421,7 +444,15 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
       "utf8",
     );
 
+    // DESIGN CHANGE (user report: "give me a way to access hidden chat"):
+    // hidden chats used to be reachable ONLY via the command palette and
+    // Settings (privacy-through-obscurity that read as "inaccessible").
+    // The sidebar now carries a discreet eye-off entry — no visible
+    // "Hidden Chats" text label (still unobtrusive), but discoverable.
     expect(sidebarSrc).not.toContain(">Hidden Chats<");
+    expect(sidebarSrc).toContain('title="Hidden chats"');
+    expect(sidebarSrc).toContain("OPEN_HIDDEN_CHATS_EVENT");
+    expect(sidebarSrc).toContain("Open hidden chats");
     expect(sidebarSrc).toContain("Move to project");
     expect(cmdPaletteSrc).toContain("Open hidden chats");
     expect(agentSettingsSrc).toContain("Manage Hidden Chats");
@@ -430,5 +461,53 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(kbPanelSrc).toContain("useMobilePanelClose()");
     expect(kbPanelSrc).toContain("grid h-auto min-h-9 w-full grid-cols-2");
     expect(kbPanelSrc).toContain("flex min-w-0 w-full cursor-pointer flex-col items-start");
+  });
+
+  it("chat sidebar: true HIDE state (distinct from rail collapse), persisted, with header + Ctrl/Cmd+B wiring", async () => {
+    const { useChatSidebarStore } = await import("@/stores/chat-sidebar-store");
+    act(() => {
+      useChatSidebarStore.getState().hide();
+    });
+    expect(useChatSidebarStore.getState().hidden).toBe(true);
+    // HIDE is orthogonal to the icon-rail collapse.
+    expect(useChatSidebarStore.getState().collapsed).toBe(false);
+    act(() => {
+      useChatSidebarStore.getState().toggleCollapsed();
+    });
+    expect(useChatSidebarStore.getState().collapsed).toBe(true);
+    expect(useChatSidebarStore.getState().hidden).toBe(true);
+    act(() => {
+      useChatSidebarStore.getState().show();
+    });
+    expect(useChatSidebarStore.getState().hidden).toBe(false);
+    expect(useChatSidebarStore.getState().collapsed).toBe(true); // untouched by show
+
+    // Persisted geometry only — the mobile sheet's isOpen is ephemeral.
+    const persisted = JSON.parse(window.localStorage.getItem("chat-sidebar-storage") ?? "{}");
+    expect(persisted.state).toMatchObject({ collapsed: true, hidden: false });
+    expect(persisted.state).not.toHaveProperty("isOpen");
+
+    // Reset for other tests.
+    act(() => {
+      useChatSidebarStore.getState().expand();
+      useChatSidebarStore.getState().show();
+    });
+
+    // Wiring: the sidebar carries the full-hide control + zero-width hidden
+    // state; the workspace carries the Ctrl/Cmd+B shortcut and the
+    // header show button.
+    const sidebarSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/conversation-sidebar.tsx"),
+      "utf8",
+    );
+    const workspaceSrc = readFileSync(
+      join(process.cwd(), "src/components/chat/chat-workspace.tsx"),
+      "utf8",
+    );
+    expect(sidebarSrc).toContain('aria-label="Hide conversations sidebar"');
+    expect(sidebarSrc).toContain("data-hidden={isHidden}");
+    expect(sidebarSrc).toContain("PanelLeftClose");
+    expect(workspaceSrc).toContain('e.key.toLowerCase() === "b"');
+    expect(workspaceSrc).toContain('aria-label="Show conversations sidebar"');
   });
 });
