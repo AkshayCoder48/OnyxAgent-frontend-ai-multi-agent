@@ -42,6 +42,12 @@ import {
   sanitizeWorkspaceKey,
   type BackupTrigger,
 } from "@/lib/e2b/workspace-backup";
+import {
+  ensureWorkspaceCheckpointLoop,
+  finalWorkspaceCheckpoint,
+  logCheckpointEvent,
+  workspaceKeyFor,
+} from "@/lib/e2b/workspace-checkpoint-scheduler";
 // HEADLESS SANDBOX AGENT ("close and resume"): the detached Python
 // orchestration loop + its protocol file paths. See
 // src/lib/e2b/headless-agent.ts for the full architecture notes.
@@ -1093,6 +1099,38 @@ async function performRotation(
     return { sandbox: oldSandbox, backedUp: 0, restored: 0, aborted: "backup-failed" };
   }
 
+  // 2.5 DURABLE-FIRST ROTATION (PRD §3/§8): when server-side backup
+  //     storage is configured, commit a VERIFIED pre_rotate snapshot to
+  //     durable storage BEFORE killing the old sandbox. The in-memory tar
+  //     above only helps if this very instance survives; the HF dataset
+  //     snapshot survives anything. Failure → ABORT (the old sandbox keeps
+  //     running; rotation retries later) — we never destroy a workspace
+  //     we could not durably snapshot.
+  const rotationAdapter = resolveConfiguredBackupAdapter();
+  if (oldSandbox && rotationAdapter) {
+    const rotationKey = workspaceKeyFor(mode, conversationId);
+    const durable = await backupSandboxWorkspace(
+      oldSandbox,
+      rotationKey,
+      "pre_rotate",
+      rotationAdapter,
+    );
+    if (!durable.ok) {
+      console.warn(
+        `[sandbox] rotation ABORTED (durable pre_rotate snapshot failed) — old sandbox ${oldSandbox.sandboxId} keeps running; retrying on a later rotation: ${durable.error}`,
+      );
+      return {
+        sandbox: oldSandbox,
+        backedUp: 0,
+        restored: 0,
+        aborted: "backup-failed",
+      };
+    }
+    console.log(
+      `[sandbox] rotation: durable pre_rotate snapshot ${durable.snapshotId} committed (${durable.fileCount} files)`,
+    );
+  }
+
   // 3. Kill the OLD sandbox only (after the backup). Evicting the cache
   //    entry kills + removes it; a connect()-resolved sandbox is killed
   //    directly.
@@ -1308,32 +1346,53 @@ async function createAndCacheSandbox(
     // best-effort — file may already exist or write may fail
   }
 
-  // VERIFIED WORKSPACE RESTORATION (PRD §§8-10): when a replacement sandbox is
-  // created after permanent sandbox loss and server-side backup storage is
-  // configured, automatically verify and restore the latest snapshot.
+  // VERIFIED WORKSPACE RESTORATION (PRD §§6-8): when a snapshot EXISTS for
+  // this workspace, restore it BEFORE the sandbox is returned — the first
+  // tool call must never see a half-restored or empty workspace. No
+  // snapshot (fresh task) → template initialization only, marked once so
+  // a later restore NEVER re-applies the template over existing work.
   const backupAdapter = resolveConfiguredBackupAdapter();
+  let restoredFromSnapshot = false;
   if (backupAdapter) {
-    const workspaceKey = sanitizeWorkspaceKey(
-      mode === "separate" && conversationId ? `conv_${conversationId}` : "shared_workspace",
-    );
-    void (async () => {
-      try {
-        const status = await getBackupStatus({ adapter: backupAdapter, workspaceKey });
-        if (status.hasVerifiedBackup) {
-          const restored = await restoreSandboxWorkspace(sandbox, workspaceKey, {
-            adapter: backupAdapter,
-            forceOverwrite: false,
+    const workspaceKey = workspaceKeyFor(mode, conversationId);
+    try {
+      const status = await getBackupStatus({ adapter: backupAdapter, workspaceKey });
+      if (status.hasVerifiedBackup) {
+        const restored = await restoreSandboxWorkspace(sandbox, workspaceKey, {
+          adapter: backupAdapter,
+          forceOverwrite: true,
+        });
+        if (restored.ok) {
+          restoredFromSnapshot = true;
+          logCheckpointEvent({
+            event: "workspace_restoration_completed",
+            workspace_key: workspaceKey,
+            sandbox_id: sandbox.sandboxId,
+            snapshot_id: restored.snapshotId,
           });
-          if (restored.ok) {
-            console.log(
-              `[sandbox] restored verified backup ${restored.snapshotId} (${restored.restoredCount} files) into ${sandbox.sandboxId}`,
-            );
-          }
+        } else {
+          logCheckpointEvent({
+            event: "workspace_restoration_failed",
+            workspace_key: workspaceKey,
+            sandbox_id: sandbox.sandboxId,
+            error: restored.error,
+          });
         }
-      } catch (restoreErr) {
-        console.warn("[sandbox] background workspace restore skipped:", restoreErr);
+      } else {
+        try {
+          await sandbox.files.write("/home/user/.onyx/initialized", String(Date.now()));
+        } catch {
+          // best-effort marker
+        }
       }
-    })();
+    } catch (restoreErr) {
+      logCheckpointEvent({
+        event: "workspace_restoration_failed",
+        workspace_key: workspaceKey,
+        sandbox_id: sandbox.sandboxId,
+        error: restoreErr instanceof Error ? restoreErr.message : String(restoreErr),
+      });
+    }
   }
 
   // CACHE IMMEDIATELY after Onyx.md — the heavy extras below must NEVER
@@ -1354,6 +1413,14 @@ async function createAndCacheSandbox(
     masterSkillsVersion: MASTER_SKILLS_VERSION,
   };
   getCache(mode).set(key, entry);
+
+  // PERIODIC WORKSPACE CHECKPOINTS (PRD §4): every
+  // ONYX_WORKSPACE_CHECKPOINT_INTERVAL_MS (default 5 min) while this
+  // instance is warm. Restore-on-create already finished above, so the
+  // first checkpoint sees the restored tree.
+  if (backupAdapter) {
+    ensureWorkspaceCheckpointLoop(sandbox, workspaceKeyFor(mode, conversationId));
+  }
 
   // MASTER SKILL LIBRARY — background attach (deduped + failure backoff
   // inside ensureMasterSkillsInBackground). Same semantics as the

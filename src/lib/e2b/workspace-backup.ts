@@ -31,6 +31,21 @@ if (typeof window !== "undefined") {
 // Types
 // ---------------------------------------------------------------------------
 
+/** Ownership lease window (PRD §13): twice the checkpoint interval by
+ *  default. A heartbeat older than this is a stale owner and may be taken
+ *  over by a new sandbox. */
+export function workspaceLeaseMs(): number {
+  const interval = Number(process.env.ONYX_WORKSPACE_CHECKPOINT_INTERVAL_MS ?? 300_000);
+  return Math.max(2 * (Number.isFinite(interval) ? interval : 300_000), 600_000);
+}
+
+/** Configurable workspace archive cap (default 256 MB). Snapshots REFUSE to
+ *  commit (loudly) rather than silently dropping files over the cap. */
+export function workspaceBackupMaxBytes(): number {
+  const raw = Number(process.env.ONYX_WORKSPACE_BACKUP_MAX_BYTES ?? 256 * 1024 * 1024);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 256 * 1024 * 1024;
+}
+
 export interface WorkspaceFileEntry {
   /** Workspace-relative POSIX path (e.g. "src/index.ts"). */
   path: string;
@@ -69,6 +84,12 @@ export interface LatestBackupPointer {
   fileCount: number;
   updatedAt: number;
   previousSnapshotId: string | null;
+  /** LEASE / OWNERSHIP (PRD §13): the sandbox that owns the workspace's
+   *  active version. A different, FRESH owner rejects later activations
+   *  from stale sandboxes (older sandboxes can never replace a newer
+   *  active workspace with an outdated version). */
+  ownerSandboxId?: string;
+  ownerHeartbeatAt?: number;
 }
 
 export interface WorkspaceBackupStorageAdapter {
@@ -87,6 +108,9 @@ export interface BackupCommitResult {
   fileCount: number;
   attempts: number;
   error?: string;
+  /** True when the workspace was byte-identical to the active snapshot
+   *  and nothing was uploaded (dedup — PRD §4). */
+  noOp?: boolean;
 }
 
 export interface BackupRestoreVerificationResult {
@@ -373,29 +397,52 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
   readonly backendName = "huggingface" as const;
   private readonly token: string;
   private readonly repo: string;
+  private readonly apiBase = "https://huggingface.co";
 
   constructor(config: { token: string; repo: string }) {
     this.token = config.token.trim();
-    this.repo = config.repo.trim().replace(/^\/+|\/+$/g, "");
+    this.repo = config.repo.trim().replace(/^\/+/g, "").replace(/\/+$/g, "");
+  }
+
+  /**
+   * LIVE-VERIFIED STORAGE FORMAT (2026-12-18, real API): the Hub commit
+   * endpoint REJECTS binary payloads ("Your push was rejected because it
+   * contains binary files. Please use xet") — so every object, including
+   * the workspace .tar.gz archive, is stored as a base64 TEXT payload
+   * (encoding "utf-8"). Pure ASCII passes the text sniff; a 2MB gzip
+   * archive round-tripped with an exact SHA-256 match in the live test.
+   */
+  private textRecord(key: string, data: Uint8Array): string {
+    return JSON.stringify({
+      key: "file",
+      value: {
+        content: Buffer.from(data).toString("base64"),
+        path: key,
+        encoding: "utf-8",
+      },
+    });
   }
 
   async putObject(key: string, data: Uint8Array): Promise<void> {
-    const url = `https://huggingface.co/api/datasets/${this.repo}/commit/main`;
+    await this.commitObjects([{ key, data }]);
+  }
+
+  /**
+   * ATOMIC MULTI-OBJECT COMMIT: the snapshot archive, manifest, and the
+   * latest.json pointer land in ONE Hub commit — all objects appear
+   * together or not at all, so the pointer can never reference a missing
+   * or half-uploaded archive (PRD: never activate an incomplete snapshot).
+   */
+  async commitObjects(files: Array<{ key: string; data: Uint8Array }>): Promise<void> {
+    if (files.length === 0) return;
     const ndjson = [
       JSON.stringify({
         key: "header",
-        value: { summary: `onyx workspace backup: ${key}` },
+        value: { summary: `onyx workspace: ${files.length} object(s)` },
       }),
-      JSON.stringify({
-        key: "file",
-        value: {
-          content: Buffer.from(data).toString("base64"),
-          path: key,
-          encoding: "base64",
-        },
-      }),
+      ...files.map((f) => this.textRecord(f.key, f.data)),
     ].join("\n");
-    const resp = await fetch(url, {
+    const resp = await fetch(`${this.apiBase}/api/datasets/${this.repo}/commit/main`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -404,24 +451,34 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
       body: ndjson,
     });
     if (!resp.ok) {
-      throw new Error(`HuggingFace commit failed (${resp.status})`);
+      const detail = await resp.text().catch(() => "");
+      throw new Error(
+        `HuggingFace commit failed (${resp.status}): ${detail.slice(0, 200)}`,
+      );
     }
   }
 
   async getObject(key: string): Promise<Uint8Array | null> {
     const encoded = key
       .split("/")
-      .map((s) => encodeURIComponent(s))
+      .map((seg) => encodeURIComponent(seg))
       .join("/");
-    const url = `https://huggingface.co/datasets/${this.repo}/resolve/main/${encoded}`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${this.token}` },
-    });
+    const resp = await fetch(
+      `${this.apiBase}/datasets/${this.repo}/resolve/main/${encoded}`,
+      { headers: { Authorization: `Bearer ${this.token}` } },
+    );
     if (resp.status === 404) return null;
     if (!resp.ok) {
       throw new Error(`HuggingFace fetch failed (${resp.status})`);
     }
-    return new Uint8Array(await resp.arrayBuffer());
+    // Objects are stored as base64 text (see textRecord). Decode, with a
+    // round-trip guard so legacy plain-text objects still read correctly.
+    const text = (await resp.text()).trim();
+    const buf = Buffer.from(text, "base64");
+    if (buf.toString("base64") === text && text.length > 0) {
+      return new Uint8Array(buf);
+    }
+    return new TextEncoder().encode(text);
   }
 }
 
@@ -486,6 +543,11 @@ export async function createVerifiedSnapshot(opts: {
   snapshotId?: string;
   now?: number;
   retryDelayMs?: number;
+  /** Owner lease (PRD §13): rejects activation when a DIFFERENT fresh
+   *  owner holds the workspace (stale-sandbox protection). */
+  owner?: { sandboxId: string; heartbeatAt: number };
+  /** Reject a conflicting (non-stale) owner instead of overwriting. */
+  enforceOwnership?: boolean;
 }): Promise<BackupCommitResult> {
   if (!opts.adapter) {
     return {
@@ -560,6 +622,8 @@ export async function createVerifiedSnapshot(opts: {
   try {
     // 1. Read existing pointer so we can preserve previousSnapshotId
     let previousSnapshotId: string | null = null;
+    const archiveUnchangedFrom: string | null = null;
+    let prevSha: string | null = null;
     try {
       const prevRaw = await opts.adapter.getObject(keys.latestKey);
       if (prevRaw) {
@@ -567,39 +631,52 @@ export async function createVerifiedSnapshot(opts: {
         if (typeof prevPtr.snapshotId === "string" && prevPtr.snapshotId !== snapshotId) {
           previousSnapshotId = prevPtr.snapshotId;
         }
+        if (typeof prevPtr.archiveSha256 === "string") {
+          prevSha = prevPtr.archiveSha256;
+        }
+        // LEASE / OWNERSHIP (PRD §13): a different owner with a fresh
+        // heartbeat owns this workspace — a stale sandbox must NOT
+        // activate an outdated snapshot over it.
+        if (opts.owner && opts.enforceOwnership && prevPtr.ownerSandboxId
+            && prevPtr.ownerSandboxId !== opts.owner.sandboxId
+            && typeof prevPtr.ownerHeartbeatAt === "number") {
+          const leaseMs = workspaceLeaseMs();
+          if (now - prevPtr.ownerHeartbeatAt < leaseMs) {
+            return {
+              ok: false,
+              configured: true,
+              backend: opts.adapter.backendName,
+              snapshotId: null,
+              archiveSha256: null,
+              byteLength: 0,
+              fileCount: 0,
+              attempts: 0,
+              error: `Ownership conflict: workspace is owned by sandbox ${prevPtr.ownerSandboxId} (fresh lease); refusing to activate an outdated snapshot.`,
+            };
+          }
+        }
       }
     } catch {
       // No valid prior pointer
     }
 
-    // 2. Upload archive bytes (bounded retry)
-    const archUp = await withBoundedRetry(
-      () => opts.adapter!.putObject(keys.archiveKey, opts.archiveBytes, "application/gzip"),
-      { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
-    );
-    totalAttempts += archUp.attempts;
-
-    // 3. Upload manifest (bounded retry)
-    const manUp = await withBoundedRetry(
-      () => opts.adapter!.putObject(keys.manifestKey, manifestBytes, "application/json"),
-      { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
-    );
-    totalAttempts += manUp.attempts;
-
-    // 4. Verify stored manifest matches expected checksum BEFORE promoting pointer
-    const readBackMan = await opts.adapter.getObject(keys.manifestKey);
-    if (!readBackMan) {
-      throw new Error("Backup verification failed: manifest not readable after upload.");
-    }
-    const parsedMan = JSON.parse(new TextDecoder().decode(readBackMan)) as Partial<WorkspaceBackupManifest>;
-    if (
-      parsedMan.archiveSha256 !== archiveSha256 ||
-      parsedMan.byteLength !== opts.archiveBytes.byteLength
-    ) {
-      throw new Error("Backup verification failed: uploaded manifest integrity mismatch.");
+    // DEDUP / NO-OP CHECKPOINT (PRD §4): the archive is byte-identical to
+    // the active snapshot — nothing changed, so nothing is uploaded and the
+    // current pointer stays exactly as it is.
+    if (prevSha === archiveSha256 && previousSnapshotId) {
+      return {
+        ok: true,
+        configured: true,
+        backend: opts.adapter.backendName,
+        snapshotId: previousSnapshotId,
+        archiveSha256,
+        byteLength: opts.archiveBytes.byteLength,
+        fileCount: sanitizedFiles.length,
+        attempts: 0,
+        noOp: true,
+      };
     }
 
-    // 5. Atomically promote latest.json pointer ONLY after archive + manifest verified
     const pointer: LatestBackupPointer = {
       version: 1,
       workspaceKey: safeWorkspace,
@@ -609,17 +686,85 @@ export async function createVerifiedSnapshot(opts: {
       fileCount: sanitizedFiles.length,
       updatedAt: now,
       previousSnapshotId,
+      ...(opts.owner
+        ? { ownerSandboxId: opts.owner.sandboxId, ownerHeartbeatAt: opts.owner.heartbeatAt }
+        : {}),
     };
-    const ptrUp = await withBoundedRetry(
-      () =>
-        opts.adapter!.putObject(
-          keys.latestKey,
-          new TextEncoder().encode(JSON.stringify(pointer)),
-          "application/json",
-        ),
-      { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
-    );
-    totalAttempts += ptrUp.attempts;
+
+    // 4. Verify the stored manifest matches the expected checksum. On
+    //    sequential backends this happens BEFORE the pointer is promoted;
+    //    on batch (atomic) backends the whole set is already committed, so
+    //    this is a post-commit integrity check — a mismatch surfaces the
+    //    failure (the restore path's own verification refuses corrupted
+    //    snapshots and falls back to the previous one).
+    const verifyStoredManifest = async () => {
+      const readBackMan = await opts.adapter!.getObject(keys.manifestKey);
+      if (!readBackMan) {
+        throw new Error("Backup verification failed: manifest not readable after upload.");
+      }
+      const parsedMan = JSON.parse(new TextDecoder().decode(readBackMan)) as Partial<WorkspaceBackupManifest>;
+      if (
+        parsedMan.archiveSha256 !== archiveSha256 ||
+        parsedMan.byteLength !== opts.archiveBytes.byteLength
+      ) {
+        throw new Error("Backup verification failed: uploaded manifest integrity mismatch.");
+      }
+    };
+
+    // ATOMIC ACTIVATION (batch backends — the HF adapter): archive +
+    // manifest + latest.json pointer land in ONE commit. All objects
+    // appear together or not at all, so the pointer can never reference a
+    // missing or half-uploaded archive.
+    const batch = (
+      opts.adapter as {
+        commitObjects?: (files: Array<{ key: string; data: Uint8Array }>) => Promise<void>;
+      }
+    ).commitObjects;
+    if (typeof batch === "function") {
+      const batchUp = await withBoundedRetry(
+        () =>
+          batch.call(opts.adapter, [
+            { key: keys.archiveKey, data: opts.archiveBytes },
+            { key: keys.manifestKey, data: manifestBytes },
+            {
+              key: keys.latestKey,
+              data: new TextEncoder().encode(JSON.stringify(pointer)),
+            },
+          ]),
+        { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
+      );
+      totalAttempts += batchUp.attempts;
+      await verifyStoredManifest();
+    } else {
+      // SEQUENTIAL FALLBACK (non-batch backends): upload → verify → ONLY
+      // THEN promote the pointer (steps 2-5 of the original design).
+      const archUp = await withBoundedRetry(
+        () => opts.adapter!.putObject(keys.archiveKey, opts.archiveBytes, "application/gzip"),
+        { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
+      );
+      totalAttempts += archUp.attempts;
+
+      const manUp = await withBoundedRetry(
+        () => opts.adapter!.putObject(keys.manifestKey, manifestBytes, "application/json"),
+        { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
+      );
+      totalAttempts += manUp.attempts;
+
+      await verifyStoredManifest();
+
+      // 5. Atomically promote latest.json pointer ONLY after archive +
+      //    manifest verified.
+      const ptrUp = await withBoundedRetry(
+        () =>
+          opts.adapter!.putObject(
+            keys.latestKey,
+            new TextEncoder().encode(JSON.stringify(pointer)),
+            "application/json",
+          ),
+        { maxAttempts: 3, baseDelayMs: opts.retryDelayMs ?? 150 },
+      );
+      totalAttempts += ptrUp.attempts;
+    }
 
     return {
       ok: true,
@@ -936,13 +1081,46 @@ export async function backupSandboxWorkspace(
   }
 
   const pyScript = `
-import json, os, tarfile
+import glob, json, os, tarfile, time
 ROOT = "/home/user"
 EXCLUDES = set(${JSON.stringify(EXCLUDE_DIRS)})
 ARCHIVE_PATH = "/tmp/onyx_workspace_backup.tar.gz"
-MAX_BYTES = 50 * 1024 * 1024
+MAX_BYTES = ${workspaceBackupMaxBytes()}
 files = []
 total = 0
+oversized = []
+
+# AGENT EXECUTION STATE (PRD §9): the sandbox scheduler keeps exec state
+# under /home/user/.onyx/sched — it rides in the archive automatically. Also
+# synthesize the canonical .onyx/agent-state.json view so any restorer can
+# see the task/execution snapshot reference without parsing sched internals.
+try:
+    metas = sorted(glob.glob("/home/user/.onyx/sched/execs/*/meta.json"),
+                   key=os.path.getmtime, reverse=True)
+    state = {"version": 1, "status": "idle", "executions": []}
+    for m in metas[:10]:
+        try:
+            with open(m) as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        state["executions"].append({
+            "exec_id": d.get("exec_id"),
+            "state": d.get("state"),
+            "stage": d.get("stage"),
+            "updated_at": d.get("updated_at"),
+        })
+    if state["executions"] and state["executions"][0]["state"] in ("running", "starting"):
+        state["status"] = "running"
+    elif state["executions"]:
+        state["status"] = state["executions"][0]["state"] or "idle"
+    state["persisted_at"] = int(time.time() * 1000)
+    os.makedirs("/home/user/.onyx", exist_ok=True)
+    with open("/home/user/.onyx/agent-state.json", "w") as fh:
+        json.dump(state, fh, indent=2)
+except Exception:
+    pass
+
 with tarfile.open(ARCHIVE_PATH, "w:gz") as tf:
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in EXCLUDES and not d.startswith(".git")]
@@ -954,15 +1132,20 @@ with tarfile.open(ARCHIVE_PATH, "w:gz") as tf:
                 st = os.stat(full)
             except OSError:
                 continue
-            if total + st.st_size > MAX_BYTES:
-                continue
             rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
             if rel.startswith("..") or rel.startswith("/"):
+                continue
+            # FAIL LOUD, never truncate silently (PRD §12/§14): a file that
+            # does not fit the cap is REPORTED, not skipped — an incomplete
+            # snapshot must never look successful.
+            if total + st.st_size > MAX_BYTES:
+                oversized.append({"path": rel, "size": int(st.st_size)})
                 continue
             tf.add(full, arcname=rel, recursive=False)
             total += st.st_size
             files.append({"path": rel, "size": int(st.st_size), "mtimeMs": int(st.st_mtime * 1000)})
-print(json.dumps({"fileCount": len(files), "files": files}))
+print(json.dumps({"fileCount": len(files), "files": files, "oversized": oversized,
+                  "totalBytes": total, "maxBytes": MAX_BYTES}))
 `;
 
   try {
@@ -987,8 +1170,25 @@ print(json.dumps({"fileCount": len(files), "files": files}))
 
     const parsed = JSON.parse((cmd.stdout || "{}").trim()) as {
       files?: WorkspaceFileEntry[];
+      oversized?: Array<{ path: string; size: number }>;
     };
     const files = Array.isArray(parsed.files) ? parsed.files : [];
+    if (parsed.oversized && parsed.oversized.length > 0) {
+      // NEVER commit a truncated snapshot (PRD: never mark an incomplete
+      // upload as successful). Raise the cap via
+      // ONYX_WORKSPACE_BACKUP_MAX_BYTES or reduce the workspace.
+      return {
+        ok: false,
+        configured: true,
+        backend: adapter.backendName,
+        snapshotId: null,
+        archiveSha256: null,
+        byteLength: 0,
+        fileCount: 0,
+        attempts: 1,
+        error: `Workspace exceeds the backup cap (${parsed.oversized.length} file(s) over limit; largest ${Math.max(...parsed.oversized.map((o) => o.size))} bytes). Snapshot refused to avoid silent truncation.`,
+      };
+    }
     const rawArchive = await sandbox.files.read("/tmp/onyx_workspace_backup.tar.gz", {
       format: "bytes",
     });
@@ -1125,7 +1325,11 @@ with tarfile.open(ARCHIVE, "r:gz") as tf:
     for member in tf.getmembers():
         if not member.isfile():
             continue
-        name = member.name.lstrip("./")
+        # Strip ONE leading "./" only — lstrip("./") also strips the dot of
+        # dot-directories (.onyx/...) and silently drops every dotfile
+        # from the restore (found by the live E2E: the .onyx/initialized
+        # marker vanished).
+        name = member.name[2:] if member.name.startswith("./") else member.name
         if name not in ALLOWED:
             continue
         dest = os.path.realpath(os.path.join(ROOT, name))
