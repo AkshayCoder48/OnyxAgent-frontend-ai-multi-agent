@@ -54,7 +54,6 @@ export const VERB_RULES: Record<string, VerbRule> = {
   image_search: { verb: "Searched", icon: Search },
   video_search: { verb: "Searched", icon: Search },
   search_documents: { verb: "Searched", icon: Search },
-  search_knowledge_base: { verb: "Searched", icon: Search },
   search_workspace: { verb: "Searched", icon: Search },
   run_terminal: { verb: "Ran", icon: Terminal },
   run_python: { verb: "Ran", icon: Terminal },

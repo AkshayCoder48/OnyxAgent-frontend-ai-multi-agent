@@ -245,11 +245,16 @@ describe("wiring — downloads + tool cadence", () => {
     expect(CLIENT).toContain('"x-e2b-key"'); // key stays out of URLs/logs
   });
 
-  it("push_workspace no longer tells the model to push after every task", () => {
+  it("push_workspace guidance: milestones + auto-persistence context (PRD §4.3), never 'after every task'", () => {
     const TOOL = read("src/lib/tools/workspace_sync.ts");
     expect(TOOL).not.toContain("Call this after every meaningful task");
-    expect(TOOL).toContain("ONLY when the user explicitly asks");
-    expect(TOOL).toContain("Do NOT call it automatically after every file-modifying task");
+    expect(TOOL).toContain("substantial milestones");
+    expect(TOOL).toContain("Automatic persistence also snapshots after every completed job");
+    expect(TOOL).toContain("wipedWorkspace");
+    // And it runs through the SHARED engine (backup_snapshot action), not an
+    // independent OnyxBase workspace lane.
+    expect(TOOL).toContain('"backup_snapshot"');
+    expect(TOOL).toContain('"backup_restore"');
   });
 
   it("SSE opens are visible in the net log (reconnect storms are diagnosable)", () => {

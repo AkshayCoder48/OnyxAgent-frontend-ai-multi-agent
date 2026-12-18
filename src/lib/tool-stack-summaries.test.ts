@@ -78,14 +78,6 @@ describe("stackSummarySegments", () => {
     ).toEqual(["Created 1 File"]);
   });
 
-  it("knowledge_base is action-aware (search/save read as doc verbs)", () => {
-    expect(
-      stackSummarySegments([
-        call("a", "knowledge_base", { action: "search", query: "plan" }),
-        call("b", "knowledge_base", { action: "save", title: "Note" }),
-      ]),
-    ).toEqual(["Searched 1 Document", "Saved 1 Document"]);
-  });
 
   it("empty or all-failed stacks produce no segments", () => {
     expect(stackSummarySegments([])).toEqual([]);

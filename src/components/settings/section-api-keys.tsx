@@ -663,7 +663,7 @@ export function SectionApiKeys() {
             title="OnyxBase"
             href={ONYXBASE_GET_KEY_URL}
             badge={<StatusBadge state={flags.onyxbase ? "connected" : "off"} />}
-            description="One key for everything that stores data in the cloud: Knowledge Base, workspace snapshots, code database, skill backups."
+            description="One key for everything that stores data in the cloud: code database, skills cloud sync, OnyxBase KV apps."
           >
             <KeyInput
               id="api-key-onyxbase"

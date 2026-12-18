@@ -5,7 +5,6 @@
  * into EVERY system prompt path so the model always knows its complete tool
  * surface without having to read /home/user/Onyx.md first:
  *
- *   - interactive turns ............ runtime.ts (inside toolKnowledgeBase)
  *   - subagent turns ............... subagent-runtime.ts
  *
  * Injection is idempotent (marker-based) so layered prompts that already

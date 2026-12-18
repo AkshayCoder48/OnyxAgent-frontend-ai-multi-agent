@@ -1,297 +1,313 @@
 "use client";
 
 /**
- * Cloud workspace tools — `push_workspace` + `retrieve_workspace`.
+ * Persistent workspace tools — `push_workspace` + `retrieve_workspace`.
  *
- * Persistent cloud backup/restore of the COMPLETE E2B workspace using
- * OnyxBase KV (manifest + content-addressed chunks — see
- * `src/lib/onyxbase/workspace-sync.ts` for the storage model).
+ * PRD "Onyx Agent Persistent Filesystem": the COMPLETE E2B workspace is
+ * snapshotted to durable storage via the SAME engine as automatic
+ * checkpointing (`/api/sandbox` actions `backup_snapshot` /
+ * `backup_restore` / `backup_status` → workspace-backup.ts → the
+ * configured backend: BYOK Hugging Face, server HF env, R2 or local).
+ * No independent persistence system — one engine, one identity
+ * (conversation-scoped workspace key), one snapshot history.
  *
- * SECURITY MODEL (PRD §5):
- *  - The OnyxBase `kv_live_…` key is resolved HERE, from the encrypted
- *    settings store, at execution time. It is NEVER part of the tool schema,
- *    the tool arguments, the system prompt, the result, or anything the
- *    model can see. The model cannot even ask for it — the tool takes no
- *    credential arguments.
- *  - The E2B sandbox never sees the key either: all KV traffic runs in the
- *    browser; the sandbox route only ferries file bytes.
+ * SECURITY MODEL (PRD §13): no credential is part of the tool schema, the
+ * arguments, the system prompt or the result. The E2B key resolves from
+ * the encrypted settings store; BYOK HF credentials ride the request
+ * body from the browser vault (see lib/e2b/backup-creds.ts) and are
+ * never exposed to the model. Server-side fallback (env config) applies
+ * automatically when the user has no BYOK pair.
+ *
+ * The browser-side SKILLS cloud sync (OnyxBase) still piggybacks on
+ * push_workspace — skills live outside the sandbox, so they cannot ride
+ * the workspace archive.
  */
 
 import { registerTool } from "./registry";
 import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
-import { bumpWorkspaceVersion } from "./workspace-snapshot";
-import { OnyxBaseKV, resolveOnyxBaseUrl, looksLikeOnyxBaseKey } from "@/lib/onyxbase/kv-client";
-import {
-  pushWorkspace,
-  retrieveWorkspace,
-  WORKSPACE_ID,
-  type PushResult,
-  type RetrieveResult,
-  type StageEvent,
-} from "@/lib/onyxbase/workspace-sync";
+import { getBackupCreds } from "@/lib/e2b/backup-creds";
 import {
   pushSkillsToCloud,
   toSummary as skillsSummary,
   type SkillsPushSummary,
 } from "@/lib/onyxbase/skills-sync";
 
-const NO_KEY_MESSAGE =
-  "Cloud workspace isn't configured yet. Add your OnyxBase API key in Settings → API Keys.";
-
 const NO_E2B_MESSAGE =
-  "Workspace sync requires an E2B Sandbox API key. Add one in Settings → Config → E2B Sandbox.";
+  "Workspace persistence requires an E2B Sandbox API key. Add one in Settings → API Keys.";
 
-interface OnyxBaseRuntime {
-  kv: OnyxBaseKV;
-  userId: string;
+/** Shared-engine result shapes (subset of BackupCommitResult /
+ *  restoreSandboxWorkspace returns from workspace-backup.ts). */
+interface PushEngineResult {
+  ok: boolean;
+  configured: boolean;
+  backend: string;
+  snapshotId: string | null;
+  byteLength: number;
+  fileCount: number;
+  noOp?: boolean;
+  wipedWorkspace?: boolean;
+  error?: string;
+}
+interface RetrieveEngineResult {
+  ok: boolean;
+  restored: boolean;
+  verified: boolean;
+  configured: boolean;
+  backend: string;
+  snapshotId: string | null;
+  restoredCount: number;
+  skippedNewerCount: number;
+  error?: string;
+}
+interface StatusEngineResult {
+  configured: boolean;
+  backend: string;
+  hasVerifiedBackup: boolean;
+  latestSnapshotId: string | null;
+  previousSnapshotId?: string | null;
+  fileCount?: number;
+  byteLength?: number;
+  updatedAt?: string | null;
 }
 
-/** Resolve the encrypted OnyxBase key + build the KV client at execution
- *  time. Returns null when unconfigured (never throws — the tool reports a
- *  clean not_configured result instead). */
-async function resolveOnyxBase(ctx: { userId?: string }): Promise<OnyxBaseRuntime | null> {
+async function callSandboxEngine<T>(
+  sbx: { apiKey: string; conversationId: string | null; mode: "shared" | "separate" },
+  action: "backup_snapshot" | "backup_restore" | "backup_status",
+  args: Record<string, unknown> = {},
+): Promise<{ status: number; data: T }> {
+  const creds = await getBackupCreds();
+  const res = await fetch("/api/sandbox", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      apiKey: sbx.apiKey,
+      action,
+      args,
+      conversationId: sbx.conversationId,
+      sandboxMode: sbx.mode,
+      // BYOK workspace-persistence credentials (Settings → API Keys →
+      // Hugging Face); the server env config is the fallback.
+      ...creds,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as T;
+  return { status: res.status, data };
+}
+
+/** Best-effort skills cloud sync (browser-side, OnyxBase) — never
+ *  aborts the workspace push, never blocks it. */
+async function pushSkillsSidecar(
+  ctx: Parameters<Parameters<typeof registerTool>[3]>[1],
+): Promise<SkillsPushSummary | undefined> {
   try {
     const { settingsService } = await import("@/lib/services");
     const { useAuthStore } = await import("@/stores");
     const userId = ctx.userId || useAuthStore.getState().user?.id;
-    if (!userId) return null;
+    if (!userId) return undefined;
     const key = await settingsService.getDecryptedOnyxBaseApiKey(userId);
-    if (!key || !key.trim()) return null;
-    // Base URL: user-configured instance or the default OnyxBase deployment
-    // (https://onyxbase-chi.vercel.app) — one resolution rule, see kv-client.
-    const settings = await settingsService.get(userId).catch(() => null);
-    return { kv: new OnyxBaseKV(key, resolveOnyxBaseUrl(settings?.onyxbase_base_url)), userId };
+    if (!key || !key.trim()) return undefined; // skills sync is optional
+    const { OnyxBaseKV, resolveOnyxBaseUrl } = await import("@/lib/onyxbase/kv-client");
+    const kv = new OnyxBaseKV(key, resolveOnyxBaseUrl(null));
+    const r = await pushSkillsToCloud(userId, {
+      kv,
+      signal: ctx.signal,
+      onStage: (detail) => ctx.onToolOutput?.("", detail, "stdout"),
+    });
+    const summary = skillsSummary(r);
+    if (r.pushed + r.unchanged > 0) {
+      ctx.onToolOutput?.(
+        "",
+        `Skills cloud sync: ${r.pushed} pushed, ${r.unchanged} unchanged${r.failed ? `, ${r.failed} failed` : ""}`,
+        "stdout",
+      );
+    }
+    return summary;
   } catch {
-    return null;
+    return undefined;
   }
 }
-
-/** Progress line helper — pipes stage events into the live tool-output
- *  stream (the running tool panel + the workspace sync card). */
-function progressPipe(ctx: { onToolOutput?: (id: string, out: string, t: "stdout" | "stderr" | "prompt") => void }) {
-  return (ev: StageEvent) => {
-    ctx.onToolOutput?.("", ev.detail, "stdout");
-  };
-}
-
-/** Stamp last-synced after a successful push. */
-async function stampLastSynced(userId: string): Promise<void> {
-  try {
-    const { settingsService } = await import("@/lib/services");
-    await settingsService.update(userId, { onyxbase_last_synced: new Date().toISOString() });
-  } catch {
-    /* best-effort */
-  }
-}
-
-// ---------------------------------------------------------------------------
-// push_workspace
-// ---------------------------------------------------------------------------
 
 registerTool(
   "push_workspace",
-  "Synchronize the COMPLETE current E2B workspace to the user's persistent OnyxBase KV cloud workspace (id: workspace_default). This is a SYNCHRONIZATION, not a new backup — it overwrites the cloud state to exactly match the current workspace. Files larger than 50 MB, secrets (.env, private keys), and generated directories (node_modules, .git, .next…) are skipped automatically. Unchanged files are detected by SHA-256 and reused, so re-running after an interruption is cheap. Runs are budget-limited (10 min hard cap): if the budget elapses mid-upload the push aborts SAFELY with a partial — nothing is committed, the cloud keeps its previous state, and re-running resumes. A 'warnings' field in a SUCCESSFUL result is informational only (OnyxBase instance lag) — the snapshot is committed. SAFETY: if the sandbox has NO syncable files while the cloud still holds files, the push is REFUSED (EMPTY_PUSH_BLOCKED) — restore/salvage first; pass force=true ONLY when the user explicitly confirms they want to wipe the cloud state. The user's installed SKILLS (browser-side) are also synced to their own cloud namespace in the same run — see the 'skills' field of the result. FREQUENCY: call this ONLY when the user explicitly asks to sync/back up/persist the workspace, or at ONE clearly-announced end milestone of a large multi-file task the user wanted saved. Do NOT call it automatically after every file-modifying task — a push re-hashes the whole workspace and costs time and bandwidth even when nothing changed.",
+  `Persist the COMPLETE current workspace to durable storage as a verified, immutable snapshot, and make it the active one (the previous snapshot stays in history for recovery). Runs through the same engine as automatic checkpointing — this is an EXPLICIT, immediate push for important changes. The push is a FULL REPLACEMENT: files deleted locally stay deleted after any restore; a snapshot only becomes active after its archive and manifest are verified and the pointer updates atomically. Unchanged workspaces are detected by content hashing and cost nothing (noOp). WIPE GUARD: if the workspace is EMPTY while the active snapshot holds files, the push is REFUSED (wipedWorkspace=true) — call retrieve_workspace to restore instead; pass allow_empty=true ONLY when the user explicitly confirms a deliberate wipe. WHEN TO CALL: after substantial milestones, important file operations, project restructuring, or generated outputs when immediate durability matters. Automatic persistence also snapshots after every completed job — this tool supplements it, it does not replace it.`,
   {
     type: "object",
     properties: {
       reason: {
         type: "string",
-        description: "Optional short note about why this sync is running (for the sync log).",
+        description: "Short note about why this snapshot is being taken (recorded in the persistence log).",
       },
-      force: {
+      allow_empty: {
         type: "boolean",
         description:
-          "Allow overwriting a non-empty cloud snapshot with an empty workspace. Default false — the push is refused otherwise. Use ONLY with the user's explicit confirmation.",
+          "Allow an empty workspace to replace a non-empty active snapshot. Default false. Use ONLY with the user's explicit confirmation of a deliberate wipe.",
       },
     },
     additionalProperties: false,
   },
-  async (_args, ctx) => {
-    // 0. OnyxBase credential — resolved FIRST because the browser-side
-    //    SKILLS push (PRD §8) needs no sandbox: skills upload alongside the
-    //    workspace files even when E2B itself is unavailable.
-    const ob = await resolveOnyxBase(ctx);
-
-    // 0.5 SKILLS PUSH (browser-side, no E2B needed). Runs BEFORE the
-    //     (potentially long) workspace push so skills are safely in the
-    //     cloud even if the workspace push later times out. Failures are
-    //     reported per-skill in the result — they never abort the
-    //     workspace push, and the workspace push never aborts them.
-    let skills: SkillsPushSummary | undefined;
-    if (ob) {
-      try {
-        const r = await pushSkillsToCloud(ob.userId, {
-          kv: ob.kv,
-          signal: ctx.signal,
-          onStage: (detail) => ctx.onToolOutput?.("", detail, "stdout"),
-        });
-        skills = skillsSummary(r);
-        if (r.pushed + r.unchanged > 0) {
-          ctx.onToolOutput?.(
-            "",
-            `Skills cloud sync: ${r.pushed} pushed, ${r.unchanged} unchanged${r.failed ? `, ${r.failed} failed` : ""}`,
-            "stdout",
-          );
-        }
-      } catch (e) {
-        skills = {
-          tool: "push_skills",
-          ok: false,
-          pushed: 0,
-          unchanged: 0,
-          failed: 0,
-          cloudOnly: 0,
-          errors: [e instanceof Error ? e.message : "skills push failed"],
-          skipped: [],
-          warnings: [],
-          durationMs: 0,
-        };
-      }
-    }
-
-    // 1. E2B availability (PRD §13). Chat-aware: a Code Mode chat pushes
-    //    THIS app's own per-chat sandbox; an agent chat pushes the user's
-    //    shared workspace (unchanged).
+  async (args, ctx) => {
     const sbx = await chatSandboxForCtx(ctx);
     if (!sbx) {
       return {
-        ok: false, status: "error", tool: "push_workspace", workspaceId: WORKSPACE_ID,
-        syncedFiles: 0, unchangedFiles: 0, updatedFiles: 0, uploadedBytes: 0, removedFiles: 0,
-        skippedFiles: [], errors: [{ code: "E2B_UNAVAILABLE", message: NO_E2B_MESSAGE }], durationMs: 0,
-        ...(skills ? { skills } : {}),
-      } satisfies PushResult;
+        ok: false,
+        tool: "push_workspace",
+        error: NO_E2B_MESSAGE,
+      };
     }
-
-    // 2. Report missing credentials (the skills push above could not have run).
-    if (!ob) {
-      return {
-        ok: false, status: "not_configured", tool: "push_workspace", workspaceId: WORKSPACE_ID,
-        syncedFiles: 0, unchangedFiles: 0, updatedFiles: 0, uploadedBytes: 0, removedFiles: 0,
-        skippedFiles: [], errors: [{ code: "ONYXBASE_NOT_CONFIGURED", message: NO_KEY_MESSAGE }], durationMs: 0,
-      } satisfies PushResult;
-    }
-
-    const e2b = sbx.client;
+    // Skills ride along (browser-side, independent of E2B availability).
+    const skills = await pushSkillsSidecar(ctx);
     try {
-      const result = await pushWorkspace({
-        e2b,
-        kv: ob.kv,
-        onStage: progressPipe(ctx),
-        signal: ctx.signal,
-        force: _args.force === true,
+      const { status, data } = await callSandboxEngine<PushEngineResult>(sbx, "backup_snapshot", {
+        trigger: "manual",
+        ...(args.allow_empty === true ? { allowEmpty: true } : {}),
       });
-      if (result.ok) await stampLastSynced(ob.userId);
-      return { ...result, ...(skills ? { skills } : {}) } satisfies PushResult;
+      if (status >= 400) {
+        return {
+          ok: false,
+          tool: "push_workspace",
+          error: (data as { error?: string })?.error ?? `Push failed (HTTP ${status}).`,
+          ...(skills ? { skills } : {}),
+        };
+      }
+      const engine = data as PushEngineResult;
+      if (!engine.ok && engine.wipedWorkspace) {
+        return {
+          ok: false,
+          tool: "push_workspace",
+          wipedWorkspace: true,
+          activeSnapshotId: engine.snapshotId,
+          error:
+            engine.error ??
+            "Wipe guard: the workspace is empty but the active snapshot holds files. Push refused — call retrieve_workspace to restore it.",
+          ...(skills ? { skills } : {}),
+        };
+      }
+      if (!engine.ok) {
+        return {
+          ok: false,
+          tool: "push_workspace",
+          error: engine.error ?? "Push failed.",
+          ...(skills ? { skills } : {}),
+        };
+      }
+      ctx.onToolOutput?.(
+        "",
+        engine.noOp
+          ? "Workspace unchanged since the active snapshot — nothing uploaded (dedup)."
+          : `Workspace snapshot ${engine.snapshotId} verified and active: ${engine.fileCount} files, ${Math.round((engine.byteLength ?? 0) / 1024)} KB.`,
+        "stdout",
+      );
+      return {
+        ok: true,
+        tool: "push_workspace",
+        noOp: engine.noOp === true,
+        snapshotId: engine.snapshotId,
+        fileCount: engine.fileCount,
+        byteLength: engine.byteLength,
+        backend: engine.backend,
+        ...(skills ? { skills } : {}),
+      };
     } catch (e) {
       return {
         ok: false,
-        status: "error",
         tool: "push_workspace",
-        workspaceId: WORKSPACE_ID,
-        syncedFiles: 0,
-        unchangedFiles: 0,
-        updatedFiles: 0,
-        uploadedBytes: 0,
-        removedFiles: 0,
-        skippedFiles: [],
-        errors: [
-          {
-            code: e instanceof Error && "code" in e ? String((e as { code?: unknown }).code) : "KV_WRITE_FAILED",
-            message: e instanceof Error ? e.message : "push failed",
-          },
-        ],
-        durationMs: 0,
+        error: e instanceof Error ? e.message : "push failed",
         ...(skills ? { skills } : {}),
-      } satisfies PushResult;
+      };
     }
   },
   false,
   "workspace",
 );
 
-// ---------------------------------------------------------------------------
-// retrieve_workspace
-// ---------------------------------------------------------------------------
-
 registerTool(
   "retrieve_workspace",
-  "Retrieve the user's persistent workspace from OnyxBase KV and restore it into the current E2B workspace (existing files are overwritten by the cloud copy; SHA-256 integrity is verified per file). Use mode 'restore' (default) to actually restore files, or mode 'check' to only report whether a cloud workspace exists. If the cloud snapshot's manifest was lost, this tool degrades gracefully: it rebuilds the file list from per-file records, or SALVAGES whatever files can be checksum-verified from surviving chunks into .onyx-salvage/ — it never deletes anything and never requires a re-push. When a fresh E2B environment starts and a persistent workspace may exist, call this BEFORE workspace-dependent work.",
+  `Restore the correct persistent workspace from durable storage into the current sandbox: locates the latest verified ACTIVE snapshot, downloads and integrity-checks it, and restores the COMPLETE logical filesystem — a full replacement, not a merge (files deleted in the newer snapshot stay deleted). Runs through the same engine as automatic recovery. Use it whenever the workspace looks empty, incomplete, stale or wrong for the current task — do NOT assume an empty workspace means a new task, and do NOT recreate files from guesses before trying this. mode 'check' only reports whether a recoverable snapshot exists; mode 'restore' (default) restores it.`,
   {
     type: "object",
     properties: {
       mode: {
         type: "string",
         enum: ["restore", "check"],
-        description: "'restore' (default) writes the files into the sandbox; 'check' only reports cloud state.",
+        description: "'restore' (default) restores the workspace; 'check' only reports whether a snapshot exists.",
+      },
+      reason: {
+        type: "string",
+        description: "Short note about why the workspace is being retrieved (e.g. 'workspace appears empty after sandbox reset').",
       },
     },
     additionalProperties: false,
   },
   async (args, ctx) => {
-    const mode = (args.mode as string) === "check" ? "check" : "restore";
-
-    const ob = await resolveOnyxBase(ctx);
-    if (!ob) {
-      return {
-        ok: false, status: "not_configured", tool: "retrieve_workspace", workspaceId: WORKSPACE_ID,
-        restoredFiles: 0, downloadedBytes: 0, integrityVerified: false, skippedFiles: [],
-        errors: [{ code: "ONYXBASE_NOT_CONFIGURED", message: NO_KEY_MESSAGE }], durationMs: 0,
-      } satisfies RetrieveResult;
-    }
-
-    // check mode doesn't need a sandbox — pure KV lookup.
-    if (mode === "check") {
-      try {
-        const result = await retrieveWorkspace({ e2b: null, kv: ob.kv, mode: "check", onStage: progressPipe(ctx) });
-        return result;
-      } catch (e) {
-        return {
-          ok: false, status: "error", tool: "retrieve_workspace", workspaceId: WORKSPACE_ID,
-          restoredFiles: 0, downloadedBytes: 0, integrityVerified: false, skippedFiles: [],
-          errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "check failed" }],
-          durationMs: 0,
-        } satisfies RetrieveResult;
-      }
-    }
-
-    // Chat-aware: a Code Mode chat restores INTO this app's own per-chat
-    // sandbox; an agent chat restores into the user's shared workspace
-    // (unchanged).
     const sbx = await chatSandboxForCtx(ctx);
     if (!sbx) {
       return {
-        ok: false, status: "error", tool: "retrieve_workspace", workspaceId: WORKSPACE_ID,
-        restoredFiles: 0, downloadedBytes: 0, integrityVerified: false, skippedFiles: [],
-        errors: [{ code: "E2B_UNAVAILABLE", message: NO_E2B_MESSAGE }], durationMs: 0,
-      } satisfies RetrieveResult;
+        ok: false,
+        tool: "retrieve_workspace",
+        error: NO_E2B_MESSAGE,
+      };
     }
-
-    const e2b = sbx.client;
+    const mode = args.mode === "check" ? "check" : "restore";
     try {
-      const result = await retrieveWorkspace({
-        e2b,
-        kv: ob.kv,
-        mode: "restore",
-        onStage: progressPipe(ctx),
-        signal: ctx.signal,
+      if (mode === "check") {
+        const { data } = await callSandboxEngine<StatusEngineResult>(sbx, "backup_status");
+        return {
+          ok: true,
+          tool: "retrieve_workspace",
+          mode: "check",
+          hasVerifiedBackup: data.hasVerifiedBackup === true,
+          snapshotId: data.latestSnapshotId ?? null,
+          fileCount: data.fileCount ?? 0,
+          backend: data.backend,
+          updatedAt: data.updatedAt ?? null,
+        };
+      }
+      const { status, data } = await callSandboxEngine<RetrieveEngineResult>(sbx, "backup_restore", {
+        // Full logical replacement (PRD §3.2): never merge stale local
+        // files into the restored snapshot.
+        forceOverwrite: true,
       });
-      // The restore wrote files into the sandbox — invalidate the
-      // analyze_workspace snapshot cache (PRD §22).
-      bumpWorkspaceVersion();
-      return result;
-    } catch (e) {
-      bumpWorkspaceVersion(); // a partial restore may have written files
+      if (status >= 400) {
+        return {
+          ok: false,
+          tool: "retrieve_workspace",
+          error: (data as { error?: string })?.error ?? `Restore failed (HTTP ${status}).`,
+        };
+      }
+      const engine = data as RetrieveEngineResult;
+      if (!engine.ok || !engine.restored) {
+        return {
+          ok: false,
+          tool: "retrieve_workspace",
+          error:
+            engine.error ??
+            (engine.configured
+              ? "No verified snapshot exists for this workspace yet — this may genuinely be a new task."
+              : "Workspace persistence storage is not configured. Add a Hugging Face token + repo in Settings → API Keys."),
+        };
+      }
+      ctx.onToolOutput?.(
+        "",
+        `Workspace restored from snapshot ${engine.snapshotId}: ${engine.restoredCount} files, integrity verified.`,
+        "stdout",
+      );
       return {
-        ok: false, status: "error", tool: "retrieve_workspace", workspaceId: WORKSPACE_ID,
-        restoredFiles: 0, downloadedBytes: 0, integrityVerified: false, skippedFiles: [],
-        errors: [{ code: "RESTORE_FAILED", message: e instanceof Error ? e.message : "restore failed" }],
-        durationMs: 0,
-      } satisfies RetrieveResult;
+        ok: true,
+        tool: "retrieve_workspace",
+        mode: "restore",
+        snapshotId: engine.snapshotId,
+        restoredCount: engine.restoredCount,
+        verified: engine.verified === true,
+        backend: engine.backend,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        tool: "retrieve_workspace",
+        error: e instanceof Error ? e.message : "retrieve failed",
+      };
     }
   },
   false,
   "workspace",
 );
-
-/** Re-exported for the settings UI (Test Connection) — the key check helper. */
-export { looksLikeOnyxBaseKey };

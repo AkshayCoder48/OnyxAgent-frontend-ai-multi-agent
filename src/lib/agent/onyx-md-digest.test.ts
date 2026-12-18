@@ -30,6 +30,15 @@ import { TOOL_DIGEST_MARKER, ensureToolDigest, hasToolDigest } from "./tool-dige
 
 const registryNames = (): string[] => listTools().map((t) => t.name);
 
+  // PRD "Persistent Filesystem" §2/§3: the Knowledge Base tool is GONE and
+  // the shared-engine persistence tools are registered and model-visible.
+  it("knowledge_base is fully removed; push_workspace/retrieve_workspace are registered", () => {
+    const names = registryNames();
+    expect(names).not.toContain("knowledge_base");
+    expect(names).toContain("push_workspace");
+    expect(names).toContain("retrieve_workspace");
+  });
+
 /** Tool names mentioned in digest list lines ("- name — ..."). */
 const digestListedNames = (): string[] =>
   [...ONYX_MD_DIGEST.matchAll(/^- ([a-z0-9_]+)[ —[]/gm)].map((m) => m[1]!);

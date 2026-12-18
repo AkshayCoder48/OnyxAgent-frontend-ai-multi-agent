@@ -111,7 +111,7 @@ export function extractSources(message: ChatMessage): SourceItem[] {
     const result = tc.result;
     if (!result) continue;
 
-    if (tc.name === "search_knowledge_base" || tc.name === "search_documents") {
+    if (tc.name === "search_documents") {
       const resultStr = typeof result === "string" ? result : JSON.stringify(result);
       for (const item of parseRAGResults(resultStr)) {
         sources.push({

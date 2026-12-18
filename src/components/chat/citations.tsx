@@ -13,7 +13,7 @@ import type { SourceItem } from "@/lib/chat-sources";
  * the answer:
  *
  *   REST    — one compact pill: the favicon stack of everything searched
- *             + "Searched N sources" + the web/knowledge-base split.
+ *             + "Searched N sources" + the web/workspace-docs split.
  *   OPEN    — the pill expands INLINE (blur-reveal, staggered rows) into
  *             the full organized list: every source grouped Web /
  *             Knowledge base, each row a favicon + title + host (+ link).
@@ -114,7 +114,7 @@ export function CitationsFooter({
         <span className="text-muted-foreground shrink-0 truncate text-[11px]">
           {webSources.length > 0 && `${webSources.length} web`}
           {webSources.length > 0 && ragSources.length > 0 && " · "}
-          {ragSources.length > 0 && `${ragSources.length} knowledge base`}
+          {ragSources.length > 0 && `${ragSources.length} workspace doc${ragSources.length === 1 ? "" : "s"}`}
         </span>
         <ArrowUpRight
           className={cn(
@@ -144,7 +144,7 @@ export function CitationsFooter({
             <section className="space-y-0.5">
               <h3 className="text-muted-foreground flex items-center gap-1.5 px-1 font-mono text-[9.5px] font-medium tracking-[0.12em] uppercase">
                 <BookOpen className="h-3 w-3" aria-hidden />
-                Knowledge base
+                Workspace docs
                 <span className="text-foreground/45 tabular-nums">{ragSources.length}</span>
               </h3>
               {ragSources.map((s) => (

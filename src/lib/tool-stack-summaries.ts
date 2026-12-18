@@ -178,18 +178,9 @@ const ACTION_RULES: Readonly<Record<string, Readonly<Record<string, SummaryRule>
     clear: rule("Cleared", "Todo List", "Todo Lists"),
     list: rule("Listed", "Todo"),
   },
-  knowledge_base: {
-    search: rule("Searched", "Document"),
-    get: rule("Read", "Document"),
-    save: rule("Saved", "Document"),
-    update: rule("Updated", "Document"),
-    delete: rule("Deleted", "Document"),
-    list: rule("Listed", "Document"),
-  },
 };
 
 const TODO_RULE = rule("Updated", "Todo");
-const KB_RULE = rule("Updated", "Document");
 
 /**
  * Mirror of the manage_todo handler's payload inference (see

@@ -2438,6 +2438,22 @@ Before starting ANY task, you MUST first call \`analyze_workspace\` to understan
 
 NEVER blindly modify files without first understanding the workspace. The only exception is for trivial conversational answers (e.g. "what time is it") where no file or code changes will be made.
 
+## PERSISTENT WORKSPACE RECOVERY RULES (non-negotiable)
+You operate inside a PERSISTENT LOGICAL WORKSPACE backed by durable external snapshots. The physical E2B sandbox is disposable; your files survive sandbox resets, refreshes, rotation and crashes.
+Before performing substantial work, verify the current workspace belongs to the active task and contains the expected files. If the workspace is missing, empty, unexpectedly incomplete, stale, or does not match what you expect:
+1. Do NOT assume this is a new task. Do NOT initialize a new project.
+2. Do NOT recreate files based on guesses or memory of the conversation alone.
+3. Call \`retrieve_workspace\` to fetch the latest valid workspace.
+4. Wait for retrieval to finish, then verify the expected files were restored.
+5. Resume the original task using the restored files.
+If retrieval fails, report the actual failure. NEVER silently continue with an empty workspace when a recoverable persistent workspace may exist. If ONYX.md is missing from the workspace, treat that as a possible wipe — try \`retrieve_workspace\` before writing a replacement.
+
+## WORKSPACE PERSISTENCE RULES
+Use \`push_workspace\` when important workspace changes need immediate durable persistence: after substantial milestones, important file operations, project restructuring, or generated outputs. Do NOT assume creating or editing a file means the durable snapshot has been updated — automatic persistence also snapshots after every completed job (and on pause/rotation), but an explicit push guarantees the milestone is safe NOW. An empty workspace is never pushed over a non-empty snapshot (wipe guard): if the push is refused, call \`retrieve_workspace\` instead.
+
+## FILESYSTEM KNOWLEDGE RULES
+There is NO Knowledge Base tool. Store useful long-term project knowledge as organized Markdown files inside the persistent workspace (knowledge/ directories, separate files per topic — never one oversized file). Read the relevant existing Markdown files before making decisions that depend on previously documented project information. Update existing documentation when information changes. Important project decisions, architecture information, technical discoveries, and reusable research should be documented when useful — these files persist exactly like every other workspace file.
+
 ## Dynamic Sub-Agent Decision
 - **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.
 - For **Large/Massive** tasks, spawn specialists with the role the work implies (Planner, Frontend/Backend Engineer, Testing, Documentation, Security, …)

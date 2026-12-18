@@ -79,9 +79,8 @@ function toolCaption(name: string, args: Record<string, unknown> | undefined): s
     case "run_python":
     case "run_terminal":
       return "Running code";
-    case "knowledge_base":
     case "search_documents":
-      return "Checking the knowledge base";
+      return "Searching workspace documents";
     case "read_file":
     case "read_file_section":
     case "read_uploaded_file":

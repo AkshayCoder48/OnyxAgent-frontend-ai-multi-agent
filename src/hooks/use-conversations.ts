@@ -652,23 +652,6 @@ export function useConversations() {
     [writeCache, writeHiddenCache, setError],
   );
 
-  const updateActiveKBs = useCallback(
-    async (conversationId: string, kbIds: string[]) => {
-      writeCache((prev) =>
-        prev.map((c) =>
-          c.id === conversationId ? { ...c, active_knowledge_base_ids: kbIds } : c,
-        ),
-      );
-      try {
-        await conversationService.update(conversationId, {
-          active_knowledge_base_ids: kbIds,
-        });
-      } catch {
-        toast.error("Failed to update knowledge bases");
-      }
-    },
-    [writeCache],
-  );
 
   const startNewChat = useCallback(async () => {
     startNewChatSession();
@@ -714,6 +697,5 @@ export function useConversations() {
     startNewChat,
     startTemporaryChat,
     discardTemporaryConversation,
-    updateActiveKBs,
   };
 }

@@ -72,8 +72,6 @@ export const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   load_skill: "Skill",
   list_skills: "Skills",
   read_skill: "Skill",
-  knowledge_base: "Knowledge Base",
-  search_knowledge_base: "Knowledge Base",
   search_documents: "Documents",
   project_memory: "Project Memory",
   workflow: "Workflow",

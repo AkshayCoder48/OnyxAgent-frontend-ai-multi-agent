@@ -109,7 +109,6 @@ export const ESSENTIAL_TOOLS: ReadonlySet<string> = new Set([
   // Todos & memory (umbrellas)
   "todos", "memory",
   // Knowledge
-  "knowledge_base",
   // Media (umbrella: media_generation / create_chart / preview_image)
   "media",
   // Workspace ops (umbrella: analyze_workspace / security_audit / manage_env_var)

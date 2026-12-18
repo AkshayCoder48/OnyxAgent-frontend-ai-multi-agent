@@ -74,7 +74,9 @@ export type BackupTrigger =
   | "pre_pause"
   | "pre_rotate"
   | "pre_reset"
-  | "periodic";
+  | "periodic"
+  /** After every completed mutating AI job (auto-persistence, PRD §7.1). */
+  | "post_job";
 
 export interface LatestBackupPointer {
   version: 1;
@@ -112,6 +114,11 @@ export interface BackupCommitResult {
   /** True when the workspace was byte-identical to the active snapshot
    *  and nothing was uploaded (dedup — PRD §4). */
   noOp?: boolean;
+  /** WIPE GUARD: the local workspace is EMPTY while the active snapshot
+   *  holds files — the push was REFUSED so a wiped/emptied sandbox can
+   *  never override a good snapshot (PRD §§7.2/8.1). Callers should
+   *  restore the active snapshot instead. */
+  wipedWorkspace?: boolean;
 }
 
 export interface BackupRestoreVerificationResult {
@@ -566,6 +573,17 @@ export async function verifyHuggingFaceBackupAccess(opts: {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** Structured-logging hook fired when the wipe guard refuses a push —
+ *  replaced by the route layer so guard trips land in the checkpoint
+ *  event log without this module importing the scheduler. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let logWipeGuardTrip: ((workspaceKey: string, trigger: BackupTrigger, fileCount: number) => void) | null = null;
+export function setWipeGuardLogger(
+  fn: ((workspaceKey: string, trigger: BackupTrigger, fileCount: number) => void) | null,
+): void {
+  logWipeGuardTrip = fn;
 }
 
 /**
@@ -1159,6 +1177,7 @@ export async function backupSandboxWorkspace(
   workspaceKey: string,
   trigger: BackupTrigger,
   adapter: WorkspaceBackupStorageAdapter | null = resolveConfiguredBackupAdapter(),
+  opts?: { allowEmpty?: boolean },
 ): Promise<BackupCommitResult> {
   if (!adapter) {
     return {
@@ -1289,6 +1308,36 @@ print(json.dumps({"fileCount": len(files), "files": files, "oversized": oversize
     await sandbox.commands.run("rm -f /tmp/onyx_workspace_backup.tar.gz", { timeoutMs: 5_000 }).catch(() => undefined);
 
     const bytes = rawArchive instanceof Uint8Array ? rawArchive : new Uint8Array(rawArchive);
+
+    // WIPE GUARD (PRD §§7.2, 8.1, 14): a workspace with NO user files
+    // (only the synthesized .onyx/ system state) while the active snapshot
+    // holds MORE files is a wiped sandbox — not a legitimate
+    // "deleted everything" job. Refuse the push so a wiped workspace can
+    // never override a good snapshot; the post-job hook restores the
+    // active snapshot instead. `allowEmpty` is the explicit escape hatch
+    // for a deliberate wipe via push_workspace.
+    const userFiles = files.filter((f) => !f.path.startsWith(".onyx/"));
+    if (userFiles.length === 0 && !opts?.allowEmpty) {
+      const status = await getBackupStatus({ adapter, workspaceKey });
+      if (status.hasVerifiedBackup && (status.fileCount ?? 0) > files.length) {
+        logWipeGuardTrip?.(workspaceKey, trigger, status.fileCount ?? 0);
+        return {
+          ok: false,
+          configured: true,
+          backend: adapter.backendName,
+          snapshotId: status.latestSnapshotId,
+          archiveSha256: null,
+          byteLength: 0,
+          fileCount: 0,
+          attempts: 1,
+          wipedWorkspace: true,
+          error:
+            "Wipe guard: the workspace has no user files but the active snapshot holds " +
+            `${status.fileCount} file(s). Push refused; restore the active ` +
+            "snapshot (retrieve_workspace) instead of overwriting it.",
+        };
+      }
+    }
     return await createVerifiedSnapshot({
       adapter,
       workspaceKey,
@@ -1310,6 +1359,71 @@ print(json.dumps({"fileCount": len(files), "files": files, "oversized": oversize
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/** ONYX.md — the workspace operating rules the AI reads at the start of
+ *  every fresh sandbox (PRD §5). Written ONLY into genuinely-new
+ *  workspaces; once written it rides inside every snapshot like any
+ *  other file, so restored sandboxes keep the version they had. */
+export const ONYX_MD_TEMPLATE = `# ONYX.md — Persistent Workspace Rules
+
+This filesystem is a PERSISTENT LOGICAL WORKSPACE. The physical sandbox is
+disposable; snapshots in external durable storage make it permanent.
+
+## Identity
+- This workspace belongs to this conversation (stable across sandbox
+  resets, refreshes, background/foreground switches).
+- .onyx/agent-state.json tracks execution state; .onyx/ holds system data.
+
+## Before substantial work
+1. Verify the workspace: expected files present, ONYX.md readable.
+2. If the workspace is EMPTY, INCOMPLETE or STALE for an existing task:
+   - Do NOT assume a new task. Do NOT recreate files from guesses.
+   - Call retrieve_workspace, wait, verify restored files, then resume.
+3. Never silently continue with an empty workspace when a recoverable
+   one may exist.
+
+## Persisting work
+- push_workspace: call after important milestones / significant changes
+  when immediate durable persistence matters.
+- Automatic persistence also snapshots after every completed job — but
+  do NOT assume a file write is durable until a push succeeds.
+
+## Markdown knowledge (no Knowledge Base tool)
+- Store long-term knowledge as organized Markdown under knowledge/.
+- Read relevant knowledge/ files before decisions that depend on them.
+- Update docs when facts change; separate files for separate topics.
+- Decisions, architecture, discoveries, research — document when useful.
+
+## Interrupted tasks
+- Check .onyx/agent-state.json for the last verified state.
+- Never claim unsaved work was saved; report what actually persisted.
+`;
+
+/** Bootstrap a GENUINELY-NEW workspace (no snapshot existed): ONYX.md +
+ *  the knowledge/ skeleton. Never called over a recoverable workspace. */
+export async function bootstrapWorkspaceTemplate(sandbox: Sandbox): Promise<void> {
+  const py = `
+import os
+os.makedirs("/home/user/knowledge", exist_ok=True)
+os.makedirs("/home/user/projects", exist_ok=True)
+os.makedirs("/home/user/outputs", exist_ok=True)
+os.makedirs("/home/user/uploads", exist_ok=True)
+os.makedirs("/home/user/.onyx", exist_ok=True)
+onyx = ${JSON.stringify(ONYX_MD_TEMPLATE)}
+path = "/home/user/ONYX.md"
+if not os.path.exists(path):
+    with open(path, "w") as fh:
+        fh.write(onyx)
+print("bootstrapped")
+`;
+  const encoded = Buffer.from(py, "utf8").toString("base64");
+  await sandbox.commands
+    .run(
+      `python3 -c "import base64; exec(base64.b64decode('${encoded}').decode('utf-8'))"`,
+      { timeoutMs: 15_000 },
+    )
+    .catch(() => undefined);
 }
 
 /**

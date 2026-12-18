@@ -37,6 +37,8 @@ import {
 export interface CheckpointEventLogFields {
   event: string;
   workspace_key: string;
+  /** Backup trigger (post_job / periodic / pre_pause / …). */
+  trigger?: string;
   sandbox_id?: string;
   snapshot_id?: string | null;
   error?: string;
@@ -87,7 +89,13 @@ export async function runWorkspaceCheckpoint(
   workspaceKey: string,
   trigger: BackupTrigger,
   capturedAdapter?: WorkspaceBackupStorageAdapter | null,
-): Promise<{ ok: boolean; snapshotId: string | null; noOp?: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  snapshotId: string | null;
+  noOp?: boolean;
+  wipedWorkspace?: boolean;
+  error?: string;
+}> {
   const adapter = capturedAdapter ?? resolveConfiguredBackupAdapter();
   if (!adapter) {
     return { ok: false, snapshotId: null, error: "Workspace backup storage is not configured." };
@@ -106,7 +114,13 @@ export async function runWorkspaceCheckpoint(
     no_op: result.noOp ?? undefined,
     ...(result.ok ? {} : { error: result.error }),
   });
-  return { ok: result.ok, snapshotId: result.snapshotId, noOp: result.noOp, error: result.error };
+  return {
+    ok: result.ok,
+    snapshotId: result.snapshotId,
+    noOp: result.noOp,
+    wipedWorkspace: result.wipedWorkspace,
+    error: result.error,
+  };
 }
 
 /** Start (or renew the owner of) the periodic checkpoint loop for a

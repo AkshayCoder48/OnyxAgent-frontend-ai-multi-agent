@@ -425,3 +425,90 @@ describe("BYOK credentials (Settings → API Keys → Hugging Face)", () => {
     }
   });
 });
+
+describe("Wipe guard + post-job auto-persistence (PRD §§7.1-8.2)", () => {
+  function fakeSandboxWithFiles(paths: string[], archive: Uint8Array) {
+    return {
+      sandboxId: "sbx_wipe",
+      commands: {
+        run: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            fileCount: paths.length,
+            files: paths.map((p) => ({ path: p, size: 10, mtimeMs: 0 })),
+            oversized: [],
+            totalBytes: paths.length * 10,
+            maxBytes: 100_000_000,
+          }),
+          stderr: "",
+        }),
+      },
+      files: { read: async () => archive },
+    } as unknown as Parameters<typeof backupSandboxWorkspace>[0];
+  }
+
+  it("a WIPED workspace (only .onyx system state) never replaces a non-empty active snapshot", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    const seed = await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js", "ONYX.md", "knowledge/notes.md"], new Uint8Array([1, 2, 3])),
+      "ws-wipe", "manual", adapter,
+    );
+    expect(seed.ok).toBe(true);
+    const seeded = await getBackupStatus({ adapter, workspaceKey: "ws-wipe" });
+    expect(seeded.hasVerifiedBackup).toBe(true);
+
+    // Wiped: only the synthesized .onyx/agent-state.json survives.
+    const wiped = await backupSandboxWorkspace(
+      fakeSandboxWithFiles([".onyx/agent-state.json"], new Uint8Array([7, 7])),
+      "ws-wipe", "post_job", adapter,
+    );
+    expect(wiped.ok).toBe(false);
+    expect(wiped.wipedWorkspace).toBe(true);
+    // The good snapshot stays active — nothing was overridden.
+    const after = await getBackupStatus({ adapter, workspaceKey: "ws-wipe" });
+    expect(after.latestSnapshotId).toBe(seeded.latestSnapshotId);
+    expect(after.fileCount).toBe(3);
+  });
+
+  it("a system-only workspace with NO prior snapshot pushes normally (fresh workspace)", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    const res = await backupSandboxWorkspace(
+      fakeSandboxWithFiles([".onyx/agent-state.json", "ONYX.md"], new Uint8Array([5])),
+      "ws-fresh", "post_job", adapter,
+    );
+    expect(res.ok).toBe(true);
+    expect(res.wipedWorkspace).toBeUndefined();
+  });
+
+  it("allowEmpty is the explicit escape hatch for a deliberate wipe", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js", "b.js"], new Uint8Array([1])),
+      "ws-wipe2", "manual", adapter,
+    );
+    const wiped = await backupSandboxWorkspace(
+      fakeSandboxWithFiles([".onyx/agent-state.json"], new Uint8Array([2])),
+      "ws-wipe2", "manual", adapter, { allowEmpty: true },
+    );
+    expect(wiped.ok).toBe(true);
+    const after = await getBackupStatus({ adapter, workspaceKey: "ws-wipe2" });
+    expect(after.fileCount).toBe(1);
+  });
+
+  it("post_job snapshots fully REPLACE the active logical workspace (deleted files stay deleted; the old snapshot stays in history)", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js", "old.md"], new Uint8Array([1, 2, 3])),
+      "ws-job", "post_job", adapter,
+    );
+    const next = await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js", "new.md"], new Uint8Array([9, 8, 7])),
+      "ws-job", "post_job", adapter,
+    );
+    expect(next.ok).toBe(true);
+    const status = await getBackupStatus({ adapter, workspaceKey: "ws-job" });
+    expect(status.latestSnapshotId).toBe(next.snapshotId);
+    expect(status.previousSnapshotId).toBeTruthy();
+    expect(status.previousSnapshotId).not.toBe(next.snapshotId);
+  });
+});

@@ -27,7 +27,6 @@ const RICH_TOOLS = new Set<string>([
   "load_skill",
   "web_search_tool",
   "search_web",
-  "search_knowledge_base",
   "search_documents",
   "fetch_url",
 ]);

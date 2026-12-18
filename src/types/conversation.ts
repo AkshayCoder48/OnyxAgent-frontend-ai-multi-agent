@@ -8,7 +8,6 @@ export interface Conversation {
   updated_at: string;
   is_archived: boolean;
   is_demo: boolean;
-  active_knowledge_base_ids?: string[];
   /** LEGACY field. "code" marks conversations from the removed OnyxCode
    *  feature — they stay hidden from the sidebar and can no longer be
    *  created. Absent or "agent" = normal agent conversations; every new

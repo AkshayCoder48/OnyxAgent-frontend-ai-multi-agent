@@ -21,7 +21,6 @@ export const ROUTES = {
   CHAT: "/chat",
   HIDDENS: "/hiddens",
   BROWSER: "/browser",
-  KNOWLEDGE_BASE: "/knowledge-base",
   PROFILE: "/profile",
   SETTINGS: "/settings",
   SETTINGS_PROFILE: "/settings/profile",

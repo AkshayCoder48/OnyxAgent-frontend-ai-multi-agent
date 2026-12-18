@@ -20,7 +20,6 @@ export type EvidenceSourceType =
   | "web_search"
   | "browser"
   | "sandbox"
-  | "knowledge_base"
   | "tool_other";
 
 export type EvidenceStatus =
@@ -124,9 +123,6 @@ function inferSourceTypes(toolName: string, args: unknown, resultText: string): 
   }
   if (n.includes("browser") || n.includes("playwright") || n.includes("page")) {
     types.add("browser");
-  }
-  if (n.includes("knowledge")) {
-    types.add("knowledge_base");
   }
   if (n.includes("sandbox")) {
     types.add("sandbox");

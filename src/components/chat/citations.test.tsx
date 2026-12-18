@@ -6,7 +6,7 @@
  *
  *   1. REST — one compact pill: "Searched N sources" + the web/KB split.
  *   2. OPEN — the pill expands INLINE into the full organized list
- *      (Web / Knowledge base groups, every source, links on web rows).
+ *      (Web / workspace-docs groups, every source, links on web rows).
  *   3. The sources-panel store still drives it: `open(sources, index)`
  *      (citation chips in the answer text) expands the footer whose
  *      sources array matches BY IDENTITY and highlights the cited row.
@@ -46,7 +46,7 @@ const ragA: SourceItem = {
   index: 3,
   type: "rag",
   title: "Workspace notes",
-  subtitle: "knowledge base",
+  subtitle: "workspace docs",
   content: "Some chunk",
   score: 0.8,
 };
@@ -64,7 +64,7 @@ describe("CitationsFooter — the sources organizer (Task 24)", () => {
   it("rests as the compact total-searched pill with the web/KB split", () => {
     render(<CitationsFooter sources={[webA, webB, ragA]} />);
     expect(screen.getByText("Searched 3 sources")).toBeTruthy();
-    expect(screen.getByText("2 web · 1 knowledge base")).toBeTruthy();
+    expect(screen.getByText("2 web · 1 workspace doc")).toBeTruthy();
     // Collapsed rest state: no group headings, no rows.
     expect(screen.queryByText("Web", { selector: "h3" })).toBeNull();
   });
@@ -77,7 +77,7 @@ describe("CitationsFooter — the sources organizer (Task 24)", () => {
     expect(screen.getByText("Workspace notes")).toBeTruthy();
     // Grouped sections carry their counts.
     expect(screen.getByText("Web", { selector: "h3" })).toBeTruthy();
-    expect(screen.getByText("Knowledge base", { selector: "h3" })).toBeTruthy();
+    expect(screen.getByText("Workspace docs", { selector: "h3" })).toBeTruthy();
     // Web rows are real links to the source.
     expect(
       screen.getByRole("link", { name: /next\.js docs/i }).getAttribute("href"),

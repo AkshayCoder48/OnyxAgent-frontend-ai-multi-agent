@@ -26,7 +26,6 @@ import { useLogStore } from "@/stores/log-store";
 import { TimelineSidebar } from "@/components/chat/timeline-sidebar";
 import { LogsViewer } from "@/components/dev/logs-viewer";
 import { ExecutionProofPanel } from "@/components/dev/execution-proof-panel";
-import { KnowledgeBasePanel } from "@/components/knowledge-base/kb-panel";
 import {
   Blocks,
   Check,
@@ -37,7 +36,6 @@ import {
   FileUp,
   FolderInput,
   FolderOpen,
-  LibraryBig,
   ListTree,
   Menu,
   MessageSquareDashed,
@@ -65,7 +63,7 @@ import { prewarmSandbox } from "@/lib/e2b/sandbox-rotation";
 // Shift+F, drawer hits reuse its reveal helper).
 import { GlobalSearchDialog } from "@/components/search/global-search-dialog";
 
-type SidePanel = "platforms" | "files" | "timeline" | "logs" | "knowledge" | null;
+type SidePanel = "platforms" | "files" | "timeline" | "logs" | null;
 
 /* ------------------------------------------------------------------
  * SPLIT WORKSPACE GEOMETRY (PRD §7/§8/§20)
@@ -102,7 +100,6 @@ const PANEL_WIDTH_PREFS = {
   files: { storageKey: "file-sidebar-width", defaultWidth: 320 },
   timeline: { storageKey: "timeline-sidebar-width", defaultWidth: 340 },
   logs: { storageKey: "logs-sidebar-width", defaultWidth: 420 },
-  knowledge: { storageKey: "kb-sidebar-width", defaultWidth: 380 },
   preview: { storageKey: "file-preview-sidebar-width", defaultWidth: 460 },
 } as const;
 
@@ -333,7 +330,6 @@ export function ChatWorkspace() {
   const filesOpen = !previewOpen && sidePanel === "files";
   const timelineOpen = !previewOpen && sidePanel === "timeline";
   const logsOpen = !previewOpen && sidePanel === "logs";
-  const knowledgeOpen = !previewOpen && sidePanel === "knowledge";
 
   // The panel currently occupying the right-hand dock (drives the auto-rail
   // math below) — a "platforms" choice with the key absent closes the dock.
@@ -639,15 +635,6 @@ export function ChatWorkspace() {
                   <FileUp className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">Import chat (MD / PDF / DOCX)</span>
                 </DropdownMenuItem>
-                {/* Knowledge Base — the workspace's persistent knowledge. */}
-                <DropdownMenuItem
-                  onClick={() => toggleSidePanel("knowledge")}
-                  className="gap-2.5"
-                >
-                  <LibraryBig className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="flex-1">Knowledge Base</span>
-                  {knowledgeOpen && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-                </DropdownMenuItem>
                 {/* Composio Platforms — only while a Composio key is stored. */}
                 {composioConnected && (
                   <DropdownMenuItem
@@ -702,20 +689,6 @@ export function ChatWorkspace() {
           and full-height drawers below md. One at a time; each is
           resizable with the width persisted and CSS-fitted so the chat
           column never drops below ~400px. */}
-      <DockedPanel
-        id="kb-panel"
-        label="Knowledge Base"
-        open={knowledgeOpen}
-        onClose={closeSidePanel}
-        storageKey="kb-sidebar-width"
-        defaultWidth={380}
-        minWidth={300}
-        maxWidth={640}
-        sheetClassName="w-[88vw] max-w-sm"
-      >
-        <KnowledgeBasePanel />
-      </DockedPanel>
-
 
       <DockedPanel
         id="platforms-panel"

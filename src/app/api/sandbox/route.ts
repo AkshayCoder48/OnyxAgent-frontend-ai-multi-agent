@@ -23,7 +23,8 @@
 // recovery the user is stuck with a dead sandbox until the 24h TTL expires.
 // ============================================================================
 
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 import { Sandbox } from "@e2b/code-interpreter";
 // FULL Onyx.md (Onyx identity + compressed tool compendium + complete GenUI
 // reference) bundled as a module so it ships with the serverless bundle —
@@ -46,11 +47,14 @@ import {
   ensureWorkspaceCheckpointLoop,
   finalWorkspaceCheckpoint,
   logCheckpointEvent,
+  runWorkspaceCheckpoint,
   workspaceKeyFor,
 } from "@/lib/e2b/workspace-checkpoint-scheduler";
 import {
+  bootstrapWorkspaceTemplate,
   parseBackupCreds,
   runWithBackupCreds,
+  setWipeGuardLogger,
   verifyHuggingFaceBackupAccess,
 } from "@/lib/e2b/workspace-backup";
 // HEADLESS SANDBOX AGENT ("close and resume"): the detached Python
@@ -1384,6 +1388,10 @@ async function createAndCacheSandbox(
           });
         }
       } else {
+        // GENUINELY new workspace (no snapshot ever existed): bootstrap
+        // ONYX.md + the knowledge/ skeleton (PRD §§2.1, 5). Restored
+        // workspaces keep the ONYX.md version they saved.
+        await bootstrapWorkspaceTemplate(sandbox);
         try {
           await sandbox.files.write("/home/user/.onyx/initialized", String(Date.now()));
         } catch {
@@ -2127,6 +2135,78 @@ export async function GET(req: NextRequest): Promise<Response> {
   return new Response(stream, { headers: sseHeaders });
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// POST-JOB AUTO-PERSISTENCE (PRD §7.1): every completed mutating AI job
+// ends in a durable snapshot. Actions run on the serverless route, so the
+// push happens in `after()` — after the response is flushed, the platform
+// keeps the function alive for it (maxDuration 300). A 2s debounce
+// coalesces bursts; the engine's byte-identical dedup makes unchanged
+// jobs free; the wipe guard + self-heal below make a wiped sandbox
+// restore its snapshot instead of overwriting it. Works identically for
+// foreground tool calls, detached/background runs and jobs cut mid-work
+// (whatever completed before the cut is what gets pushed).
+// ─────────────────────────────────────────────────────────────────────────────
+const POST_JOB_MUTATING_ACTIONS = new Set([
+  "exec", "run_python", "run_python_stream", "exec_stream", "exec_create", "bg_exec",
+  "write_file", "batch_write", "batch_write_bytes", "delete_file", "create_folder",
+  "restore_files", "agent_start", "agent_stop", "agent_deploy",
+  "sched_register", "sched_run_now", "sched_update", "sched_delete",
+  "sched_pause", "sched_resume", "sched_tick",
+]);
+const POST_JOB_DEBOUNCE_MS = 2_000;
+const postJobPending = new Map<string, Promise<void>>();
+
+function schedulePostJobCheckpoint(opts: {
+  action: string;
+  creds: { hfToken?: string; hfRepo?: string };
+  apiKey: string;
+  conversationId: string | null;
+  mode: "shared" | "separate";
+  clientSandboxId?: string | null;
+}): void {
+  if (!POST_JOB_MUTATING_ACTIONS.has(opts.action)) return;
+  const workspaceKey = workspaceKeyFor(opts.mode, opts.conversationId);
+  if (postJobPending.has(workspaceKey)) return; // already scheduled — coalesce
+  const run = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, POST_JOB_DEBOUNCE_MS));
+    // Re-enter the request's BYOK scope so the checkpoint uses the same
+    // credentials the job ran with (server env is the fallback).
+    await runWithBackupCreds(opts.creds, async () => {
+      try {
+        const sandbox = await resolveExistingSandbox(
+          opts.apiKey,
+          opts.conversationId,
+          opts.mode,
+          opts.clientSandboxId ?? null,
+        );
+        if (!sandbox) return; // sandbox gone — nothing to checkpoint
+        const result = await runWorkspaceCheckpoint(sandbox, workspaceKey, "post_job");
+        // WIPE SELF-HEAL: the local workspace emptied out while a good
+        // snapshot exists → restore it instead of pushing emptiness.
+        if (result.wipedWorkspace) {
+          await restoreSandboxWorkspace(sandbox, workspaceKey, { forceOverwrite: true });
+        }
+      } catch {
+        // best-effort: the periodic loop + rotation/pause hooks still cover.
+      } finally {
+        postJobPending.delete(workspaceKey);
+      }
+    });
+  })();
+  postJobPending.set(workspaceKey, run);
+  after(() => run);
+}
+
+// Wipe-guard trips land in the checkpoint event log (observability, PRD §16).
+setWipeGuardLogger((workspaceKey, trigger, fileCount) => {
+  logCheckpointEvent({
+    event: "wipe_guard_refused_push",
+    workspace_key: workspaceKey,
+    trigger,
+    error: `active snapshot holds ${fileCount} file(s); empty workspace push refused`,
+  });
+});
+
 export async function POST(req: NextRequest) {
   let body: RequestBody;
   try {
@@ -2156,7 +2236,7 @@ export async function POST(req: NextRequest) {
   const backupCreds = parseBackupCreds({ hfToken: body.hfToken, hfRepo: body.hfRepo });
 
   try {
-    return await runWithBackupCreds(backupCreds, async () => {
+    const response = await runWithBackupCreds(backupCreds, async () => {
     switch (action) {
       case "list": {
         const paginator = Sandbox.list({ apiKey, limit: 20 });
@@ -4175,10 +4255,14 @@ export async function POST(req: NextRequest) {
           args.trigger === "pre_pause" ||
           args.trigger === "pre_rotate" ||
           args.trigger === "pre_reset" ||
-          args.trigger === "periodic"
+          args.trigger === "periodic" ||
+          args.trigger === "post_job"
             ? args.trigger
             : "manual";
-        const result = await backupSandboxWorkspace(sandbox, workspaceKey, trigger);
+        const result = await backupSandboxWorkspace(sandbox, workspaceKey, trigger, undefined, {
+          // Wipe-guard escape hatch (explicit deliberate wipe only).
+          allowEmpty: args.allowEmpty === true,
+        });
         return NextResponse.json(result);
       }
 
@@ -4362,6 +4446,16 @@ export async function POST(req: NextRequest) {
         );
     }
     });
+    // Every completed mutating job ends in a durable snapshot (PRD §7.1).
+    schedulePostJobCheckpoint({
+      action,
+      creds: backupCreds,
+      apiKey,
+      conversationId,
+      mode: sandboxMode,
+      clientSandboxId,
+    });
+    return response;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const status = /auth|401|403|invalid/i.test(msg) ? 401 : 500;

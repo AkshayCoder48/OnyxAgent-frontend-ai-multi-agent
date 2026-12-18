@@ -423,7 +423,7 @@ export const conversationService = {
     patch: Partial<
       Pick<
         Conversation,
-        "title" | "is_archived" | "is_demo" | "active_knowledge_base_ids" | "mode" | "is_hidden" | "hidden_at"
+        "title" | "is_archived" | "is_demo" | "mode" | "is_hidden" | "hidden_at"
       >
     >,
   ): Promise<void> {
@@ -434,9 +434,6 @@ export const conversationService = {
     if (patch.mode !== undefined) update.mode = patch.mode;
     if (patch.is_hidden !== undefined) update.is_hidden = patch.is_hidden;
     if (patch.hidden_at !== undefined) update.hidden_at = patch.hidden_at;
-    if (patch.active_knowledge_base_ids !== undefined) {
-      update.active_knowledge_base_ids = patch.active_knowledge_base_ids;
-    }
     await db.conversations.update(id, update);
     // Renames must propagate into the search index's cached titles (only for
     // visible non-temporary conversations).
@@ -1210,7 +1207,6 @@ function toConversation(row: {
   updated_at: string;
   is_archived: boolean;
   is_demo: boolean;
-  active_knowledge_base_ids?: string[];
   last_message_preview?: string | null;
   last_message_at?: string | null;
   mode?: "agent" | "code";
@@ -1227,7 +1223,6 @@ function toConversation(row: {
     updated_at,
     is_archived,
     is_demo,
-    active_knowledge_base_ids,
     mode,
     project_id,
     is_hidden,
@@ -1242,7 +1237,6 @@ function toConversation(row: {
     updated_at,
     is_archived,
     is_demo,
-    active_knowledge_base_ids,
     ...(mode ? { mode } : {}),
     ...(project_id !== undefined && project_id !== null ? { project_id } : {}),
     ...(is_hidden ? { is_hidden: true } : {}),
