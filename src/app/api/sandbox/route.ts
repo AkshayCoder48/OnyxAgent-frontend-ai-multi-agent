@@ -48,6 +48,11 @@ import {
   logCheckpointEvent,
   workspaceKeyFor,
 } from "@/lib/e2b/workspace-checkpoint-scheduler";
+import {
+  parseBackupCreds,
+  runWithBackupCreds,
+  verifyHuggingFaceBackupAccess,
+} from "@/lib/e2b/workspace-backup";
 // HEADLESS SANDBOX AGENT ("close and resume"): the detached Python
 // orchestration loop + its protocol file paths. See
 // src/lib/e2b/headless-agent.ts for the full architecture notes.
@@ -1419,7 +1424,7 @@ async function createAndCacheSandbox(
   // instance is warm. Restore-on-create already finished above, so the
   // first checkpoint sees the restored tree.
   if (backupAdapter) {
-    ensureWorkspaceCheckpointLoop(sandbox, workspaceKeyFor(mode, conversationId));
+    ensureWorkspaceCheckpointLoop(sandbox, workspaceKeyFor(mode, conversationId), backupAdapter);
   }
 
   // MASTER SKILL LIBRARY — background attach (deduped + failure backoff
@@ -1676,6 +1681,12 @@ async function resolveSandboxByMetadata(
 interface RequestBody {
   apiKey: string;
   action: string;
+  /** BYOK workspace-persistence credentials (Settings → API Keys →
+   * Hugging Face) — ride along from the browser vault; the server prefers
+   * them over WORKSPACE_BACKUP_HF_* env vars for every backup/restore op
+   * in this request. Never logged. */
+  hfToken?: string;
+  hfRepo?: string;
   args?: Record<string, unknown>;
   conversationId?: string | null;
   sandboxMode?: "shared" | "separate";
@@ -1958,7 +1969,15 @@ export async function GET(req: NextRequest): Promise<Response> {
   }
 
   if (url.searchParams.get("stream") !== "1") {
-    return NextResponse.json({ hasEnvKey: !!process.env.E2B_API_KEY?.trim() });
+    return NextResponse.json({
+      hasEnvKey: !!process.env.E2B_API_KEY?.trim(),
+      // Workspace persistence: server-side env fallback is configured —
+      // the UI hides the BYOK hint when the user already has coverage.
+      hasEnvBackup: !!(
+        process.env.WORKSPACE_BACKUP_HF_TOKEN?.trim() &&
+        process.env.WORKSPACE_BACKUP_HF_REPO?.trim()
+      ),
+    });
   }
 
   // Key via header (the Task 41 fetch-based SSE reader) OR the legacy URL
@@ -2129,7 +2148,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Missing action" }, { status: 400 });
   }
 
+  // BYOK backup credentials: validated, then scoped to this whole request
+  // (restore-on-create, rotation pre_rotate, pause pre_pause, manual
+  // backup/restore + the checkpoint loop all resolve through the same
+  // request-scoped adapter). AsyncLocalStorage keeps concurrent requests
+  // on a warm instance from bleeding into each other.
+  const backupCreds = parseBackupCreds({ hfToken: body.hfToken, hfRepo: body.hfRepo });
+
   try {
+    return await runWithBackupCreds(backupCreds, async () => {
     switch (action) {
       case "list": {
         const paginator = Sandbox.list({ apiKey, limit: 20 });
@@ -4306,12 +4333,35 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(result);
       }
 
+      case "test_backup": {
+        // Settings → API Keys → Hugging Face "Test": verifies the BYOK
+        // token (whoami) and that the dataset repo exists — creating it as
+        // a PRIVATE repo when missing. Falls back to server env creds when
+        // the client sent none. The token itself is never logged or
+        // returned.
+        const creds = parseBackupCreds({
+          hfToken: (args.hfToken as string) ?? body.hfToken,
+          hfRepo: (args.hfRepo as string) ?? body.hfRepo,
+        });
+        const token = creds.hfToken ?? process.env.WORKSPACE_BACKUP_HF_TOKEN?.trim();
+        const repo = creds.hfRepo ?? process.env.WORKSPACE_BACKUP_HF_REPO?.trim();
+        if (!token || !repo) {
+          return NextResponse.json({
+            ok: false,
+            error: "No backup credentials set — add a Hugging Face token and repo in Settings → API Keys.",
+          });
+        }
+        const verified = await verifyHuggingFaceBackupAccess({ token, repo });
+        return NextResponse.json(verified);
+      }
+
       default:
         return NextResponse.json(
           { error: `Unknown action: ${action}` },
           { status: 400 },
         );
     }
+    });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const status = /auth|401|403|invalid/i.test(msg) ? 401 : 500;

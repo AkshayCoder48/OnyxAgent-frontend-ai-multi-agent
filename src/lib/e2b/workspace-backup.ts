@@ -18,6 +18,7 @@
  *     `forceOverwrite` is explicitly set.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -483,10 +484,103 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
 }
 
 /**
- * Resolve the server-configured backup storage adapter from environment
- * variables. Returns null when no backup backend is configured.
+ * BYOK REQUEST SCOPING (Settings → API Keys → Hugging Face): a user's
+ * browser-vault HF token + repo ride on every /api/sandbox request. The
+ * POST handler wraps its action switch in `runWithBackupCreds` so every
+ * resolveConfiguredBackupAdapter() call inside that request — sandbox
+ * creation (restore-on-create + checkpoint loop), rotation (pre_rotate),
+ * pause (pre_pause), and the manual backup/restore actions — prefers the
+ * client-held credentials over the server env vars. AsyncLocalStorage
+ * keeps the scope request-correct on warm serverless instances.
+ */
+const backupCredsStorage = new AsyncLocalStorage<{ hfToken?: string; hfRepo?: string }>();
+
+export function runWithBackupCreds<T>(creds: { hfToken?: string; hfRepo?: string }, fn: () => T): T {
+  return backupCredsStorage.run(creds, fn);
+}
+
+function requestBackupOverrides(): { hfToken?: string; hfRepo?: string } {
+  return backupCredsStorage.getStore() ?? {};
+}
+
+/**
+ * Validate a BYOK backup credential pair. The token must look like an HF
+ * access token; the repo must be `owner/name` shaped. Returns cleaned
+ * values or null fields when absent/invalid.
+ */
+export function parseBackupCreds(raw: {
+  hfToken?: unknown;
+  hfRepo?: unknown;
+}): { hfToken?: string; hfRepo?: string } {
+  const token = typeof raw.hfToken === "string" ? raw.hfToken.trim() : "";
+  const repo = typeof raw.hfRepo === "string" ? raw.hfRepo.trim() : "";
+  return {
+    ...(token.length >= 8 && token.length <= 256 ? { hfToken: token } : {}),
+    ...(repo && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,90}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/.test(repo) ? { hfRepo: repo } : {}),
+  };
+}
+
+/**
+ * Verify BYOK backup credentials against the real Hub (the Test button):
+ * checks the token (whoami), then that the dataset repo exists — creating
+ * it as PRIVATE when missing — and read-back-verifies it. Never logs or
+ * returns the token.
+ */
+export async function verifyHuggingFaceBackupAccess(opts: {
+  token: string;
+  repo: string;
+}): Promise<{ ok: boolean; user?: string; repo?: string; created?: boolean; error?: string }> {
+  const base = "https://huggingface.co";
+  try {
+    const who = await fetch(`${base}/api/whoami-v2`, {
+      headers: { Authorization: `Bearer ${opts.token}` },
+    });
+    if (!who.ok) {
+      return { ok: false, error: who.status === 401 || who.status === 403 ? "Token rejected by Hugging Face (401/403)." : `Hugging Face whoami failed (${who.status}).` };
+    }
+    const whoData = (await who.json()) as { name?: string };
+    const repoInfo = await fetch(`${base}/api/datasets/${opts.repo}`, {
+      headers: { Authorization: `Bearer ${opts.token}` },
+    });
+    if (repoInfo.status === 404) {
+      const [owner, name] = opts.repo.split("/");
+      const create = await fetch(`${base}/api/repos/create`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "dataset", organization: owner !== whoData.name ? owner : undefined, name, private: true }),
+      });
+      if (!create.ok && create.status !== 409) {
+        return { ok: false, user: whoData.name, error: `Could not create the private dataset repo (${create.status}). Create "${opts.repo}" manually on huggingface.co.` };
+      }
+    } else if (!repoInfo.ok) {
+      return { ok: false, user: whoData.name, error: `Dataset repo check failed (${repoInfo.status}).` };
+    }
+    // Read-back: the repo must be reachable with this token.
+    const probe = await fetch(`${base}/api/datasets/${opts.repo}`, {
+      headers: { Authorization: `Bearer ${opts.token}` },
+    });
+    if (!probe.ok) {
+      return { ok: false, user: whoData.name, error: "Repo exists but is not accessible with this token." };
+    }
+    return { ok: true, user: whoData.name, repo: opts.repo, created: repoInfo.status === 404 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Resolve the backup storage adapter: client-held BYOK credentials (the
+ * request scope above) take precedence over the server env vars, which
+ * remain the zero-config default. Returns null when nothing is configured.
  */
 export function resolveConfiguredBackupAdapter(): WorkspaceBackupStorageAdapter | null {
+  // BYOK HF credentials (Settings → API Keys) take precedence over EVERY
+  // server backend — the user explicitly chose their own storage.
+  const byok = requestBackupOverrides();
+  if (byok.hfToken && byok.hfRepo) {
+    return new HuggingFaceDatasetBackupAdapter({ token: byok.hfToken, repo: byok.hfRepo });
+  }
+
   const r2Endpoint = process.env.WORKSPACE_BACKUP_R2_ENDPOINT?.trim();
   const r2Bucket = process.env.WORKSPACE_BACKUP_R2_BUCKET?.trim();
   const r2Access = process.env.WORKSPACE_BACKUP_R2_ACCESS_KEY_ID?.trim();

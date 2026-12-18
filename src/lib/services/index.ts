@@ -1763,6 +1763,11 @@ export interface UserSettings {
    *  When absent, the tool uses the keyless DuckDuckGo search instead. */
   langsearch_api_key_present: boolean;
   cloakbrowser_api_key_present: boolean;
+  /** BYOK workspace persistence (Settings → API Keys → Hugging Face):
+   *  token stored encrypted at extra.hf_backup_token_encrypted; the repo
+   *  name is not secret and lives at extra.hf_backup_repo. */
+  hf_backup_token_present: boolean;
+  hf_backup_repo: string | null;
   /** Env vars — read shape is the metadata array; the update patch accepts
    *  a `Record<string, string>` (the service converts to the DB shape). */
   env_vars:
@@ -1874,6 +1879,8 @@ export const settingsService = {
       skillsmp_api_key_present: !!row.extra?.skillsmp_api_key_encrypted,
       cloakbrowser_api_key_present: !!row.extra?.cloakbrowser_api_key_encrypted,
       langsearch_api_key_present: !!row.extra?.langsearch_api_key_encrypted,
+      hf_backup_token_present: !!row.extra?.hf_backup_token_encrypted,
+      hf_backup_repo: (row.extra?.hf_backup_repo as string | undefined) ?? null,
       env_vars: Object.entries(row.env_vars ?? {}).map(([name, v]) => ({
         name,
         is_secret: v.is_secret,
@@ -2318,6 +2325,56 @@ export const settingsService = {
       extra,
       updated_at: nowISO(),
     });
+  },
+
+  /** Store (or clear, when both null) the BYOK workspace-persistence
+   *  credentials: HF token (encrypted in the vault at
+   *  extra.hf_backup_token_encrypted) + dataset repo id (not secret —
+   *  extra.hf_backup_repo). Every /api/sandbox request carries these and
+   *  the server prefers them over its env vars for workspace snapshots. */
+  async setHfBackupCreds(
+    userId: string,
+    creds: { token: string | null; repo: string | null },
+  ): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    if (!row) throw new Error("Could not initialize user settings");
+    const encrypted = creds.token ? await vaultEncrypt(creds.token) : null;
+    const extra = {
+      ...(row.extra ?? {}),
+      hf_backup_token_encrypted: encrypted,
+      hf_backup_repo: creds.repo ?? null,
+    };
+    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+    // The next /api/sandbox request must pick the new values up.
+    void import("@/lib/e2b/backup-creds").then((m) => m.bustBackupCredsCache());
+  },
+
+  /** Decrypt + return the BYOK HF backup token, or null when unconfigured. */
+  async getDecryptedHfBackupToken(userId: string): Promise<string | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) return null;
+    const encrypted = row.extra?.hf_backup_token_encrypted;
+    if (typeof encrypted !== "string" || !encrypted) return null;
+    try {
+      if (!isVaultUnlocked()) {
+        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+        await restoreVaultFromSession();
+      }
+      return await vaultDecrypt(encrypted);
+    } catch {
+      return null;
+    }
+  },
+
+  /** The BYOK backup dataset repo id (owner/name), or null. Not secret. */
+  async getHfBackupRepo(userId: string): Promise<string | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const repo = row?.extra?.hf_backup_repo;
+    return typeof repo === "string" && repo.trim() ? repo.trim() : null;
   },
 
   /** Decrypt + return the CloakBrowser license key, or null if none is

@@ -130,6 +130,9 @@ export interface UserSettings {
   skillsmp_api_key_present: boolean;
   /** Whether a LangSearch web-search API key is stored (encrypted). */
   langsearch_api_key_present: boolean;
+  /** BYOK workspace persistence (Settings → API Keys → Hugging Face). */
+  hf_backup_token_present?: boolean;
+  hf_backup_repo?: string | null;
   /** Env vars — read shape is the metadata array; the update patch accepts
    *  a `Record<string, string>` (the service converts to the DB shape). */
   env_vars:

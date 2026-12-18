@@ -26,6 +26,10 @@ import {
   getBackupStatus,
   HuggingFaceDatasetBackupAdapter,
   backupSandboxWorkspace,
+  parseBackupCreds,
+  resolveConfiguredBackupAdapter,
+  runWithBackupCreds,
+  verifyHuggingFaceBackupAccess,
   type LatestBackupPointer,
   type WorkspaceFileEntry,
 } from "./workspace-backup";
@@ -334,5 +338,90 @@ describe("FAIL-LOUD size cap (PRD §12/§14)", () => {
     // And nothing became active.
     const status = await getBackupStatus({ adapter, workspaceKey: "ws-cap" });
     expect(status.hasVerifiedBackup).toBe(false);
+  });
+});
+
+
+describe("BYOK credentials (Settings → API Keys → Hugging Face)", () => {
+  it("parses well-formed credentials and rejects junk", () => {
+    const ok = parseBackupCreds({ hfToken: "hf_ABCDEFGHIJ1234567890", hfRepo: "user/onyx-agent-workspaces" });
+    expect(ok.hfToken).toBe("hf_ABCDEFGHIJ1234567890");
+    expect(ok.hfRepo).toBe("user/onyx-agent-workspaces");
+
+    expect(parseBackupCreds({ hfToken: "short", hfRepo: "user/repo" }).hfToken).toBeUndefined();
+    expect(parseBackupCreds({ hfToken: "hf_valid_token_12345", hfRepo: "no-slash" }).hfRepo).toBeUndefined();
+    expect(parseBackupCreds({ hfToken: 42, hfRepo: null })).toEqual({});
+  });
+
+  it("BYOK request scope overrides EVERY server backend — including R2", () => {
+    vi.stubEnv("WORKSPACE_BACKUP_R2_ENDPOINT", "https://r2.example");
+    vi.stubEnv("WORKSPACE_BACKUP_R2_BUCKET", "b");
+    vi.stubEnv("WORKSPACE_BACKUP_R2_ACCESS_KEY_ID", "a");
+    vi.stubEnv("WORKSPACE_BACKUP_R2_SECRET_ACCESS_KEY", "s");
+    vi.stubEnv("WORKSPACE_BACKUP_HF_TOKEN", "hf_envtoken1234567890");
+    vi.stubEnv("WORKSPACE_BACKUP_HF_REPO", "env/repo");
+    try {
+      // Outside a request scope: R2 wins (server operator's choice).
+      expect(resolveConfiguredBackupAdapter()?.backendName).toBe("r2");
+      // Inside a BYOK request: the user's HF pair wins.
+      const adapter = runWithBackupCreds(
+        { hfToken: "hf_byoktoken12345678", hfRepo: "byok/repo" },
+        () => resolveConfiguredBackupAdapter(),
+      );
+      expect(adapter?.backendName).toBe("huggingface");
+      // And an empty scope does not leak into anything.
+      const none = runWithBackupCreds({}, () => resolveConfiguredBackupAdapter());
+      expect(none?.backendName).toBe("r2");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("verifyHuggingFaceBackupAccess: whoami + existing repo (auto-creates a missing one)", async () => {
+    // Scenario knobs the mocked Hub reads: which repo path answers, and
+    // whether the token is valid.
+    let repoExists = true;
+    let tokenValid = true;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/api/whoami-v2")) {
+        return new Response(tokenValid ? JSON.stringify({ name: "tester" }) : "unauthorized", {
+          status: tokenValid ? 200 : 401,
+        });
+      }
+      if (u.includes("/api/repos/create")) {
+        repoExists = true; // the Hub now has the repo — later probes succeed
+        return new Response("{}", { status: 200 });
+      }
+      if (u.includes("/api/datasets/")) {
+        return new Response("{}", { status: repoExists ? 200 : 404 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    try {
+      // Existing repo: verified, not created.
+      repoExists = true;
+      tokenValid = true;
+      const existing = await verifyHuggingFaceBackupAccess({ token: "hf_tok123456789", repo: "tester/onyx-agent-workspaces" });
+      expect(existing.ok).toBe(true);
+      expect(existing.user).toBe("tester");
+      expect(existing.repo).toBe("tester/onyx-agent-workspaces");
+      expect(existing.created).toBe(false);
+
+      // Missing repo: auto-created as a private dataset.
+      repoExists = false;
+      const created = await verifyHuggingFaceBackupAccess({ token: "hf_tok123456789", repo: "tester/new-repo-xyz" });
+      expect(created.ok).toBe(true);
+      expect(created.created).toBe(true);
+
+      // Bad token: rejected, and the token never appears in the result.
+      tokenValid = false;
+      const rejected = await verifyHuggingFaceBackupAccess({ token: "hf_bad1234567890", repo: "x/y" });
+      expect(rejected.ok).toBe(false);
+      expect(JSON.stringify(rejected)).not.toContain("hf_bad");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

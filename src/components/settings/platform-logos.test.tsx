@@ -29,6 +29,13 @@ describe("resolvePlatformMark", () => {
     expect(resolvePlatformMark("OpenRouter (all models)")).toBe("openrouter");
   });
 
+  it("maps the platform + integration key rows", () => {
+    expect(resolvePlatformMark("Hugging Face")).toBe("huggingface");
+    expect(resolvePlatformMark("huggingface dataset")).toBe("huggingface");
+    expect(resolvePlatformMark("E2B")).toBe("e2b");
+    expect(resolvePlatformMark("CloakBrowser Pro")).toBe("cloakbrowser");
+  });
+
   it("maps the platform key surfaces", () => {
     expect(resolvePlatformMark("E2B Sandbox")).toBe("e2b");
     expect(resolvePlatformMark("Pollinations")).toBe("pollinations");

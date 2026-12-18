@@ -31,6 +31,7 @@ export type PlatformMark =
   | "langsearch"
   | "skillsmp"
   | "cloakbrowser"
+  | "huggingface"
   | "generic";
 
 const MARKS: Record<PlatformMark, React.ReactNode> = {
@@ -127,6 +128,15 @@ const MARKS: Record<PlatformMark, React.ReactNode> = {
       <circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none" opacity="0.55" />
     </g>
   ),
+  // Hugging Face — the 🤗 hugging face: outlined head, dot eyes, smile.
+  huggingface: (
+    <g fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="4" y="4.6" width="16" height="14.8" rx="6.2" strokeWidth="2" />
+      <circle cx="9.1" cy="11.2" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="14.9" cy="11.2" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M8.9 14.9c.9.95 1.95 1.45 3.1 1.45s2.2-.5 3.1-1.45" strokeWidth="1.9" />
+    </g>
+  ),
   // Composio — the puzzle socket.
   composio: (
     <path
@@ -185,6 +195,7 @@ export function resolvePlatformMark(name: string | null | undefined): PlatformMa
   if (n.includes("groq")) return "groq";
   if (n.includes("mistral") || n.includes("mixtral")) return "mistral";
   if (n.includes("cloak")) return "cloakbrowser";
+  if (n.includes("huggingface") || n.includes("hugging face") || n.includes("hub")) return "huggingface";
   if (n.includes("deepseek")) return "deepseek";
   if (n.includes("xai") || n.includes("grok")) return "xai";
   if (n.includes("openrouter")) return "openrouter";

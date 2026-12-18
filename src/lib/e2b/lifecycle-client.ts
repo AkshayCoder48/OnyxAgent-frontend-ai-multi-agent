@@ -22,6 +22,7 @@
 
 import { useEffect } from "react";
 import { frontendProtectedSandboxIds } from "@/lib/agent/detached-active";
+import { getBackupCreds } from "./backup-creds";
 
 /** Module cache for the pagehide beacon: (decrypted key, known sandbox ids).
  *  Refreshed on mount + on visibility regain (the key decrypt is async and
@@ -82,7 +83,14 @@ export async function pauseSandbox(apiKey: string, sandboxId: string): Promise<{
   const res = await fetch("/api/sandbox", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ apiKey, action: "pause", args: { sandboxId } }),
+    body: JSON.stringify({
+      apiKey,
+      action: "pause",
+      args: { sandboxId },
+      // BYOK workspace persistence: the pre_pause snapshot on the server
+      // resolves credentials from the request scope.
+      ...(await getBackupCreds()),
+    }),
   });
   return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as {
     ok: boolean;

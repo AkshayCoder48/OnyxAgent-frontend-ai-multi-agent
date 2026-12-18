@@ -25,6 +25,8 @@
  * `getE2BClient()` still exists so existing call sites don't break.
  */
 
+import { getBackupCreds } from "./backup-creds";
+
 const API_ENDPOINT = "/api/sandbox";
 
 /** Hard client-side deadline for one /api/sandbox attempt. Generous by
@@ -307,6 +309,9 @@ export class E2BClient {
             // same dead id) and resolves a fresh sandbox for creating
             // actions. Only the recovery retry ever sets this.
             ...(forceFresh ? { forceFreshSandbox: true } : {}),
+            // BYOK workspace persistence (Settings → API Keys): the
+            // server prefers these over its env vars for backup/restore.
+            ...(await getBackupCreds()),
           }),
           signal: controller.signal,
         });
@@ -827,6 +832,8 @@ export class E2BClient {
         conversationId: this.conversationId,
         sandboxMode: this.mode,
         sandboxId: this.sandboxId,
+        // BYOK workspace persistence — see callUncached.
+        ...(await getBackupCreds()),
       }),
     });
 

@@ -31,6 +31,7 @@ import {
   resolveConfiguredBackupAdapter,
   sanitizeWorkspaceKey,
   type BackupTrigger,
+  type WorkspaceBackupStorageAdapter,
 } from "./workspace-backup";
 
 export interface CheckpointEventLogFields {
@@ -55,6 +56,10 @@ interface LoopState {
   heartbeatAt: number;
   consecutiveFailures: number;
   lastSnapshotId: string | null;
+  /** Adapter captured at loop start (BYOK request scope) — interval
+   *  ticks fire outside AsyncLocalStorage, so they resolve env-only
+   *  unless we carry the request adapter forward. */
+  adapter: WorkspaceBackupStorageAdapter | null;
 }
 
 /** One loop per workspace key. Module-level (per serverless instance). */
@@ -74,13 +79,16 @@ export function workspaceKeyFor(mode: "shared" | "separate", conversationId: str
   );
 }
 
-/** Run one checkpoint now (shared by the loop + the final hook). */
+/** Run one checkpoint now (shared by the loop + the final hook). When a
+ *  caller captured an adapter (BYOK request scope), the tick uses THAT —
+ *  interval callbacks fire outside the AsyncLocalStorage request scope. */
 export async function runWorkspaceCheckpoint(
   sandbox: Sandbox,
   workspaceKey: string,
   trigger: BackupTrigger,
+  capturedAdapter?: WorkspaceBackupStorageAdapter | null,
 ): Promise<{ ok: boolean; snapshotId: string | null; noOp?: boolean; error?: string }> {
-  const adapter = resolveConfiguredBackupAdapter();
+  const adapter = capturedAdapter ?? resolveConfiguredBackupAdapter();
   if (!adapter) {
     return { ok: false, snapshotId: null, error: "Workspace backup storage is not configured." };
   }
@@ -103,13 +111,22 @@ export async function runWorkspaceCheckpoint(
 
 /** Start (or renew the owner of) the periodic checkpoint loop for a
  *  workspace. Called whenever a sandbox is created/recovered for it. */
-export function ensureWorkspaceCheckpointLoop(sandbox: Sandbox, workspaceKey: string): void {
-  if (!resolveConfiguredBackupAdapter()) return; // persistence disabled
+export function ensureWorkspaceCheckpointLoop(
+  sandbox: Sandbox,
+  workspaceKey: string,
+  capturedAdapter?: WorkspaceBackupStorageAdapter | null,
+): void {
+  // BYOK adapters ride the request scope; capture it for the loop. When no
+  // adapter resolves, persistence is disabled for this deployment.
+  const adapter = capturedAdapter ?? resolveConfiguredBackupAdapter();
+  if (!adapter) return;
   const existing = loops.get(workspaceKey);
   if (existing) {
-    // Ownership renewal: the freshest sandbox wins the heartbeat lease.
+    // Ownership renewal: the freshest sandbox wins the heartbeat lease —
+    // and its adapter (BYOK keys may have been rotated in Settings).
     existing.sandboxId = sandbox.sandboxId;
     existing.heartbeatAt = Date.now();
+    if (capturedAdapter) existing.adapter = capturedAdapter;
     return;
   }
   const state: LoopState = {
@@ -119,11 +136,12 @@ export function ensureWorkspaceCheckpointLoop(sandbox: Sandbox, workspaceKey: st
     heartbeatAt: Date.now(),
     consecutiveFailures: 0,
     lastSnapshotId: null,
+    adapter,
   };
   state.timer = setInterval(() => {
     void (async () => {
       try {
-        const result = await runWorkspaceCheckpoint(sandbox, workspaceKey, "periodic");
+        const result = await runWorkspaceCheckpoint(sandbox, workspaceKey, "periodic", state.adapter);
         if (result.ok) {
           state.consecutiveFailures = 0;
           state.lastSnapshotId = result.snapshotId;

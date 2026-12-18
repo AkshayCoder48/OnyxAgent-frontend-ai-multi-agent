@@ -205,6 +205,8 @@ export function SectionApiKeys() {
     langsearch: !!(settings as { langsearch_api_key_present?: boolean } | null)?.langsearch_api_key_present,
     skillsmp: !!(settings as { skillsmp_api_key_present?: boolean } | null)?.skillsmp_api_key_present,
     cloakbrowser: !!(settings as { cloakbrowser_api_key_present?: boolean } | null)?.cloakbrowser_api_key_present,
+    hf: !!(settings as { hf_backup_token_present?: boolean } | null)?.hf_backup_token_present,
+    hfRepo: ((settings as { hf_backup_repo?: string | null } | null)?.hf_backup_repo ?? "") as string,
   };
 
   // ── E2B ─────────────────────────────────────────────────────────────────
@@ -249,6 +251,110 @@ export function SectionApiKeys() {
       });
     } finally {
       setTestingE2B(false);
+    }
+  }
+
+  // ── Hugging Face workspace persistence ─────────────────────────────────
+  const [testingHf, setTestingHf] = React.useState(false);
+
+  async function saveHf() {
+    const token = (values.hfToken ?? "").trim();
+    const repo = (values.hfRepo ?? "").trim();
+    if (!userId) return;
+    if (!token && !repo) return;
+    if (token && !/^hf_[A-Za-z0-9]{8,}$/.test(token)) {
+      toast.error("Key format looks invalid", {
+        description: "Hugging Face access tokens start with hf_.",
+      });
+      return;
+    }
+    if (repo && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,90}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/.test(repo)) {
+      toast.error("Repository id looks invalid", {
+        description: "Use the owner/name form, e.g. your-username/onyx-agent-workspaces.",
+      });
+      return;
+    }
+    setRowBusy("hfToken", true);
+    try {
+      // Blank fields keep the existing value (same convention as every
+      // other row): only overwrite what the user typed.
+      const { settingsService: svc } = await import("@/lib/services");
+      const nextToken = token || ((await svc.getDecryptedHfBackupToken(userId)) ?? null);
+      const nextRepo = repo || ((await svc.getHfBackupRepo(userId)) ?? null);
+      if (!nextToken || !nextRepo) {
+        toast.error("Both a token and a repository are needed", {
+          description: "Paste a Hugging Face access token (hf_…) and a repository id (owner/name).",
+        });
+        return;
+      }
+      await svc.setHfBackupCreds(userId, { token: nextToken, repo: nextRepo });
+      setValue("hfToken", "");
+      setValue("hfRepo", "");
+      toast.success("Workspace persistence configured", {
+        description: `Snapshots will be stored in the private dataset ${nextRepo}.`,
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setRowBusy("hfToken", false);
+    }
+  }
+
+  async function testHf() {
+    if (!userId) return;
+    setTestingHf(true);
+    try {
+      // Prefer what the user just typed; fall back to the saved vault
+      // values; the server falls back to its own env config last.
+      let hfToken = (values.hfToken ?? "").trim();
+      let hfRepo = (values.hfRepo ?? "").trim();
+      if (!hfToken || !hfRepo) {
+        const { settingsService: svc } = await import("@/lib/services");
+        hfToken = hfToken || ((await svc.getDecryptedHfBackupToken(userId)) ?? "");
+        hfRepo = hfRepo || ((await svc.getHfBackupRepo(userId)) ?? "");
+      }
+      const res = await fetch("/api/sandbox", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: (await settingsService.getDecryptedSandboxKey(userId)) ?? "",
+          action: "test_backup",
+          ...(hfToken || hfRepo ? { ...(hfToken ? { hfToken } : {}), ...(hfRepo ? { hfRepo } : {}) } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        user?: string;
+        repo?: string;
+        created?: boolean;
+        error?: string;
+      };
+      if (res.ok && data.ok) {
+        toast.success("Workspace persistence verified", {
+          description: `Verified as ${data.user ?? "your account"} — ${data.created ? `created the private dataset ${data.repo}` : `dataset ${data.repo} ready`}.`,
+          icon: <CheckCircle2 className="size-4" />,
+        });
+      } else {
+        toast.error(data.error ?? "Verification failed", { icon: <XCircle className="size-4" /> });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Connection failed");
+    } finally {
+      setTestingHf(false);
+    }
+  }
+
+  async function clearHf() {
+    if (!userId) return;
+    setRowBusy("hfToken", true);
+    try {
+      const { settingsService: svc } = await import("@/lib/services");
+      await svc.setHfBackupCreds(userId, { token: null, repo: null });
+      toast.success("Workspace persistence cleared — the server env configuration (if any) takes over again");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to clear");
+    } finally {
+      setRowBusy("hfToken", false);
     }
   }
 
@@ -440,6 +546,61 @@ export function SectionApiKeys() {
               {testingE2B ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Plug className="mr-0.5 size-3.5" />}
               Test
             </Button>
+          </KeyRow>
+
+          {/* ── Hugging Face — workspace persistence (PRD Persistent
+              Filesystem): every agent workspace is snapshotted to a
+              PRIVATE dataset repo, surviving sandbox rotation, expiry and
+              crashes. BYOK: this token+repo override the server env. ── */}
+          <KeyRow
+            platform="huggingface"
+            title="Hugging Face"
+            href="https://huggingface.co/settings/tokens"
+            badge={
+              <StatusBadge
+                state={flags.hf ? "connected" : "off"}
+                label={flags.hf ? "persistence active" : "optional"}
+              />
+            }
+            description="Persistent workspace storage — snapshots every agent workspace to a private Hugging Face dataset repository so files survive sandbox rotation, expiry and crashes. Leave empty to use the server's built-in configuration."
+          >
+            <KeyInput
+              id="api-key-hf-token"
+              value={values.hfToken ?? ""}
+              onChange={(v) => setValue("hfToken", v)}
+              revealed={!!revealed.hfToken}
+              onToggleReveal={() => toggleReveal("hfToken")}
+              placeholder={flags.hf ? "hf_•••• (saved) — enter a new token to replace" : "hf_…"}
+              ariaLabel="Hugging Face access token"
+            />
+            <Input
+              id="api-key-hf-repo"
+              value={values.hfRepo ?? ""}
+              onChange={(e) => setValue("hfRepo", e.target.value)}
+              placeholder={flags.hfRepo ? `${flags.hfRepo} (saved)` : "your-username/onyx-agent-workspaces"}
+              aria-label="Hugging Face dataset repository id"
+              autoComplete="off"
+              spellCheck={false}
+              className="min-w-0 flex-1 basis-56 font-mono"
+            />
+            <Button size="sm" onClick={() => void saveHf()} disabled={busy.hfToken || !((values.hfToken ?? "").trim() || (values.hfRepo ?? "").trim())}>
+              {spin("hfToken")} Save
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void testHf()} disabled={testingHf}>
+              {testingHf ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Plug className="mr-0.5 size-3.5" />}
+              Test
+            </Button>
+            {flags.hf && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive hover:text-destructive"
+                onClick={() => void clearHf()}
+                disabled={busy.hfToken}
+              >
+                <Trash2 className="mr-0.5 size-3.5" /> Clear
+              </Button>
+            )}
           </KeyRow>
 
           {/* ── CloakBrowser: optional latest-binary key (row at the bottom);
