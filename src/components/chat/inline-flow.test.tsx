@@ -144,7 +144,7 @@ const pureTextMsg = {
 
 const header = (container: HTMLElement) =>
   container.querySelector('[aria-label^="Activity —"]');
-const panel = (container: HTMLElement) =>
+const _panel = (container: HTMLElement) =>
   container.querySelector(".activity-bar .mb-collapse");
 
 // TECHNICAL MODE (PRD §18): the ActivityBar is the TECHNICAL Tool UI's
