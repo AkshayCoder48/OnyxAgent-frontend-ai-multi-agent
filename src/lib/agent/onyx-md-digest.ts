@@ -8,8 +8,8 @@
 // know their complete tool surface, and the availability rules make
 // "I don't have that tool" claims about registered tools a prompt violation.
 //
-// UMBRELLA CONSOLIDATION: the surface is 20 tools — 12 action-based
-// umbrella tools + 8 standalone keepers. Each umbrella takes ONE
+// UMBRELLA CONSOLIDATION: the surface is 32 tools — 12 action-based
+// umbrella tools + 20 standalone keepers. Each umbrella takes ONE
 // required `action` argument whose value is the exact granular operation
 // name. The granular tools remain REGISTERED + callable (umbrella dispatch,
 // legacy calls) but are hidden from the model-visible list. The generator
@@ -24,7 +24,7 @@
 // UMBRELLAS map + src/lib/agent/tool-umbrella.ts, then re-run the generator.
 
 /** Must start with this heading — injection sites use it as the idempotency marker. */
-export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (26 total)
+export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (32 total)
 
 Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final word on what is callable THIS turn.
 
@@ -44,18 +44,24 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 
 ### Single-purpose tools
 - clear_todo — One-shot wipe of the ENTIRE todo list — every todo vanishes from the user's panel with an animation. Takes NO arguments. Use it when the user says "clear the todos", when the plan…
-- manage_skill [list / read / create / edit / delete / catalog / search_marketplace / install_from_marketplace] — Skills — list shows ALL (56-skill library + user's); search_marketplace/install_from_marketplace = live SkillsMP directory.
+- manage_skill [list / read / create / edit / delete / catalog / search_marketplace / install_from_marketplace] — Skills — list shows ALL (55-skill library + user's); search_marketplace/install_from_marketplace = live SkillsMP directory.
 - manage_mcp [list / create / edit / delete / market] — Remote MCP server configs (HTTP/SSE — via mcp_search_tools; sandbox stdio: run its CLI there). market = MCPMarket catalog.
 - workflow [create / list / get / edit / delete / run] — Multi-step pipelines where each step is an AI prompt or a tool call.
-- control_scheduled_task — action (pause / resume / run_now / delete) + task_id — the same controls the Scheduled panel in the task's chat shows.
+- list_skill — List available skills by name (manage_skill's list action).
+- local_ocr — Extract text from images/PDFs locally in the sandbox.
+- video_to_frames — Extract frames from a video file for inspection.
+- video_tools — Video processing utilities (trim, convert, extract audio).
+- image_tools — Image processing utilities (resize, convert, filters).
+- control_scheduled_task — Create/manage the sandbox's scheduled (cron) tasks.
+- delete — Granular action of its umbrella tool (see the umbrella row).
+- list — Granular action of its umbrella tool (see the umbrella row).
+- pin — Granular action of its umbrella tool (see the umbrella row).
+- save — Granular action of its umbrella tool (see the umbrella row).
+- search — Granular action of its umbrella tool (see the umbrella row).
+- update — Granular action of its umbrella tool (see the umbrella row).
+- push_workspace — OPTIONAL explicit checkpoint of the complete workspace to the user's Hugging Face repo (private dataset, verified blobs + atomic activation). The execution lifecycle ALREADY…
+- retrieve_workspace — Explicit recovery — restore the workspace from the latest active snapshot (Hugging Face). Use when the workspace is unexpectedly empty/stale, files are missing, or the user asks…
 - ask_user — When the user says "ask me …", "quiz me" or wants ANY questions (MCQ, survey, checklist), ALWAYS call ask_user and GENERATE the questions yourself — never as plain text. Supply…
-- list_skill — Discover available skills: list shows ALL (56-skill library + user's). Use it before skill-dependent work; workspace analysis always points here.
-- local_ocr — Local OCR (PaddleOCR in the sandbox, no external service): extract text from images/PDF pages into the workspace.
-- video_to_frames — Convert a video into a chronological PNG frame sequence (+ metadata.json with original timestamps; optional contact sheet) — ready for local_ocr / image_tools downstream.
-- video_tools — Local video toolkit (FFmpeg in the sandbox): info, trim, merge, compress, convert, resize, thumbnail, extract_audio, remove_audio, add_audio, compare (PSNR/SSIM), contact_sheet.
-- image_tools — Local image toolkit (Pillow in the sandbox, no AI APIs): info, convert, process (resize/crop/rotate/flip/compress/thumbnail/strip_metadata/tile/split/merge/aspect), compare (perceptual hash), contact_sheet.
-- push_workspace — Persist the COMPLETE workspace to durable storage as a verified snapshot and make it active. Full replacement (deleted files stay deleted); byte-identical workspaces cost nothing. Call after substantial milestones when immediate durability matters.
-- retrieve_workspace — Restore the latest verified workspace snapshot into this sandbox (mode 'check' only reports whether one exists). Use whenever the workspace looks empty, incomplete, stale or wrong — never assume an empty workspace means a new task.
 - current_datetime — Current UTC date/time in ISO 8601 — whenever time matters.
 
 ### Availability rules (anti-hallucination)
@@ -64,11 +70,7 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - Be honest BOTH ways: never deny a tool you have; never claim or call a tool that is absent from your definitions this turn.
 - Detailed usage, execution policies and the full GenUI reference: \`/home/user/Onyx.md\` — read it (the files umbrella's read_file action) when you need more than this digest.`;
 
-/** Every model-visible tool name: the 12 umbrellas + 8 keepers
+/** Every model-visible tool name: the 12 umbrellas + 20 keepers
  * (digest ⇄ registry parity is test-enforced against listTools() — hidden
  * granular tools are excluded by design). */
-
-/** Every model-visible tool name: the umbrellas + keepers
- * (digest ⇄ registry parity is test-enforced against listTools() — hidden
- * granular tools are excluded by design). */
-export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","manage_skill","manage_mcp","workflow","control_scheduled_task","ask_user","list_skill","local_ocr","video_to_frames","video_tools","image_tools","push_workspace","retrieve_workspace","current_datetime"];
+export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","manage_skill","manage_mcp","workflow","list_skill","local_ocr","video_to_frames","video_tools","image_tools","control_scheduled_task","delete","list","pin","save","search","update","push_workspace","retrieve_workspace","ask_user","current_datetime"];

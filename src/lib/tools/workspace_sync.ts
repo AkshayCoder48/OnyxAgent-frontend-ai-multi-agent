@@ -1,316 +1,230 @@
 "use client";
 
 /**
- * Persistent workspace tools — `push_workspace` + `retrieve_workspace`.
+ * Workspace snapshot tools — Hugging Face backend (Workspace Persistence
+ * PRD §3, §4, §9).
  *
- * PRD "Onyx Agent Persistent Filesystem": the COMPLETE E2B workspace is
- * snapshotted to durable storage via the SAME engine as automatic
- * checkpointing (`/api/sandbox` actions `backup_snapshot` /
- * `backup_restore` / `backup_status` → workspace-backup.ts → the
- * configured backend: BYOK Hugging Face, server HF env, R2 or local).
- * No independent persistence system — one engine, one identity
- * (conversation-scoped workspace key), one snapshot history.
+ * push_workspace   — explicit, OPTIONAL checkpoint (auto-persist owns
+ *                    normal saving; see the description the model sees).
+ * retrieve_workspace — explicit recovery when the workspace is empty,
+ *                    stale or missing files.
  *
- * SECURITY MODEL (PRD §13): no credential is part of the tool schema, the
- * arguments, the system prompt or the result. The E2B key resolves from
- * the encrypted settings store; BYOK HF credentials ride the request
- * body from the browser vault (see lib/e2b/backup-creds.ts) and are
- * never exposed to the model. Server-side fallback (env config) applies
- * automatically when the user has no BYOK pair.
+ * Both return STRUCTURED results (PRD §3.3): a push only reports success
+ * when every referenced blob is verified stored AND the snapshot manifest
+ * + active pointer are committed and read back. The KV-based workspace sync
+ * is GONE from filesystem persistence — Hugging Face is the only backend
+ * (PRD §5); OnyxBase KV remains only for unrelated features (skills, KB).
  *
- * The browser-side SKILLS cloud sync (OnyxBase) still piggybacks on
- * push_workspace — skills live outside the sandbox, so they cannot ride
- * the workspace archive.
+ * SECURITY MODEL (unchanged from the KV era): the HF token is resolved HERE
+ * from the encrypted vault at execution time. It is NEVER part of the tool
+ * schema, the arguments, the system prompt, the result, or anything the
+ * model can see — the tool takes no credential arguments. The sandbox never
+ * sees it either: all Hub traffic runs in the browser.
  */
 
 import { registerTool } from "./registry";
 import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
-import { getBackupCreds } from "@/lib/e2b/backup-creds";
+import { bumpWorkspaceVersion } from "./workspace-snapshot";
 import {
-  pushSkillsToCloud,
-  toSummary as skillsSummary,
-  type SkillsPushSummary,
-} from "@/lib/onyxbase/skills-sync";
+  pushWorkspaceSnapshot,
+  retrieveWorkspaceSnapshot,
+  recordRestoreEvent,
+  type HfPushResult,
+  type HfRetrieveResult,
+  type PushSource,
+  type StageEvent,
+} from "@/lib/hf/workspace-snapshots";
+import { resolveHfWorkspace, stampHfLastPushed } from "@/lib/hf/workspace-creds";
+import { finalizeWorkspaceCheckpoint, markPersistedClean } from "@/lib/hf/auto-persist";
 
-const NO_E2B_MESSAGE =
-  "Workspace persistence requires an E2B Sandbox API key. Add one in Settings → API Keys.";
+// ---------------------------------------------------------------------------
+// Shared credential resolution (BYOK from the encrypted vault).
+// ---------------------------------------------------------------------------
 
-/** Shared-engine result shapes (subset of BackupCommitResult /
- *  restoreSandboxWorkspace returns from workspace-backup.ts). */
-interface PushEngineResult {
+interface ResolvedHf {
   ok: boolean;
-  configured: boolean;
-  backend: string;
-  snapshotId: string | null;
-  byteLength: number;
-  fileCount: number;
-  noOp?: boolean;
-  wipedWorkspace?: boolean;
-  error?: string;
-}
-interface RetrieveEngineResult {
-  ok: boolean;
-  restored: boolean;
-  verified: boolean;
-  configured: boolean;
-  backend: string;
-  snapshotId: string | null;
-  restoredCount: number;
-  skippedNewerCount: number;
-  error?: string;
-}
-interface StatusEngineResult {
-  configured: boolean;
-  backend: string;
-  hasVerifiedBackup: boolean;
-  latestSnapshotId: string | null;
-  previousSnapshotId?: string | null;
-  fileCount?: number;
-  byteLength?: number;
-  updatedAt?: string | null;
+  error?: { code: string; message: string };
+  userId?: string;
+  hf?: Awaited<ReturnType<typeof resolveHfWorkspace>>;
 }
 
-async function callSandboxEngine<T>(
-  sbx: { apiKey: string; conversationId: string | null; mode: "shared" | "separate" },
-  action: "backup_snapshot" | "backup_restore" | "backup_status",
-  args: Record<string, unknown> = {},
-): Promise<{ status: number; data: T }> {
-  const creds = await getBackupCreds();
-  const res = await fetch("/api/sandbox", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiKey: sbx.apiKey,
-      action,
-      args,
-      conversationId: sbx.conversationId,
-      sandboxMode: sbx.mode,
-      // BYOK workspace-persistence credentials (Settings → API Keys →
-      // Hugging Face); the server env config is the fallback.
-      ...creds,
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as T;
-  return { status: res.status, data };
-}
-
-/** Best-effort skills cloud sync (browser-side, OnyxBase) — never
- *  aborts the workspace push, never blocks it. */
-async function pushSkillsSidecar(
-  ctx: Parameters<Parameters<typeof registerTool>[3]>[1],
-): Promise<SkillsPushSummary | undefined> {
+async function resolveHfForCtx(ctx: { userId?: string }): Promise<ResolvedHf> {
+  const userId = ctx.userId;
+  if (!userId) {
+    return { ok: false, error: { code: "HF_NOT_CONFIGURED", message: "No signed-in user — cannot resolve the workspace credentials." } };
+  }
   try {
-    const { settingsService } = await import("@/lib/services");
-    const { useAuthStore } = await import("@/stores");
-    const userId = ctx.userId || useAuthStore.getState().user?.id;
-    if (!userId) return undefined;
-    const key = await settingsService.getDecryptedOnyxBaseApiKey(userId);
-    if (!key || !key.trim()) return undefined; // skills sync is optional
-    const { OnyxBaseKV, resolveOnyxBaseUrl } = await import("@/lib/onyxbase/kv-client");
-    const kv = new OnyxBaseKV(key, resolveOnyxBaseUrl(null));
-    const r = await pushSkillsToCloud(userId, {
-      kv,
-      signal: ctx.signal,
-      onStage: (detail) => ctx.onToolOutput?.("", detail, "stdout"),
-    });
-    const summary = skillsSummary(r);
-    if (r.pushed + r.unchanged > 0) {
-      ctx.onToolOutput?.(
-        "",
-        `Skills cloud sync: ${r.pushed} pushed, ${r.unchanged} unchanged${r.failed ? `, ${r.failed} failed` : ""}`,
-        "stdout",
-      );
+    const hf = await resolveHfWorkspace(userId);
+    if (!hf) {
+      return {
+        ok: false,
+        error: {
+          code: "HF_NOT_CONFIGURED",
+          message:
+            "No Hugging Face token configured. Add a write-enabled token in Settings → API Keys → Hugging Face — workspace snapshots are stored in your own HF account (private dataset repo).",
+        },
+      };
     }
-    return summary;
-  } catch {
-    return undefined;
+    return { ok: true, userId, hf };
+  } catch (e) {
+    return { ok: false, error: { code: "HF_UNAVAILABLE", message: e instanceof Error ? e.message : "Hugging Face is unreachable" } };
   }
 }
 
+const NO_KEY_ERROR =
+  "No E2B sandbox is available. Configure a key in Settings → Config → E2B Sandbox, then retry.";
+
+function stageToOutput(ctx: { onToolOutput?: (a: string, b: string, c: string) => void }) {
+  return (ev: StageEvent) => ctx.onToolOutput?.("", ev.detail, "stdout");
+}
+
+const EMPTY_PUSH: HfPushResult = {
+  ok: false, status: "error", tool: "push_workspace",
+  filesTotal: 0, filesChanged: 0, filesUnchanged: 0,
+  blobsExpected: 0, blobsUploaded: 0, blobsReused: 0, blobsVerified: 0,
+  uploadedBytes: 0, manifestCommitted: false, snapshotActivated: false,
+  durationMs: 0, skippedFiles: [],
+  errors: [],
+};
+
+const EMPTY_RETRIEVE: HfRetrieveResult = {
+  ok: false, status: "error", tool: "retrieve_workspace",
+  filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+  metrics: {}, durationMs: 0,
+  errors: [],
+};
+
+// ---------------------------------------------------------------------------
+// push_workspace — OPTIONAL explicit checkpoint (PRD §9)
+// ---------------------------------------------------------------------------
+
 registerTool(
   "push_workspace",
-  `Persist the current workspace to durable storage as a verified, immutable snapshot, and make it the active one (the previous snapshot stays in history for recovery; old snapshots are recycled automatically). Runs through the same engine as automatic checkpointing — this is an EXPLICIT, immediate push for important changes. INCREMENTAL: only files that changed since the last snapshot are uploaded (content-hash dedup) — a normal push takes seconds, not minutes. The push is a FULL LOGICAL REPLACEMENT: files deleted locally stay deleted after any restore. Unchanged workspaces are detected by content hashing and cost nothing (noOp). WIPE GUARD: if the workspace is EMPTY while the active snapshot holds files, the push is REFUSED (wipedWorkspace=true) — call retrieve_workspace to restore instead; pass allow_empty=true ONLY when the user explicitly confirms a deliberate wipe. WHEN TO CALL: after substantial milestones, important file operations, project restructuring, or generated outputs when immediate durability matters. Automatic persistence also snapshots after every completed job — this tool supplements it, it does not replace it.`,
+  `Create a verified, immutable snapshot of the COMPLETE current workspace and make it the active checkpoint in the user's Hugging Face repo (private dataset).
+
+OPTIONAL TOOL — the workspace is persisted AUTOMATICALLY by the execution lifecycle: a checkpoint is pushed when a run completes, stops, is interrupted, or fails. You do NOT need to call this for normal saving.
+
+Call push_workspace ONLY when:
+- The user explicitly asks to save/push the workspace.
+- You just completed a MAJOR milestone and want an immediate explicit checkpoint.
+- You are about to run a risky operation and want to protect current work.
+- Auto-persistence reported a failure and the user wants a retry.
+
+Do NOT call it repeatedly after every small operation, and do not call it when nothing changed — an unchanged push returns status "already_up_to_date" with NO new snapshot (duplicate snapshots are avoided automatically).
+
+How it works: files are hashed, changed blobs are uploaded and VERIFIED (a snapshot is activated only after every referenced blob is confirmed stored), then the manifest + active pointer are committed atomically. Content-addressed blobs make retries cheap — after an interruption, re-running reuses everything already uploaded.
+
+Results (structured, trustworthy):
+- status "success" — snapshot_id, generation, blobs_uploaded/reused/verified, snapshot_activated: true.
+- status "already_up_to_date" — the cloud already matches the workspace.
+- status "partial" — NOTHING was committed; safe to re-run (blobs are reused).
+- status "empty_blocked" — the sandbox has no syncable files; retrieve first (force=true needs the user's explicit confirmation).
+- status "not_configured" — no HF token saved.
+
+Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date.`,
   {
     type: "object",
     properties: {
-      reason: {
-        type: "string",
-        description: "Short note about why this snapshot is being taken (recorded in the persistence log).",
-      },
-      allow_empty: {
+      force: {
         type: "boolean",
-        description:
-          "Allow an empty workspace to replace a non-empty active snapshot. Default false. Use ONLY with the user's explicit confirmation of a deliberate wipe.",
+        description: "Push even when the sandbox is empty while the cloud still holds files. ONLY with the user's explicit confirmation (it would replace the cloud state).",
+        default: false,
       },
+      reason: { type: "string", description: "Why this explicit checkpoint is being made (shown in checkpoint metadata)." },
     },
     additionalProperties: false,
   },
   async (args, ctx) => {
     const sbx = await chatSandboxForCtx(ctx);
     if (!sbx) {
-      return {
-        ok: false,
-        tool: "push_workspace",
-        error: NO_E2B_MESSAGE,
-      };
+      return { ...EMPTY_PUSH, errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }] } satisfies HfPushResult;
     }
-    // Skills ride along (browser-side, independent of E2B availability).
-    const skills = await pushSkillsSidecar(ctx);
+    const creds = await resolveHfForCtx(ctx);
+    if (!creds.ok || !creds.hf || !creds.userId) {
+      return {
+        ...EMPTY_PUSH,
+        status: "not_configured",
+        errors: [creds.error ?? { code: "HF_NOT_CONFIGURED", message: "Hugging Face is not configured" }],
+      } satisfies HfPushResult;
+    }
+    const source: PushSource = "ai_tool";
+    let result: HfPushResult;
     try {
-      const { status, data } = await callSandboxEngine<PushEngineResult>(sbx, "backup_snapshot", {
-        trigger: "manual",
-        ...(args.allow_empty === true ? { allowEmpty: true } : {}),
-        ...(typeof args.reason === "string" && args.reason.trim()
-          ? { reason: args.reason.trim().slice(0, 200) }
-          : {}),
+      result = await pushWorkspaceSnapshot({
+        e2b: sbx.client,
+        hf: creds.hf.hf,
+        source,
+        onStage: stageToOutput(ctx),
+        signal: ctx.signal,
+        force: args.force === true,
       });
-      if (status >= 400) {
-        return {
-          ok: false,
-          tool: "push_workspace",
-          error: (data as { error?: string })?.error ?? `Push failed (HTTP ${status}).`,
-          ...(skills ? { skills } : {}),
-        };
-      }
-      const engine = data as PushEngineResult;
-      if (!engine.ok && engine.wipedWorkspace) {
-        return {
-          ok: false,
-          tool: "push_workspace",
-          wipedWorkspace: true,
-          activeSnapshotId: engine.snapshotId,
-          error:
-            engine.error ??
-            "Wipe guard: the workspace is empty but the active snapshot holds files. Push refused — call retrieve_workspace to restore it.",
-          ...(skills ? { skills } : {}),
-        };
-      }
-      if (!engine.ok) {
-        return {
-          ok: false,
-          tool: "push_workspace",
-          error: engine.error ?? "Push failed.",
-          ...(skills ? { skills } : {}),
-        };
-      }
-      ctx.onToolOutput?.(
-        "",
-        engine.noOp
-          ? "Workspace unchanged since the active snapshot — nothing uploaded (dedup)."
-          : `Workspace snapshot ${engine.snapshotId} verified and active: ${engine.fileCount} files, ${Math.round((engine.byteLength ?? 0) / 1024)} KB.`,
-        "stdout",
-      );
-      return {
-        ok: true,
-        tool: "push_workspace",
-        noOp: engine.noOp === true,
-        snapshotId: engine.snapshotId,
-        fileCount: engine.fileCount,
-        byteLength: engine.byteLength,
-        backend: engine.backend,
-        ...(skills ? { skills } : {}),
-      };
     } catch (e) {
-      return {
-        ok: false,
-        tool: "push_workspace",
-        error: e instanceof Error ? e.message : "push failed",
-        ...(skills ? { skills } : {}),
-      };
+      result = { ...EMPTY_PUSH, errors: [{ code: "KV_WRITE_FAILED", message: e instanceof Error ? e.message : "push failed" }] };
     }
+    // Stamp the clean markers so the next auto-persist skips a duplicate.
+    if (result.ok && (result.status === "success" || result.status === "already_up_to_date")) {
+      markPersistedClean();
+      await stampHfLastPushed(creds.userId).catch(() => undefined);
+    }
+    return result;
   },
   false,
   "workspace",
 );
 
+// ---------------------------------------------------------------------------
+// retrieve_workspace — explicit recovery (PRD §9.1)
+// ---------------------------------------------------------------------------
+
 registerTool(
   "retrieve_workspace",
-  `Restore the correct persistent workspace from durable storage into the current sandbox: locates the latest verified ACTIVE snapshot, downloads and integrity-checks it, and restores the COMPLETE logical filesystem — a full replacement, not a merge (files deleted in the newer snapshot stay deleted). Runs through the same engine as automatic recovery. Use it whenever the workspace looks empty, incomplete, stale or wrong for the current task — do NOT assume an empty workspace means a new task, and do NOT recreate files from guesses before trying this. mode 'check' only reports whether a recoverable snapshot exists; mode 'restore' (default) restores it.`,
+  `Restore the workspace from the latest ACTIVE snapshot in the user's Hugging Face repo. Incremental: files whose local copy already matches the snapshot (same path + SHA-256) are REUSED — only missing or changed blobs are downloaded (parallel), hash-verified BEFORE anything is written, and the final workspace is verified against the manifest. Extraneous local files are removed (replace semantics, not merge).
+
+Use it when: the workspace is unexpectedly empty or stale, expected files are missing, the sandbox was replaced/reset, or the user explicitly asks to restore. Do NOT call it when the workspace is already valid and current — check with analyze_workspace first when unsure.
+
+Every downloaded blob is hash-verified before restore; the result reports files_downloaded, files_reused, files_deleted and files_verified with timing metrics. Wait for the structured result and never claim restoration succeeded without it (status must be "success" or "already_up_to_date").`,
   {
     type: "object",
-    properties: {
-      mode: {
-        type: "string",
-        enum: ["restore", "check"],
-        description: "'restore' (default) restores the workspace; 'check' only reports whether a snapshot exists.",
-      },
-      reason: {
-        type: "string",
-        description: "Short note about why the workspace is being retrieved (e.g. 'workspace appears empty after sandbox reset').",
-      },
-    },
+    properties: {},
     additionalProperties: false,
   },
-  async (args, ctx) => {
+  async (_args, ctx) => {
     const sbx = await chatSandboxForCtx(ctx);
     if (!sbx) {
-      return {
-        ok: false,
-        tool: "retrieve_workspace",
-        error: NO_E2B_MESSAGE,
-      };
+      return { ...EMPTY_RETRIEVE, errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }] } satisfies HfRetrieveResult;
     }
-    const mode = args.mode === "check" ? "check" : "restore";
+    const creds = await resolveHfForCtx(ctx);
+    if (!creds.ok || !creds.hf || !creds.userId) {
+      return {
+        ...EMPTY_RETRIEVE,
+        status: "not_configured",
+        errors: [creds.error ?? { code: "HF_NOT_CONFIGURED", message: "Hugging Face is not configured" }],
+      } satisfies HfRetrieveResult;
+    }
+    let result: HfRetrieveResult;
     try {
-      if (mode === "check") {
-        const { data } = await callSandboxEngine<StatusEngineResult>(sbx, "backup_status");
-        return {
-          ok: true,
-          tool: "retrieve_workspace",
-          mode: "check",
-          hasVerifiedBackup: data.hasVerifiedBackup === true,
-          snapshotId: data.latestSnapshotId ?? null,
-          fileCount: data.fileCount ?? 0,
-          backend: data.backend,
-          updatedAt: data.updatedAt ?? null,
-        };
-      }
-      const { status, data } = await callSandboxEngine<RetrieveEngineResult>(sbx, "backup_restore", {
-        // Full logical replacement (PRD §3.2): never merge stale local
-        // files into the restored snapshot.
-        forceOverwrite: true,
+      result = await retrieveWorkspaceSnapshot({
+        e2b: sbx.client,
+        hf: creds.hf.hf,
+        onStage: stageToOutput(ctx),
+        signal: ctx.signal,
       });
-      if (status >= 400) {
-        return {
-          ok: false,
-          tool: "retrieve_workspace",
-          error: (data as { error?: string })?.error ?? `Restore failed (HTTP ${status}).`,
-        };
-      }
-      const engine = data as RetrieveEngineResult;
-      if (!engine.ok || !engine.restored) {
-        return {
-          ok: false,
-          tool: "retrieve_workspace",
-          error:
-            engine.error ??
-            (engine.configured
-              ? "No verified snapshot exists for this workspace yet — this may genuinely be a new task."
-              : "Workspace persistence storage is not configured. Add a Hugging Face token + repo in Settings → API Keys."),
-        };
-      }
-      ctx.onToolOutput?.(
-        "",
-        `Workspace restored from snapshot ${engine.snapshotId}: ${engine.restoredCount} files, integrity verified.`,
-        "stdout",
-      );
-      return {
-        ok: true,
-        tool: "retrieve_workspace",
-        mode: "restore",
-        snapshotId: engine.snapshotId,
-        restoredCount: engine.restoredCount,
-        verified: engine.verified === true,
-        backend: engine.backend,
-      };
     } catch (e) {
-      return {
-        ok: false,
-        tool: "retrieve_workspace",
-        error: e instanceof Error ? e.message : "retrieve failed",
-      };
+      result = { ...EMPTY_RETRIEVE, errors: [{ code: "RESTORE_FAILED", message: e instanceof Error ? e.message : "retrieve failed" }] };
     }
+    if (result.ok) {
+      // The workspace content now EXACTLY equals the snapshot — record the
+      // restore event, refresh caches, and mark the persist state clean.
+      await recordRestoreEvent(creds.hf.hf, result.snapshotId ?? "", result.generation ?? 0).catch(() => undefined);
+      bumpWorkspaceVersion("files");
+      markPersistedClean();
+    }
+    return result;
   },
   false,
   "workspace",
 );
+
+// Keep the auto-persist module referenced so tree-shaking can never drop
+// the lifecycle hook when only the tools are imported.
+export { finalizeWorkspaceCheckpoint };

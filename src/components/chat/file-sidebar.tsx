@@ -15,10 +15,13 @@ import {
   RefreshCw,
   ChevronRight,
   Home,
+  History,
   Loader2,
   Search,
   ServerOff,
   Upload,
+  CloudDownload,
+  CloudUpload,
   FileText,
   FileCode,
   FileImage,
@@ -49,6 +52,18 @@ import {
   UPLOADS_CHANGED_EVENT,
   type UploadedFileRecord,
 } from "@/lib/uploads/registry";
+import { CheckpointsPanel } from "@/components/chat/checkpoints-panel";
+import { useRunningExecutions } from "@/lib/agent/execution-hub";
+import { useDetachedRunStore } from "@/stores/detached-run-store";
+import {
+  pushWorkspaceSnapshot,
+  retrieveWorkspaceSnapshot,
+  recordRestoreEvent,
+  type StageEvent,
+} from "@/lib/hf/workspace-snapshots";
+import { resolveHfWorkspace } from "@/lib/hf/workspace-creds";
+import { markPersistedClean } from "@/lib/hf/auto-persist";
+import { withWorkspaceLease, WORKSPACE_LOCKED_MESSAGE } from "@/lib/hf/workspace-lease";
 
 interface WorkspaceEntry {
   name: string;
@@ -215,6 +230,22 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   // use (chatSandboxForCtx): conversationId when separate, shared otherwise.
   const conversationId = useConversationStore((s) => s.currentConversationId);
 
+  // ── AI-WORKING LOCK (Workspace Persistence PRD §7) ────────────────────
+  // While any execution lane is live (foreground run, detached run), all
+  // user-initiated workspace MUTATIONS are disabled — a restore/delete
+  // racing the agent would corrupt its work. Browsing stays available.
+  const runningExecutions = useRunningExecutions();
+  const detachedActive = useDetachedRunStore((s) =>
+    Object.values(s.runs ?? {}).some((r) => r.status === "starting" || r.status === "running"),
+  );
+  const aiWorking = runningExecutions.length > 0 || detachedActive;
+
+  // ── CHECKPOINTS VIEW + PUSH/RETRIEVE OPS (PRD §2, §6) ─────────────────
+  type SidebarView = "files" | "checkpoints";
+  const [sidebarView, setSidebarView] = useState<SidebarView>("files");
+  const [pushStage, setPushStage] = useState<string | null>(null);
+  const [retrieveStage, setRetrieveStage] = useState<string | null>(null);
+
   // ── PERSISTENT UPLOADS (File Persistence PRD §4) ─────────────────────
   // The Uploads section is backed by the canonical uploads registry
   // (chat_files + OPFS bytes) — NOT a virtual UI list. It survives refresh,
@@ -310,6 +341,97 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     [client],
   );
 
+  // ── PUSH / RETRIEVE HANDLERS (Workspace Persistence PRD §2) ───────────
+  // Both run through the workspace lease: refused while the AI is working
+  // or another filesystem operation is in flight (PRD §7).
+  const handlePushWorkspace = useCallback(async () => {
+    if (!client || !user?.id || pushStage) return;
+    setPushStage("Checking workspace…");
+    try {
+      await withWorkspaceLease("push-workspace", async () => {
+        const hf = await resolveHfWorkspace(user.id);
+        if (!hf) {
+          throw new Error(
+            "No Hugging Face token configured — add one in Settings → API Keys → Hugging Face. Snapshots are stored in your own private HF dataset repo.",
+          );
+        }
+        const result = await pushWorkspaceSnapshot({
+          e2b: client,
+          hf: hf.hf,
+          source: "manual",
+          onStage: (ev: StageEvent) => setPushStage(ev.detail),
+        });
+        if (result.status === "already_up_to_date") {
+          toast.success("Workspace already up to date", {
+            description: `The active snapshot (gen ${result.generation ?? "?"}) already matches the workspace — no duplicate created.`,
+          });
+        } else if (result.ok) {
+          markPersistedClean();
+          toast.success("Workspace saved", {
+            description: `Snapshot ${result.snapshotId} · ${result.filesChanged} changed, ${result.filesUnchanged} reused · ${result.blobsUploaded} blob(s) uploaded, ${result.blobsVerified} verified · activated.`,
+          });
+        } else {
+          throw new Error(result.errors[0]?.message ?? "push failed");
+        }
+      });
+    } catch (e) {
+      if (e instanceof Error && e.name === "WorkspaceLeaseError") {
+        toast.error("Push blocked", { description: e.message });
+      } else {
+        toast.error("Push failed", { description: e instanceof Error ? e.message : "Unknown error" });
+      }
+    } finally {
+      setPushStage(null);
+    }
+  }, [client, user?.id, pushStage]);
+
+  const handleRetrieveWorkspace = useCallback(async () => {
+    if (!client || !user?.id || retrieveStage) return;
+    setRetrieveStage("Finding latest snapshot…");
+    try {
+      await withWorkspaceLease("retrieve-workspace", async () => {
+        const hf = await resolveHfWorkspace(user.id);
+        if (!hf) {
+          throw new Error(
+            "No Hugging Face token configured — add one in Settings → API Keys → Hugging Face.",
+          );
+        }
+        const result = await retrieveWorkspaceSnapshot({
+          e2b: client,
+          hf: hf.hf,
+          onStage: (ev: StageEvent) => setRetrieveStage(ev.detail),
+        });
+        if (result.ok) {
+          if (result.status === "already_up_to_date") {
+            toast.success("Workspace already up to date", {
+              description: `The local workspace already matches snapshot ${result.snapshotId}.`,
+            });
+          } else {
+            await recordRestoreEvent(hf.hf, result.snapshotId ?? "", result.generation ?? 0).catch(() => undefined);
+            const { bumpWorkspaceVersion } = await import("@/lib/tools/workspace-snapshot");
+            bumpWorkspaceVersion("files");
+            markPersistedClean();
+            toast.success("Workspace retrieved", {
+              description: `${result.filesDownloaded} downloaded, ${result.filesReused} reused, ${result.filesDeleted} removed — ${result.filesVerified}/${result.filesTotal} files verified.`,
+            });
+            await fetchListing(currentPath).catch(() => undefined);
+            setRefreshTick((t) => t + 1);
+          }
+        } else {
+          throw new Error(result.errors[0]?.message ?? "retrieve failed");
+        }
+      });
+    } catch (e) {
+      if (e instanceof Error && e.name === "WorkspaceLeaseError") {
+        toast.error("Retrieve blocked", { description: e.message });
+      } else {
+        toast.error("Retrieve failed", { description: e instanceof Error ? e.message : "Unknown error" });
+      }
+    } finally {
+      setRetrieveStage(null);
+    }
+  }, [client, user?.id, retrieveStage, currentPath, fetchListing]);
+
   // Auto-refresh when the agent completes a workspace-mutating tool call
   // (create_file / write_file / delete_file / run_terminal / etc.). The
   // chat-container's WS hook fires a window event for every tool_result;
@@ -322,7 +444,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         [
           "create_file", "write_file", "edit_file", "delete_file",
           "create_folder", "delete_folder", "run_terminal", "send_file",
-          "send_folder", "upload",
+          "send_folder", "upload", "push_workspace", "retrieve_workspace",
         ].includes(name)
       ) {
         setRefreshTick((t) => t + 1);
@@ -462,6 +584,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   const handleCreateFolder = async () => {
     const name = newFolderName.trim();
     if (!client || !name) return;
+    if (aiWorking) {
+      toast.error("Create blocked", { description: WORKSPACE_LOCKED_MESSAGE });
+      return;
+    }
     setCreatingFolderBusy(true);
     const fullPath = currentPath === "." ? name : `${currentPath}/${name}`;
     // OPTIMISTIC (2026-11-14 directive — instant UI, background work): the
@@ -574,6 +700,25 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     }
   }, [user, currentPath, fetchListing, fetchUploads]);
 
+  // ── CHECKPOINTS VIEW (PRD §6) — swaps the whole panel body; same docked
+  // panel, same design language. onBack returns to the Files listing.
+  if (sidebarView === "checkpoints") {
+    return (
+      <div className="flex h-full flex-col bg-card">
+        <CheckpointsPanel
+          userId={user?.id}
+          client={client}
+          locked={aiWorking}
+          onBack={() => setSidebarView("files")}
+          onWorkspaceChanged={() => {
+            setRefreshTick((t) => t + 1);
+            void fetchListing(currentPath).catch(() => undefined);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col bg-card">
       {/* Hidden file input for sidebar uploads — sr-only (NOT display:none)
@@ -594,14 +739,46 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
             Files
           </h3>
           <div className="flex items-center gap-1">
+            {/* Push Workspace — manual checkpoint to Hugging Face (PRD §2) */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void handlePushWorkspace()}
+              disabled={!client || aiWorking || !!pushStage}
+              className="h-8 w-8 p-0"
+              title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : pushStage ?? "Push Workspace — save a verified snapshot to Hugging Face"}
+              aria-label="Push Workspace"
+            >
+              {pushStage ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <CloudUpload className="h-4 w-4" />
+              )}
+            </Button>
+            {/* Retrieve Workspace — restore the latest snapshot (PRD §2) */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void handleRetrieveWorkspace()}
+              disabled={!client || aiWorking || !!retrieveStage}
+              className="h-8 w-8 p-0"
+              title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : retrieveStage ?? "Retrieve Workspace — restore the latest snapshot from Hugging Face"}
+              aria-label="Retrieve Workspace"
+            >
+              {retrieveStage ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <CloudDownload className="h-4 w-4" />
+              )}
+            </Button>
             {/* New folder button — opens the inline creation row */}
             <Button
               size="sm"
               variant="ghost"
               onClick={() => { setCreatingFolder((v) => !v); setNewFolderName(""); }}
-              disabled={!client || creatingFolderBusy}
+              disabled={!client || creatingFolderBusy || aiWorking}
               className="h-8 w-8 p-0"
-              title="New folder"
+              title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : "New folder"}
               aria-label="New folder"
             >
               <FolderPlus className="h-4 w-4" />
@@ -611,9 +788,9 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               size="sm"
               variant="ghost"
               onClick={() => sidebarFileInputRef.current?.click()}
-              disabled={uploadingToSidebar}
+              disabled={uploadingToSidebar || aiWorking}
               className="h-8 w-8 p-0"
-              title="Upload file"
+              title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : "Upload file"}
               aria-label="Upload file"
             >
               {uploadingToSidebar ? (
@@ -622,6 +799,25 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                 <Upload className="h-4 w-4" />
               )}
             </Button>
+            {/* Three-dot menu — Checkpoints entry (PRD §6) */}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 w-8 p-0"
+                  title="More options"
+                  aria-label="More options"
+                >
+                  <MoreVertical className="h-4 w-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-44">
+                <DropdownMenuItem onClick={() => setSidebarView("checkpoints")}>
+                  <History className="h-3.5 w-3.5 mr-2" /> Checkpoints
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             {/* Refresh button */}
             <Button
               size="sm"
@@ -637,6 +833,22 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
             <MobileFilesCloseButton />
           </div>
         </div>
+        {/* Live status strip for the manual Push/Retrieve operations (PRD §2
+         * state labels). Hidden when idle so the header stays compact. */}
+        {(pushStage || retrieveStage || aiWorking) && (
+          <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground bg-muted/50 border border-border rounded-md px-2 py-1.5 animate-fade-in">
+            {(pushStage || retrieveStage) ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                <span className="truncate">
+                  {pushStage ? `Pushing: ${pushStage}` : `Retrieving: ${retrieveStage}`}
+                </span>
+              </>
+            ) : (
+              <span className="truncate">{WORKSPACE_LOCKED_MESSAGE}</span>
+            )}
+          </div>
+        )}
         <div className="relative">
           <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground" />
           <Input
@@ -903,6 +1115,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                     onDownload={() => handleDownloadFolder(entry)}
                     onDelete={async () => {
                       if (!client) return;
+                      if (aiWorking) {
+                        toast.error("Delete blocked", { description: WORKSPACE_LOCKED_MESSAGE });
+                        return;
+                      }
                       // Recursive + permanent — one honest confirmation.
                       const ok = window.confirm(
                         `Delete folder "${entry.name}" and EVERYTHING inside it? This cannot be undone.`,
@@ -933,6 +1149,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                     }}
                     onRename={async (newName) => {
                       if (!client || !newName.trim()) return;
+                      if (aiWorking) {
+                        toast.error("Rename blocked", { description: WORKSPACE_LOCKED_MESSAGE });
+                        return;
+                      }
                       try {
                         const parentPath = currentPath === "." ? "" : currentPath;
                         const newFullPath = parentPath ? `${parentPath}/${newName}` : newName;
@@ -1018,6 +1238,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                     onDownload={() => handleDownloadFile(entry)}
                     onDelete={async () => {
                       if (!client) return;
+                      if (aiWorking) {
+                        toast.error("Delete blocked", { description: WORKSPACE_LOCKED_MESSAGE });
+                        return;
+                      }
                       // One honest confirmation — deletes are recursive and
                       // permanent (rm -rf through the sandbox).
                       const ok = window.confirm(
@@ -1034,6 +1258,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                     }}
                     onRename={async (newName) => {
                       if (!client || !newName.trim()) return;
+                      if (aiWorking) {
+                        toast.error("Rename blocked", { description: WORKSPACE_LOCKED_MESSAGE });
+                        return;
+                      }
                       try {
                         const fullPath = currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
                         const parentDir = currentPath === "." ? "" : currentPath;

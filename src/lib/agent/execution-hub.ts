@@ -408,6 +408,24 @@ export const executionHub = {
     r.finishedAt = now;
     r.processor.flush();
     r.store.getState().finishExecution();
+    // AUTO-PERSIST (Workspace Persistence PRD §8): the run is terminal —
+    // normal completion, error, runner crash, or user Stop all funnel here.
+    // Fire-and-forget: the push runs with a FRESH signal (a Stop-triggered
+    // checkpoint must complete even though the run's signal aborted), is
+    // single-flight, dirty-gated, and never throws back into the lifecycle.
+    // Detached-run landings also call finishExecution, so this ONE hook
+    // covers every lane.
+    {
+      const persistConv = r.conversationId;
+      const persistStatus = status;
+      void import("@/lib/hf/auto-persist").then(({ finalizeWorkspaceCheckpoint }) =>
+        finalizeWorkspaceCheckpoint({
+          conversationId: persistConv,
+          source: "auto",
+          reason: `execution:${persistStatus}`,
+        }),
+      );
+    }
     // Sync back to the global UI store when the user is still viewing this
     // conversation — the UI flips from the execution store to the global
     // store with identical content (no flash).

@@ -38,6 +38,29 @@ interface WsSyncResult {
   removedFiles?: number;
   restoredFiles?: number;
   downloadedBytes?: number;
+  /** HF-engine structured fields (Workspace Persistence PRD §3.3). */
+  snapshotId?: string;
+  generation?: number;
+  filesTotal?: number;
+  filesChanged?: number;
+  filesUnchanged?: number;
+  blobsExpected?: number;
+  blobsUploaded?: number;
+  blobsReused?: number;
+  blobsVerified?: number;
+  manifestCommitted?: boolean;
+  snapshotActivated?: boolean;
+  filesReused?: number;
+  filesDownloaded?: number;
+  filesDeleted?: number;
+  filesVerified?: number;
+  metrics?: Partial<{
+    manifestLookupMs: number;
+    downloadMs: number;
+    verifyMs: number;
+    restoreMs: number;
+    totalMs: number;
+  }>;
   integrityVerified?: boolean;
   degraded?: boolean;
   salvage?: { salvagedFiles?: number; salvagedBytes?: number; salvagedPaths?: string[]; unrecoverableGroups?: number };
@@ -117,6 +140,22 @@ function friendlyError(code: string | undefined, message: string | undefined): s
       return "Couldn't reach OnyxBase. It may be down — try again shortly.";
     case "WORKSPACE_NOT_FOUND":
       return "No persistent workspace is saved in the cloud yet.";
+    case "HF_NOT_CONFIGURED":
+      return "Hugging Face isn't configured yet. Add a write-enabled token in Settings → API Keys → Hugging Face.";
+    case "HF_UNAVAILABLE":
+      return "Couldn't reach Hugging Face. Check the token / connection and try again.";
+    case "COMMIT_FAILED":
+      return "The snapshot commit failed — the previous snapshot stays active. Re-running reuses already-uploaded blobs.";
+    case "COMMIT_VERIFY_FAILED":
+      return "The activation commit didn't verify after upload — nothing was lost, but the snapshot wasn't activated.";
+    case "VERIFY_FAILED":
+      return "Some blobs couldn't be verified as stored — the snapshot was NOT activated. Re-run; verified parts are reused.";
+    case "DEADLINE":
+      return "The push budget elapsed mid-upload — nothing was committed. Re-run to resume from where it stopped.";
+    case "RESTORE_ABORTED":
+      return "Some files failed hash verification, so NOTHING was written — the existing workspace is untouched.";
+    case "CHECKSUM_MISMATCH":
+      return "A stored blob didn't match its recorded hash — the restore was aborted before any write.";
     case "EMPTY_PUSH_BLOCKED":
       return "Push refused — the sandbox is empty while the cloud still holds files. Restoring first; nothing was deleted.";
     case "CHECKSUM_MISMATCH":
@@ -171,6 +210,9 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
   const parsed = useMemo(() => parseWorkspaceSyncResult(toolCall), [toolCall]);
 
   const status = parsed?.status ?? (isError ? "error" : isRunning ? "running" : undefined);
+  // An unchanged push is a SUCCESS — the cloud already matches (no
+  // duplicate snapshot was created).
+  const upToDate = status === "already_up_to_date";
 
   // ── Running: live glass shimmer card (stage lines stream in the running
   // panel above this card in technical mode; simple mode shows the caption).
@@ -208,7 +250,7 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
   // ── Settled states.
   const title =
     status === "not_configured"
-      ? "Cloud workspace not configured"
+      ? "Hugging Face not configured"
       : status === "not_found"
         ? "No cloud workspace yet"
         : status === "check"
@@ -225,11 +267,13 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
                 : parsed?.salvage
                   ? "Snapshot salvaged"
                   : "Workspace partially restored"
-              : isPush
-                ? "Workspace Synced"
-                : "Workspace Restored";
+              : upToDate
+                ? "Workspace already up to date"
+                : isPush
+                  ? "Workspace saved to Hugging Face"
+                  : "Workspace restored from Hugging Face";
 
-  const success = status === "success";
+  const success = status === "success" || upToDate;
   const partial = status === "partial";
   const neutral = status === "check" || status === "not_found" || status === "not_configured";
   const failure = isError || status === "error";
@@ -303,51 +347,96 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
 
         {isPush && (success || partial) && (
           <>
-            <StatRow icon={Check}>
-              {parsed.syncedFiles ?? 0} files synchronized
-            </StatRow>
-            <StatRow icon={CloudUpload}>
-              {formatBytes(parsed.uploadedBytes)} uploaded
-            </StatRow>
-            {(parsed.updatedFiles ?? 0) > 0 && (
-              <StatRow icon={RefreshCw}>
-                {parsed.updatedFiles} files updated
-              </StatRow>
-            )}
-            {(parsed.unchangedFiles ?? 0) > 0 && (
-              <StatRow icon={ShieldCheck} tone="muted">
-                {parsed.unchangedFiles} unchanged — reused
-              </StatRow>
-            )}
-            {skipped.length > 0 && (
-              <StatRow icon={Minus} tone="warn">
-                {skipped.length === 1
-                  ? `1 file skipped — ${reasonLabel(skipped[0]?.reason)}`
-                  : `${skipped.length} files skipped`}
-              </StatRow>
-            )}
-            {(parsed.removedFiles ?? 0) > 0 && (
-              <StatRow icon={Minus} tone="muted">
-                {parsed.removedFiles} removed from cloud
-              </StatRow>
+            {upToDate ? (
+              <>
+                <StatRow icon={Check}>
+                  The active snapshot already matches the workspace — nothing to upload
+                </StatRow>
+                <StatRow icon={Cloud} tone="muted">
+                  Snapshot {parsed.snapshotId} · generation {parsed.generation ?? "?"}
+                </StatRow>
+              </>
+            ) : (
+              <>
+                <StatRow icon={Check}>
+                  {parsed.snapshotActivated
+                    ? `Snapshot activated — ${parsed.filesTotal ?? 0} files in snapshot ${parsed.snapshotId} (gen ${parsed.generation ?? "?"})`
+                    : `${parsed.syncedFiles ?? parsed.filesTotal ?? 0} files synchronized`}
+                </StatRow>
+                {(parsed.blobsExpected ?? 0) > 0 && (
+                  <StatRow icon={CloudUpload}>
+                    {parsed.blobsUploaded ?? 0} blob(s) uploaded · {formatBytes(parsed.uploadedBytes ?? 0)}
+                  </StatRow>
+                )}
+                {(parsed.blobsReused ?? 0) > 0 && (
+                  <StatRow icon={RefreshCw} tone="muted">
+                    {parsed.blobsReused} blob(s) reused — no re-upload
+                  </StatRow>
+                )}
+                {(parsed.blobsVerified ?? 0) > 0 && (
+                  <StatRow icon={ShieldCheck}>
+                    {parsed.blobsVerified}/{parsed.blobsExpected ?? parsed.blobsVerified} blob(s) verified stored
+                  </StatRow>
+                )}
+                {(parsed.filesUnchanged ?? parsed.unchangedFiles ?? 0) > 0 && (
+                  <StatRow icon={ShieldCheck} tone="muted">
+                    {parsed.filesUnchanged ?? parsed.unchangedFiles} unchanged — reused
+                  </StatRow>
+                )}
+                {!parsed.snapshotActivated && (parsed.updatedFiles ?? 0) > 0 && (
+                  <StatRow icon={RefreshCw}>
+                    {parsed.updatedFiles} files updated
+                  </StatRow>
+                )}
+                {skipped.length > 0 && (
+                  <StatRow icon={Minus} tone="warn">
+                    {skipped.length === 1
+                      ? `1 file skipped — ${reasonLabel(skipped[0]?.reason)}`
+                      : `${skipped.length} files skipped`}
+                  </StatRow>
+                )}
+                {(parsed.removedFiles ?? 0) > 0 && (
+                  <StatRow icon={Minus} tone="muted">
+                    {parsed.removedFiles} removed from cloud
+                  </StatRow>
+                )}
+              </>
             )}
           </>
         )}
 
         {!isPush && (success || partial) && (
           <>
-            <StatRow icon={Check}>
-              {parsed.restoredFiles ?? 0} files restored
-            </StatRow>
-            <StatRow icon={CloudDownload}>
-              {formatBytes(
-                (parsed.downloadedBytes ?? 0) + (parsed.salvage?.salvagedBytes ?? 0),
-              )}{" "}
-              downloaded
-            </StatRow>
-            <StatRow icon={ShieldCheck}>
-              {parsed.integrityVerified ? "Integrity verified" : "Integrity issues detected"}
-            </StatRow>
+            {(parsed.filesVerified ?? parsed.restoredFiles ?? 0) > 0 && (
+              <StatRow icon={Check}>
+                {parsed.filesVerified ?? parsed.restoredFiles ?? 0}/{parsed.filesTotal ?? parsed.restoredFiles ?? 0} files verified in place
+              </StatRow>
+            )}
+            {(parsed.filesDownloaded ?? 0) > 0 && (
+              <StatRow icon={CloudDownload}>
+                {parsed.filesDownloaded} downloaded · {formatBytes(parsed.metrics?.downloadedBytes ?? parsed.downloadedBytes ?? 0)}
+              </StatRow>
+            )}
+            {(parsed.filesReused ?? 0) > 0 && (
+              <StatRow icon={RefreshCw} tone="muted">
+                {parsed.filesReused} already matched — reused, not downloaded
+              </StatRow>
+            )}
+            {(parsed.filesDeleted ?? 0) > 0 && (
+              <StatRow icon={Minus} tone="muted">
+                {parsed.filesDeleted} extraneous file(s) removed
+              </StatRow>
+            )}
+            {parsed.metrics?.totalMs ? (
+              <StatRow icon={ShieldCheck} tone="muted">
+                Manifest {(parsed.metrics.manifestLookupMs ?? 0) / 1000}s · download{" "}
+                {(parsed.metrics.downloadMs ?? 0) / 1000}s · restore {(parsed.metrics.restoreMs ?? 0) / 1000}s
+              </StatRow>
+            ) : (
+              <StatRow icon={ShieldCheck}>
+                {parsed.integrityVerified ? "Integrity verified" : "Integrity issues detected"}
+              </StatRow>
+            )}
             {parsed.degraded && (
               <StatRow icon={RefreshCw} tone="warn">
                 Rebuilt from per-file records (manifest was lost)
@@ -394,7 +483,7 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
         </span>
         <span className="shrink-0 tabular-nums">
           {success
-            ? `${isPush ? "✓ Saved to cloud" : "✓ Restored from cloud"} · ${formatWhen(toolCall)}`
+            ? `${isPush ? (upToDate ? "✓ Already up to date" : "✓ Saved to Hugging Face") : "✓ Restored from Hugging Face"} · ${formatWhen(toolCall)}`
             : formatWhen(toolCall)}
         </span>
       </div>

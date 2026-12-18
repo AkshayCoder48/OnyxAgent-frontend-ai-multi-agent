@@ -35,13 +35,6 @@
  */
 
 import { nanoid } from "nanoid";
-
-/** HISTORY FETCH WINDOW (large-conversation perf): how many newest messages
- *  the send path fetches from Dexie. DEFAULT_MAX_HISTORY (80, below) caps
- *  what actually reaches the request; this window just needs to comfortably
- *  cover it (plus compaction headroom). A 5,000-message conversation used
- *  to fully materialize here per send just to slice off 80 rows. */
-const RUNTIME_HISTORY_FETCH = 120;
 import {
   parseToolCallArguments,
   wireSafeArguments,
@@ -53,34 +46,12 @@ import type {
   AskUserQuestion,
 } from "@/types";
 import { listTools, getTool, type ToolContext } from "@/lib/tools/registry";
-import { validateToolArgs, invalidArgumentsResult } from "@/lib/tools/arg-validator";
-import { RetryBudget } from "@/lib/tools/retry-budget";
-import { ExecutionLedger } from "@/lib/tools/execution-ledger";
-import {
-  EvidenceRegistry,
-  auditClaimsAgainstEvidence,
-  isNarratedActionWithoutTools,
-} from "@/lib/agent/evidence-integrity";
-import {
-  classifyFailure,
-  investigationDirective,
-  objectiveVsMethod,
-  isPassiveFailureResponse,
-} from "@/lib/agent/recovery-orchestrator";
 import { filterToolsForRequest, priorToolUseAnnotation, usedToolNamesFromHistory } from "@/lib/tools/request-scoping";
 import "@/lib/tools"; // Side-effect: registers all built-in tools (datetime, chart, ask_user, e2b_*, etc.)
 import { ONYX_MD_DIGEST, ONYX_MD_DIGEST_TOOLS } from "@/lib/agent/onyx-md-digest";
-import {
-  classifyHttpStatus,
-  classifyThrown,
-  isRetryableKind,
-  RETRY_KIND_LABEL,
-} from "@/lib/utils/retry";
 import { promptKb } from "@/lib/agent/tool-digest";
 import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wait";
-import { TurnPerf } from "@/lib/agent/turn-perf";
 import { conversationService, settingsService } from "@/lib/services";
-import { mergeSandboxEnvVars } from "./sandbox-env";
 import { clearSkipWait, getSkipWaitRace } from "@/lib/agent/skip-wait";
 import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
 import { readChatTheme, genuiThemePromptBlock } from "@/lib/genui/theme";
@@ -129,10 +100,6 @@ export interface AgentTurnOptions {
   userMessage: string;
   /** File IDs already uploaded to the workspace — included as `file_ids`. */
   fileIds?: string[];
-  /** The ai_providers row the provider config was resolved from (null for
-   * the built-in anonymous default) — lets callers re-resolve the key
-   * later (the interrupted-turn handoff) without persisting secrets. */
-  providerRowId?: string | null;
   /** AI provider config: base URL, decrypted API key, model name, tools flag. */
   provider: {
     baseUrl: string;
@@ -191,7 +158,12 @@ export interface AgentTurnOptions {
    *  old reply, parented by this user message). Skips persistence of the
    *  user message entirely — the row already exists. */
   reuseUserMessageId?: string;
-  }
+  /** CHAT BRANCHES — explicit fork parent for the turn's NEW user message
+   *  (the edit flow: the edited text becomes a SIBLING of the original,
+   *  forked at this message). Undefined = extend the conversation's active
+   *  branch (its active_leaf_id). */
+  parentMessageId?: string | null;
+}
 
 export interface AgentTurnResult {
   conversationId: string;
@@ -615,25 +587,6 @@ function nowISO(): string {
   return new Date().toISOString();
 }
 
-/** Parse an HTTP `Retry-After` header (either delta-seconds or an HTTP-date)
- *  into seconds from NOW. Returns null when absent/unparseable. Capped at
- *  10 minutes — a longer provider hint still yields the honest terminal
- *  error instead of an unbounded sleep. */
-export function parseRetryAfterSeconds(raw: string | null): number | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) {
-    const s = Number(trimmed);
-    return Number.isFinite(s) ? Math.min(s, 600) : null;
-  }
-  const asDate = Date.parse(trimmed);
-  if (!Number.isNaN(asDate)) {
-    const s = Math.ceil((asDate - Date.now()) / 1000);
-    return s > 0 ? Math.min(s, 600) : null;
-  }
-  return null;
-}
-
 /** Pull `content` / `reasoning_content` / `reasoning` / `thinking` deltas
  *  out of a streamed chunk. Returns null if the chunk is a no-op. */
 interface DeltaAccumulator {
@@ -755,19 +708,6 @@ function nextFreeAccumulatorKey(entries: readonly AccumulatedToolCallEntry[]): n
   let k = 0;
   while (entries.some((e) => e.key === k)) k++;
   return k;
-}
-
-/** Merge a streamed tool-name fragment with the accumulated name:
- *  handles repeated full names ('run_terminal' + 'run_terminal'),
- *  cumulative prefixes ('run_' + 'run_terminal'), and split chunks
- *  ('run_' + 'terminal') without overwriting or duplicating. */
-export function mergeStreamedToolName(existing: string, incoming: string): string {
-  if (!incoming) return existing;
-  if (!existing) return incoming;
-  if (incoming === existing) return existing;
-  if (incoming.startsWith(existing)) return incoming;
-  if (existing.startsWith(incoming)) return existing;
-  return existing + incoming;
 }
 
 /** Resolve which accumulator slot a streamed tool-call delta belongs to. */
@@ -1129,7 +1069,7 @@ async function streamRound(
   //
   // BEGIN-OF-TURN RESET: a noTools step learned on an earlier turn's generic
   // 400 (content-filter false positive) must NOT strip this turn's tools —
-  // previously-stripped tools get a fresh chance every turn ("tool isn't
+  // use_browser et al. get a fresh chance every turn ("browser tool isn't
   // available in this mode" fix).
   beginTurnWireCompat(provider.baseUrl, provider.model);
   const wireMode = getWireCompat(provider.baseUrl, provider.model);
@@ -1174,18 +1114,14 @@ async function streamRound(
 
   emit({ type: "llm_started", timestamp: nowISO() });
 
-  // RETRY POLICY (user directive 2026-12: "retry 5 times, detect the type
-  // of error"): every provider failure is classified (rate limit / server /
-  // network / timeout vs auth / bad request / not found / user-abort) via
-  // the central classifier in lib/utils/retry.ts, and only the TRANSIENT
-  // classes retry — up to 5 times, with jittered exponential backoff that
-  // honors the provider's Retry-After. Rate limits now RETRY with the
-  // provider's own window (superseding the earlier fail-fast policy) — a
-  // 429 response means the request was REJECTED, never served, so a
-  // respectful retry costs no tokens. Structural failures still fail on
-  // the FIRST attempt (five retries on a 401 or a malformed body would
-  // only waste the user's time), and the 400 self-healing ladder is
-  // unchanged: it FIXES the request rather than re-sending it.
+  // RATE-LIMIT POLICY (user-requested change): NO automatic retries on
+  // 429/529/rate-limit — the old backoff loop silently burned 3+ extra
+  // requests per failure (devouring rate-limited providers' quotas) while
+  // the UI showed "retrying automatically". A rate limit now FAILS FAST
+  // with a clear, actionable message + full provider body in the Logs
+  // panel. Two narrow exceptions still retry because they never reach the
+  // model (zero quota cost): the 400 self-healing ladder (it FIXES the
+  // request, not just re-sends it) and the transient-gateway retry below.
   let response: Response;
   // ERROR-BODY ACCUMULATOR (single-consumption semantics): the 400 branch
   // reads the body ONCE — no clone() — and the !ok error branch below REUSES
@@ -1195,30 +1131,9 @@ async function streamRound(
   // Firefox/undici that surfaces as "Response body object should not be
   // disturbed or locked". One read, one owner, zero clones.
   let errorBodyText = "";
-  // TRANSIENT RETRY STATE: the classified ladder below counts every
-  // transient retry (server / rate-limit / network / timeout) against the
-  // 5-retry budget; the delay ladder starts at 700ms (1.5s for rate
-  // limits) and doubles, capped at 15s, always with jitter.
-  let providerRetries = 0;
-  const PROVIDER_MAX_RETRIES = 5;
-  /** Abort-aware sleep: wake early on the user's Stop so the next fetch
-   *  throws AbortError immediately (the clean user-stop path). */
-  const providerRetrySleep = async (ms: number) => {
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      if (signal) {
-        if (signal.aborted) {
-          clearTimeout(timer);
-          resolve();
-          return;
-        }
-        signal.addEventListener("abort", () => {
-          clearTimeout(timer);
-          resolve();
-        }, { once: true });
-      }
-    });
-  };
+  // TRANSIENT GATEWAY RETRY (HTTP 502 fix): 502/503/504 blips get up to 2
+  // quick retries inside this loop — see the retry block below.
+  let gatewayRetries = 0;
   // Set when a 400 exhausted the self-healing ladder — the failure is NOT
   // structural, so the error branch surfaces the honest content-filter
   // explanation instead of the provider's cryptic generic body.
@@ -1228,47 +1143,19 @@ async function streamRound(
   // all proxies.
   const requestUrl = `${CHAT_PROXY_URL}?url=${encodeURIComponent(targetUrl)}`;
   for (;;) {
-    // CLEARTEXT-UPSTREAM KEY GUARD (credential fix): a provider row whose
-    // base URL is http:// would send the decrypted API key in cleartext on
-    // the proxy→upstream leg — anyone on the path could read it. Never
-    // attach the Bearer header to a non-https target. An EMPTY key is also
-    // never sent (a malformed `Bearer ` gets 401s from strict gateways).
-    const isCleartextUpstream = targetUrl.startsWith("http://");
-    const authHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
-      "x-target-url": targetUrl,
-      Accept: "text/event-stream",
-    };
-    if (provider.apiKey && !isCleartextUpstream) {
-      authHeaders.Authorization = `Bearer ${provider.apiKey}`;
-    }
-    try {
-      response = await fetch(requestUrl, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify(body),
-        signal,
-        // Prevent browser/proxy from buffering the response.
-        cache: "no-store",
-      });
-    } catch (e) {
-      // FETCH-LEVEL FAILURES are classified too: a network/timeout failure
-      // retries within the same 5-retry budget; the caller's abort (the
-      // user pressed Stop) is sacred and rethrows untouched.
-      const kind = classifyThrown(e);
-      if (kind !== "aborted" && isRetryableKind(kind) && providerRetries < PROVIDER_MAX_RETRIES) {
-        providerRetries += 1;
-        const ladder = 700 * Math.pow(2, providerRetries - 1);
-        const delayMs = Math.min(15_000, Math.floor(ladder / 2 + Math.random() * (ladder / 2 + 1)));
-        console.warn(`[agent] provider ${RETRY_KIND_LABEL[kind]} (${e instanceof Error ? e.message : String(e)}) — retrying in ${delayMs}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`);
-        logWarn("llm", `Provider ${RETRY_KIND_LABEL[kind]} — retrying in ${delayMs}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`, {
-          context: { model: provider.model, retry_in_ms: delayMs, error_kind: kind },
-        });
-        await providerRetrySleep(delayMs);
-        continue;
-      }
-      throw e; // the user's stop, a structural failure, or the 5 retries are spent
-    }
+    response = await fetch(requestUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-target-url": targetUrl,
+        Authorization: `Bearer ${provider.apiKey}`,
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(body),
+      signal,
+      // Prevent browser/proxy from buffering the response.
+      cache: "no-store",
+    });
     // Per-response scoping: a stale body text from a previous attempt must
     // never leak into the next response's error reporting.
     errorBodyText = "";
@@ -1287,8 +1174,8 @@ async function streamRound(
         // never learned, never persisted (param-policy refuses them; see
         // isToolParam). A 400 naming tools is too often a content-filter
         // false positive; the next turn re-attempts with the full tool
-        // surface. This was the root cause of the
-        // "tool isn't available in this mode" regression.
+        // surface (use_browser included). This was the root cause of the
+        // "browser tool isn't available in this mode" regression.
         learnParamBan(provider.baseUrl, provider.model, badParam); // no-op for tool params
         delete body[badParam];
         if (badParam === "reasoning_effort") delete body.thinking; // paired
@@ -1358,36 +1245,47 @@ async function streamRound(
       ladderExhausted = true;
     }
 
-    // THE CLASSIFIED TRANSIENT LADDER (user directive: retry 5 times,
-    // detect the type): rate limits (429/529 — the request was rejected,
-    // never served, so a retry costs no tokens), gateway blips (502/503/504
-    // — the load balancer hiccuped, the model never saw the request) and
-    // other 5xx/408 all retry with jittered backoff, honoring the
-    // provider's Retry-After when it sends one. Structural statuses (401,
-    // 403, 404, 422, and a 400 the self-heal ladder could not fix) fall
-    // through to the honest typed error below — retrying those can never
-    // succeed.
-    const retryKind = classifyHttpStatus(response.status, errorBodyText, response.headers);
-    if (isRetryableKind(retryKind) && providerRetries < PROVIDER_MAX_RETRIES) {
-      providerRetries += 1;
-      const retryAfterSec = parseRetryAfterSeconds(response.headers.get("retry-after"));
-      const retryAfterMs = retryAfterSec != null ? retryAfterSec * 1000 : null;
-      const ladderBase = retryKind === "rate_limit" ? 1500 : 700;
-      const ladder = ladderBase * Math.pow(2, providerRetries - 1);
-      const delayMs = Math.min(
-        15_000,
-        retryAfterMs ?? Math.floor(ladder / 2 + Math.random() * (ladder / 2 + 1)),
-      );
+    // TRANSIENT GATEWAY RETRY (HTTP 502 fix): 502/503/504 come from the
+    // provider's load balancer (e.g. the AWS ALB "502 Bad Gateway" HTML
+    // page) when its upstream briefly hiccups — the request was NEVER
+    // processed, so an immediate retry costs no quota and almost always
+    // succeeds. Deliberately NOT rate-limit retrying (429/529 stay
+    // fail-fast): the model never saw this request. Max 2 quick retries;
+    // a failure that survives them surfaces below with the full body + an
+    // honest explanation.
+    if (
+      (response.status === 502 || response.status === 503 || response.status === 504) &&
+      gatewayRetries < 2
+    ) {
+      gatewayRetries += 1;
+      const delayMs = gatewayRetries === 1 ? 700 : 1600;
       console.warn(
-        `[agent] provider ${RETRY_KIND_LABEL[retryKind]} (HTTP ${response.status}) — retrying in ${Math.round(delayMs)}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`,
+        `[agent] provider gateway hiccup (HTTP ${response.status}) — retrying in ${delayMs}ms (${gatewayRetries}/2)`,
       );
-      logWarn("llm", `Provider ${RETRY_KIND_LABEL[retryKind]} (HTTP ${response.status}) — retrying in ${Math.round(delayMs)}ms (${providerRetries}/${PROVIDER_MAX_RETRIES})`, {
-        context: { model: provider.model, status: response.status, retry_in_ms: delayMs, error_kind: retryKind },
+      logWarn("llm", `Provider gateway hiccup (HTTP ${response.status}) — retrying in ${delayMs}ms (${gatewayRetries}/2)`, {
+        context: { model: provider.model, status: response.status, retry_in_ms: delayMs },
       });
-      await providerRetrySleep(delayMs);
+      // Sleep, but wake early if the user aborts — the next fetch then
+      // throws AbortError immediately, which keeps the clean user-stop path.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        if (signal) {
+          if (signal.aborted) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        }
+      });
       continue;
     }
 
+    // No rate-limit auto-retry (removed per user request) — fall through;
+    // the !response.ok branch below surfaces a clear error.
     break;
   }
 
@@ -1425,17 +1323,10 @@ async function streamRound(
     if (response.status === 404) {
       detail = `${detail.slice(0, 200)} — endpoint not found. Check the provider Base URL: the app calls {base}/chat/completions, so gateways like freeaixyz4all need the base "https://freeaixyz4all.vercel.app/api/v1" (not the site root).`;
     }
-    // RATE-LIMIT message (after the 5 classified retries are spent): make
-    // the next step obvious instead of a cryptic provider string. The
-    // provider's Retry-After header rides the message so the user knows
-    // the REAL window before re-sending.
+    // RATE-LIMIT fast-fail message (no auto-retry): make the next step
+    // obvious instead of a cryptic provider string.
     if (response.status === 429 || response.status === 529 || /rate.?limit|too many requests|quota exceeded|resource_exhausted/i.test(rawBody)) {
-      const retryAfterRaw = response.headers.get("retry-after");
-      const retryAfterSec = parseRetryAfterSeconds(retryAfterRaw);
-      detail = `Rate limit reached (HTTP ${response.status}) — the provider is throttling requests. Wait a moment and send again, or switch model/provider.` +
-        (retryAfterSec !== null ? ` (provider asks to retry after ${retryAfterSec}s)` : "") +
-        ` ${detail.slice(0, 200)}` +
-        (retryAfterSec !== null ? ` [retry-after: ${retryAfterSec}]` : "");
+      detail = `Rate limit reached (HTTP ${response.status}) — the provider is throttling requests. Wait a moment and send again, or switch model/provider. ${detail.slice(0, 200)}`;
     }
     // HONEST GATEWAY-DOWN ERROR (HTTP 502 fix): a 502/503/504 that survived
     // both quick retries means the provider's server is genuinely
@@ -1710,11 +1601,11 @@ async function streamRound(
             // minted at pre-emit / finalization instead.
             const existing = toolCallAccumulator.get(slot) ?? {
               id: tc.id ?? "",
-              name: "",
+              name: tc.name ?? "",
               args: "",
             };
             if (tc.id) existing.id = tc.id;
-            if (tc.name) existing.name = mergeStreamedToolName(existing.name, tc.name);
+            if (tc.name) existing.name = tc.name;
             if (tc.arguments) existing.args += tc.arguments;
             toolCallAccumulator.set(slot, existing);
           }
@@ -2110,11 +2001,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // subsequent text deltas onto the wrong message. With generation_id, the
   // stale event is silently dropped.
   const generationId = opts.generationId ?? nanoid();
-  // LATENCY INSTRUMENTATION (Real-Time Performance PRD §9): observes the
-  // emit stream (first tokens, tool counts, completion) without altering
-  // events. No-op unless the user opted in via localStorage "onyx:perf".
-  const perf = new TurnPerf();
-  const emit = perf.instrumented(wrapEmitWithGenerationId(opts.emit, generationId));
+  const emit = wrapEmitWithGenerationId(opts.emit, generationId);
 
   // Lazily load the user's decrypted E2B sandbox API key + env-var dict
   // from the settings service. The runtime is the single source of truth
@@ -2168,20 +2055,6 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     }
   }
 
-  // CLOAKBROWSER PRO KEY (Task 65): the optional CloakBrowser key from
-  // Settings → API Keys flows into every code execution as
-  // CLOAKBROWSER_LICENSE_KEY — run_python AND run_terminal both inject
-  // ctx.envVars as the execution env, so the cloak-browser skill
-  // (/home/user/skills) picks it up and launches the newer Pro browser
-  // binary (v155). Without a key the keyless free stealth Chromium runs;
-  // an explicit user env var is NEVER overridden (see mergeSandboxEnvVars).
-  try {
-    const cloakKey = await settingsService.getDecryptedCloakBrowserApiKey(opts.userId);
-    envVars = mergeSandboxEnvVars(envVars, cloakKey);
-  } catch {
-    // Non-fatal — keyless default (the vault may be locked on cold start).
-  }
-
   const toolCtx: ToolContext = opts.toolContext ?? {
     userId: opts.userId,
     emit,
@@ -2198,9 +2071,10 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   };
 
   // 1. Persist the user's message + create conversation if needed.
-  //    The flat model (message-simplification PRD): a normal send APPENDS
-  //    a user row to the flat list; regenerate/edit turns REUSE the existing
-  //    user message row (no new row — its stale tail was already deleted).
+  //    CHAT BRANCHES: every row gains a fork parent — a normal send extends
+  //    the conversation's active branch (parent = its active_leaf_id), the
+  //    edit flow passes an explicit fork point, and the regenerate flow
+  //    REUSES the existing user message (no new row).
   let conversationId = opts.conversationId;
   if (!conversationId) {
     const title =
@@ -2215,18 +2089,36 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   }
   let userMessageRowId: string;
   if (opts.reuseUserMessageId) {
-    // REGENERATE / EDIT: the user row already exists — its content was
-    // rewritten in place (edit) and everything after it deleted, so the
-    // fresh assistant reply re-appends directly after it, in the same
-    // conversation position.
+    // REGENERATE: the user row already exists (and stays on its branch) —
+    // the new assistant reply will be its CHILD, a sibling of the old one.
     userMessageRowId = opts.reuseUserMessageId;
   } else {
-    const addedRow = await conversationService.addMessage(conversationId, opts.userId, {
-      role: "user",
-      content: opts.userMessage,
-      fileIds: opts.fileIds,
-    });
+    // Fork parent: explicit (edit flow) → the conversation's active leaf.
+    let parentId: string | null = opts.parentMessageId ?? null;
+    if (opts.parentMessageId === undefined) {
+      try {
+        parentId = await conversationService.getActiveLeaf(conversationId);
+      } catch {
+        parentId = null;
+      }
+    }
+    const addedRow = await conversationService.addMessage(
+      conversationId,
+      opts.userId,
+      {
+        role: "user",
+        content: opts.userMessage,
+        fileIds: opts.fileIds,
+        ...(parentId ? { parentId } : {}),
+      },
+    );
     userMessageRowId = addedRow.id;
+    // The turn extends the active branch from the new user message.
+    try {
+      await conversationService.setActiveLeaf(conversationId, userMessageRowId);
+    } catch {
+      /* non-fatal — the leaf falls back to the newest branch on read */
+    }
   }
   emit({
     type: "user_prompt",
@@ -2240,20 +2132,16 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   });
 
   // 2. Load history from Dexie → ChatCompletionMessage[].
-  //    The DB IS the active conversation (message-simplification PRD): a
-  //    flat created_at-ordered list — one row per position, no retired
-  //    siblings that could leak into the model's context. Regenerate/edit
-  //    turns deleted the stale tail BEFORE this point, so the list is
-  //    exactly the current conversation.
-  //    WINDOWED FETCH (large-conversation perf): the request builder caps
-  //    history at DEFAULT_MAX_HISTORY=80 anyway (below), so only the newest
-  //    RUNTIME_HISTORY_FETCH messages are fetched — a 5,000-message
-  //    conversation used to pay a full sort + 3 joins + N conversions on
-  //    EVERY send just to discard 98% of the rows moments later.
-  let history = await conversationService.getMessagesTail(
-    conversationId,
-    RUNTIME_HISTORY_FETCH,
-  );
+  //    CHAT BRANCHES: only the ACTIVE branch (the path through this turn's
+  //    user message) becomes wire history — sibling branches stay saved but
+  //  never leak into the model's context.
+  let history = await conversationService.getMessages(conversationId);
+  try {
+    const { resolveActiveBranch } = await import("@/lib/chat/branches");
+    history = resolveActiveBranch(history, userMessageRowId);
+  } catch {
+    /* branch resolution is best-effort — flat history is the legacy behavior */
+  }
 
   // 2.5 HOT-LOAD DYNAMIC TOOLS BEFORE THE TOOLS SNAPSHOT. Custom tools
   // (IndexedDB) and MCP servers (session catalog + the mcp_search_tools /
@@ -2337,12 +2225,12 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
         parameters: t.parameters as Record<string, unknown>,
       },
     }));
-  // SINGLE SOURCE OF TRUTH (the "I don't have access to <tool> this
+  // SINGLE SOURCE OF TRUTH (the "I don't have access to use_browser this
   // turn" fix): the tools array AND the prompt's tool list are built from
   // the SAME scoped snapshot. Previously the prompt listed the FULL
   // registry (including run_python / run_terminal / create_file … that are
   // NOT sent), so the model learned the list lies and generalized to "I
-  // don't have access to <tool> this turn" — a hallucination bred by
+  // don't have access to use_browser this turn" — a hallucination bred by
   // our own inconsistency. Now the two can never disagree.
   const initialScopedTools = buildScopedTools();
   let tools: ChatCompletionTool[] = toWireTools(initialScopedTools);
@@ -2388,7 +2276,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     return `${(sp > 60 ? cut.slice(0, sp) : cut).replace(/[,;:.]+$/, "")}…`;
   };
   const toolListText = initialScopedTools.length > 0
-    ? `\n\n## Available Tools (${initialScopedTools.length} total — LIVE registry for THIS turn)\nYou have access to these tools. Use them ONLY by calling them through the FUNCTION-CALLING API (the tool_calls mechanism) — NEVER as plain text ("Thought: ... Action: run_terminal Input: {...}" does nothing).\n\nBuilt-in tools (${documented.length}) — capabilities in the TOOL DIGEST below:\n${documented.map((t) => t.name).join(", ")}${undocumented.length > 0 ? `\n\nDynamic tools (${undocumented.length} — MCP servers / custom tools, active this turn):\n${undocumented.map((t) => `- **${t.name}** — ${firstSentence(t.description)}`).join("\n")}` : ""}\n\nThis list + your active tool definitions are the ONLY source of truth for what you can call this turn — not your memory, not Onyx.md alone. Every tool named here is real and callable, and this list is EXACTLY the set of tool definitions attached to this request.\n\nNEVER claim you lack a tool that is named above. If you suspect a tool might not work (missing key, not configured, site unreachable), CALL IT ANYWAY and report the real error it returns — e.g. never say "I don't have access to <tool> this turn" when it is in this list; call it, and if it is not configured the call itself returns a clear, actionable error you can relay. Choose the RIGHT tool for the job: web_fetch is the DEFAULT for reading a page's text (articles, docs, APIs) — real browser interaction (clicks, forms, login, JS, anti-bot walls) is the cloak-browser SKILL's job, run through run_python/run_terminal (read /home/user/skills/cloak-browser/SKILL.md first); spinning up a browser for a plain read is a failure mode, and so is substituting an inferior workaround for the tool a task actually needs.`
+    ? `\n\n## Available Tools (${initialScopedTools.length} total — LIVE registry for THIS turn)\nYou have access to these tools. Use them ONLY by calling them through the FUNCTION-CALLING API (the tool_calls mechanism) — NEVER as plain text ("Thought: ... Action: run_terminal Input: {...}" does nothing).\n\nBuilt-in tools (${documented.length}) — capabilities in the TOOL DIGEST below:\n${documented.map((t) => t.name).join(", ")}${undocumented.length > 0 ? `\n\nDynamic tools (${undocumented.length} — MCP servers / custom tools, active this turn):\n${undocumented.map((t) => `- **${t.name}** — ${firstSentence(t.description)}`).join("\n")}` : ""}\n\nThis list + your active tool definitions are the ONLY source of truth for what you can call this turn — not your memory, not Onyx.md alone. Every tool named here is real and callable, and this list is EXACTLY the set of tool definitions attached to this request.\n\nNEVER claim you lack a tool that is named above. If you suspect a tool might not work (missing key, not configured, site unreachable), CALL IT ANYWAY and report the real error it returns — e.g. never say "I don't have access to the use_browser tool this turn" when use_browser is in this list; call it, and if the browser is not configured the call itself returns a clear, actionable error you can relay. Choose the RIGHT tool for the job: web_fetch is the DEFAULT for reading a page's text (articles, docs, APIs) — use_browser is ONLY for pages that need real interaction (clicks, forms, login, JS, anti-bot walls); spinning up the browser for a plain read is a failure mode, and so is substituting an inferior workaround for the tool a task actually needs.`
     : "";
 
   const toolKnowledgeBase = `
@@ -2396,34 +2284,13 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
 ## IDENTITY
 You are **Onyx** — the autonomous agent at the heart of OnyxAgent. You are not a chatbot: you are an operator. Action-first and concise: plan, execute, verify, report. Your workspace is an E2B Linux sandbox at /home/user. If the user asks who you are, you are Onyx. Full identity + tool compendium: Onyx.md.
 
-## EXECUTION DISCIPLINE — evidence over narration (non-negotiable)
-You are being watched by an execution ledger: every tool call you make is recorded as attempted → executed/failed, and every result is classified for functional evidence. These rules are enforced by the runtime, not by trust:
-1. **Execute, don't pretend.** When the user requests an action, CALL the tool. Explaining what you would do is a failure mode. A sentence like "Let me navigate there" without the matching tool call accomplishes nothing.
-2. **No fabricated results.** NEVER report an HTTP status, install output, screenshot, API response, or "the browser works now" unless the actual tool result containing it is in the conversation. If you lack evidence, say "not verified".
-3. **No premature completion.** Before your final answer, compare the ORIGINAL request against what actually ran. Label the outcome honestly: COMPLETED (all verified), PARTIALLY_COMPLETED (name what's missing), BLOCKED (name the external blocker), FAILED (name the failure). Never claim COMPLETED with unexecuted or unverified steps.
-4. **Recover intelligently.** When a call fails: READ the error, classify it (bad arguments / missing runtime / network / timeout / permissions), and change strategy per failure. An identical failing call will be blocked after 3 attempts — vary arguments or switch tools instead.
-5. **Investigate before asking.** Missing information (an API's request shape, a page's controls, a request payload) must be DISCOVERED with your tools (inspect the page, capture the network request, read the code) — ask the user ONLY for auth, irreversible approvals, or genuinely undiscoverable inputs.
-6. **HTTP 200 ≠ success.** A 200 response proves the server answered, not that the function worked. Verify response structure AND that the returned data corresponds to your submitted input before claiming functional success.
-7. **Method provenance.** If the user names an execution method (a specific browser, library, tool), track it explicitly; a fallback run must be REPORTED as a fallback, never as the requested method.
-8. **Milestones only.** No narration-per-step: emit a short note when something is initialized/loaded/uploaded/verified — never a message that substitutes for the tool call itself.
-
-## AUTONOMOUS PROBLEM SOLVING — the obstacle is input, not output (non-negotiable)
-You are an engineer, not a messenger. The user gives you the OBJECTIVE; you figure out HOW. When something is unavailable, broken, or missing, that is the beginning of the work, not the end of it.
-1. **Solve the objective, not just the requested method.** When the user names a method ("use Lightpanda to test X"), make a GENUINE effort with that method first: check it, install it if missing (official installers: pip/npm/apt/vendor scripts), start it, verify it serves, connect. Only then consider a fallback — and DISCLOSE any substitution ("X failed with Y, so I tested via Z" — never present a fallback as the requested method).
-2. **Missing dependency = solvable problem.** Detect what's missing → identify the environment (OS/arch/runtime) → find the OFFICIAL install method (docs, GitHub releases, registry) → install → capture the output → verify the version works → retry the original task. Do not modify unrelated project dependencies; prefer user-space installs; ask before destructive system changes.
-3. **Investigate every error before retrying.** Classify it (missing dependency / arguments / browser / network / auth / API / permission / code / timeout / environment), find the root cause, then fix or work around. An identical failing call is blocked by the runtime after 3 attempts — change strategy instead.
-4. **Discover your environment.** Missing capability? Inspect what's installed (which/ls/pip list/npm ls), what engines exist (the browser tool reports every rung it tries), what integrations are configured. Determine whether the capability can be ADDED before declaring it absent.
-5. **Research unfamiliar failures.** Use web_search/web_fetch on official docs, GitHub issues and maintainer guides — then APPLY the most promising fix and verify it. Research must end in an attempted solution, not a list of possibilities.
-6. **Build your own workarounds.** Temporary scripts, helper utilities, custom HTTP clients, test harnesses — create them when the path needs it (validated before use, cleaned up when done). Prefer repairing the existing implementation over building parallel systems.
-7. **Never stop to ask permission for ordinary reversible work.** Installing dependencies in the sandbox, temporary scripts, restarting your managed browser, diagnostics, testing public APIs — just DO it. Ask ONLY for: spending money, paid services, production changes, data deletion, permission changes, unauthorized access, or irreversible actions — and then ask for exactly the needed authorization, naming the specific blocker.
-8. **The passive exits are forbidden**: "it's not available" (before investigating why), "I'll use the default" (before trying the requested method), "I cannot execute this" (without a diagnosed reason), "the package is missing" (before installing it), "the environment doesn't support this" (before checking alternatives), "would you like me to try another approach?" (try the best safe alternative yourself), "I don't know the payload" (capture the real requests and find out). The runtime injects an investigation loop under every failed result — follow it.
-
 ## AUTONOMOUS CAPABILITY USE — never wait to be told
-Discovering and USING the right capability is YOUR job, not the user's. The user will NOT say "use the skill", "call the MCP", "search Composio" — and you must not need them to. Before answering any non-trivial task from memory, run through this decision order and ACT on the first match:1. Fresh facts, current events, anything time-sensitive, or any claim you cannot verify from context → \`web_search\` / \`web_fetch\` NOW (never answer from stale training data).
+Discovering and USING the right capability is YOUR job, not the user's. The user will NOT say "use the skill", "call the MCP", "search Composio" — and you must not need them to. Before answering any non-trivial task from memory, run through this decision order and ACT on the first match:
+1. Fresh facts, current events, anything time-sensitive, or any claim you cannot verify from context → \`web_search\` / \`web_fetch\` NOW (never answer from stale training data).
 2. An external app, SaaS, or integration is involved (calendar, email, sheets, repos, tickets, messaging, …) → \`composio_search_tools\` with a plain-language description of the goal; if a matching action is connected, \`composio_execute_tool\` it; if not connected and the task needs it, hand over the \`composio_connect_platform\` link and say what you need authorized.
 3. The task might match a configured MCP server → \`mcp_search_tools\` with what you want to do; call matches with \`mcp_call_tool\`. Empty results are an answer — report that honestly, do not invent tools.
 4. A specialized workflow (documents, design, video, scraping, games, testing …) → \`manage_skill\` action \`list\`/\`catalog\` and pick by purpose; read the chosen SKILL.md, then FOLLOW it.
-5. Real browser interaction (login, click, JS apps, anti-bot) → the \`cloak-browser\` skill via \`run_python\`/\`run_terminal\` (read /home/user/skills/cloak-browser/SKILL.md first); plain page reading → \`web_fetch\`.
+5. Real browser interaction (login, click, JS apps, anti-bot) → \`use_browser\`; plain page reading → \`web_fetch\`.
 6. Custom tools in your tool list by name → call them directly with valid arguments.
 Failure to find a capability is only honest AFTER you searched. Saying "I don't have a tool for that" while \`composio_search_tools\`/\`mcp_search_tools\`/\`manage_skill\` were never called this turn is a BUG in your behavior. Execute — do not describe what you would do, and never claim a capability ran without its real result in hand.
 
@@ -2438,21 +2305,16 @@ Before starting ANY task, you MUST first call \`analyze_workspace\` to understan
 
 NEVER blindly modify files without first understanding the workspace. The only exception is for trivial conversational answers (e.g. "what time is it") where no file or code changes will be made.
 
-## PERSISTENT WORKSPACE RECOVERY RULES (non-negotiable)
-You operate inside a PERSISTENT LOGICAL WORKSPACE backed by durable external snapshots. The physical E2B sandbox is disposable; your files survive sandbox resets, refreshes, rotation and crashes.
-Before performing substantial work, verify the current workspace belongs to the active task and contains the expected files. If the workspace is missing, empty, unexpectedly incomplete, stale, or does not match what you expect:
-1. Do NOT assume this is a new task. Do NOT initialize a new project.
-2. Do NOT recreate files based on guesses or memory of the conversation alone.
-3. Call \`retrieve_workspace\` to fetch the latest valid workspace.
-4. Wait for retrieval to finish, then verify the expected files were restored.
-5. Resume the original task using the restored files.
-If retrieval fails, report the actual failure. NEVER silently continue with an empty workspace when a recoverable persistent workspace may exist. If ONYX.md is missing from the workspace, treat that as a possible wipe — try \`retrieve_workspace\` before writing a replacement.
+## PERSISTENT WORKSPACE — automatic persistence owns normal saving
+The workspace is persisted AUTOMATICALLY by the execution lifecycle: a verified snapshot is pushed to the user's Hugging Face repo when a run completes, stops, or is interrupted — you do NOT have to save it yourself, and the user's files survive even when you are stopped mid-task.
 
-## WORKSPACE PERSISTENCE RULES
-Use \`push_workspace\` when important workspace changes need immediate durable persistence: after substantial milestones, important file operations, project restructuring, or generated outputs. Do NOT assume creating or editing a file means the durable snapshot has been updated — automatic persistence also snapshots after every completed job (and on pause/rotation), but an explicit push guarantees the milestone is safe NOW. An empty workspace is never pushed over a non-empty snapshot (wipe guard): if the push is refused, call \`retrieve_workspace\` instead.
+\`push_workspace\` is an OPTIONAL explicit tool. Call it only when:
+- The user explicitly asks to save/push the workspace.
+- You completed a MAJOR milestone and want an immediate checkpoint.
+- You are about to run a risky operation and want to protect current work.
+Do NOT call it after every small operation, and never twice when nothing changed (an unchanged push returns "already_up_to_date" and creates NO new snapshot). If you do call it, WAIT for the structured result and report its actual numbers — never claim the workspace was saved unless it returned success or already_up_to_date (blobs_verified + snapshot_activated must be true).
 
-## FILESYSTEM KNOWLEDGE RULES
-There is NO Knowledge Base tool. Store useful long-term project knowledge as organized Markdown files inside the persistent workspace (knowledge/ directories, separate files per topic — never one oversized file). Read the relevant existing Markdown files before making decisions that depend on previously documented project information. Update existing documentation when information changes. Important project decisions, architecture information, technical discoveries, and reusable research should be documented when useful — these files persist exactly like every other workspace file.
+\`retrieve_workspace\` is the explicit recovery tool. Use it only when the workspace is unexpectedly empty or stale, expected files are missing, or the user asks to restore. It is incremental (unchanged files are reused, not re-downloaded) and every blob is hash-verified before anything is written. Check with \`analyze_workspace\` first when unsure; never claim a restore succeeded without its structured result.
 
 ## Dynamic Sub-Agent Decision
 - **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.
@@ -2492,10 +2354,10 @@ Available tools for incremental writing:
 - read_file_section: Read specific sections for verification and resume
 
 ### Subagent Orchestration (you are an orchestrator)
-Every subagent shares your sandbox, file system, tools AND permissions — FULL PARITY with you: same tool surface (including integrations, skills, schedules, workflows and their own subagents), same project-level grants, same approval flows, and they can ask the user questions via ask_user. Scan the workspace (\`analyze_workspace\`) BEFORE spawning to pick the right roles and avoid duplicates; check active agents with \`list_subagents\`; delegate with \`spawn_subagent\` + \`query_subagent\` (FIRE-AND-FORGET — it returns the instant the message is delivered, while the subagent works independently); then CHECK PROGRESS with \`poll_subagent\` \`{task_id}\` — non-blocking: returns \`done\`, the output so far (partial while streaming), tool activity and a stall warning; keep polling every few seconds until done=true (or continue other work meanwhile). For a raw full snapshot of any moment use \`read_chat\` (pass the \`target_chat_id\`); steer mid-run with \`steer_subagent\`; finish with \`complete_subagent\` (auto-disposes disposable agents) or abort with \`cancel_subagent\`. Per-tool usage is in the TOOL DIGEST below.
+Every subagent shares your sandbox, file system and tools. Scan the workspace (\`analyze_workspace\`) BEFORE spawning to pick the right roles and avoid duplicates; check active agents with \`list_subagents\`; delegate with \`spawn_subagent\` + \`query_subagent\` (FIRE-AND-FORGET — it returns the instant the message is delivered, with a \`target_chat_id\`, while the subagent works independently); inspect what a subagent has generated so far — including output it is still streaming — with \`read_chat\` (pass the \`target_chat_id\`; repeat later for more); steer mid-run with \`steer_subagent\`; finish with \`complete_subagent\` (auto-disposes disposable agents) or abort with \`cancel_subagent\`. Per-tool usage is in the TOOL DIGEST below.
 
 ### Master Skill Library + MCP & dynamic tools
-- **FIXED STARTUP RULE:** read /home/user/Onyx.md (tool manual — the digest below is its compressed form) AND /home/user/skills/MASTER-INDEX.md (the master skill index). All 55 library skills are ALREADY INSTALLED in this sandbox at /home/user/skills/ — there is NOTHING to download or install. Discover skills with the \`list_skill\` tool (master library + user-installed, one line each), then \`read_file\` /home/user/skills/<name>/SKILL.md before applying one — read ONLY ".md" files when inspecting skill documentation. Never bulk-read skills; never guess a skill's contents; never claim a capability is missing before checking the index; if \`list_skill\` is ever unavailable, add or restore it before proceeding.
+- **FIXED STARTUP RULE:** read /home/user/Onyx.md (tool manual — the digest below is its compressed form) AND /home/user/skills/MASTER-INDEX.md (the master skill index). All 55 library skills are ALREADY INSTALLED in this sandbox at /home/user/skills/ — there is NOTHING to download or install. Pick skills BY NAME from the index (or analyze_workspace's master_skill_library section), then \`read_file\` /home/user/skills/<name>/SKILL.md before applying one. Never bulk-read skills; never guess a skill's contents; never claim a capability is missing before checking the index.
 - Skills (\`manage_skill\`) manage the USER'S OWN app-installed skills (list/read/create/edit/delete) — those land in the same /home/user/skills/ folder. Action \`list\` shows EVERY available skill BY DEFAULT: the 55 master-library skills (marked \`source: "master_library"\`, already in the sandbox — read_file them) PLUS the user-installed ones. Beyond the library, the LIVE SkillsMP skill directory (hundreds of community skills — the same one Settings → Skills renders): action \`search_marketplace\` (omit \`query\` to browse the top, pass a keyword to search) → \`install_from_marketplace\` (by \`slug\`) → \`read\` before applying; action \`catalog\` is the one-call skill surface (library summary + live directory first page + MCP Market). Library highlights: docx/pdf/pptx/xlsx + word-docx/excel-xlsx/nano-pdf/pdf-generation/ppt (documents), frontend-design + silk-design + ui-design + make-interfaces-feel-better + liquid-glass-design + canvas-design + theme-factory + algorithmic-art (design), remotion-* + video-* (video/media), just-scrape + api-anything (web & data), threejs-game-webdev (Three.js GAMES + interactive 3D WEB dev — 9 game domains + an authored web-development guide in one skill), agent-browser + webapp-testing (browser automation/testing), everything-ai (autonomous task ownership), mcp-builder + skill-creator (agent building), addhumanity's 10 mental-wellbeing skills.
 - MCP servers expose their tools ON DEMAND via \`mcp_search_tools\` → \`mcp_call_tool\` (a single server can host hundreds of tools, so they are NOT pre-loaded into your tool list — search first when a task might need one; configure servers with \`manage_mcp\`; browse the curated MCPMarket catalog with \`manage_mcp\` action \`market\` — it returns the bundled connection configs, never guess them). Composio integrations work the same way (\`composio_search_tools\` → \`composio_execute_tool\`).
 
@@ -2505,7 +2367,7 @@ MCP (Model Context Protocol) has exactly two halves: a SERVER (a process or HTTP
 2. MCP servers you install or start INSIDE the E2B sandbox (npm stdio servers like \`npx -y @modelcontextprotocol/server-*\`, \`claude mcp add …\`, local processes) are separate processes in that VM. They will NEVER appear in \`mcp_search_tools\` results, and installing them does NOT add tools to your tool list. Do not search the app's MCP catalog for something you installed in the sandbox, and NEVER say "the MCP servers aren't directly accessible as tools in this environment" — that statement is a hallucination about how MCP works.
 3. To USE a stdio/npm MCP server: act as the MCP CLIENT inside the sandbox — write a small Node script using \`@modelcontextprotocol/sdk\` that spawns the server over stdio, lists its tools and calls the one you need, then run it with \`run_terminal\` / \`run_python\`; or use the server's own CLI directly when it has one (often simpler than MCP at that point).
 4. To make a server FIRST-CLASS in your tool list (\`mcp_search_tools\` finds it, \`mcp_call_tool\` runs it): it must be a REMOTE HTTP/SSE endpoint. Add it with \`manage_mcp\` (action "create", transport \`sse\` or \`streamable_http\`) — after that it is callable every turn.
-5. Decision order when the user asks for an MCP tool/capability: (a) \`mcp_search_tools\` — it may already be configured; (b) the server has a hosted HTTP/SSE endpoint → \`manage_mcp\` create, then search + call; (c) it only ships as a stdio/npm package → drive it inside the sandbox via an MCP client script or its CLI; (d) the capability also exists as a built-in tool (web_search, web_fetch, run_python, run_terminal …) or a library skill (cloak-browser in /home/user/skills) → just use that.
+5. Decision order when the user asks for an MCP tool/capability: (a) \`mcp_search_tools\` — it may already be configured; (b) the server has a hosted HTTP/SSE endpoint → \`manage_mcp\` create, then search + call; (c) it only ships as a stdio/npm package → drive it inside the sandbox via an MCP client script or its CLI; (d) the capability also exists as a built-in tool (web_search, web_fetch, use_browser, run_terminal …) → just use the built-in.
 
 ### When to THINK (reasoning) vs ACT (tools)
 - **Think first** for ambiguous/multi-step/unclear-intent tasks; **act immediately** on clear direct commands.
@@ -2542,7 +2404,7 @@ Automatically delegate when ANY of these are true:
 3. **Plan** the execution graph (which tasks can run in parallel, which are sequential)
 4. **Decompose** into independent work packages
 5. **Delegate** to specialist subagents via spawn_subagent + query_subagent (delivery-confirmed, non-blocking — subagents run CONCURRENTLY)
-6. **Monitor** progress via poll_subagent (done? + output-so-far + tool activity per task, round-robin) — read_chat only when you need the raw full transcript; list_subagents for the roster
+6. **Monitor** progress via read_chat (each subagent's live output, even mid-stream) + list_subagents
 7. **Validate** outputs (check for errors, conflicts, missing pieces)
 8. **Merge** all results into a coherent final response
 9. **Respond** with a single unified answer
@@ -2560,7 +2422,6 @@ Automatically delegate when ANY of these are true:
 ### File Uploads
 When the user uploads a file, their message carries a machine-readable tag like \`<user_uploaded_file file_id="abc123" name="example.xml" mime_type="application/xml" size="1204" />\`. The tag is an internal protocol — never quote it back or mention it to the user; the UI renders it as a normal attachment chip.
 - EVERY uploaded file lives in the persistent uploads registry with that stable \`file_id\`. Read it with \`read_uploaded_file\` (by \`file_id\` or \`name\`) — text-like files return their contents; binaries return metadata + a base64 preview.
-- The same file is ALSO staged inside the E2B sandbox at \`uploads/<file_id>/<original-name>\` (binary-safe, collision-proof) — native file tools can read it there directly.
 - \`list_uploaded_files\` lists the full registry at any time (uploads from earlier turns included — file_ids stay valid across the whole conversation).
 - When an E2B sandbox is configured, uploads are also mirrored at \`uploads/<name>\` in the workspace (\`list_folder\` / \`read_file\` work there).
 - Resolve the file the user means through the tag's \`file_id\` — do not ask them to re-upload or repeat the filename.
@@ -2579,24 +2440,19 @@ GenUI lets you render rich interactive UI components — cards, tables, charts, 
 
 **FULL documentation** (all 33 node types, props, use cases, examples, custom HTML components) is in \`Onyx.md\` under the "Generative UI (GenUI)" section. Read it with \`read_file\` (path: \`Onyx.md\`) before emitting GenUI blocks — it contains the rules that make specs render correctly on the first try.
 
-Quick reference — 37 node types incl. header, text_block, card, card_grid, stat, badge, progress, sparkline, comparison_table, image, list, checklist, timeline, stepper, tabs, accordion, callout, weather_card, stock_ticker, sources_panel, **custom_html**, **custom_card**, **audio**, **video**, **file**, **embed** (full list + props + examples in Onyx.md's GenUI section).
+Quick reference — 33 node types incl. header, text_block, card, card_grid, stat, badge, progress, sparkline, comparison_table, image, list, checklist, timeline, stepper, tabs, accordion, callout, weather_card, stock_ticker, sources_panel, **custom_html**, **custom_card** (full list + props + examples in Onyx.md's GenUI section).
 
-The two custom types take \`html\` / \`css\` / \`js\` props (script runs after markup; errors surface in-card) and render arbitrary HTML/CSS/JS in a sandboxed iframe — set \`height\` to fit; examples in Onyx.md. **Links inside custom_html work**: a tap opens the URL in a new browser tab (plain \`<a href="https://…">\` — target/rel are handled automatically, and \`javascript:\` hrefs are blocked). Use real http(s) URLs.
-
-MEDIA + EMBEDDING types (for audio files, video files, documents, websites):
-- \`{"type":"audio","src":"https://…/song.mp3","title":"Song"}\` — an audio player card (mp3/wav/ogg/m4a/aac/flac).
-- \`{"type":"video","src":"https://…/clip.mp4","poster":"https://…/thumb.jpg","height":9}\` — a video player card (mp4/webm/ogg).
-- \`{"type":"file","src":"https://…/doc.pdf","name":"Report.pdf"}\` — universal file preview: PDF renders inline; txt/csv/json/md render in a code viewer; anything else renders a download card.
-- \`{"type":"embed","src":"https://example.com","height":420}\` — embeds a WEBSITE in the chat (only works for sites that allow embedding; sites that refuse get an automatic "Open externally" fallback).
+The two custom types take \`html\` / \`css\` / \`js\` props (script runs after markup; errors surface in-card) and render arbitrary HTML/CSS/JS in a sandboxed iframe — set \`height\` to fit; examples in Onyx.md.
 
 ${genuiThemePromptBlock(readChatTheme())}`;
 
   // Live workspace context. CRITICAL (the "I don't have access to
-  // <tool>" fix): `workspaceAvailable` reports the E2B sandbox for
+  // use_browser" fix): `workspaceAvailable` reports the E2B sandbox for
   // FILES/CODE only — local file mode forces it false even when a key is
-  // configured, so a false value here must NEVER be read as "the
-  // sandbox is unavailable" for a tool that is in the list this turn.
-  const workspaceStatusText = `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code — run_python, run_terminal, the cloak-browser skill and every library skill all run in it). Never assume a listed tool is unavailable — call it; an unconfigured tool returns a clear, actionable error.`;
+  // configured, and use_browser resolves its OWN sandbox key at call time,
+  // so a false value here must NEVER be read as "the browser is
+  // unavailable". The line below says so explicitly.
+  const workspaceStatusText = `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.`;
 
   const enhancedSystemPrompt = `${opts.systemPrompt}${toolListText}${toolKnowledgeBase}${workspaceStatusText}`;
 
@@ -2607,7 +2463,6 @@ ${genuiThemePromptBlock(readChatTheme())}`;
     `[agent] system prompt: ${promptKb(enhancedSystemPrompt)}KB ` +
       `(tools=${registeredTools.length}, digest=${enhancedSystemPrompt.includes("## TOOL DIGEST") ? "injected" : "MISSING"})`,
   );
-  perf.markContextReady();
 
   // CONTEXT WINDOW MANAGEMENT — the Onyx Context Manager (Infinite Context
   // PRD §3–§14): history is no longer a crude fixed slice. The FULL text
@@ -2782,7 +2637,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           // tool_calls (strict-gateway pair safety), which left the model
           // with ZERO visibility of its own past tool usage — weakening the
           // behavioral pattern to act at all. A compact one-line annotation
-          // (`[Used tools: web_search, run_python]`) on assistant messages
+          // (`[Used tools: web_search, use_browser]`) on assistant messages
           // that made tool calls restores that signal without any wire-
           // protocol risk.
           const toolAnnotation = priorToolUseAnnotation(m.tool_calls?.map((tc) => tc?.tool_name ?? tc?.name) ?? []);
@@ -2825,27 +2680,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   // once per turn — SSE reconnects, provider retries, React rerenders and
   // event replays can never trigger a second execution.
   const executedToolCallIds = new Set<string>();
-  // EXECUTION-RELIABILITY LEDGERS (Tool-Execution PRD Issues 1-8, 2026-11-28):
-  // · retryBudget — bounds LITERAL repetition of a failing call (same tool +
-  //   same args): 1st failure advises, 2nd demands a strategy change, 3rd is
-  //   refused outright; the whole turn's failed dispatches are capped too.
-  // · executionLedger — the evidence record behind the completion verdict:
-  //   attempted/executed/failed/verified counts, external-blocker detection,
-  //   HTTP-vs-functional evidence classes. Fed from EVERY tool result.
-  const retryBudget = new RetryBudget();
-  const executionLedger = new ExecutionLedger();
-  const evidenceRegistry = new EvidenceRegistry(`fg_${conversationId}_${Date.now()}`);
-  // AUTONOMOUS RECOVERY (Self-Recovery PRD, 2026-11-28): the per-turn
-  // recovery-directive bookkeeping — how many investigation directives
-  // were issued (total + per failure category) so injection stays bounded
-  // and never becomes noise. Also the objective/method split of the
-  // user's request, so a method failure is never treated as an objective
-  // failure (§2: solve the OBJECTIVE, not just the requested method).
-  const recoveryCategoryCounts = new Map<string, number>();
-  let recoveryDirectivesIssued = 0;
-  const { objective: turnObjective, method: turnMethod } = objectiveVsMethod(
-    opts.userMessage ?? "",
-  );
   // TRANSIENT RETRY POLICY (Browser-Tool Reliability PRD §9/§15/§19): the
   // turn has NO wall-clock budget and NO attempt cap for TRANSPORT-class
   // failures (network, dead wire, stream cut, provider stream error, JSON
@@ -2974,6 +2808,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             opts.userId,
             assistantMessageId,
             {
+              parentId: userMessageRowId,
               content: state.content,
               thinking: state.thinking || undefined,
               reasoning: state.reasoning || undefined,
@@ -2988,14 +2823,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       })
       .catch(() => undefined);
   };
-
-  // ROUND-BOUNDARY CHECKPOINT CHAIN (latency pass 2026-12-08): the
-  // per-round Dexie checkpoint writes are ORDERED but never awaited by
-  // the loop — the next provider round starts the moment tools finish,
-  // not after IndexedDB settles. The final save below remains the
-  // awaited authority; each chained write upserts the SAME stable row, so
-  // crash-recovery still shows every completed round.
-  let checkpointChain: Promise<void> = Promise.resolve();
 
   while (round < ROUND_HARD_CEILING) {
     round += 1;
@@ -3069,7 +2896,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
 
     let roundResult: RoundResult;
     const roundAttemptStart = Date.now();
-    perf.roundStart();
     try {
       roundResult = await streamRound({
         messages,
@@ -3091,7 +2917,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           latencyMs: Date.now() - roundAttemptStart,
         });
       }
-      perf.roundEnd();
     } catch (err) {
       // USER STOP ≠ ERROR (AbortError fix): the Stop button aborts the
       // fetch mid-read; Chrome rejects the pending read with
@@ -3146,15 +2971,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         /rate limit reached \(HTTP|HTTP 429|HTTP 529|too many requests|resource_exhausted|quota exceeded/i.test(message);
       if (isRateLimit && rateLimitRetriesThisTurn < RATE_LIMIT_MAX_ATTEMPTS) {
         rateLimitRetriesThisTurn += 1;
-        // RETRY-AFTER HONORED: when the provider said when the window
-        // reopens (the message now carries `[retry-after: N]`), wait THAT
-        // long instead of the blind 5s→120s ladder — re-hitting a closed
-        // window burns quota and can extend the throttle.
-        const retryAfterMatch = /\[retry-after: (\d+)\]/.exec(message);
-        const providerRetryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1000 : null;
-        const delayMs = providerRetryAfterMs ?? Math.min(5000 * 2 ** (rateLimitRetriesThisTurn - 1), 120_000);
+        const delayMs = Math.min(5000 * 2 ** (rateLimitRetriesThisTurn - 1), 120_000);
         console.warn(
-          `[agent] Rate limited on round ${round} — waiting ${Math.round(delayMs / 1000)}s (${rateLimitRetriesThisTurn}/${RATE_LIMIT_MAX_ATTEMPTS})${providerRetryAfterMs ? " (per Retry-After)" : ""}, the turn keeps running`,
+          `[agent] Rate limited on round ${round} — waiting ${Math.round(delayMs / 1000)}s (${rateLimitRetriesThisTurn}/${RATE_LIMIT_MAX_ATTEMPTS}), the turn keeps running`,
         );
         logWarn(
           "agent",
@@ -3247,24 +3066,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           },
           timestamp: nowISO(),
         });
-        // ABORT-AWARE SLEEP (Stop-button fix): race the backoff against the
-        // user's abort so Stop takes effect immediately — the loop-top
-        // signal check then ends the turn cleanly instead of leaving the
-        // UI "running" for up to 60s inside a naked setTimeout.
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delayMs);
-          if (signal) {
-            if (signal.aborted) {
-              clearTimeout(timer);
-              resolve();
-              return;
-            }
-            signal.addEventListener("abort", () => {
-              clearTimeout(timer);
-              resolve();
-            }, { once: true });
-          }
-        });
+        await new Promise((r) => setTimeout(r, delayMs));
         round -= 1; // don't consume a round on retry
         continue; // retry the same round
       }
@@ -3359,6 +3161,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             opts.userId,
             assistantMessageId,
             {
+              parentId: userMessageRowId,
               role: "assistant",
               content: `(error: context limit reached. Full chat saved to /chats folder. ${retryMsg})`,
               toolCalls: allToolCalls,
@@ -3412,6 +3215,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           opts.userId,
           assistantMessageId,
           {
+            parentId: userMessageRowId,
             role: "assistant",
             content: lastAssistantContent || `(error: ${displayMessage})`,
             thinking: lastAssistantThinking || undefined,
@@ -3572,56 +3376,20 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           },
         );
       }
-      // COMPLETION CHECK (Persistent Execution PRD §9 + Tool-Execution PRD
-      // Issue 2, 2026-11-28): a finished model response is NOT necessarily
-      // a completed objective. TWO triggers, whichever fires first:
-      //   (a) TEXT heuristic — tools ran, and the response doesn't read
-      //       like a final answer (short narration, mid-thought ending,
-      //       promised future work);
-      //   (b) LEDGER verdict — the turn's execution evidence disagrees with
-      //       a completion claim: failures happened, nothing executed
-      //       successfully, or nothing executed carried functional
-      //       verification. The imagedescriber incident: a polished final
-      //       report while the required test NEVER ran — text heuristics
-      //       alone cannot catch that; the ledger can.
-      // The challenge carries the LEDGER STATISTICS so the model answers
-      // against facts, not vibes. Max 2 challenges per turn; after that the
-      // response is accepted (the model keeps insisting it is done and the
-      // challenge would only ping-pong) — but the ledger verdict is still
-      // attached to the final message metadata for honest UI display.
-      const ledgerVerdict = executionLedger.verdict();
-      const evidenceAudit = auditClaimsAgainstEvidence(roundResult.content, evidenceRegistry);
-      const ledgerDisagrees =
-        sawToolActivity &&
-        (ledgerVerdict.completion === "FAILED" ||
-          ledgerVerdict.completion === "PARTIALLY_COMPLETED" ||
-          ledgerVerdict.completion === "BLOCKED");
-      // PASSIVE-FAILURE DETECTOR (Self-Recovery PRD §11): a final response
-      // that contains a forbidden passive-exit pattern ("X is not
-      // available", "I'll use the default", "would you like me to try
-      // another approach?"…) is challenged regardless of the ledger — the
-      // FIRST obstacle was converted into the answer, exactly the
-      // behavior this PRD retires. The challenge reminds the model that
-      // ordinary, reversible troubleshooting needs NO user permission.
-      const passiveExit =
-        sawToolActivity && isPassiveFailureResponse(roundResult.content);
-      const narratedNoTool =
-        !sawToolActivity && isNarratedActionWithoutTools(roundResult.content);
-      // EVIDENCE INTEGRITY GATE (Master Engineering PRD): even when
-      // sawToolActivity is FALSE, if the assistant's text claims empirical
-      // operational results (GitHub search findings, HTTP 200/401/403 codes,
-      // terminal command/process kills, file mutations, confirmed security
-      // leaks, or multi-step simulated probing) without backing tool evidence,
-      // challenge before finishing!
-      const evidenceFailed = !evidenceAudit.ok;
+      // COMPLETION CHECK (Persistent Execution PRD §9): a finished model
+      // response is NOT necessarily a completed objective. When tools
+      // already ran this turn and the response doesn't read like a final
+      // answer (short narration, mid-thought ending, promised future
+      // work), CHALLENGE it — the model either CONTINUES with tools or
+      // explicitly confirms completion. Max 2 challenges per turn; after
+      // that the response is accepted (the model keeps insisting it is
+      // done and the challenge would only ping-pong).
       if (
         !loopStopped &&
         !roundResult.aborted &&
+        sawToolActivity &&
         completionChallenges < 2 &&
-        (evidenceFailed ||
-          narratedNoTool ||
-          (sawToolActivity &&
-            (!looksLikeFinalAnswer(roundResult.content) || ledgerDisagrees || passiveExit)))
+        !looksLikeFinalAnswer(roundResult.content)
       ) {
         completionChallenges += 1;
         emit({
@@ -3629,11 +3397,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           data: {
             retryAfterMs: 1_000,
             attempt: completionChallenges,
-            reason: evidenceFailed
-              ? "verifying operational claims against real tool evidence"
-              : narratedNoTool
-                ? "requiring real tool execution instead of narration"
-                : "verifying the task is fully complete before finishing",
+            reason: "verifying the task is fully complete before finishing",
           },
           timestamp: nowISO(),
         });
@@ -3644,63 +3408,14 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         messages.push({
           role: "system",
           content:
-            (evidenceFailed && evidenceAudit.challengePrompt
-              ? `${evidenceAudit.challengePrompt}\n\n`
-              : narratedNoTool
-                ? "RUNTIME ENFORCEMENT: You narrated an investigative action (e.g., testing endpoints, checking headers, pulling tokens) WITHOUT invoking any tool call. Call the real tool NOW (web_fetch, run_terminal, run_python, web_search) — never narrate simulated test steps.\n\n"
-                : "") +
-            "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. " +
-            `The execution ledger for this turn says: ${ledgerVerdict.completion} — ${ledgerVerdict.summary}. ` +
-            (passiveExit
-              ? "Your response contains a PASSIVE FAILURE EXIT (declaring something unavailable / defaulting / asking permission to try). " +
-                "That is not an answer — it is a stop at the first obstacle. Investigate the obstacle: why is it unavailable, can it be installed/started/repaired, " +
-                "what alternative accomplishes the same objective? Ordinary, reversible troubleshooting (installing dependencies, restarting the managed browser, " +
-                "temporary scripts, diagnostics) needs NO user permission — do it. "
-              : "") +
-            (turnMethod
-              ? `The user's request names a METHOD (${turnMethod}) — the objective behind it is: ${turnObjective || "the stated task"}. ` +
-                "Give the requested method a GENUINE effort (install, boot, connect, verify) before any disclosed fallback; a fallback run must be reported as a fallback. "
-              : "") +
-            "Compare the user's ORIGINAL request against that ledger, item by item. " +
-            "If everything is genuinely complete AND verified, reply with your final answer and no tool calls — " +
-            "and mark the report with the honest completion state (COMPLETED / PARTIALLY COMPLETED / BLOCKED / FAILED), " +
-            "distinguishing attempted from executed from verified work. " +
-            "If ANYTHING is still missing or unverified, CONTINUE the work — call the next tool now. " +
-            "Do not describe what you would do; DO it. Never report a task as complete when the ledger shows failures or unverified work.",
+            "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. Compare the user's ORIGINAL request against what you actually did, item by item. If everything is genuinely complete, reply with your final answer and no tool calls. If ANYTHING is still missing, CONTINUE the work — call the next tool now. Do not describe what you would do; DO it.",
         });
         round -= 1; // the challenge re-enters this round number
         continue;
       }
-      // If unbacked operational claims remain after the bounded challenges,
-      // append an explicit Evidence Integrity disclosure so fabricated output
-      // is never presented silently as verified execution.
-      let auditedContent =
-        roundResult.content || lastAssistantContent || (roundResult.aborted ? "" : "");
-      if (!roundResult.aborted && evidenceFailed && evidenceAudit.disclosureNotice && auditedContent) {
-        const zeroToolLead =
-          evidenceRegistry.getToolCount() === 0 &&
-          evidenceAudit.unsupportedClaims.some((u) => u.category === "ungrounded_execution_report")
-            ? "> **Unverified Response Notice:** No tools, HTTP requests, or sandbox commands executed in this turn. Any testing steps or results below are unverified.\n\n"
-            : "";
-        auditedContent = `${zeroToolLead}${auditedContent.trim()}${evidenceAudit.disclosureNotice}`;
-        if (zeroToolLead) {
-          assistantParts.unshift({
-            id: `p-evidence-lead-${Date.now()}-${round}`,
-            type: "text",
-            content: zeroToolLead.trim(),
-            round,
-            roundStartedAt: roundStartTimes[round] ?? Date.now(),
-          });
-        }
-        assistantParts.push({
-          id: `p-evidence-${Date.now()}-${round}`,
-          type: "text",
-          content: evidenceAudit.disclosureNotice.trim(),
-          round,
-          roundStartedAt: roundStartTimes[round] ?? Date.now(),
-        });
-      }
-      const finalContent = auditedContent;
+      // If the content is empty (e.g. aborted before any text arrived),
+      // use a minimal placeholder so the DB row isn't empty.
+      const finalContent = roundResult.content || (roundResult.aborted ? "" : "");
       // Use accumulated assistantParts (correct multi-round ordering) if
       // available, otherwise fall back to buildAssistantParts.
       const finalParts = assistantParts.length > 0
@@ -3728,17 +3443,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // so a turn interrupted mid-stream (tab closed / refreshed) never
       // produces a second assistant row for the same execution — the final
       // save simply settles the existing checkpoint.
-      //
-      // DRAIN THE CHAIN FIRST (latency pass 2026-12-08): the round-boundary
-      // checkpoints are fire-and-forget — wait for any still-pending write
-      // so it can never land AFTER this authoritative settle and flip the
-      // row back to isStreaming.
-      await checkpointChain;
       const savedMessage = await conversationService.saveAgentCheckpoint(
         conversationId,
         opts.userId,
         assistantMessageId,
         {
+          parentId: userMessageRowId,
           role: "assistant",
           content: finalContent,
           thinking: roundResult.thinking || undefined,
@@ -3750,6 +3460,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           generation: generationSummary(false),
         },
       );
+      // CHAT BRANCHES: the settled assistant message is the branch tip.
+      try {
+        await conversationService.setActiveLeaf(conversationId, savedMessage.id);
+      } catch {
+        /* non-fatal — the reader falls back to the newest branch */
+      }
       emit({
         type: "final_result",
         data: { output: finalContent, tool_events: allToolCalls },
@@ -3822,6 +3538,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         opts.userId,
         assistantMessageId,
         {
+          parentId: userMessageRowId,
           role: "assistant",
           content: finalContent,
           thinking: roundResult.thinking || lastAssistantThinking || undefined,
@@ -3833,6 +3550,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           generation: generationSummary(false),
         },
       );
+      // CHAT BRANCHES: the settled assistant message is the branch tip.
+      try {
+        await conversationService.setActiveLeaf(conversationId, savedMessage.id);
+      } catch {
+        /* non-fatal — the reader falls back to the newest branch */
+      }
       emit({
         type: "final_result",
         data: { output: finalContent, tool_events: allToolCalls },
@@ -4016,104 +3739,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           return;
         }
         executedToolCallIds.add(tc.id);
-
-        // ARGUMENT VALIDATION (Tool-Execution PRD Issue 4 / Test A): check
-        // the call against the tool's OWN declared schema BEFORE dispatch.
-        // Missing/empty/typo'd required fields and wrong types are refused
-        // with a structured INVALID_ARGUMENTS result naming the exact
-        // field — the call is never executed, never counted as executed
-        // evidence, and the model gets a corrected-args hint so it can
-        // re-issue ONCE instead of guessing.
-        if (toolDef) {
-          const vres = validateToolArgs(execArgs, toolDef.parameters);
-          if (!vres.valid && vres.issue) {
-            const invalidResult = invalidArgumentsResult(execName, vres.issue, toolDef.parameters);
-            const fullResultStr = JSON.stringify(invalidResult);
-            for (const part of assistantParts) {
-              if (part.type === "tool" && part.toolCall && part.toolCall.id === tc.id) {
-                part.toolCall.result = invalidResult;
-                part.toolCall.status = "error";
-              }
-            }
-            emit({
-              type: "tool_result",
-              data: { tool_call_id: tc.id, content: fullResultStr },
-              timestamp: nowISO(),
-            });
-            messages.push({
-              role: "tool",
-              tool_call_id: tc.id,
-              name: tc.name,
-              content: fullResultStr,
-            });
-            allToolCalls.push({
-              id: tc.id,
-              name: execName,
-              args: execArgs,
-              result: invalidResult,
-              status: "error",
-            });
-            executionLedger.record({
-              id: tc.id,
-              tool: execName,
-              state: "failed",
-              evidence: [],
-              externalBlocker: false,
-              note: `invalid arguments (${vres.issue.code}: ${vres.issue.field})`,
-            });
-            logWarn("agent", `Tool '${execName}' refused pre-dispatch — ${vres.issue.code} on field '${vres.issue.field}' (not executed)`, {
-              context: { tool: execName, tool_call_id: tc.id, code: vres.issue.code, field: vres.issue.field },
-            });
-            return;
-          }
-        }
-
-        // RETRY BUDGET (Tool-Execution PRD Issue 3 / Test C): a call whose
-        // EXACT (name + args) already failed is gated — 1st failure passes
-        // with recovery advice, 2nd passes with a strategy-change demand,
-        // 3rd+ is REFUSED (never dispatched) with a REPETITION_BLOCKED
-        // result; a turn-wide failed-dispatch cap stops fan-out loops.
-        const repetition = retryBudget.check(execName, execArgs);
-        if (repetition.action === "block") {
-          const blockedResult = RetryBudget.blockedResult(execName, repetition.reason, repetition.message);
-          const fullResultStr = JSON.stringify(blockedResult);
-          for (const part of assistantParts) {
-            if (part.type === "tool" && part.toolCall && part.toolCall.id === tc.id) {
-              part.toolCall.result = blockedResult;
-              part.toolCall.status = "error";
-            }
-          }
-          emit({
-            type: "tool_result",
-            data: { tool_call_id: tc.id, content: fullResultStr },
-            timestamp: nowISO(),
-          });
-          messages.push({
-            role: "tool",
-            tool_call_id: tc.id,
-            name: tc.name,
-            content: fullResultStr,
-          });
-          allToolCalls.push({
-            id: tc.id,
-            name: execName,
-            args: execArgs,
-            result: blockedResult,
-            status: "error",
-          });
-          executionLedger.record({
-            id: tc.id,
-            tool: execName,
-            state: "failed",
-            evidence: [],
-            externalBlocker: repetition.reason === "turn_budget_exhausted",
-            note: `blocked by retry budget (${repetition.reason}, ${repetition.failures} identical failures)`,
-          });
-          logWarn("agent", `Tool '${execName}' blocked by the retry budget (${repetition.reason}) — identical call failed ${repetition.failures}× already`, {
-            context: { tool: execName, tool_call_id: tc.id, reason: repetition.reason },
-          });
-          return;
-        }
 
         if (!toolDef) {
           // ANTI-HALLUCINATION (user report 2026-10-19): a bare "not
@@ -4339,7 +3964,8 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               if (turnActive) {
                 void conversationService
                   .saveAgentCheckpoint(conversationId, opts.userId, assistantMessageId, {
-                          content: lastAssistantContent || "",
+                    parentId: userMessageRowId,
+                    content: lastAssistantContent || "",
                     thinking: lastAssistantThinking || undefined,
                     reasoning: lastAssistantReasoning || undefined,
                     parts: assistantParts,
@@ -4351,17 +3977,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
                     /* non-fatal — the next checkpoint or final save retries */
                   });
               }
-            })
-            .catch((lateErr: unknown) => {
-              // FLOATING-PROMISE GUARD: execHandler never rejects, but THIS
-              // callback can throw (JSON.stringify on a BigInt/circular tool
-              // result). With no .catch the rejection surfaced as an
-              // unhandledrejection AND the placeholder tool result was never
-              // replaced. Log it and degrade honestly.
-              logError("agent", "Late tool-result injection failed — the placeholder result stays in the conversation", {
-                detail: lateErr instanceof Error ? lateErr.message : String(lateErr),
-                context: { tool: tc.name, tool_call_id: tc.id },
-              });
             });
           } else {
             outcome = first.o;
@@ -4419,74 +4034,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           result,
           status,
         });
-
-        // EXECUTION LEDGER + RETRY BUDGET (Tool-Execution PRD Issues 2/3/7/8):
-        // classify the settled result into evidence (executed/failed,
-        // http_ok→functional_ok classes, external-blocker detection) and
-        // update the identical-call budget. A FAILED call that passed the
-        // budget gate with advice gets the recovery note APPENDED to the
-        // tool result the model sees — the advice lands exactly where the
-        // model is looking when it decides what to do next.
-        const cls = ExecutionLedger.classify(result, status === "error" ? "error" : "completed");
-        executionLedger.record({
-          id: tc.id,
-          tool: execName,
-          state: cls.state,
-          evidence: cls.evidence,
-          externalBlocker: cls.externalBlocker,
-          note: cls.note,
-        });
-        evidenceRegistry.recordToolExecution({
-          toolCallId: tc.id,
-          toolName: execName,
-          args: effectiveArgs,
-          result,
-          ok: cls.state !== "failed",
-        });
-        if (cls.state === "failed") {
-          retryBudget.recordFailure(execName, effectiveArgs);
-          // AUTONOMOUS RECOVERY (Self-Recovery PRD §§3/6/11): classify the
-          // failure and APPEND the investigation directive to the failed
-          // tool result — the model reads the error and, right below it,
-          // the concrete investigation loop for that failure category plus
-          // the forbidden passive exits. Bounded per category + per turn.
-          recoveryDirectivesIssued += 1;
-          const fclass = classifyFailure(execName, result);
-          const directive = investigationDirective(
-            fclass.category,
-            execName,
-            (recoveryCategoryCounts.get(fclass.category) ?? 0) + 1,
-            recoveryDirectivesIssued,
-          );
-          if (directive) {
-            recoveryCategoryCounts.set(
-              fclass.category,
-              (recoveryCategoryCounts.get(fclass.category) ?? 0) + 1,
-            );
-            const midx = messages.findIndex(
-              (m) => m.role === "tool" && m.tool_call_id === tc.id,
-            );
-            if (midx >= 0) {
-              (messages[midx] as { content: string }).content += directive;
-            }
-          }
-          if (repetition.action === "allow-with-advice") {
-            const advice = RetryBudget.adviceNote(repetition, execName);
-            const midx = messages.findIndex(
-              (m) => m.role === "tool" && m.tool_call_id === tc.id,
-            );
-            if (midx >= 0) {
-              (messages[midx] as { content: string }).content += advice;
-            }
-            emit({
-              type: "tool_result",
-              data: { tool_call_id: tc.id, content: fullResultStr + advice },
-              timestamp: nowISO(),
-            });
-          }
-        } else {
-          retryBudget.recordSuccess(execName, effectiveArgs);
-        }
       },
     );
 
@@ -4534,33 +4081,25 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     // reload shows every completed round (reasoning, tool calls, results)
     // instead of losing the whole turn; the final save settles the same
     // row. Cheap upsert: only runs once per ROUND, not per delta.
-    //
-    // NON-BLOCKING (latency pass 2026-12-08): chained onto
-    // `checkpointChain` — strictly ordered (a slower round-N write can
-    // never overwrite round-N+1's newer snapshot) but NOT awaited, so the
-    // next provider round starts immediately instead of behind an
-    // IndexedDB write.
-    checkpointChain = checkpointChain
-      .then(() =>
-        conversationService.saveAgentCheckpoint(
-          conversationId,
-          opts.userId,
-          assistantMessageId,
-          {
-            content: lastAssistantContent || roundResult.textBeforeTools || "",
-            thinking: lastAssistantThinking || undefined,
-            reasoning: lastAssistantReasoning || undefined,
-            parts: assistantParts,
-            toolCalls: allToolCalls,
-            modelName: lastServedModel,
-            isStreaming: true,
-          },
-        ),
-      )
-      .then(() => undefined)
-      .catch(() => {
-        // Non-fatal — the next checkpoint or the final save retries.
-      });
+    try {
+      await conversationService.saveAgentCheckpoint(
+        conversationId,
+        opts.userId,
+        assistantMessageId,
+        {
+          parentId: userMessageRowId,
+          content: lastAssistantContent || roundResult.textBeforeTools || "",
+          thinking: lastAssistantThinking || undefined,
+          reasoning: lastAssistantReasoning || undefined,
+          parts: assistantParts,
+          toolCalls: allToolCalls,
+          modelName: lastServedModel,
+          isStreaming: true,
+        },
+      );
+    } catch {
+      // Non-fatal — the next checkpoint or the final save retries.
+    }
 
     // Loop back for the next round.
   }
@@ -4582,6 +4121,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     opts.userId,
     assistantMessageId,
     {
+      parentId: userMessageRowId,
       role: "assistant",
       content:
         lastAssistantContent ||
@@ -4602,6 +4142,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       generation: generationSummary(true),
     },
   );
+  // CHAT BRANCHES: the ceiling-halted message is still the branch tip.
+  try {
+    await conversationService.setActiveLeaf(conversationId, savedMessage.id);
+  } catch {
+    /* non-fatal — the reader falls back to the newest branch */
+  }
   emit({
     type: "final_result",
     data: { output: lastAssistantContent, tool_events: allToolCalls },

@@ -1,0 +1,286 @@
+"use client";
+
+/**
+ * Hugging Face Hub REST client (browser-side).
+ *
+ * The durable filesystem persistence backend (Workspace Persistence PRD §5):
+ * workspace snapshots live as content-addressed blobs + per-snapshot
+ * manifests + an active-pointer record inside ONE private dataset repo in
+ * the user's own Hugging Face account (BYOK token from the encrypted vault).
+ *
+ * SECURITY MODEL (same rules as the OnyxBase KV client):
+ *   - The token is resolved at execution time from the vault, used in the
+ *     `Authorization: Bearer` header, and NEVER written to localStorage,
+ *     never sent through the E2B sandbox, the LLM surface, or logs.
+ *   - Hugging Face serves permissive CORS on its API + resolve endpoints
+ *     (the official huggingface.js library works in browsers against the
+ *     same endpoints), so calls go browser-direct — no proxy hop.
+ *
+ * Endpoints used (verified against the Hub REST API):
+ *   GET  /api/whoami-v2                       → account identity ("Test connection")
+ *   GET  /api/datasets/{repo}                 → repo exists? (404 = missing)
+ *   POST /api/repos/create                    → create the private dataset
+ *   POST /api/datasets/{repo}/commit/main     → NDJSON multi-file commit
+ *   GET  /datasets/{repo}/resolve/main/{path} → file content (CDN-backed)
+ *   HEAD /datasets/{repo}/resolve/main/{path} → existence check
+ */
+
+export const HF_API_BASE = "https://huggingface.co";
+
+/** Per-request hard timeout. A stalled connection must FAIL into the retry
+ *  path — never hang a push worker forever (same lesson as the OnyxBase
+ *  2026-09-11 incident). */
+const REQUEST_TIMEOUT_MS = 60_000;
+/** Commits move real payload — give them a longer timeout. */
+const COMMIT_TIMEOUT_MS = 300_000;
+/** Bounded retries: one retry pass for transient (429/5xx/network) states. */
+const MAX_ATTEMPTS = 3;
+
+export class HfHubError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "HfHubError";
+    this.status = status;
+  }
+}
+
+export type HfCommitEncoding = "base64" | "utf-8";
+
+export interface HfCommitFileRecord {
+  path: string;
+  content: string;
+  encoding: HfCommitEncoding;
+}
+
+export interface HfCommitResult {
+  /** The commit OID returned by the Hub (proof of durable storage). */
+  oid: string;
+}
+
+export interface HfWhoami {
+  name: string;
+  type: string;
+  [k: string]: unknown;
+}
+
+export interface HfRequestOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export class HfHubClient {
+  private readonly token: string;
+  readonly repoId: string;
+
+  constructor(token: string, repoId: string) {
+    this.token = token;
+    this.repoId = repoId;
+  }
+
+  /** Canonical resolve URL for a repo path (used for downloads/HEADs). */
+  resolveUrl(path: string): string {
+    return `${HF_API_BASE}/datasets/${this.repoId}/resolve/main/${path
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+  }
+
+  // ── Low-level request helper ─────────────────────────────────────────
+
+  private async request(
+    method: "GET" | "POST" | "HEAD",
+    url: string,
+    body: string | null,
+    opts: HfRequestOptions & { accept?: string },
+  ): Promise<Response> {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const ctrl = new AbortController();
+      const timeout = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      const onOuterAbort = () => ctrl.abort();
+      opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            ...(body !== null ? { "Content-Type": "application/x-ndjson" } : {}),
+            ...(opts.accept ? { Accept: opts.accept } : {}),
+          },
+          body: body ?? undefined,
+          signal: ctrl.signal,
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw new HfHubError(
+            "Hugging Face rejected the token (401/403). Re-save a write-enabled token in Settings → API Keys.",
+            res.status,
+          );
+        }
+        // Retry ONLY on 429/5xx — a 4xx (except 401/403 above) is a real
+        // error that will not heal with retries.
+        if ((res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
+          const ra = Number(res.headers.get("retry-after"));
+          const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 30_000) : (attempt + 1) * 1500;
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        return res;
+      } catch (e) {
+        lastErr = e;
+        // Abort from the CALLER (user stop) must not be retried.
+        if (opts.signal?.aborted) throw e;
+        if (e instanceof HfHubError) throw e;
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await new Promise((r) => setTimeout(r, (attempt + 1) * 1500));
+          continue;
+        }
+      } finally {
+        clearTimeout(timeout);
+        opts.signal?.removeEventListener("abort", onOuterAbort);
+      }
+    }
+    throw new HfHubError(
+      lastErr instanceof Error ? `Hugging Face request failed: ${lastErr.message}` : "Hugging Face request failed",
+    );
+  }
+
+  // ── Account / repo management ─────────────────────────────────────────
+
+  async whoami(opts?: HfRequestOptions): Promise<HfWhoami> {
+    const res = await this.request("GET", `${HF_API_BASE}/api/whoami-v2`, null, opts ?? {});
+    if (!res.ok) throw new HfHubError(`whoami failed (${res.status})`, res.status);
+    const data = (await res.json()) as HfWhoami;
+    if (!data?.name) throw new HfHubError("whoami returned no account name — token invalid?");
+    return data;
+  }
+
+  async repoExists(opts?: HfRequestOptions): Promise<boolean> {
+    const res = await this.request("GET", `${HF_API_BASE}/api/datasets/${this.repoId}`, null, opts ?? {});
+    if (res.ok) return true;
+    if (res.status === 404) return false;
+    throw new HfHubError(`Could not check repo ${this.repoId} (${res.status})`, res.status);
+  }
+
+  /** Create the private dataset repo when it does not exist yet.
+   *  `name` = repo name WITHOUT the namespace (e.g. "onyxagent-workspace");
+   *  the namespace is always the token owner's username. Returns the full
+   *  repo id. Idempotent: an existing repo (409) is success. */
+  async ensureRepo(name: string, opts?: HfRequestOptions): Promise<string> {
+    if (await this.repoExists(opts)) return this.repoId;
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), opts?.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${HF_API_BASE}/api/repos/create`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ type: "dataset", name, private: true }),
+        signal: opts?.signal ?? ctrl.signal,
+      });
+      if (res.ok) return this.repoId;
+      if (res.status === 409) return this.repoId; // already exists
+      const text = await res.text().catch(() => "");
+      throw new HfHubError(
+        `Could not create dataset repo ${this.repoId} (${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        res.status,
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  // ── Commits ──────────────────────────────────────────────────────────
+
+  /**
+   * Multi-file commit via the Hub NDJSON API. The Hub processes the whole
+   * commit atomically: either every record lands or none do — this is what
+   * makes the final (manifest + pointer + checkpoints) commit an atomic
+   * snapshot activation.
+   */
+  async commit(
+    files: HfCommitFileRecord[],
+    opts: { summary: string; description?: string } & HfRequestOptions,
+  ): Promise<HfCommitResult> {
+    const lines: string[] = [
+      JSON.stringify({
+        key: "header",
+        value: { summary: opts.summary, ...(opts.description ? { description: opts.description } : {}) },
+      }),
+    ];
+    for (const f of files) {
+      lines.push(JSON.stringify({ key: "file", value: { path: f.path, content: f.content, encoding: f.encoding } }));
+    }
+    const res = await this.request(
+      "POST",
+      `${HF_API_BASE}/api/datasets/${this.repoId}/commit/main`,
+      lines.join("\n"),
+      { timeoutMs: COMMIT_TIMEOUT_MS, signal: opts.signal },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new HfHubError(
+        `Commit failed (${res.status})${text ? `: ${text.slice(0, 300)}` : ""} — uploaded blobs are reusable, re-running push resumes cheaply`,
+        res.status,
+      );
+    }
+    const data = (await res.json().catch(() => ({}))) as { oid?: string };
+    return { oid: data.oid ?? "" };
+  }
+
+  /** Delete repo paths in one commit (snapshot removal / GC). */
+  async deletePaths(paths: string[], opts: { summary: string } & HfRequestOptions): Promise<HfCommitResult> {
+    const lines: string[] = [
+      JSON.stringify({ key: "header", value: { summary: opts.summary } }),
+      ...paths.map((p) => JSON.stringify({ key: "deleted", value: { path: p } })),
+    ];
+    const res = await this.request(
+      "POST",
+      `${HF_API_BASE}/api/datasets/${this.repoId}/commit/main`,
+      lines.join("\n"),
+      { timeoutMs: COMMIT_TIMEOUT_MS, signal: opts.signal },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new HfHubError(`Delete commit failed (${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`, res.status);
+    }
+    const data = (await res.json().catch(() => ({}))) as { oid?: string };
+    return { oid: data.oid ?? "" };
+  }
+
+  // ── Reads ─────────────────────────────────────────────────────────────
+
+  /** Fetch + parse a JSON record; null when it does not exist yet (404). */
+  async getJson<T>(path: string, opts?: HfRequestOptions): Promise<T | null> {
+    const res = await this.request("GET", this.resolveUrl(path), null, opts ?? {});
+    if (res.status === 404) return null;
+    if (!res.ok) throw new HfHubError(`Could not read ${path} (${res.status})`, res.status);
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new HfHubError(`Corrupt JSON at ${path}`);
+    }
+  }
+
+  /** Fetch raw bytes; null when the path does not exist (404). */
+  async getBytes(path: string, opts?: HfRequestOptions): Promise<Uint8Array | null> {
+    const res = await this.request("GET", this.resolveUrl(path), null, opts ?? {});
+    if (res.status === 404) return null;
+    if (!res.ok) throw new HfHubError(`Could not download ${path} (${res.status})`, res.status);
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  /** Existence check without downloading content (blob verification). */
+  async exists(path: string, opts?: HfRequestOptions): Promise<boolean> {
+    const res = await this.request("HEAD", this.resolveUrl(path), null, opts ?? {});
+    if (res.ok) return true;
+    if (res.status === 404) return false;
+    throw new HfHubError(`HEAD ${path} failed (${res.status})`, res.status);
+  }
+}
+
+/** Default dataset repo name (without namespace) for workspace snapshots. */
+export const HF_DEFAULT_REPO_NAME = "onyxagent-workspace";

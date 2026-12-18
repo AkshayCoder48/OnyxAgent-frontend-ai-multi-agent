@@ -27,11 +27,10 @@ export type PlatformMark =
   | "e2b"
   | "pollinations"
   | "onyxbase"
+  | "huggingface"
   | "composio"
   | "langsearch"
   | "skillsmp"
-  | "cloakbrowser"
-  | "huggingface"
   | "generic";
 
 const MARKS: Record<PlatformMark, React.ReactNode> = {
@@ -128,13 +127,13 @@ const MARKS: Record<PlatformMark, React.ReactNode> = {
       <circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none" opacity="0.55" />
     </g>
   ),
-  // Hugging Face — the 🤗 hugging face: outlined head, dot eyes, smile.
+  // Hugging Face — the smiling hub.
   huggingface: (
-    <g fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="4" y="4.6" width="16" height="14.8" rx="6.2" strokeWidth="2" />
-      <circle cx="9.1" cy="11.2" r="1.15" fill="currentColor" stroke="none" />
-      <circle cx="14.9" cy="11.2" r="1.15" fill="currentColor" stroke="none" />
-      <path d="M8.9 14.9c.9.95 1.95 1.45 3.1 1.45s2.2-.5 3.1-1.45" strokeWidth="1.9" />
+    <g fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
+      <circle cx="12" cy="12" r="8.6" />
+      <circle cx="9" cy="10" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="10" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M8.4 14.2c1 1.4 2.2 2.1 3.6 2.1s2.6-.7 3.6-2.1" />
     </g>
   ),
   // Composio — the puzzle socket.
@@ -168,18 +167,6 @@ const MARKS: Record<PlatformMark, React.ReactNode> = {
       <path d="M5.2 18.6 8 15.8" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
     </g>
   ),
-  // CloakBrowser — the cloaked eye (stealth browser).
-  cloakbrowser: (
-    <g>
-      <path
-        d="M12 4.5c4.4 0 7.6 2.9 9 7.5-1.4 4.6-4.6 7.5-9 7.5s-7.6-2.9-9-7.5c1.4-4.6 4.6-7.5 9-7.5Z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-      />
-      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="2" />
-    </g>
-  ),
   generic: null,
 };
 
@@ -194,14 +181,13 @@ export function resolvePlatformMark(name: string | null | undefined): PlatformMa
   if (n.includes("gemini") || n.includes("google")) return "gemini";
   if (n.includes("groq")) return "groq";
   if (n.includes("mistral") || n.includes("mixtral")) return "mistral";
-  if (n.includes("cloak")) return "cloakbrowser";
-  if (n.includes("huggingface") || n.includes("hugging face") || n.includes("hub")) return "huggingface";
   if (n.includes("deepseek")) return "deepseek";
   if (n.includes("xai") || n.includes("grok")) return "xai";
   if (n.includes("openrouter")) return "openrouter";
   if (n.includes("e2b") || n.includes("sandbox")) return "e2b";
   if (n.includes("pollinations")) return "pollinations";
   if (n.includes("onyxbase")) return "onyxbase";
+  if (n.includes("huggingface") || n.includes("hugging face")) return "huggingface";
   if (n.includes("composio")) return "composio";
   if (n.includes("langsearch") || n.includes("langsearch")) return "langsearch";
   if (n.includes("skillsmp") || n.includes("skills mp")) return "skillsmp";

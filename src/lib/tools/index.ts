@@ -51,6 +51,7 @@ import "./composio_tools";
 import "./uploaded_files";
 import "./media_generation";
 import "./sandbox_schedule";
+import "./workspace_sync";
 import "./consolidated";
 
 export {};

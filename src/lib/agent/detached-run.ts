@@ -656,6 +656,17 @@ export async function stopDetachedRun(
   } catch {
     // best-effort — the runner may already be gone
   }
+  // AUTO-PERSIST (PRD §8.3): a user Stop on a live detached run settles
+  // OUTSIDE executionHub.finishExecution — push the final workspace state
+  // here immediately, not "whenever the next AI response happens".
+  void import("@/lib/hf/auto-persist").then(({ finalizeWorkspaceCheckpoint }) =>
+    finalizeWorkspaceCheckpoint({
+      userId,
+      conversationId,
+      source: "auto",
+      reason: "detached:user_stop",
+    }),
+  );
   const now = Date.now();
   store.patchRun(conversationId, { status: "stopped", error: null });
   const row = await getDetachedRunForConversation(userId, conversationId);

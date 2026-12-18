@@ -64,6 +64,7 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   image_search: rule("Ran", "Image Search", "Image Searches"),
   video_search: rule("Ran", "Video Search", "Video Searches"),
   web_fetch: rule("Fetched", "Page"),
+  use_browser: rule("Browsed", "Page"),
   inspect_elements: rule("Inspected", "Page"),
   bypass_cloudflare: rule("Bypassed", "Cloudflare Check"),
   solve_captcha: rule("Solved", "Captcha"),
@@ -72,8 +73,8 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   code_web_session: rule("Ran", "Web Session"),
 
   // Code exec & app building
-  run_python: rule("Ran", "Python Code Execution", "Python Code Executions"),
-  run_terminal: rule("Ran", "Code Execution", "Code Executions"),
+  run_python: rule("Ran", "Python Script", "Python Scripts"),
+  run_terminal: rule("Ran", "Command"),
   webcmd: rule("Ran", "Command"),
   create_app: rule("Created", "App"),
   run_build: rule("Ran", "Build"),
@@ -100,7 +101,6 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   list_subagents: rule("Listed", "Subagent"),
   set_subagent_config: rule("Configured", "Subagent"),
   query_subagent: rule("Messaged", "Subagent"),
-  poll_subagent: rule("Polled", "Subagent"),
   steer_subagent: rule("Steered", "Subagent"),
   complete_subagent: rule("Completed", "Subagent"),
   cancel_subagent: rule("Cancelled", "Subagent"),
@@ -128,17 +128,9 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
 
   // Workspace
   analyze_workspace: rule("Analyzed", "Workspace"),
-  list_skill: rule("Listed", "Skill"),
   security_audit: rule("Ran", "Security Audit", "Security Audits"),
-  push_workspace: rule("Synced", "Workspace"),
-  retrieve_workspace: rule("Synced", "Workspace"),
-
-  // Local media toolkit (PRD §2) — labels describe the ACTUAL operation
-  // (never generic "PROCESS"); on_done counts come from the stack roll-up.
-  local_ocr: rule("Extracted text from", "Image", "Images"),
-  video_to_frames: rule("Extracted frames from", "Video", "Videos"),
-  video_tools: rule("Processed", "Video"),
-  image_tools: rule("Processed", "Image"),
+  push_workspace: rule("Checkpointed", "Workspace"),
+  retrieve_workspace: rule("Restored", "Workspace"),
   env_get: rule("Read", "Env Var", "Env Vars"),
   env_set: rule("Set", "Env Var", "Env Vars"),
   env_list: rule("Listed", "Env Var", "Env Vars"),
@@ -178,9 +170,18 @@ const ACTION_RULES: Readonly<Record<string, Readonly<Record<string, SummaryRule>
     clear: rule("Cleared", "Todo List", "Todo Lists"),
     list: rule("Listed", "Todo"),
   },
+  knowledge_base: {
+    search: rule("Searched", "Document"),
+    get: rule("Read", "Document"),
+    save: rule("Saved", "Document"),
+    update: rule("Updated", "Document"),
+    delete: rule("Deleted", "Document"),
+    list: rule("Listed", "Document"),
+  },
 };
 
 const TODO_RULE = rule("Updated", "Todo");
+const KB_RULE = rule("Updated", "Document");
 
 /**
  * Mirror of the manage_todo handler's payload inference (see

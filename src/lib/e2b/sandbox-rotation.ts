@@ -252,6 +252,27 @@ async function performRotation(
   envVars?: Record<string, string>,
 ): Promise<void> {
   try {
+    // AUTO-PERSIST (Workspace Persistence PRD §8.1, planned sandbox
+    // replacement): while IDLE, fire a final cloud checkpoint before the
+    // old sandbox is backed up + killed. During an active run we skip — the
+    // server-side rotation backup carries the files into the replacement
+    // sandbox and finishExecution pushes at the run's end (a mid-run cloud
+    // push could capture a torn state). Fire-and-forget: rotation must
+    // never block (or fail) on the cloud push.
+    try {
+      const { isAiWorking } = await import("@/lib/hf/workspace-lease");
+      if (!(await isAiWorking())) {
+        void import("@/lib/hf/auto-persist").then(({ finalizeWorkspaceCheckpoint }) =>
+          finalizeWorkspaceCheckpoint({
+            conversationId: t.conversationId,
+            source: "auto",
+            reason: "sandbox_rotation",
+          }),
+        );
+      }
+    } catch {
+      /* cloud push never blocks rotation */
+    }
     // The CURRENT sandbox id — the server uses it (as a fallback to its own
     // cache) to back up + replace exactly this sandbox. localStorage is the
     // primary source; the in-memory E2BClient's id is the fallback for when

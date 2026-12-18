@@ -1806,6 +1806,17 @@ export interface UserSettings {
    *  `extra.onyxbase_last_synced`. Legacy: stamped by the removed
    *  agent-side sync tools; nothing updates this field anymore. */
   onyxbase_last_synced?: string | null;
+  /** Whether a Hugging Face token is stored (encrypted under
+   *  `extra.hf_token_encrypted`). Powers the durable filesystem snapshots
+   *  (Workspace Persistence PRD §5 — HF is the ONLY filesystem backend). */
+  hf_token_present?: boolean;
+  /** Dataset repo id for workspace snapshots (e.g. "user/onyxagent-workspace"),
+   *  stored plain under `extra.hf_repo` (not a secret). Empty = default
+   *  `<username>/onyxagent-workspace`, created private on first use. */
+  hf_repo?: string;
+  /** ISO timestamp of the last successful workspace snapshot push — stored
+   *  under `extra.hf_last_pushed` (stamped by the auto-persist lifecycle). */
+  hf_last_pushed?: string | null;
   /** Whether a Composio API key is stored (encrypted under
    *  `extra.composio_api_key_encrypted`). Powers the external-app
    *  integrations (platform catalog, OAuth connections, agent tools). */
@@ -1898,6 +1909,10 @@ export const settingsService = {
       })(),
       onyxbase_workspace_id: ONYXBASE_WORKSPACE_ID,
       onyxbase_last_synced: (row.extra?.onyxbase_last_synced as string | null | undefined) ?? null,
+      // Hugging Face workspace snapshots (BYOK).
+      hf_token_present: !!row.extra?.hf_token_encrypted,
+      hf_repo: (row.extra?.hf_repo as string | undefined) ?? "",
+      hf_last_pushed: (row.extra?.hf_last_pushed as string | null | undefined) ?? null,
       composio_api_key_present: !!row.extra?.composio_api_key_encrypted,
       composio_session_id: (row.extra?.composio_session_id as string | null | undefined) ?? null,
       pollinations_connected: !!row.extra?.pollinations_api_key_encrypted,
@@ -1941,6 +1956,14 @@ export const settingsService = {
     }
     if (patch.onyxbase_last_synced !== undefined) {
       update.extra = { ...(update.extra ?? row.extra ?? {}), onyxbase_last_synced: patch.onyxbase_last_synced };
+    }
+    // Hugging Face workspace snapshot config (repo id + last-pushed stamp;
+    // the token itself goes through setHfToken for vault encryption).
+    if (patch.hf_repo !== undefined) {
+      update.extra = { ...(update.extra ?? row.extra ?? {}), hf_repo: patch.hf_repo };
+    }
+    if (patch.hf_last_pushed !== undefined) {
+      update.extra = { ...(update.extra ?? row.extra ?? {}), hf_last_pushed: patch.hf_last_pushed };
     }
     // Composio session id (plain, not a secret — authorizes nothing without
     // the vault-encrypted API key).
@@ -2267,6 +2290,42 @@ export const settingsService = {
     const row = await db.user_settings.where("user_id").equals(userId).first();
     if (!row) return null;
     const encrypted = row.extra?.onyxbase_api_key_encrypted;
+    if (typeof encrypted !== "string" || !encrypted) return null;
+    try {
+      if (!isVaultUnlocked()) {
+        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+        await restoreVaultFromSession();
+      }
+      return await vaultDecrypt(encrypted);
+    } catch {
+      return null;
+    }
+  },
+
+  /** Store (or clear, when key is null) the Hugging Face token, encrypted
+   *  with the user's vault key. Stored under `extra.hf_token_encrypted`
+   *  (same pattern as the OnyxBase key). */
+  async setHfToken(userId: string, token: string | null): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    if (!row) throw new Error("Could not initialize user settings");
+    if (token && !isVaultUnlocked()) {
+      const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+      await restoreVaultFromSession();
+    }
+    const encrypted = token ? await vaultEncrypt(token) : null;
+    const extra = { ...(row.extra ?? {}), hf_token_encrypted: encrypted };
+    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+  },
+
+  /** Decrypt + return the Hugging Face token, or null when unconfigured. */
+  async getDecryptedHfToken(userId: string): Promise<string | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) return null;
+    const encrypted = row.extra?.hf_token_encrypted;
     if (typeof encrypted !== "string" || !encrypted) return null;
     try {
       if (!isVaultUnlocked()) {

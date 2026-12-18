@@ -101,6 +101,10 @@ export function useSettings() {
     mutationFn: async (key: string | null) => settingsService.setComposioApiKey(userId!, key),
     onSuccess: () => qc.invalidateQueries({ queryKey: detailKey }),
   });
+  const setHfTokenM = useMutation({
+    mutationFn: async (token: string | null) => settingsService.setHfToken(userId!, token),
+    onSuccess: () => qc.invalidateQueries({ queryKey: detailKey }),
+  });
   return {
     settings: query.data ?? null,
     loading: query.isLoading,
@@ -110,6 +114,7 @@ export function useSettings() {
     setSandboxKey: setE2BKeyM.mutateAsync,
     setOnyxBaseApiKey: setOnyxBaseKeyM.mutateAsync,
     setComposioApiKey: setComposioKeyM.mutateAsync,
+    setHfToken: setHfTokenM.mutateAsync,
   };
 }
 
