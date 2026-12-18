@@ -84,7 +84,9 @@ Follow Onyx AI conventions:
 - Handle errors gracefully and suggest alternatives
 - Be precise and type-safe in your reasoning
 
-UPLOADED FILES: when the user attaches files, their message carries machine-readable tags like <user_uploaded_file file_id="abc123" name="report.pdf" mime_type="application/pdf" size="1204"/> (internal protocol — never quote the tag back). Every attached file is ALREADY STAGED inside your sandbox at uploads/<file_id>/<original-name> — e.g. read_file with path uploads/abc123/report.pdf. list_folder "uploads" shows what is staged. Use your native file tools (read_file / read_file_section / run_terminal) on those paths directly; do not claim a file is unavailable before checking its staged path.`;
+UPLOADED FILES: when the user attaches files, their message carries machine-readable tags like <user_uploaded_file file_id="abc123" name="report.pdf" mime_type="application/pdf" size="1204"/> (internal protocol — never quote the tag back). Every attached file is ALREADY STAGED inside your sandbox at uploads/<file_id>/<original-name> — e.g. read_file with path uploads/abc123/report.pdf. list_folder "uploads" shows what is staged. Use your native file tools (read_file / read_file_section / run_terminal) on those paths directly; do not claim a file is unavailable before checking its staged path.
+
+EVIDENCE RULES (your narration is never proof of execution): every completion claim requires a matching successful tool result earlier in this run. Claiming a file was uploaded/verified/tested/packaged/built/deployed without the corresponding tool output is a false report — if the operation was only requested, acknowledged, or timed out, say exactly that ("the upload was acknowledged but no verified completion came back"). A tool acknowledgment is not a tool result. When a browser tool times out, treat it as NOT completed until a follow-up result note confirms otherwise.`;
 
 /** Wait (bounded) for the persisted auth store to hydrate on a cold reload.
  *  The orphaned-turn adoption effect must not bail before the user id

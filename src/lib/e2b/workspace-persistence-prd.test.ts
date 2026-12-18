@@ -436,7 +436,11 @@ describe("Snapshot listing / observability (Settings status, PRD §16)", () => {
           exitCode: 0,
           stdout: JSON.stringify({
             fileCount: paths.length,
-            files: paths.map((p) => ({ path: p, size: 10, mtimeMs: 0 })),
+            files: paths.map((p, i) => ({
+              path: p, size: 10, mtimeMs: 0,
+              // v2 (blobs) manifest: every entry carries a sha256.
+              sha256: `${p}#${i}`.padEnd(64, "0").slice(0, 64),
+            })),
             oversized: [],
             totalBytes: paths.length * 10,
             maxBytes: 100_000_000,
@@ -444,7 +448,8 @@ describe("Snapshot listing / observability (Settings status, PRD §16)", () => {
           stderr: "",
         }),
       },
-      files: { read: async () => archive },
+      // v2: per-file reads — only CHANGED files' bytes are requested.
+      files: { read: async (p: string) => new Uint8Array([...archive, p.length]) },
     } as unknown as Parameters<typeof backupSandboxWorkspace>[0];
   }
 
@@ -506,7 +511,11 @@ describe("Wipe guard + post-job auto-persistence (PRD §§7.1-8.2)", () => {
           exitCode: 0,
           stdout: JSON.stringify({
             fileCount: paths.length,
-            files: paths.map((p) => ({ path: p, size: 10, mtimeMs: 0 })),
+            files: paths.map((p, i) => ({
+              path: p, size: 10, mtimeMs: 0,
+              // v2 (blobs) manifest: every entry carries a sha256.
+              sha256: `${p}#${i}`.padEnd(64, "0").slice(0, 64),
+            })),
             oversized: [],
             totalBytes: paths.length * 10,
             maxBytes: 100_000_000,
@@ -514,7 +523,8 @@ describe("Wipe guard + post-job auto-persistence (PRD §§7.1-8.2)", () => {
           stderr: "",
         }),
       },
-      files: { read: async () => archive },
+      // v2: per-file reads — only CHANGED files' bytes are requested.
+      files: { read: async (p: string) => new Uint8Array([...archive, p.length]) },
     } as unknown as Parameters<typeof backupSandboxWorkspace>[0];
   }
 

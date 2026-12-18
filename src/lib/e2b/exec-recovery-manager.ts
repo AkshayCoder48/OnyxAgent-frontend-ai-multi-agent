@@ -715,7 +715,13 @@ async function probeRunnerAlive(sandbox: Sandbox, dir: string): Promise<boolean>
     );
     return (probe.stdout ?? "").trim() === "1";
   } catch {
-    return false;
+    // FAIL-OPEN (AI Runner Reliability PRD §8.4): a probe that could NOT
+    // run (envd busy under a heavy tool, connect flakiness) must never be
+    // classified as "runner dead" — the old `return false` spawned
+    // DUPLICATE runners on the same exec dir. Absence of evidence is not
+    // evidence of death: treat an errored probe as alive and let the
+    // pgrep-verified idempotent-launch guard handle the true-dead case.
+    return true;
   }
 }
 
@@ -764,22 +770,58 @@ async function hydrateAndLaunchInSandbox(opts: {
   await extendSandboxWindow(sandbox);
   await sandbox.files.makeDir(dir).catch(() => {});
 
-  // Restore mirrored execution state files (only write what we have)
-  const writes: Promise<unknown>[] = [];
-  if (bundle.checkpoint) {
-    writes.push(sandbox.files.write(`${dir}/checkpoint.json`, JSON.stringify(bundle.checkpoint)));
-  }
-  if (Array.isArray(bundle.history) && bundle.history.length > 0) {
-    writes.push(sandbox.files.write(`${dir}/history.json`, JSON.stringify(bundle.history)));
-  }
-  if (bundle.toolLedger) {
-    writes.push(sandbox.files.write(`${dir}/tool_ledger.json`, JSON.stringify(bundle.toolLedger)));
-  }
-  if (bundle.eventsJsonl) {
-    writes.push(sandbox.files.write(`${dir}/events.jsonl`, bundle.eventsJsonl));
+  // FRESHNESS GUARD (Handoff Consistency, PRD §7.1 — the "stale handoff"
+  // corruption): the mirror only advances while a stream is open; the
+  // sandbox's OWN state files are the live truth. When the sandbox state
+  // is NEWER than the mirror bundle (same-sandbox relaunch after the tab
+  // closed, or a mirror that lagged a busy runner), DO NOT overwrite it —
+  // the old behavior replayed an older checkpoint and re-executed tools
+  // the (overwritten) ledger no longer knew about.
+  let hydrateState = true;
+  let prevMeta = bundle.meta ?? {};
+  try {
+    const liveCkpt = await readSandboxJson(sandbox, `${dir}/checkpoint.json`);
+    const liveMeta = await readSandboxJson(sandbox, `${dir}/meta.json`);
+    const stampOf = (raw: Record<string, unknown> | null) =>
+      Number(extractCheckpointPayload(raw)?.saved_at ?? 0);
+    const liveCkptStamp = stampOf(liveCkpt);
+    const bundleCkptStamp = stampOf(bundle.checkpoint ?? null);
+    const liveMetaStamp = Number(liveMeta?.updated_at ?? 0);
+    const bundleMetaStamp = Number((bundle.meta as Record<string, unknown> | undefined)?.updated_at ?? 0);
+    const sandboxIsFresher =
+      (liveCkpt !== null && (bundle.checkpoint === undefined || liveCkptStamp > bundleCkptStamp + 500)) ||
+      (liveMeta !== null && liveMetaStamp > bundleMetaStamp + 5_000);
+    if (sandboxIsFresher) {
+      hydrateState = false;
+      if (liveMeta) prevMeta = liveMeta;
+      diagnostics.recordOrchestration(executionId, "recovery.fresher_sandbox_state_kept", sandbox.sandboxId, {
+        liveCkptStamp,
+        bundleCkptStamp,
+        liveMetaStamp,
+        bundleMetaStamp,
+      });
+    }
+  } catch {
+    // Unreadable sandbox state → hydrate from the mirror as before.
   }
 
-  const prevMeta = bundle.meta ?? {};
+  // Restore mirrored execution state files (only when the mirror is NOT
+  // stale relative to the sandbox — see the freshness guard above)
+  const writes: Promise<unknown>[] = [];
+  if (hydrateState) {
+    if (bundle.checkpoint) {
+      writes.push(sandbox.files.write(`${dir}/checkpoint.json`, JSON.stringify(bundle.checkpoint)));
+    }
+    if (Array.isArray(bundle.history) && bundle.history.length > 0) {
+      writes.push(sandbox.files.write(`${dir}/history.json`, JSON.stringify(bundle.history)));
+    }
+    if (bundle.toolLedger) {
+      writes.push(sandbox.files.write(`${dir}/tool_ledger.json`, JSON.stringify(bundle.toolLedger)));
+    }
+    if (bundle.eventsJsonl) {
+      writes.push(sandbox.files.write(`${dir}/events.jsonl`, bundle.eventsJsonl));
+    }
+  }
   const nextFence = (typeof prevMeta.fencing_token === "number" ? prevMeta.fencing_token : 0) + 1;
   const resumedMeta = {
     ...prevMeta,

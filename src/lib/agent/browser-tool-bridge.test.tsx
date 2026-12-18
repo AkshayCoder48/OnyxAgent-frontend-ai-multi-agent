@@ -77,15 +77,22 @@ describe("handleBrowserToolCall — the bridge executor protocol", () => {
     expect(String(result!.body.args.content)).toContain("bridge-probe-done");
   });
 
-  it("DEDUPES a replayed event (same eventSeq) — the handler never runs twice", async () => {
+  it("DEDUPES a replayed event (same eventSeq) — handler runs ONCE, the replay re-delivers the CACHED result", async () => {
     await handleBrowserToolCall(makeCall());
     await handleBrowserToolCall(makeCall()); // the reload replay
 
-    // The handler executed exactly once — the ack may repeat (harmless
-    // liveness), but a second RESULT never lands.
+    // The handler executed exactly once — no duplicate browser side
+    // effects. The ack may repeat (harmless liveness).
     expect(handler).toHaveBeenCalledTimes(1);
-    const results = writtenPaths().filter((p) => p.endsWith(".res.json"));
-    expect(results).toHaveLength(1);
+    const results = calls.filter((c) => c.path?.endsWith(".res.json"));
+    // Tool Result Delivery PRD §5.4: the replay RE-DELIVERS the cached
+    // result — a still-waiting runner gets the real answer, never the
+    // old silent no-op (ack landed, no result ever written).
+    expect(results).toHaveLength(2);
+    const first = String((results[0].body.args as { content?: string }).content);
+    const second = String((results[1].body.args as { content?: string }).content);
+    expect(first).toContain("bridge-probe-done");
+    expect(second).toBe(first); // identical payload — cached, not re-executed
   });
 
   it("a DISTINCT eventSeq is a NEW call — it executes again", async () => {

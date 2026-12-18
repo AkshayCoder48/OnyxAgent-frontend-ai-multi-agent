@@ -1012,7 +1012,7 @@ def monitor_chat_execs():
         started = int((meta.get("state_ts") or {}).get("running")
                       or meta.get("created_at") or now_ms())
         if EXEC_TIMEOUT_MS > 0 and now_ms() - started > EXEC_TIMEOUT_MS:
-            cancel_path = exec_dir + "/cancel.flag"
+            cancel_path = exec_dir + "/cancel"  # the runner watches <dir>/cancel (the old ".flag" name was invisible to it)
             if not os.path.exists(cancel_path):
                 try:
                     open(cancel_path, "w").close()
@@ -1041,7 +1041,7 @@ def monitor_chat_execs():
             seq_seen = int(meta.get("stuck_event_seq") or -1)
             if seq_now == seq_seen:
                 if now_ms() - last_move > EXEC_STUCK_MS:
-                    cancel_path = exec_dir + "/cancel.flag"
+                    cancel_path = exec_dir + "/cancel"  # the runner watches <dir>/cancel (the old ".flag" name was invisible to it)
                     if not os.path.exists(cancel_path):
                         try:
                             open(cancel_path, "w").close()

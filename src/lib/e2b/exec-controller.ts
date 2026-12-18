@@ -406,6 +406,7 @@ export async function execGet(
   // Liveness evidence: heartbeat freshness (the runner rewrites meta every
   // 10s) + the process probe.
   let runnerAlive = false;
+  let probeFailed = false;
   try {
     const probe = await sandbox.commands.run(
       `pgrep -f "[h]eadless_runner.py ${dir}/run" >/dev/null 2>&1 && echo 1 || echo 0`,
@@ -413,7 +414,16 @@ export async function execGet(
     );
     runnerAlive = (probe.stdout ?? "").trim() === "1";
   } catch {
-    // best-effort
+    // FAIL-OPEN (AI Runner Reliability PRD §8.4): a probe that could NOT
+    // run must never classify a live runner as dead (duplicate-runner
+    // races). Fall back to the heartbeat evidence below.
+    probeFailed = true;
+  }
+  if (probeFailed) {
+    const heartbeatAgeFallback =
+      typeof meta?.heartbeat_at === "number" ? Date.now() - meta.heartbeat_at : null;
+    // A fresh heartbeat is independent evidence of a live runner.
+    runnerAlive = heartbeatAgeFallback !== null && heartbeatAgeFallback <= 60_000;
   }
   const heartbeatAgeMs =
     typeof meta?.heartbeat_at === "number" ? Date.now() - meta.heartbeat_at : null;

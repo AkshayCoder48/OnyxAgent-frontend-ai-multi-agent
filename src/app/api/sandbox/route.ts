@@ -41,6 +41,7 @@ import {
   resolveConfiguredBackupAdapter,
   restoreSandboxWorkspace,
   sanitizeWorkspaceKey,
+  scheduleSnapshotGcIfDue,
   type BackupTrigger,
 } from "@/lib/e2b/workspace-backup";
 import {
@@ -4153,6 +4154,17 @@ export async function POST(req: NextRequest) {
           // Wipe-guard escape hatch (explicit deliberate wipe only).
           allowEmpty: args.allowEmpty === true,
         });
+        if (result.ok) {
+          // Throttled snapshot recycling after a successful push.
+          try {
+            scheduleSnapshotGcIfDue(resolveConfiguredBackupAdapter(), workspaceKey);
+          } catch {
+            // best-effort
+          }
+        }
+        if (typeof args.reason === "string" && args.reason.trim()) {
+          console.log(`[backup_snapshot] ${workspaceKey} (${trigger}): ${args.reason.trim().slice(0, 200)}`);
+        }
         return NextResponse.json(result);
       }
 

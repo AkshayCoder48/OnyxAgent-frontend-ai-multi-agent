@@ -129,7 +129,7 @@ async function pushSkillsSidecar(
 
 registerTool(
   "push_workspace",
-  `Persist the COMPLETE current workspace to durable storage as a verified, immutable snapshot, and make it the active one (the previous snapshot stays in history for recovery). Runs through the same engine as automatic checkpointing — this is an EXPLICIT, immediate push for important changes. The push is a FULL REPLACEMENT: files deleted locally stay deleted after any restore; a snapshot only becomes active after its archive and manifest are verified and the pointer updates atomically. Unchanged workspaces are detected by content hashing and cost nothing (noOp). WIPE GUARD: if the workspace is EMPTY while the active snapshot holds files, the push is REFUSED (wipedWorkspace=true) — call retrieve_workspace to restore instead; pass allow_empty=true ONLY when the user explicitly confirms a deliberate wipe. WHEN TO CALL: after substantial milestones, important file operations, project restructuring, or generated outputs when immediate durability matters. Automatic persistence also snapshots after every completed job — this tool supplements it, it does not replace it.`,
+  `Persist the current workspace to durable storage as a verified, immutable snapshot, and make it the active one (the previous snapshot stays in history for recovery; old snapshots are recycled automatically). Runs through the same engine as automatic checkpointing — this is an EXPLICIT, immediate push for important changes. INCREMENTAL: only files that changed since the last snapshot are uploaded (content-hash dedup) — a normal push takes seconds, not minutes. The push is a FULL LOGICAL REPLACEMENT: files deleted locally stay deleted after any restore. Unchanged workspaces are detected by content hashing and cost nothing (noOp). WIPE GUARD: if the workspace is EMPTY while the active snapshot holds files, the push is REFUSED (wipedWorkspace=true) — call retrieve_workspace to restore instead; pass allow_empty=true ONLY when the user explicitly confirms a deliberate wipe. WHEN TO CALL: after substantial milestones, important file operations, project restructuring, or generated outputs when immediate durability matters. Automatic persistence also snapshots after every completed job — this tool supplements it, it does not replace it.`,
   {
     type: "object",
     properties: {
@@ -160,6 +160,9 @@ registerTool(
       const { status, data } = await callSandboxEngine<PushEngineResult>(sbx, "backup_snapshot", {
         trigger: "manual",
         ...(args.allow_empty === true ? { allowEmpty: true } : {}),
+        ...(typeof args.reason === "string" && args.reason.trim()
+          ? { reason: args.reason.trim().slice(0, 200) }
+          : {}),
       });
       if (status >= 400) {
         return {

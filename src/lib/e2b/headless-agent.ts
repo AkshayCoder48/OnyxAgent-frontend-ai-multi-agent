@@ -1731,6 +1731,82 @@ def cleanup_stale_bridge_files(max_age_seconds=900):
     except Exception:
         pass
 
+BRIDGE_PENDING_PATH = BRIDGE_DIR + "/pending.json"
+
+def _record_pending_bridge_call(token, name, call_id, deadline):
+    """TOOL RESULT DELIVERY (PRD §5.5): a bridge call timed out, but the
+    browser tab may STILL write its result later. Track the token; the next
+    round's reap_late_bridge_results delivers the real outcome to the
+    model instead of losing it."""
+    try:
+        pending = read_json(BRIDGE_PENDING_PATH, [])
+        if not isinstance(pending, list):
+            pending = []
+        pending.append({
+            "token": token, "name": name, "call_id": call_id,
+            "at": int(now() * 1000), "deadline": int(deadline * 1000),
+        })
+        write_json(BRIDGE_PENDING_PATH, pending)
+    except Exception:
+        pass
+
+def _clear_pending_bridge_call(token):
+    try:
+        pending = read_json(BRIDGE_PENDING_PATH, [])
+        if isinstance(pending, list):
+            pending = [p for p in pending
+                       if not (isinstance(p, dict) and p.get("token") == token)]
+            write_json(BRIDGE_PENDING_PATH, pending)
+    except Exception:
+        pass
+
+def reap_late_bridge_results(messages):
+    """Called at the START of every round: deliver any bridge result that
+    arrived AFTER its deadline. The model gets the REAL outcome as an
+    explicit follow-up note — never a fabricated one (PRD §5.4-5.5)."""
+    try:
+        pending = read_json(BRIDGE_PENDING_PATH, [])
+        if not isinstance(pending, list) or not pending:
+            return
+        still_pending = []
+        for p in pending:
+            if not isinstance(p, dict):
+                continue
+            token = str(p.get("token") or "")
+            name = str(p.get("name") or "?")
+            call_id = str(p.get("call_id") or "?")
+            res_path = os.path.join(BRIDGE_DIR, token + ".res.json") if token else ""
+            payload = read_json(res_path, None) if res_path else None
+            if isinstance(payload, dict) and isinstance(payload.get("ok"), bool):
+                if payload.get("ok"):
+                    result = payload.get("result")
+                    body = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                else:
+                    body = "error: " + str(payload.get("error") or "the browser tool call failed")
+                emit_event("bridge.result_late", {
+                    "tool": name, "call_id": call_id, "ok": bool(payload.get("ok")),
+                })
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[EXECUTION SYSTEM] A late result arrived for the earlier bridge tool '%s' (call %s) "
+                        "that had timed out. The REAL outcome was: %s"
+                        % (name, call_id, body[:8000])
+                    ),
+                })
+                try:
+                    os.remove(res_path)
+                except OSError:
+                    pass
+            elif int(now() * 1000) > int(p.get("deadline") or 0) + 900_000:
+                # Way past any useful window — drop the tracking entry.
+                continue
+            else:
+                still_pending.append(p)
+        write_json(BRIDGE_PENDING_PATH, still_pending)
+    except Exception:
+        pass
+
 def _bridge_token(call_id, name, scope_seq=None):
     prefix = str(EXEC_ID or RUN_ID or "").strip()
     parts = []
@@ -1792,6 +1868,11 @@ def tool_bridge(name, call_args, call_id):
     ack_path = os.path.join(BRIDGE_DIR, token + ".ack.json")
     started = now()
     deadline = started + BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)
+    # TIMED-OUT calls keep their .res.json slot open: the browser tab may
+    # STILL deliver the real result after the deadline, and the next round's
+    # reap_late_bridge_results delivers it to the model (the old code
+    # deleted the file in its finally block, permanently destroying late results).
+    timed_out = False
     try:
         write_json(req_path, {
             "call_id": call_id,
@@ -1822,8 +1903,10 @@ def tool_bridge(name, call_args, call_id):
                 return "error: unreadable bridge result for " + name
             t = now()
             if t >= deadline:
+                timed_out = True
+                _record_pending_bridge_call(token, name, call_id, deadline)
                 return ((
-                    "error: the browser bridge timed out after %ds after acking (the browser tab received the call but did not write a result back). Retry or continue with another approach."
+                    "error: the browser bridge timed out after %ds after acking (the browser tab received the call but did not write a result back). A late result, if the browser delivers one, will be reported to you in a follow-up note. Retry or continue with another approach."
                     if acked else
                     "error: the browser bridge timed out after %ds with no result — no open app session answered this call. Open the app and retry, or continue with another approach."
                 ) % int(BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)))
@@ -1835,11 +1918,21 @@ def tool_bridge(name, call_args, call_id):
                             " continue with another approach." % BRIDGE_ACK_FASTFAIL)
             time.sleep(0.5 if (t - started) < 10 else 1.5)
     finally:
-        for path in (req_path, res_path, ack_path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        if timed_out:
+            # Keep .res.json open for the late delivery; the stale-file
+            # cleanup (900s) is the final safety net.
+            for path in (req_path, ack_path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        else:
+            for path in (req_path, res_path, ack_path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            _clear_pending_bridge_call(token)
 
 TOOL_HANDLERS = {
     "run_terminal": tool_run_terminal,
@@ -3444,7 +3537,8 @@ def main():
             "12. Research unfamiliar failures (official docs, GitHub issues) and APPLY the fix — research ends in an attempted solution, not a list.\n"
             "13. Build temporary workarounds when needed (scripts, harnesses, clients) — validated, cleaned up, and only when fixing the existing path is impractical.\n"
             "14. No permission-seeking for ordinary reversible work (sandbox installs, temp scripts, restarting your own browser, diagnostics) — do it. Ask only for money, production changes, data deletion, permission changes, or irreversible actions, naming the specific blocker.\n"
-            "15. Forbidden passive exits: 'not available' (before investigating why), 'I'll use the default' (before trying the requested method), 'cannot execute' (undiagnosed), 'package missing' (before installing), 'environment unsupported' (before checking), 'would you like me to try another approach?' (try the best safe alternative yourself), 'I don't know the payload' (capture the real requests and find out)."
+            "15. Forbidden passive exits: 'not available' (before investigating why), 'I'll use the default' (before trying the requested method), 'cannot execute' (undiagnosed), 'package missing' (before installing), 'environment unsupported' (before checking), 'would you like me to try another approach?' (try the best safe alternative yourself), 'I don't know the payload' (capture the real requests and find out).\n"
+            "16. Claim requires evidence: a final answer that says a file was uploaded/verified/tested/packaged/deployed/built requires the corresponding SUCCESSFUL tool result earlier in this run. If the operation was only requested, acknowledged, or timed out, say exactly that (e.g. 'the upload was acknowledged but I did not receive a verified completion') — never claim success without the tool output."
         )
         if messages and messages[0].get("role") == "system":
             messages[0]["content"] = _EXECUTION_RULES + "\n\n" + str(messages[0].get("content") or "")
@@ -3489,6 +3583,10 @@ def main():
             break
         PROOF["round"] = round_no
         emit_event("round.started", {"round": round_no, "total_rounds": total_rounds, "resumed": resumed_run})
+        # Deliver any LATE bridge results (timed-out browser calls that
+        # eventually wrote their result) BEFORE this round's LLM request —
+        # the model proceeds with the real outcome in context.
+        reap_late_bridge_results(messages)
         if round_no > 1:
             emit_event("provider.continuation_started", {
                 "round": round_no,
@@ -3667,6 +3765,13 @@ def main():
         })
         final_text = messages[-1]["content"]
         write_json(HISTORY_PATH, messages)
+        # NO SILENT STOPS (PRD §8.3): the round-budget stop reason is
+        # PERSISTED on the terminal record — it used to be discarded, so
+        # the run looked like a clean completion mid-task.
+        set_meta_state("completed", "round_budget_exhausted")
+        write_meta("completed", stage="round_budget_exhausted",
+                   rounds=round_no, total_rounds=total_rounds,
+                   stop_reason="MAX_ITERATIONS_REACHED")
 
     if DEGRADED and final_text and messages and messages[-1].get("role") == "assistant":
         note = ("\n\n_(Background-run note: the model gateway rejected tool calls for this"
@@ -3693,7 +3798,9 @@ def main():
                tool_count=sum(1 for m in messages if m.get("role") == "tool"))
     write_result("completed", final_text=final_text,
                  degraded=DEGRADED, model=str(cfg.get("model") or ""),
-                 rounds=round_no, error_code=None, error=None,
+                 rounds=round_no,
+                 error_code=failure_code, error=None,
+                 stop_reason=("MAX_ITERATIONS_REACHED" if failure_code == "round_budget" else None),
                  tool_count=sum(1 for m in messages if m.get("role") == "tool"),
                  message_count=len(messages))
     log("run %s completed after %d messages" % (RUN_ID, len(messages)))
@@ -3709,8 +3816,25 @@ if __name__ == "__main__":
         sys.exit(130)
     except Exception as fatal:
         stop_heartbeat()
+        # NO SILENT STOPS (PRD §8.3): a fatal exception used to write
+        # status.json only — the exec meta stayed "running" forever with a
+        # stale heartbeat and NO recorded reason. Write the terminal state
+        # + result record with an explicit stop reason (best-effort: path
+        # setup may itself have failed).
         try:
             write_status("failed", stage="error", error=str(fatal), finished=True)
+        except Exception:
+            pass
+        try:
+            write_meta("failed", stage="error", error=str(fatal),
+                       error_code="UNKNOWN_EXECUTION_FAILURE",
+                       stop_reason="RUNNER_CRASHED")
+        except Exception:
+            pass
+        try:
+            write_result("failed", final_text="", error=str(fatal),
+                         error_code="UNKNOWN_EXECUTION_FAILURE",
+                         stop_reason="RUNNER_CRASHED")
         except Exception:
             pass
         log("fatal: %s" % fatal)

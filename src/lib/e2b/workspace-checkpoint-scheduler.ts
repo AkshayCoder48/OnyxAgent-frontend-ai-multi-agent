@@ -27,7 +27,7 @@
 
 import type { Sandbox } from "@e2b/code-interpreter";
 import {
-  backupSandboxWorkspace,
+  backupSandboxWorkspace, scheduleSnapshotGcIfDue,
   resolveConfiguredBackupAdapter,
   sanitizeWorkspaceKey,
   type BackupTrigger,
@@ -106,6 +106,14 @@ export async function runWorkspaceCheckpoint(
     sandbox_id: sandbox.sandboxId,
   });
   const result = await backupSandboxWorkspace(sandbox, workspaceKey, trigger, adapter);
+  // SNAPSHOT RECYCLING (Workspace Persistence PRD §4.3): throttled GC —
+  // no-ops when not due (default 1h), never concurrent with a push (the GC
+  // takes the same workspace push lock as the backup above).
+  try {
+    scheduleSnapshotGcIfDue(adapter, workspaceKey);
+  } catch {
+    // best-effort — GC failure must never affect the checkpoint loop
+  }
   logCheckpointEvent({
     event: result.ok ? "filesystem_snapshot_completed" : "filesystem_snapshot_failed",
     workspace_key: workspaceKey,
