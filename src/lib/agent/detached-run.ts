@@ -580,6 +580,9 @@ export async function startDetachedRun(
       chat_url: input.chatUrl,
       started_at: now,
       updated_at: now,
+      // CLIENT FALLBACK BUNDLE (PRD §4/§5): lets exec_recover resume on a
+      // replacement sandbox even when the server mirror is cold.
+      run_config: config as unknown as Record<string, unknown>,
     };
     await saveRunRow(row);
     // PERSISTENT POINTER (PRD layer 3) — written at DISPATCH time (before any
@@ -1546,6 +1549,13 @@ export async function adoptDetachedRun(
       const rec = await client.execRecover(row.exec_id, {
         lastSandboxId: activeSandboxIdRef.current,
         maxRecoveryAttempts: MAX_CLIENT_RECOVERY_ATTEMPTS,
+        // COLD-MIRROR FALLBACK (AI Runner Stability PRD §4/§5): the Dexie
+        // row carries the original run config — with it, recovery Path B
+        // can hydrate a replacement sandbox + resume from the last
+        // committed checkpoint even when the server mirror lost the bundle
+        // (fresh serverless instance, closed tab). Previously this
+        // recovered as no_persisted_checkpoint and the task restarted.
+        fallbackRunConfig: (row.run_config ?? null) as Record<string, unknown> | null,
       });
       if (rec.recovered) {
         if (rec.sandboxId && rec.sandboxId !== activeSandboxIdRef.current) {

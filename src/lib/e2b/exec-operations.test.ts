@@ -121,17 +121,20 @@ describe("pause model — the frontend never cancels, pausing never probes", () 
     expect(region).toContain("deadWhileRunningStreak = 0");
   });
 
-  it("pause/resume are explicit user actions over the controller API — never an AbortSignal, never a cancel", () => {
-    expect(USE_CHAT).toContain("await client.execPause(run.runId)");
-    expect(USE_CHAT).toContain("await client.execResume(run.runId)");
-    expect(USE_CHAT).toContain('patchRun(convId, { status: "paused", stage: "paused" })');
-    // The pause lane never touches the cancel path (Stop stays the only cancel).
-    const pauseFn = USE_CHAT.slice(
-      USE_CHAT.indexOf("const pauseExecution"),
-      USE_CHAT.indexOf("const resumeExecution"),
-    );
-    expect(pauseFn).not.toContain("execCancel");
-    expect(pauseFn).not.toContain("stopDetachedRun");
+  it("E2B pause is GONE — no execPause/execResume lane anywhere (AI Runner Stability PRD §2)", () => {
+    // E2B pause was the legacy durable-filesystem mechanism (frozen FS+RAM
+    // inside E2B, silently auto-resumed on any later connect — the source
+    // of old crashed-sandbox files reappearing). Continuation of an
+    // interrupted run goes through exec_recover on a replacement sandbox.
+    expect(USE_CHAT).not.toContain("execPause");
+    expect(USE_CHAT).not.toContain("execResume");
+    expect(USE_CHAT).not.toContain("const pauseExecution");
+    expect(USE_CHAT).not.toContain("const resumeExecution");
+    const route = read("src/app/api/sandbox/route.ts");
+    expect(route).not.toContain('case "pause"');
+    expect(route).not.toContain('case "exec_pause"');
+    // The E2B sandbox is never frozen at creation either.
+    expect(route).not.toContain('onTimeout: "pause"');
   });
 
   it("STOP ONLY in the prompt box — Pause/Resume are gone (user directive: 'remove pause button next to stop button')", () => {

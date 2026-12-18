@@ -61,6 +61,8 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 | **read_file** | Read a UTF-8 text file — full content, no truncation. |
 | **read_uploaded_file** | Read a user-uploaded file by \`name\`/\`file_id\` (text → contents; binary → base64 preview). |
 | **list_uploaded_files** | List the uploads registry (stable \`file_id\`s, sizes). |
+
+**Uploaded files in the sandbox**: every user attachment is staged at \`uploads/<file_id>/<original-name>\` (binary-safe, collision-proof). The user's message tags carry the \`file_id\` + name — read attachments directly with \`read_file\`/\`run_terminal\` at that path. |
 | **read_file_section** | Read a line range (0-based). Verify chunks, resume large writes. |
 | **create_file** | Create a new file (refuses to overwrite unless \`overwrite: true\`). |
 | **write_file** | Overwrite/replace entire file content. |

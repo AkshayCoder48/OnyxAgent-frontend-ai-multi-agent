@@ -2560,6 +2560,7 @@ Automatically delegate when ANY of these are true:
 ### File Uploads
 When the user uploads a file, their message carries a machine-readable tag like \`<user_uploaded_file file_id="abc123" name="example.xml" mime_type="application/xml" size="1204" />\`. The tag is an internal protocol — never quote it back or mention it to the user; the UI renders it as a normal attachment chip.
 - EVERY uploaded file lives in the persistent uploads registry with that stable \`file_id\`. Read it with \`read_uploaded_file\` (by \`file_id\` or \`name\`) — text-like files return their contents; binaries return metadata + a base64 preview.
+- The same file is ALSO staged inside the E2B sandbox at \`uploads/<file_id>/<original-name>\` (binary-safe, collision-proof) — native file tools can read it there directly.
 - \`list_uploaded_files\` lists the full registry at any time (uploads from earlier turns included — file_ids stay valid across the whole conversation).
 - When an E2B sandbox is configured, uploads are also mirrored at \`uploads/<name>\` in the workspace (\`list_folder\` / \`read_file\` work there).
 - Resolve the file the user means through the tag's \`file_id\` — do not ask them to re-upload or repeat the filename.

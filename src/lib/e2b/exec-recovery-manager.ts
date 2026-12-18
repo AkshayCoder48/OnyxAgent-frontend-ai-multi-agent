@@ -571,6 +571,62 @@ export class ExecCheckpointMirrorStore {
 
 export const globalExecCheckpointMirror = new ExecCheckpointMirrorStore();
 
+/** AI Runner Stability PRD §4.5 — RECOVERY LEASE: a short-lived, in-memory
+ *  claim that prevents two concurrent recoveries of the SAME execution
+ *  (e.g. two open tabs both seeing a dead sandbox) from each creating a
+ *  replacement sandbox + runner. Best-effort by design (per serverless
+ *  instance); the pgrep idempotent-launch check and the recovery budget
+ *  remain the cross-instance guards. */
+const recoveryLeases = new Map<string, number>();
+
+export function claimRecoveryLease(executionId: string, ttlMs = 90_000): boolean {
+  const now = Date.now();
+  const held = recoveryLeases.get(executionId) ?? 0;
+  if (held > now) return false; // another recovery is in flight
+  recoveryLeases.set(executionId, now + ttlMs);
+  return true;
+}
+
+export function releaseRecoveryLease(executionId: string): void {
+  recoveryLeases.delete(executionId);
+}
+
+/** AI Runner Stability PRD §4/§9 — SERVER-SIDE MIRROR SYNC: reads every
+ *  exec dir in the sandbox and mirrors each NON-TERMINAL execution into the
+ *  checkpoint mirror store. Piggybacked on the periodic workspace
+ *  checkpoint loop so a run keeps mirroring its committed state even with
+ *  the user's tab CLOSED (previously the mirror only advanced on
+ *  client-driven exec_get/exec_events — a closed tab meant no bundle, and
+ *  recovery after a sandbox death failed with no_persisted_checkpoint). */
+export async function syncActiveExecMirrors(
+  sandbox: Pick<Sandbox, "sandboxId" | "files" | "commands">,
+): Promise<string[]> {
+  const synced: string[] = [];
+  try {
+    const listing = await sandbox.commands.run(
+      `for d in ${EXEC_ROOT}/*/meta.json; do [ -f "$d" ] || continue; ` +
+        `id=$(basename "$(dirname "$d")"); ` +
+        `state=$(grep -oE '"state": *"[a-z_]+"' "$d" 2>/dev/null | head -1 | grep -oE '[a-z_]+"$' | tr -d '"'); ` +
+        `case "$state" in completed|failed|cancelled|dead_letter|paused|interrupted) ;; *) echo "$id";; esac; done; true`,
+      { timeoutMs: 15_000 },
+    );
+    const ids = (listing.stdout ?? "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => VALID_EXEC_ID_RE.test(l))
+      .slice(0, 20);
+    for (const id of ids) {
+      const bundle = await globalExecCheckpointMirror.syncFromSandbox(sandbox, id, {
+        force: true,
+      });
+      if (bundle) synced.push(id);
+    }
+  } catch {
+    // best-effort — the client-driven syncs still work
+  }
+  return synced;
+}
+
 // ---------------------------------------------------------------------------
 // Automatic E2B Sandbox Recovery Manager
 // ---------------------------------------------------------------------------
@@ -785,6 +841,43 @@ async function hydrateAndLaunchInSandbox(opts: {
 }
 
 /**
+ * AI Runner Stability PRD §4.5 — recovery entry point with the CONCURRENT-
+ * RECOVERY LEASE: while one recovery of an execution is in flight, a second
+ * caller (another open tab) gets an honest "already in progress" refusal
+ * instead of racing a second replacement sandbox + runner. The lease is
+ * released the moment this attempt settles, success or failure.
+ */
+export async function recoverExecutionInE2B(
+  params: RecoverExecutionParams,
+): Promise<RecoverExecutionResult> {
+  const executionId = String(params.executionId ?? "");
+  if (!VALID_EXEC_ID_RE.test(executionId)) {
+    // Leave the invalid-id handling to the inner implementation.
+    return await recoverExecutionInE2BInner(params);
+  }
+  if (!claimRecoveryLease(executionId)) {
+    return {
+      recovered: false,
+      mode: "failed",
+      executionId,
+      sandboxId: params.lastSandboxId ?? null,
+      previousSandboxId: params.lastSandboxId ?? null,
+      recoveryAttempt: 0,
+      maxRecoveryAttempts:
+        params.maxRecoveryAttempts ?? DEFAULT_MAX_RECOVERY_ATTEMPTS,
+      reason: "recovery_in_progress",
+      error: "Another recovery of this execution is already in flight.",
+      diagnostics: [],
+    };
+  }
+  try {
+    return await recoverExecutionInE2BInner(params);
+  } finally {
+    releaseRecoveryLease(executionId);
+  }
+}
+
+/**
  * Automatic E2B Recovery Coordinator:
  *   1. Temporary interruption -> reconnect to existing sandbox, reuse live
  *      runner in place OR relaunch runner from checkpoint in the SAME sandbox.
@@ -793,7 +886,7 @@ async function hydrateAndLaunchInSandbox(opts: {
  *      SAME logical execution inside E2B.
  *   3. Exhausted budget -> preserve all completed work and return honest failure.
  */
-export async function recoverExecutionInE2B(
+async function recoverExecutionInE2BInner(
   params: RecoverExecutionParams,
 ): Promise<RecoverExecutionResult> {
   const {

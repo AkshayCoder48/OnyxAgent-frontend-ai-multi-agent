@@ -4,7 +4,7 @@
  * ACTIVE DETACHED-RUN FLAGS (localStorage) — the synchronous, unload-safe
  * marker of which sandboxes currently host a live headless-agent run.
  *
- * WHY localStorage (not Dexie): the pagehide auto-pause handler in
+ * WHY localStorage (not Dexie): the keepalive loop in lifecycle-client
  * `lifecycle-client.ts` runs during document unload where async IndexedDB
  * reads are unreliable. It scans these flags synchronously and SKIPS pausing
  * any sandbox with an active run — pausing would freeze the detached agent
@@ -18,7 +18,7 @@
 const FLAG_PREFIX = "onyx-detached-active:";
 /** Same pattern for the SCHEDULER daemon (Task 41): a sandbox hosting armed
  *  scheduled tasks must keep firing while the app is closed — the pagehide
- *  auto-pause skips these too (PRD: scheduled executions never depend on
+ *  extends only these too (PRD: scheduled executions never depend on
  *  the frontend). */
 const SCHED_FLAG_PREFIX = "onyx-sched-active:";
 
@@ -114,7 +114,7 @@ export function schedActiveIds(): Set<string> {
 }
 
 /**
- * EVERY sandbox the pagehide auto-pause must SKIP: a live detached run OR
+ * EVERY sandbox that stays protected across app-close: a live detached run OR
  * an armed scheduler daemon. This is THE frontend's complete no-touch set —
  * closing the app may only pause sandboxes whose work is genuinely idle.
  */

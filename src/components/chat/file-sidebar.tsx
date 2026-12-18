@@ -527,9 +527,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     setUploadingToSidebar(true);
     let successCount = 0;
     let failureCount = 0;
+    // EFFECTIVE key (vault → sentinel — AI Runner Stability PRD §8): the
+    // detached runner uses the effective key, so staging must too.
     let sandboxKey: string | null = null;
     try {
-      sandboxKey = await settingsService.getDecryptedSandboxKey(user.id);
+      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+      sandboxKey = await getEffectiveE2BKey(user.id);
     } catch {
       sandboxKey = null;
     }

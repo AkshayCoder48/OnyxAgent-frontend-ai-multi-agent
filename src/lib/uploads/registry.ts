@@ -316,11 +316,27 @@ async function mirrorSandboxClient(apiKey: string): Promise<E2BClient> {
  * No-op (returns false) when no sandbox key is configured — the canonical
  * registry remains the AI's access path via read_uploaded_file.
  */
+/** Session-level mirror-once: re-staging the same file on every send is
+ *  wasteful (large files). NOT persisted — after a sandbox replacement the
+ *  next send re-stages (the HF snapshot may not have included the file if
+ *  the sandbox died before its first checkpoint). */
+const mirroredThisSession = new Set<string>();
+
+/** AI Runner Stability PRD §8.3 — the staged path is COLLISION-SAFE:
+ *  uploads/<fileId>/<original-name>. Two uploads with the same filename but
+ *  different file ids never overwrite each other, and the <user_uploaded_file
+ *  file_id=…> tag in the message maps 1:1 to the sandbox path. */
+export function sandboxUploadPath(record: Pick<UploadedFileRecord, "fileId" | "filename">): string {
+  const safe = record.filename.replace(/[\u0000-\u001f/\\]+/g, "_").replace(/^\.+/, "_");
+  return `uploads/${record.fileId}/${safe || "file"}`;
+}
+
 export async function mirrorUploadToSandbox(
   record: UploadedFileRecord,
   apiKey: string,
 ): Promise<boolean> {
   if (!apiKey) return false;
+  if (mirroredThisSession.has(record.fileId)) return true;
   try {
     const blob = await readUploadBytes(record);
     if (!blob) return false;
@@ -333,10 +349,21 @@ export async function mirrorUploadToSandbox(
       binary += String.fromCharCode(...buf.subarray(i, i + CHUNK));
     }
     const b64 = btoa(binary);
-    const res = await client.batchWriteBytes([
-      { path: `uploads/${record.filename}`, base64: b64 },
-    ]);
-    return res.errors.length === 0;
+    const target = sandboxUploadPath(record);
+    const res = await client.batchWriteBytes([{ path: target, base64: b64 }]);
+    if (res.errors.length > 0) return false;
+    // BYTE-COUNT VERIFICATION (PRD §8.5): only report success when the
+    // written byte length matches the registry metadata — never tell the
+    // AI a file is available when the staging was silently wrong.
+    const written = res.results.find((r) => r.path === target)?.bytes;
+    if (typeof written === "number" && written !== record.size) {
+      console.error(
+        `[uploads] staged size mismatch for ${record.filename}: ${written} vs ${record.size}`,
+      );
+      return false;
+    }
+    mirroredThisSession.add(record.fileId);
+    return true;
   } catch (err) {
     console.warn("[uploads] sandbox mirror failed for", record.filename, err);
     return false;

@@ -272,6 +272,12 @@ export interface DetachedRunRow {
   error?: string | null;
   /** Dexie message id of the synced assistant result (dedupe guard). */
   result_message_id?: string | null;
+  /** The FULL run config (seed messages included) — the client-side
+   *  fallback bundle for exec_recover (AI Runner Stability PRD §4/§5):
+   *  when the server mirror is cold (fresh serverless instance, closed
+   *  tab), recovery rebuilds the bundle from this instead of failing with
+   *  no_persisted_checkpoint. */
+  run_config?: Record<string, unknown> | null;
   /** Set when the run was stopped because the user DELETED the messages it
    *  was rendering into (delete-from-here during generation): the landing
    *  then writes NOTHING — a late completion must never recreate deleted

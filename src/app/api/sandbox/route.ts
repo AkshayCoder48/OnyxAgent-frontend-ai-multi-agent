@@ -86,8 +86,6 @@ import {
   execGet,
   execEvents,
   execCancel,
-  execPause,
-  execResume,
   execOperations,
   execList,
   schedRegister,
@@ -1027,7 +1025,7 @@ async function performRotation(
       const blocking = running.filter((c) => isBlockingProcess(c));
       if (blocking.length > 0) {
         console.log(
-          `[sandbox] rotation SKIPPED — ${blocking.length} live process(es) on ${oldSandbox.sandboxId} (in-flight exec); the sandbox pauses at the E2B timeout instead and auto-resumes on next use`,
+          `[sandbox] rotation SKIPPED — ${blocking.length} live process(es) on ${oldSandbox.sandboxId} (in-flight exec); the sandbox keeps running until its timeout window`,
         );
         const live = cached?.sandbox && oldSandbox === cached.sandbox ? cached.sandbox : oldSandbox;
         // Adopt the connect()-resolved live sandbox into this instance's
@@ -1048,10 +1046,9 @@ async function performRotation(
       // FAIL-SAFE GUARD: commands.list() failed (envd blip / connect
       // flakiness) — the old code PROCEEDED with the rotation in that case,
       // killing sandboxes that could not be inspected. Rotation is an
-      // OPTIMIZATION (the E2B 24h TTL is the only hard deadline and the
-      // sandbox auto-pauses safely at its 1h timeout); skipping when the
-      // liveness check is unavailable can never destroy work. The client
-      // re-stamps its rotation clock and retries later.
+      // OPTIMIZATION (the E2B 24h TTL is the only hard deadline); skipping
+      // when the liveness check is unavailable can never destroy work. The
+      // client re-stamps its rotation clock and retries later.
       console.warn(
         `[sandbox] rotation SKIPPED — live-process guard unavailable (commands.list failed) on ${oldSandbox.sandboxId}; the sandbox is left untouched`,
       );
@@ -1078,7 +1075,14 @@ async function performRotation(
   let backupFiles: BackupFile[] = [];
   let backupTar: { bytes: Uint8Array<ArrayBuffer>; files: number } | null = null;
   let backupFailed = false;
-  if (oldSandbox) {
+  // HF-FIRST (AI Runner Stability PRD §2/§6): when durable storage is
+  // configured, the VERIFIED pre_rotate HF snapshot committed below is the
+  // ONLY transfer — the new sandbox restores the workspace from Hugging
+  // Face inside createAndCacheSandbox (restore-on-create). The in-memory
+  // E2B→E2B tar sync below is the LEGACY filesystem-transfer path, kept
+  // ONLY as the fallback for deployments with no storage configured.
+  const durableConfigured = Boolean(resolveConfiguredBackupAdapter());
+  if (oldSandbox && !durableConfigured) {
     backupTar = await backupSandboxViaTar(oldSandbox);
     if (backupTar) {
       console.log(
@@ -1258,19 +1262,20 @@ async function createAndCacheSandbox(
       console.log(`[sandbox] using custom template: ${templateId}`);
     }
     //
-    // LIFECYCLE: onTimeout "pause" + autoResume. Without this E2B's default
-    // KILLS the sandbox when its timeout expires — including any in-flight
-    // command running inside it. With it, the sandbox auto-PAUSES at timeout
-    // (full memory + filesystem preserved, running processes frozen
-    // mid-flight — a detached headless-agent run included) and any later
-    // Sandbox.connect AUTO-RESUMES it, continuing exactly where it froze.
+    // LIFECYCLE (AI Runner Stability PRD §2/§4): NO E2B pause/autoResume.
+    // Pausing preserved the FULL filesystem + RAM inside E2B — a second
+    // durable filesystem next to Hugging Face, and the root cause of "old
+    // crashed sandbox files" reappearing after a reset (any later connect
+    // auto-resumed the frozen old sandbox). The sandbox now simply dies at
+    // timeout; durable files live in Hugging Face (restore-on-create below)
+    // and the AI runner resumes from its last committed checkpoint on a
+    // replacement sandbox (exec_recover).
     return await Sandbox.create({
       apiKey,
       ...(templateId ? { template: templateId } : {}),
       timeoutMs,
       envs,
       metadata: onyxSandboxMetadata(mode, conversationId),
-      lifecycle: { onTimeout: "pause", autoResume: true },
     });
   };
 
@@ -1660,9 +1665,12 @@ async function resolveSandboxByMetadata(
     const candidates = page
       .filter((s) => (s.state as string) !== "closed" && sandboxAgeMs(s, now) < STALE_SANDBOX_KILL_AGE_MS)
       .sort((a, b) => sandboxAgeMs(b, now) - sandboxAgeMs(a, now)); // newest first
-    // Prefer RUNNING sandboxes (instant reconnect), then paused ones
-    // (auto-resume on connect — full state restored).
-    const running = candidates.find((s) => s.state === "running") ?? candidates[0];
+    // RUNNING only (AI Runner Stability PRD §2/§3.1): a paused sandbox is
+    // a frozen E2B filesystem — an old crashed sandbox's files must NEVER
+    // be silently resumed into a new execution. Paused sandboxes are
+    // skipped and left to expire; the durable workspace comes from the
+    // Hugging Face snapshot instead.
+    const running = candidates.find((s) => s.state === "running");
     if (running) {
       const sandbox = await Sandbox.connect(running.sandboxId, { apiKey });
       console.log(`[sandbox] metadata lookup: reconnected to previous ${mode} sandbox ${running.sandboxId} (state=${running.state})`);
@@ -3028,12 +3036,17 @@ export async function POST(req: NextRequest) {
         const files = (args.files as Array<{ path: string; base64: string }> | undefined) ?? [];
         let written = 0;
         const errors: Array<{ path: string; error: string }> = [];
+        // Per-file byte counts let the caller VERIFY the write (uploads
+        // staging checks size === metadata before telling the AI the file
+        // is available — PRD §8.5).
+        const results: Array<{ path: string; bytes: number }> = [];
         for (const f of files.slice(0, 400)) {
           try {
             const abs = normalizePath(f.path);
             const bytes = Buffer.from(f.base64, "base64");
             await sandbox.files.write(abs, new Blob([new Uint8Array(bytes)]));
             written++;
+            results.push({ path: f.path, bytes: bytes.byteLength });
           } catch (err) {
             errors.push({ path: f.path, error: err instanceof Error ? err.message : String(err) });
           }
@@ -3042,6 +3055,7 @@ export async function POST(req: NextRequest) {
           sandboxId: sandbox.sandboxId,
           ok: errors.length === 0,
           written,
+          results,
           errors,
         });
       }
@@ -3128,225 +3142,12 @@ export async function POST(req: NextRequest) {
       // Sandbox.connect (resume action, or the next tool call through
       // getSandbox) auto-resumes it in place.
 
-      case "pause": {
-        const pauseSandboxId = (args.sandboxId as string) ?? clientSandboxId;
-        if (!pauseSandboxId) {
-          return NextResponse.json({ error: "Missing sandboxId" }, { status: 400 });
-        }
-        // Resolve the sandbox first (also auto-resumes a paused one — a
-        // no-op here since we're about to pause it).
-        let sandbox: Sandbox;
-        try {
-          sandbox = await Sandbox.connect(pauseSandboxId, { apiKey });
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          return NextResponse.json({ error: `Cannot reach sandbox: ${errMsg}` }, { status: 500 });
-        }
-        // DETACHED-AGENT + SCHEDULER GUARD: never pause a sandbox with a live
-        // headless agent OR an armed scheduler daemon — the whole point of
-        // both is that they keep working while the user's app is closed.
-        // (Second line of defense; the client's pagehide handler already
-        // skips flagged sandboxes.)
-        try {
-          const probe = await sandbox.commands.run(
-            `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; ` +
-              `pgrep -f "${SCHED_PGREP_PATTERN}" >/dev/null 2>&1 && echo DAEMON; ` +
-              `true`,
-            { timeoutMs: 20_000 },
-          );
-          const out = probe.stdout ?? "";
-          if (out.includes("RUNNER")) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "agent-running",
-              detail:
-                "A detached background agent run is executing in this sandbox — pause skipped so it keeps working while the app is closed.",
-            });
-          }
-          if (out.includes("DAEMON")) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "scheduler-armed",
-              detail:
-                "Armed scheduled tasks live in this sandbox — pause skipped so they keep firing while the app is closed.",
-            });
-          }
-        } catch {
-          // FAIL-SAFE (V2 continuation fix): a liveness probe that could not
-          // run (envd busy under a heavy tool, a cold resume) must NEVER
-          // translate into pausing a possibly-live sandbox. Pause is a cost
-          // optimization — the E2B onTimeout pause preserves state anyway —
-          // so a false skip burns a little compute while a false pause
-          // KILLS a run mid-execution (the reported "progress shows but
-          // never continues" after a refresh).
-          return NextResponse.json({
-            ok: false,
-            paused: false,
-            reason: "liveness-probe-failed",
-            detail:
-              "Could not verify the sandbox is idle — pause skipped so any live execution keeps working.",
-          });
-        }
-        // EXEC-LANE GUARD (V2 continuation fix): Task-41 executions live in
-        // per-exec dirs (.onyx/exec/<id>/) and NEVER write the legacy
-        // agent_status.json the starting-run guard below reads — an exec run
-        // was protected ONLY by the pgrep probe above. Probe the exec roots
-        // directly: ANY per-execution meta in a live state means a run is
-        // executing (or queued for the scheduler daemon) and the pause must
-        // skip.
-        try {
-          const execProbe = await sandbox.commands.run(
-            `out=$(grep -lE '"state": *"(queued|initializing|starting|running|thinking|executing_tools|waiting_tool|waiting_for_tool|checkpointing|reconnecting|recovering|cancel_requested)"' ` +
-              `/home/user/.onyx/exec/*/meta.json 2>/dev/null | head -1); ` +
-              `[ -n "$out" ] && echo LIVE; true`,
-            { timeoutMs: 15_000 },
-          );
-          if ((execProbe.stdout ?? "").includes("LIVE")) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "exec-running",
-              detail:
-                "A sandbox execution (per-exec record) is live in this sandbox — pause skipped so it keeps working while the app is closed.",
-            });
-          }
-        } catch {
-          // best-effort — the pgrep probe above already guarded the live
-          // runner process; fall through to the legacy guards.
-        }
-        // STARTING-RUN GUARD: the detached-run launcher (agent_start)
-        // writes run.json + a "starting" status BEFORE the Python runner
-        // boots — pgrep cannot see it yet, and a pause request arriving in
-        // that window would freeze the run at birth. Skip while the status
-        // file says starting/running or the run config is fresh (<3 minutes).
-        try {
-          const agentState = (await readJsonFile(sandbox, AGENT_STATUS_PATH)) as {
-            status?: string;
-          } | null;
-          const runState = agentState?.status;
-          if (runState === "starting" || runState === "running") {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "agent-starting",
-              detail:
-                "A sandbox agent run is starting/running in this sandbox — pause skipped so it can keep working while the app is closed.",
-            });
-          }
-          const ageProbe = await sandbox.commands.run(
-            `test -f ${RUN_CONFIG_PATH} && echo $(( $(date +%s) - $(stat -c %Y ${RUN_CONFIG_PATH} 2>/dev/null || echo 0) )) || echo NONE`,
-            { timeoutMs: 10_000 },
-          );
-          const ageSeconds = parseInt((ageProbe.stdout ?? "").trim() || "NaN", 10);
-          if (!Number.isNaN(ageSeconds) && ageSeconds >= 0 && ageSeconds < 180) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "run-config-fresh",
-              detail:
-                "A sandbox agent run was just handed off to this sandbox (config <3min old) — pause skipped so it can start.",
-            });
-          }
-        } catch {
-          // fall through — the status probe is best-effort
-        }
-        // CRON GUARD: scheduled tasks (crontab entries written by
-        // schedule_agent_task) must keep firing while the app is closed —
-        // pausing the sandbox would freeze the cron daemon and silently kill
-        // every schedule. Skip pause whenever Onyx-managed cron entries exist.
-        try {
-          const cronProbe = await sandbox.commands.run(
-            `crontab -l 2>/dev/null | grep -c '/home/user' || true`,
-            { timeoutMs: 10_000 },
-          );
-          const cronEntries = parseInt((cronProbe.stdout ?? "0").trim() || "0", 10);
-          if (cronEntries > 0) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "cron-scheduled",
-              detail:
-                `${cronEntries} scheduled task entry(ies) are installed in this sandbox — pause skipped so the cron daemon keeps firing while the app is closed (sandbox runs up to its 24h window).`,
-            });
-          }
-        } catch {
-          // fall through — the cron probe is best-effort
-        }
-        // LIVE-RUN GUARD: never pause a sandbox with running processes —
-        // an in-flight exec would freeze mid-flight. (The E2B timeout
-        // pause still applies to it naturally.)
-        try {
-          const running = await sandbox.commands.list();
-          const blocking = running.filter((c) => isBlockingProcess(c));
-          if (blocking.length > 0) {
-            return NextResponse.json({
-              ok: false,
-              paused: false,
-              reason: "running-commands",
-              detail: `${blocking.length} live process(es) on the sandbox — pause skipped so in-flight work keeps going`,
-            });
-          }
-        } catch {
-          // FAIL-SAFE (same class as the rotation guard): the live-process
-          // check failed, so we CANNOT prove the sandbox is idle — pausing
-          // blind could freeze an in-flight command mid-flight. The pause
-          // is an optimization (the E2B 1h timeout pause still applies
-          // naturally); skipping it when unsure can never destroy work.
-          return NextResponse.json({
-            ok: false,
-            paused: false,
-            reason: "guard-unavailable",
-            detail: "Could not verify the sandbox is idle (live-process check failed) — pause skipped so possible in-flight work keeps going. The E2B timeout pause still applies.",
-          });
-        }
-        try {
-          // keepMemory: true (the default, explicit here) — the FULL memory
-          // snapshot is persisted, so resume restores running processes and
-          // open connections exactly where they froze.
-          const paused = await Sandbox.pause(pauseSandboxId, { apiKey, keepMemory: true });
-          // Release this instance's handle (the paused sandbox is
-          // preserved server-side; the next connect auto-resumes it).
-          dropCacheEntriesForSandbox(pauseSandboxId);
-          console.log(`[sandbox] paused ${pauseSandboxId} (full state preserved: filesystem + RAM)`);
-          return NextResponse.json({ ok: true, paused, sandboxId: pauseSandboxId });
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          return NextResponse.json({ error: `Pause failed: ${errMsg}` }, { status: 500 });
-        }
-      }
-
-      case "resume": {
-        const resumeSandboxId = (args.sandboxId as string) ?? clientSandboxId;
-        if (!resumeSandboxId) {
-          return NextResponse.json({ error: "Missing sandboxId" }, { status: 400 });
-        }
-        try {
-          // Sandbox.connect on a PAUSED sandbox auto-resumes it — the full
-          // memory snapshot is restored in place (processes continue where
-          // they froze).
-          const sandbox = await Sandbox.connect(resumeSandboxId, { apiKey });
-          try {
-            // Fresh window on resume (the timeout countdown resets after
-            // each pause/resume cycle per the E2B lifecycle). Try the 24h
-            // persistent-agent window first; tiers that cap lower take the
-            // 1h fallback — with pause+autoResume neither loses state.
-            try {
-              await sandbox.setTimeout(SANDBOX_TIMEOUT_MS);
-            } catch {
-              await sandbox.setTimeout(SANDBOX_TIMEOUT_FALLBACK_MS).catch(() => {});
-            }
-          } catch {
-            // best-effort
-          }
-          console.log(`[sandbox] resumed ${resumeSandboxId}`);
-          return NextResponse.json({ ok: true, resumed: true, sandboxId: sandbox.sandboxId });
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          return NextResponse.json({ error: `Resume failed: ${errMsg}` }, { status: 500 });
-        }
-      }
+      // PAUSE/RESUME REMOVED (AI Runner Stability PRD §2): E2B pause was
+      // the legacy durable-filesystem mechanism (full FS + RAM frozen in
+      // E2B, auto-resumed on any later connect) — replaced by Hugging Face
+      // workspace snapshots + exec checkpoint recovery. The keepalive
+      // action below still extends a RUNNING sandbox's window while the app
+      // is open; Settings' lifecycle UI uses lifecycle_status.
 
       case "lifecycle_status": {
         // List this account's Onyx sandboxes with their lifecycle state
@@ -3980,45 +3781,151 @@ export async function POST(req: NextRequest) {
       }
 
       case "reset": {
-        // Kill the current cached sandbox + remove from cache. The next
-        // operation will create a fresh sandbox with empty files.
+        // AI Runner Stability PRD §3.2 — a reset TERMINATES the old sandbox,
+        // not just this instance's cache entry. The cached entry is killed
+        // via evictCacheEntry; any OTHER still-RUNNING sandbox carrying this
+        // scope's metadata (found through the exact lookup the reconnect
+        // path uses) is connected + killed too, so nothing can silently
+        // reconnect to the old filesystem afterwards. Durable files live in
+        // Hugging Face — the next operation creates a fresh sandbox and
+        // restores the workspace snapshot. Paused sandboxes are left to
+        // expire (the metadata lookup only reconnects RUNNING ones now).
         const key = cacheKey(apiKey, conversationId, sandboxMode);
+        const killed: string[] = [];
         const entry = evictCacheEntry(sandboxMode, key);
-        if (entry) {
-          return NextResponse.json({ ok: true, killed: entry.sandbox.sandboxId });
+        if (entry) killed.push(entry.sandbox.sandboxId);
+        try {
+          const paginator = Sandbox.list({
+            apiKey,
+            limit: 20,
+            query: { metadata: onyxSandboxMetadata(sandboxMode, conversationId) },
+          });
+          const page = await paginator.nextItems();
+          for (const s of page) {
+            if ((s.state as string) !== "running" || killed.includes(s.sandboxId)) continue;
+            try {
+              const sb = await Sandbox.connect(s.sandboxId, { apiKey });
+              await sb.kill();
+              killed.push(s.sandboxId);
+            } catch {
+              // already dead / unreachable — nothing to terminate
+            }
+          }
+        } catch {
+          // listing failed — the cached kill already happened; the metadata
+          // lookup re-checks liveness on the next call anyway
         }
-        return NextResponse.json({ ok: true, killed: null });
+        for (const id of killed) dropCacheEntriesForSandbox(id);
+        return NextResponse.json({ ok: true, killed });
       }
 
       case "restart": {
         // Kill the current cached sandbox, then create a new one immediately.
-        // Also restores files from the backup provided in args.backupFiles
-        // (if any — the client sends the OPFS backup so files survive restart).
+        // NO client-OPFS file restore (AI Runner Stability PRD §2 — legacy
+        // E2B-side file recovery removed): the durable workspace comes from
+        // the Hugging Face snapshot inside createAndCacheSandbox's
+        // restore-on-create.
         const key = cacheKey(apiKey, conversationId, sandboxMode);
         evictCacheEntry(sandboxMode, key);
         // Force-create a new sandbox by bypassing the cache lookup.
         const sandbox = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
-        // Restore backup files if provided.
-        const backupFiles = (args.backupFiles as Array<{ path: string; content: string }>) ?? [];
-        let restored = 0;
-        for (const f of backupFiles) {
+        return NextResponse.json({ ok: true, sandboxId: sandbox.sandboxId });
+      }
+
+      case "fresh_sandbox": {
+        // AI Runner Stability PRD §7 — Settings → "Start a New Sandbox".
+        // Terminates the ACTIVE sandboxes for this API key (cached + every
+        // RUNNING Onyx-tagged sandbox discoverable by metadata), then
+        // creates a fresh one whose workspace is restored from Hugging
+        // Face — NEVER inherited from a killed sandbox's filesystem.
+        // Failures are reported honestly: a sandbox that could not be
+        // killed is listed in `pending` (termination-pending) and its
+        // cache handle is dropped so it can never become the active
+        // workspace writer again.
+        const killed: string[] = [];
+        const pending: string[] = [];
+        const killOne = async (sandboxId: string) => {
+          if (killed.includes(sandboxId) || pending.includes(sandboxId)) return;
           try {
-            await sandbox.files.write(f.path, f.content);
-            restored++;
-          } catch {}
+            const sb = await Sandbox.connect(sandboxId, { apiKey });
+            await sb.kill();
+            killed.push(sandboxId);
+          } catch {
+            // connect/kill failed — either already dead (fine) or
+            // unreachable (termination-pending; reported, not claimed)
+            try {
+              const probe = await Sandbox.connect(sandboxId, { apiKey });
+              void probe;
+              pending.push(sandboxId);
+            } catch {
+              killed.push(sandboxId); // unreachable twice = dead
+            }
+          }
+        };
+        // 1. every CACHED sandbox for this key (shared + separate) — the
+        //    handles we hold; kill via the cached object.
+        for (const [k, entry] of sharedCache.entries()) {
+          if (k.startsWith(apiKey)) {
+            try {
+              await entry.sandbox.kill();
+              killed.push(entry.sandbox.sandboxId);
+            } catch {
+              pending.push(entry.sandbox.sandboxId);
+            }
+            sharedCache.delete(k);
+          }
         }
+        for (const [k, entry] of separateCache.entries()) {
+          if (k.startsWith(apiKey)) {
+            try {
+              await entry.sandbox.kill();
+              killed.push(entry.sandbox.sandboxId);
+            } catch {
+              pending.push(entry.sandbox.sandboxId);
+            }
+            separateCache.delete(k);
+          }
+        }
+        // 2. RUNNING Onyx sandboxes found by metadata (any scope) — the
+        //    same discovery the reconnect path uses, so nothing is left
+        //    behind that a later reconnect could resume.
+        try {
+          const paginator = Sandbox.list({ apiKey, limit: 50 });
+          const page = await paginator.nextItems();
+          for (const s of page) {
+            if ((s.state as string) !== "running") continue; // paused ones expire on their own
+            const m = s.metadata as Record<string, string> | string | null | undefined;
+            let meta: Record<string, string> = {};
+            try {
+              meta = typeof m === "string" ? (JSON.parse(m) as Record<string, string>) : (m ?? {});
+            } catch {
+              meta = {};
+            }
+            if (meta["onyx-app"] !== ONYX_APP_TAG) continue; // not ours — never touch
+            await killOne(s.sandboxId);
+          }
+        } catch {
+          // listing failed — cached kills already happened; the metadata
+          // lookup re-checks liveness before any reconnect anyway
+        }
+        for (const id of [...killed, ...pending]) dropCacheEntriesForSandbox(id);
+        // 3. Fresh sandbox — createAndCacheSandbox restores the Hugging
+        //    Face workspace snapshot BEFORE the sandbox is returned, so the
+        //    first tool call never sees a half-restored workspace.
+        const sandbox = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
         return NextResponse.json({
-          ok: true,
+          ok: pending.length === 0,
           sandboxId: sandbox.sandboxId,
-          restored,
+          killed,
+          pending,
         });
       }
 
       case "kill_all": {
         // Kill ALL cached sandboxes for this API key (both shared + separate).
         // Used when the user switches sandbox allocation mode — the old
-        // sandboxes' file systems are lost and fresh ones are created on the
-        // next operation in the new mode.
+        // sandboxes are terminated and fresh ones are created on the next
+        // operation in the new mode (durable files: Hugging Face snapshots).
         const killed: string[] = [];
         for (const [k, entry] of sharedCache.entries()) {
           if (k.startsWith(apiKey)) {
@@ -4209,30 +4116,12 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(result);
       }
 
-      case "exec_pause": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        // Best-effort pre-pause verified workspace backup (PRD §9) if configured.
-        const prePauseAdapter = resolveConfiguredBackupAdapter();
-        let backupResult = null;
-        if (prePauseAdapter) {
-          const workspaceKey = sanitizeWorkspaceKey(
-            sandboxMode === "separate" && conversationId ? `conv_${conversationId}` : "shared_workspace",
-          );
-          backupResult = await backupSandboxWorkspace(sandbox, workspaceKey, "pre_pause", prePauseAdapter).catch(
-            () => null,
-          );
-        }
-        const result = await execPause(sandbox, args as { executionId: string });
-        if (result.ok && result.paused) {
-          // Release this instance's SDK handle WITHOUT killing — the paused
-          // sandbox keeps its full state and resumes on any later connect.
-          dropCacheEntriesForSandbox(sandbox.sandboxId);
-        }
-        return NextResponse.json({
-          ...result,
-          ...(backupResult ? { backup: backupResult } : {}),
-        });
-      }
+      // EXEC PAUSE/RESUME REMOVED (AI Runner Stability PRD §2/§5): pausing
+      // a run froze the whole sandbox VM inside E2B (legacy persistence).
+      // A user-paused logical task now simply lands its last committed
+      // state — the exec lane's checkpoint mirror + HF snapshots make any
+      // later continuation resume from the last committed point on a fresh
+      // sandbox via exec_recover.
 
       case "backup_snapshot": {
         const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
@@ -4299,14 +4188,6 @@ export async function POST(req: NextRequest) {
           sandboxId: sandbox.sandboxId,
           ...result,
         });
-      }
-
-      case "exec_resume": {
-        // ANY connect auto-resumes a paused sandbox — resolving it here IS
-        // the resume; execResume then re-arms the window + flips the meta.
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await execResume(sandbox, args as { executionId: string });
-        return NextResponse.json(result);
       }
 
       case "exec_operations": {

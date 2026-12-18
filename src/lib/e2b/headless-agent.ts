@@ -3291,8 +3291,15 @@ def main():
     load_tool_ledger()
     existing_ckpt = load_valid_checkpoint()
     existing_history = read_json(HISTORY_PATH, None)
+    # EXEC-SCOPED ONLY (AI Runner Stability PRD §2/§3.1): the legacy
+    # no-exec_id lane read the GLOBAL chat_history.json + .onyx/agent
+    # checkpoint — a fresh run in a reused sandbox silently continued a
+    # crashed run's history (the "old sandbox files" contamination). A run
+    # WITHOUT exec_id now ALWAYS starts fresh; resumable state lives in the
+    # per-exec directory only (.onyx/exec/<exec_id>/history.json).
     can_resume = (
-        isinstance(existing_ckpt, dict)
+        bool(EXEC_ID)
+        and isinstance(existing_ckpt, dict)
         and str(existing_ckpt.get("status") or "") not in ("completed", "cancelled")
         and isinstance(existing_history, list)
         and len(existing_history) > 0

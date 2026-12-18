@@ -19,6 +19,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { Dirent } from "node:fs";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -489,11 +490,11 @@ export class CloudflareR2BackupAdapter implements WorkspaceBackupStorageAdapter 
       const xml = await resp.text();
       out.push(
         ...[...xml.matchAll(/<Key>([^<]+)<\/Key>/g)]
-          .map((m) => m[1])
+          .map((m) => m[1] as string)
           .filter((k) => k.startsWith(prefix)),
       );
       const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
-      continuationToken = next ? next[1] : null;
+      continuationToken = next?.[1] ?? null;
     } while (continuationToken && out.length < limit);
     return out.slice(0, limit);
   }

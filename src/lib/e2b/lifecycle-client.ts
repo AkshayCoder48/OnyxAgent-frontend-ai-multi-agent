@@ -1,28 +1,20 @@
 "use client";
 
 /**
- * E2B sandbox lifecycle client — pause/resume persistency (E2B docs:
- * https://docs.e2b.dev/sandbox/persistence).
+ * E2B sandbox lifecycle client.
  *
- * Pausing a sandbox freezes its FULL state — the filesystem AND the RAM
- * (running processes, variables, open connections) — with no automatic
- * deletion until it is explicitly killed. Any later Sandbox.connect
- * auto-resumes it in place, exactly where it froze.
- *
- * The app uses this two ways:
- *   1. AUTO-PAUSE ON EXIT: when the app is closed/navigated away from
- *      (pagehide), every known workspace sandbox is paused (sendBeacon —
- *      survives the unload). The sandbox stops burning its 1h runtime
- *      window immediately instead of idling to the timeout, and its state
- *      persists indefinitely. The next app open auto-resumes it
- *      (getSandbox → Sandbox.connect).
- *   2. MANUAL CONTROLS: Settings → E2B exposes pause / resume / status
- *      through the same /api/sandbox actions.
+ * AI Runner Stability PRD §2: the pause/autoResume persistency machinery is
+ * GONE — E2B is no longer a durable filesystem provider (frozen sandboxes
+ * silently resurrecting old crashed files was the bug). What remains:
+ *   - KEEPALIVE: extends RUNNING sandboxes' timeout windows while the app
+ *     is open (interactive UX — no mid-session recreation).
+ *   - LIFECYCLE STATUS: lists the account's sandboxes (Settings UI).
+ * Durable files: Hugging Face workspace snapshots. Task continuity: the exec
+ * checkpoint lane + exec_recover on a replacement sandbox.
  */
 
 import { useEffect } from "react";
 import { frontendProtectedSandboxIds } from "@/lib/agent/detached-active";
-import { getBackupCreds } from "./backup-creds";
 
 /** Module cache for the pagehide beacon: (decrypted key, known sandbox ids).
  *  Refreshed on mount + on visibility regain (the key decrypt is async and
@@ -54,6 +46,30 @@ export function knownSandboxIds(): string[] {
   return [...ids];
 }
 
+/** Clear every persisted sandbox-id slot + rotation clock (fresh-start
+ *  flows: Start New Sandbox / reset). The next operation re-resolves a
+ *  sandbox through the normal chain — the metadata lookup finds the fresh
+ *  RUNNING sandbox, and a killed one can never be reconnected. */
+export function clearSandboxIdSlots(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const doomed: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith(SANDBOX_ID_PREFIX) || k.startsWith("e2b-sandbox-createdAt:"))
+      ) {
+        doomed.push(k);
+      }
+    }
+    for (const k of doomed) window.localStorage.removeItem(k);
+    cachedSandboxIds = [];
+  } catch {
+    // private mode — best-effort
+  }
+}
+
 /** Refresh the module cache (called on mount + visibility regain). */
 async function refreshLifecycleCache(): Promise<void> {
   try {
@@ -63,60 +79,16 @@ async function refreshLifecycleCache(): Promise<void> {
     ]);
     const userId = useAuthStore.getState().user?.id;
     if (!userId) return;
-    const key = await settingsService.getDecryptedSandboxKey(userId);
+    // EFFECTIVE key (vault → legacy localStorage → ENV sentinel): the
+    // server-key (sentinel) configuration gets keepalive too, not just
+    // personal-key users.
+    const { getEffectiveE2BKey } = await import("./env-key");
+    const key = await getEffectiveE2BKey(userId);
     if (key) cachedKey = key;
     cachedSandboxIds = knownSandboxIds();
   } catch {
-    // best-effort — auto-pause simply skips when the key is unavailable
-    // (the E2B 1h timeout pause remains the fallback).
+    // best-effort — keepalive simply skips when no key is available.
   }
-}
-
-/** Pause one sandbox through the API (manual control + tests). */
-export async function pauseSandbox(apiKey: string, sandboxId: string): Promise<{
-  ok: boolean;
-  paused?: boolean;
-  reason?: string;
-  detail?: string;
-  error?: string;
-}> {
-  const res = await fetch("/api/sandbox", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      apiKey,
-      action: "pause",
-      args: { sandboxId },
-      // BYOK workspace persistence: the pre_pause snapshot on the server
-      // resolves credentials from the request scope.
-      ...(await getBackupCreds()),
-    }),
-  });
-  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as {
-    ok: boolean;
-    paused?: boolean;
-    reason?: string;
-    detail?: string;
-    error?: string;
-  };
-}
-
-/** Resume one sandbox (Sandbox.connect auto-resume). */
-export async function resumeSandbox(apiKey: string, sandboxId: string): Promise<{
-  ok: boolean;
-  resumed?: boolean;
-  error?: string;
-}> {
-  const res = await fetch("/api/sandbox", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ apiKey, action: "resume", args: { sandboxId } }),
-  });
-  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as {
-    ok: boolean;
-    resumed?: boolean;
-    error?: string;
-  };
 }
 
 export interface LifecycleSandbox {
@@ -139,59 +111,13 @@ export async function fetchLifecycleStatus(apiKey: string): Promise<LifecycleSan
   return data.sandboxes ?? [];
 }
 
-/**
- * Pause every known workspace sandbox on pagehide — the E2B persistency
- * save. Runs ONCE per document lifetime; idempotent.
- *
- * EXCEPT detached-agent sandboxes: a sandbox flagged with a LIVE headless
- * run (onyx-detached-active:<id>) must NOT be paused on app close — the
- * run is supposed to keep executing while the user is away (the "close and
- * resume" architecture). Those sandboxes keep burning their 24h timeout
- * window instead, which is exactly the intended behavior. The server-side
- * pause action carries an independent runner-process guard for the same
- * case.
- *
- * sendBeacon carries the pause POST through the unload (a normal fetch
- * would be cancelled); the JSON body parses fine because the route reads
- * the raw body with req.json() regardless of content-type.
- */
-export function installSandboxAutoPause(): () => void {
-  if (typeof window === "undefined") return () => {};
-
-  const onPageHide = () => {
-    try {
-      if (!cachedKey) return; // key not pre-warmed — skip (timeout pause still applies)
-      const skip = frontendProtectedSandboxIds();
-      for (const sandboxId of knownSandboxIds()) {
-        if (skip.has(sandboxId)) continue; // live detached run — leave it running
-        const body = JSON.stringify({
-          apiKey: cachedKey,
-          action: "pause",
-          args: { sandboxId },
-        });
-        // Blob with a non-JSON type avoids a preflight the beacon can't do.
-        try {
-          navigator.sendBeacon("/api/sandbox", new Blob([body], { type: "text/plain" }));
-        } catch {
-          // best-effort — the E2B timeout pause is the fallback
-        }
-      }
-    } catch {
-      // never break the unload path
-    }
-  };
-
-  window.addEventListener("pagehide", onPageHide);
-  return () => window.removeEventListener("pagehide", onPageHide);
-}
-
 /** KEEPALIVE CADENCE — resets every known sandbox's E2B timeout window
  *  while the app is open. Without it the 1h Hobby-plan window expires on
- *  ACTIVE sessions too, E2B auto-pauses the sandbox (onTimeout: "pause"),
- *  and the user's next `ls -la` pays a full auto-resume (tens of seconds)
- *  before the first byte — the "basic commands take minutes" report. Only
- *  fires while the document is VISIBLE (a hidden tab must not hold sandboxes
- *  awake); paused-at-timeout remains the closed-app behavior. */
+ *  ACTIVE sessions too and the next `ls -la` pays a full sandbox
+ *  recreation + Hugging Face workspace restore (tens of seconds) before
+ *  the first byte. Only fires while the document is VISIBLE (a hidden tab
+ *  must not hold sandboxes awake); a closed app lets the sandbox expire —
+ *  the workspace is restored from Hugging Face on the next open. */
 const KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
 
 async function keepaliveKnownSandboxes(): Promise<void> {
@@ -224,8 +150,8 @@ async function keepaliveKnownSandboxes(): Promise<void> {
 
 /**
  * SandboxLifecycleSync — mount ONCE (app providers). Pre-warms the
- * lifecycle caches while visible, installs the pagehide auto-pause, and
- * runs the keepalive loop that keeps interactive sandboxes from pausing.
+ * lifecycle caches while visible and runs the keepalive loop that keeps
+ * interactive sandboxes from expiring mid-session.
  */
 export function SandboxLifecycleSync(): null {
   useEffect(() => {
@@ -249,7 +175,6 @@ export function SandboxLifecycleSync(): null {
       void keepaliveKnownSandboxes();
     };
     document.addEventListener("visibilitychange", refresh);
-    const uninstall = installSandboxAutoPause();
     window.addEventListener("storage", refresh);
     // KEEPALIVE LOOP (visible sessions only — see keepaliveKnownSandboxes).
     const keepaliveTimer = setInterval(() => {
@@ -259,7 +184,6 @@ export function SandboxLifecycleSync(): null {
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("storage", refresh);
       clearInterval(keepaliveTimer);
-      uninstall();
     };
   }, []);
   return null;

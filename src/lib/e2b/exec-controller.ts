@@ -476,67 +476,12 @@ export async function execEvents(
 }
 
 /**
- * PAUSE an execution (the PRD's explicit user action, distinct from
- * cancellation): freeze the WHOLE sandbox VM with the runner mid-flight —
- * E2B pause preserves full state indefinitely and any later connect
- * auto-resumes in place, so the runner continues exactly where it froze.
- * meta is marked paused FIRST (the frozen runner cannot object); the
- * runner's next write_status flips it back to running after a resume.
+ * EXEC PAUSE/RESUME REMOVED (AI Runner Stability PRD §2/§5): the old
+ * implementation froze the whole sandbox VM via E2B pause — the legacy
+ * durable-filesystem mechanism. A paused logical task now settles on its
+ * last committed checkpoint (mirror + HF snapshot); continuation on a fresh
+ * sandbox goes through exec_recover.
  */
-export async function execPause(
-  sandbox: Sandbox,
-  args: { executionId: string },
-): Promise<Record<string, unknown>> {
-  const dir = execDir(args.executionId);
-  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
-  if (!meta) return { executionId: args.executionId, ok: false, reason: "not_found" };
-  if (TERMINAL_STATES.has(String(meta.state))) {
-    return { executionId: args.executionId, ok: false, reason: "terminal" };
-  }
-  await sandbox.files.write(
-    `${dir}/meta.json`,
-    JSON.stringify({
-      ...meta,
-      state: "paused",
-      stage: "paused",
-      paused_at: Date.now(),
-      updated_at: Date.now(),
-    }),
-  );
-  await sandbox.pause();
-  return { executionId: args.executionId, ok: true, paused: true, sandboxId: sandbox.sandboxId };
-}
-
-/**
- * RESUME a paused execution: the caller passes an ALREADY-CONNECTED sandbox
- * (connect auto-resumes a paused one), we re-arm the 24h window + flip meta
- * back to running (the frozen runner picks up mid-instruction; its next
- * heartbeat re-stamps liveness).
- */
-export async function execResume(
-  sandbox: Sandbox,
-  args: { executionId: string },
-): Promise<Record<string, unknown>> {
-  const dir = execDir(args.executionId);
-  const meta = (await readJson(sandbox, `${dir}/meta.json`)) as ExecutionMeta | null;
-  if (!meta) return { executionId: args.executionId, ok: false, reason: "not_found" };
-  try {
-    await sandbox.setTimeout(24 * 60 * 60 * 1000);
-  } catch {
-    await sandbox.setTimeout(60 * 60 * 1000).catch(() => {});
-  }
-  await sandbox.files.write(
-    `${dir}/meta.json`,
-    JSON.stringify({
-      ...meta,
-      state: "running",
-      stage: "resumed",
-      resumed_at: Date.now(),
-      updated_at: Date.now(),
-    }),
-  );
-  return { executionId: args.executionId, ok: true, resumed: true, sandboxId: sandbox.sandboxId };
-}
 
 /** Keys whose VALUES are masked at the operations boundary — defense in
  *  depth: the runner never records secrets, but any key that LOOKS like a

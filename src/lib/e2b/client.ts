@@ -689,12 +689,21 @@ export class E2BClient {
    *  Binary-safe; parent directories are created implicitly. */
   async batchWriteBytes(
     files: Array<{ path: string; base64: string }>,
-  ): Promise<{ written: number; errors: Array<{ path: string; error: string }> }> {
-    const r = await this.call<{ written?: number; errors?: Array<{ path: string; error: string }> }>(
-      "batch_write_bytes",
-      { files },
-    );
-    return { written: r.written ?? 0, errors: r.errors ?? [] };
+  ): Promise<{
+    written: number;
+    results: Array<{ path: string; bytes: number }>;
+    errors: Array<{ path: string; error: string }>;
+  }> {
+    const r = await this.call<{
+      written?: number;
+      results?: Array<{ path: string; bytes: number }>;
+      errors?: Array<{ path: string; error: string }>;
+    }>("batch_write_bytes", { files });
+    return {
+      written: r.written ?? 0,
+      results: r.results ?? [],
+      errors: r.errors ?? [],
+    };
   }
 
   async deleteFile(path: string, _recursive = false): Promise<void> {
@@ -1037,18 +1046,10 @@ export class E2BClient {
     return await this.call("exec_cancel", { executionId });
   }
 
-  /** PAUSE (user action): freeze the whole sandbox VM mid-flight — full
-   *  state preserved indefinitely; the run is NOT cancelled. (The route
-   *  releases the SDK handle after this — a paused sandbox needs none.) */
-  async execPause(executionId: string): Promise<{ executionId: string; ok?: boolean; paused?: boolean; reason?: string }> {
-    return await this.call("exec_pause", { executionId });
-  }
-
-  /** RESUME (user action): any connect auto-resumes a paused sandbox; this
-   *  re-arms the 24h window + flips the meta back to running. */
-  async execResume(executionId: string): Promise<{ executionId: string; ok?: boolean; resumed?: boolean; reason?: string }> {
-    return await this.call("exec_resume", { executionId });
-  }
+  // EXEC PAUSE/RESUME REMOVED (AI Runner Stability PRD §2): E2B pause was
+  // the legacy durable-filesystem mechanism. Continuation of an interrupted
+  // run goes through execRecover (replacement sandbox + HF restore +
+  // checkpoint resume).
 
   /** SEE RAW: the execution's actually-recorded API operations (provider
    *  requests + tool executions; secrets masked at the boundary). */
@@ -1338,9 +1339,9 @@ export class E2BClient {
   }
 
   /** Restart the sandbox — kills the current sandbox and creates a new one.
-   *  If backupFiles is provided, restores them to the new sandbox. */
-  async restart(backupFiles?: Array<{ path: string; content: string }>): Promise<{ sandboxId: string; restored: number }> {
-    return await this.call<{ ok: boolean; sandboxId: string; restored: number }>("restart", { backupFiles });
+   *  The durable workspace is restored from Hugging Face (restore-on-create). */
+  async restart(): Promise<{ sandboxId: string }> {
+    return await this.call<{ ok: boolean; sandboxId: string }>("restart", {});
   }
 
   // ---------------------------------------------------------------
@@ -1371,6 +1372,19 @@ export class E2BClient {
    *  file systems are lost and fresh ones are created in the new mode. Also
    *  evicts the local client cache so the next getE2BClient() call creates
    *  a fresh E2BClient that doesn't hold a stale sandbox reference. */
+  /** START A NEW SANDBOX (AI Runner Stability PRD §7): terminates the
+   *  other active sandboxes for this key and creates a fresh one restored
+   *  from Hugging Face. `pending` lists sandboxes that could not be
+   *  terminated (termination-pending — never claimed as killed). */
+  async freshSandbox(): Promise<{
+    ok: boolean;
+    sandboxId: string;
+    killed: string[];
+    pending: string[];
+  }> {
+    return await this.call("fresh_sandbox", {});
+  }
+
   static async killAllSandboxes(apiKey: string): Promise<string[]> {
     const res = await fetch(API_ENDPOINT, {
       method: "POST",
@@ -1392,6 +1406,22 @@ export class E2BClient {
       // e2b_abc), needlessly dropping their in-memory sandbox ids.
       if (key.startsWith(`${apiKey}:`)) {
         clientCache.delete(key);
+      }
+    }
+    // AND clear the persisted sandbox-id slots (AI Runner Stability PRD
+    // §3.2): the killed sandboxes must never be reconnected — a stale
+    // localStorage id would otherwise resurrect the old filesystem via
+    // Sandbox.connect on the next operation.
+    if (typeof window !== "undefined") {
+      try {
+        const doomed: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith("e2b-sandbox-id:")) doomed.push(k);
+        }
+        for (const k of doomed) window.localStorage.removeItem(k);
+      } catch {
+        // private mode — best-effort
       }
     }
     return (data as { killed: string[] }).killed ?? [];

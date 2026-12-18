@@ -293,28 +293,6 @@ export async function readFileBytes(fileId: string): Promise<Blob | null> {
  * NOTE: the LIVE chat-attachment upload path mirrors files through
  * `mirrorUploadToSandbox` (uploads/registry.ts), which applies this exact
  * code-chat / agent-chat rule automatically (no caller changes needed).
- * This helper remains the direct API for explicit callers. The file is also
- * still stored locally in OPFS (via `uploadFile`) so it persists across
- * sessions and works in local mode.
- */
-export async function uploadFileToSandbox(
-  file: File,
-  apiKey: string,
-  conversationId?: string | null,
-  sandboxMode: "shared" | "separate" = "shared",
-): Promise<void> {
-  if (!apiKey) return;
-  try {
-    const { getE2BClient } = await import("@/lib/e2b/client");
-    const client = getE2BClient(apiKey, conversationId, sandboxMode);
-    const safeName = file.name.replace(/[\\/]+/g, "_");
-    const text = await file.text();
-    await client.writeFile(`/home/user/${safeName}`, text);
-  } catch (err) {
-    console.warn("[file-api] sandbox upload failed:", err);
-  }
-}
-
 /**
  * Direct Dexie access for components that need to list / link / delete files
  * (e.g. the FileSidebar). Kept here so the file-api module is the single

@@ -82,7 +82,9 @@ Follow Onyx AI conventions:
 - Structure your responses clearly with markdown
 - When using tools, explain what you're doing briefly
 - Handle errors gracefully and suggest alternatives
-- Be precise and type-safe in your reasoning`;
+- Be precise and type-safe in your reasoning
+
+UPLOADED FILES: when the user attaches files, their message carries machine-readable tags like <user_uploaded_file file_id="abc123" name="report.pdf" mime_type="application/pdf" size="1204"/> (internal protocol — never quote the tag back). Every attached file is ALREADY STAGED inside your sandbox at uploads/<file_id>/<original-name> — e.g. read_file with path uploads/abc123/report.pdf. list_folder "uploads" shows what is staged. Use your native file tools (read_file / read_file_section / run_terminal) on those paths directly; do not claim a file is unavailable before checking its staged path.`;
 
 /** Wait (bounded) for the persisted auth store to hydrate on a cold reload.
  *  The orphaned-turn adoption effect must not bail before the user id
@@ -1170,28 +1172,35 @@ export function useChat(options: UseChatOptions = {}) {
         });
       }
 
-      // Mirror attached files into the E2B sandbox (best-effort, when a key
-      // exists) so the sandbox-native tools (list_folder / read_file) see
-      // them at uploads/<name>. Binary-safe (base64 over batch_write_bytes) —
-      // the old text() path corrupted binaries. The CANONICAL AI access path
-      // is the uploads registry (read_uploaded_file), which works even
-      // without a sandbox.
+      // STAGE ATTACHED FILES INTO THE E2B SANDBOX BEFORE DISPATCH (AI
+      // Runner Stability PRD §8): the detached runner executes INSIDE the
+      // sandbox — every attached file must already be at
+      // uploads/<fileId>/<name> when the runner's first read_file runs.
+      // Two former failure modes fixed here:
+      //   1. the gate was the VAULT key only, while the runner uses the
+      //      EFFECTIVE key (server sentinel included) — server-key users
+      //      never had files staged at all ("AI not getting uploaded files");
+      //   2. the mirror was fire-and-forget and RACED the detached
+      //      dispatch — the runner could read_file before the write landed.
+      // The canonical browser-side access path (read_uploaded_file) still
+      // works without a sandbox.
       if (fileIds && fileIds.length > 0) {
         try {
-          const sandboxKey = await settingsService.getDecryptedSandboxKey(userId);
-          if (sandboxKey) {
+          const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+          const e2bKey = await getEffectiveE2BKey(userId);
+          if (e2bKey) {
             const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
-            // Fire-and-forget — don't block the chat turn on the mirror.
-            void (async () => {
-              for (const fid of fileIds) {
+            // AWAIT: staging completes before the turn is dispatched.
+            await Promise.all(
+              fileIds.map(async (fid) => {
                 try {
                   const record = await getUpload(fid, userId);
-                  if (record) await mirrorUploadToSandbox(record, sandboxKey);
+                  if (record) await mirrorUploadToSandbox(record, e2bKey);
                 } catch (err) {
                   console.warn("[useChat] sandbox mirror failed for", fid, err);
                 }
-              }
-            })();
+              }),
+            );
           }
         } catch (err) {
           console.warn("[useChat] failed to check sandbox key for upload mirror:", err);
@@ -1582,51 +1591,9 @@ export function useChat(options: UseChatOptions = {}) {
   }, []);
 
   // ── STOP (explicit user action ONLY) ───────────────────────────────────
-  // ── PAUSE / RESUME (the explicit user actions, distinct from cancel) ────
-  // Pause freezes the WHOLE sandbox VM mid-flight (full state preserved
-  // indefinitely; nothing is lost, the run is NOT cancelled); Resume
-  // reconnects (connect auto-resumes) + re-arms the window. Both patch the
-  // store mirror; the adoption poll notices via isPaused and stops probing
-  // while paused (any connect would auto-resume the sandbox).
-  const pauseExecution = useCallback(async () => {
-    const convId =
-      conversationId ?? useConversationStore.getState().currentConversationId;
-    const userId = useAuthStore.getState().user?.id;
-    if (!convId || !userId) return;
-    const run = useDetachedRunStore.getState().runs[convId];
-    if (!run || (run.status !== "running" && run.status !== "starting")) return;
-    try {
-      const { chatE2BClient } = await import("@/lib/agent/detached-run");
-      const client = await chatE2BClient(userId, convId);
-      if (!client) return;
-      const res = await client.execPause(run.runId);
-      if (res.ok !== false) {
-        useDetachedRunStore.getState().patchRun(convId, { status: "paused", stage: "paused" });
-      }
-    } catch {
-      // best-effort — the mirror stays running; the next poll continues
-    }
-  }, [conversationId]);
-
-  const resumeExecution = useCallback(async () => {
-    const convId =
-      conversationId ?? useConversationStore.getState().currentConversationId;
-    const userId = useAuthStore.getState().user?.id;
-    if (!convId || !userId) return;
-    const run = useDetachedRunStore.getState().runs[convId];
-    if (!run || run.status !== "paused") return;
-    try {
-      const { chatE2BClient } = await import("@/lib/agent/detached-run");
-      const client = await chatE2BClient(userId, convId);
-      if (!client) return;
-      const res = await client.execResume(run.runId);
-      if (res.ok !== false) {
-        useDetachedRunStore.getState().patchRun(convId, { status: "running", stage: "resumed" });
-      }
-    } catch {
-      // best-effort — the next poll picks the run back up either way
-    }
-  }, [conversationId]);
+  // (E2B pause/resume REMOVED — AI Runner Stability PRD §2: freezing the
+  // sandbox VM inside E2B was the legacy durable-filesystem mechanism.
+  // Interrupted runs continue via exec_recover on a replacement sandbox.)
 
   // The paused probe for the adoption loops (both lanes): while paused the
   // poll must not touch the sandbox at all.
@@ -2015,8 +1982,6 @@ export function useChat(options: UseChatOptions = {}) {
     /** Delete a message and everything after it (persists immediately). */
     deleteFromMessage,
     stopGeneration,
-    pauseExecution,
-    resumeExecution,
     clearMessages,
     queuedMessages,
     cancelQueued,

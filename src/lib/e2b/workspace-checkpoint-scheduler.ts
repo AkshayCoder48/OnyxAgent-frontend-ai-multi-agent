@@ -163,6 +163,18 @@ export function ensureWorkspaceCheckpointLoop(
         } else if (!/not configured/.test(result.error ?? "")) {
           state.consecutiveFailures += 1;
         }
+        // EXEC-MIRROR SYNC (AI Runner Stability PRD §4/§9): keep the
+        // server-side recovery bundle fresh for every ACTIVE execution —
+        // tab-closed runs used to stop mirroring, so a mid-run sandbox
+        // death could not be recovered (no bundle → the task restarted
+        // from scratch). Best-effort; failures never stop the checkpoint
+        // loop itself.
+        try {
+          const { syncActiveExecMirrors } = await import("@/lib/e2b/exec-recovery-manager");
+          void syncActiveExecMirrors(sandbox);
+        } catch {
+          // best-effort mirror sync
+        }
         // CIRCUIT BREAKER: after 5 consecutive failures (dead sandbox,
         // storage outage) stop the loop — restore-on-create and the manual
         // actions still work; a permanently failing timer only wastes

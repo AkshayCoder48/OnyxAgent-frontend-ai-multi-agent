@@ -10,6 +10,7 @@ import {
   Moon,
   Palette,
   Plug,
+  Server,
   Settings as SettingsIcon,
   Sliders,
   Sparkles,
@@ -69,6 +70,10 @@ const SectionAppearance = dynamic(
   () => import("./section-appearance").then((m) => m.SectionAppearance),
   { ssr: false, loading: SectionSkeleton },
 );
+const SectionSandbox = dynamic(
+  () => import("./section-sandbox").then((m) => m.SectionSandbox),
+  { ssr: false, loading: SectionSkeleton },
+);
 
 // 2026-11-14: the Sandbox (E2B) / Cloud Workspace / Schedules sections are
 // GONE — their key + connection surfaces live in the ONE API Keys tab
@@ -83,6 +88,7 @@ export type SettingsSectionId =
   | "slash"
   | "tools"
   | "skills"
+  | "sandbox"
   | "appearance";
 
 interface SettingsPageProps {
@@ -177,6 +183,12 @@ const NAV_GROUPS: NavGroup[] = [
     id: "workspace",
     label: "Workspace",
     items: [
+      {
+        id: "sandbox",
+        label: "Sandbox",
+        description: "Start a new sandbox, terminate old ones",
+        icon: Server,
+      },
       {
         id: "appearance",
         label: "Appearance",
@@ -373,6 +385,7 @@ export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPa
             {active === "slash" && <SectionSlashCommands />}
             {active === "tools" && <SectionCustomTools />}
             {active === "skills" && <SectionSkills />}
+            {active === "sandbox" && <SectionSandbox />}
             {active === "appearance" && <SectionAppearance />}
           </div>
         </main>
