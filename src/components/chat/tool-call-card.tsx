@@ -1,28 +1,7 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ToolCall } from "@/types";
-import {
-  ArrowRight,
-  Wrench,
-  Clock,
-  Search,
-  Globe,
-  SquareTerminal,
-  Download,
-  FileMinus,
-  FilePlus,
-  FileSearch,
-  FolderOpen,
-  FolderPlus,
-  ListChecks,
-  ListTodo,
-  MessageCircleQuestion,
-  Loader2,
-  Sparkles,
-  BarChart3,
-  PenLine,
-  Brain,
-} from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { chipClass, CollapsePanel, LetterStream, useTypewriter } from "@/components/assistant-ui/elements";
 import { toolCaption } from "@/lib/agent-step-captions";
@@ -30,6 +9,7 @@ import { friendlyStep } from "@/lib/agent-friendly-steps";
 import { toolDisplayName } from "@/lib/tool-display-names";
 import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
+import { ToolIcon as PremiumToolIcon } from "./tool-icons";
 import { TodoPreview, parseTodoResult } from "./todo-preview";
 import { ToolDurationBadge } from "./tool-duration";
 import { ChartMessage, parseChartResult } from "./chart-message";
@@ -311,16 +291,28 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
   const isRunning =
     toolCall.status === "running" || toolCall.status === "pending";
   const isError = toolCall.status === "error";
+  const isCancelled = toolCall.status === "cancelled";
+  const isTimedOut = toolCall.status === "timed_out";
   const isCompleted = toolCall.status === "completed";
+  // Honest settle badge (PRD §9): the execution's real state, never a
+  // blanket "done" — errors, cancellations and timeouts each say so.
+  const settleBadge = isError
+    ? "Failed"
+    : isCancelled
+      ? "Cancelled"
+      : isTimedOut
+        ? "Timed out"
+        : null;
   // Composio platform branding (PRD §18–§23, §25): composio_* calls show
   // the REAL app logo + name, resolved dynamically from Composio metadata —
   // never the generic agent glyph when a valid logo exists.
   const isComposio = isComposioToolName(toolCall.name);
   const branding = useComposioBranding(useAuthStore.getState().user?.id, toolCall);
   // The friendly narration for the settled line ("Searched the web for
-  // "weather"") and its glyph, both from the shared plain-language rules.
+  // "weather"") — the PREMIUM SVG glyph comes from the shared icon
+  // collection (PRD Part D): consistent strokes, theme-aware, animated
+  // ONLY while this execution runs.
   const step = useMemo(() => friendlyStep(toolCall), [toolCall]);
-  const ToolIcon = step.icon;
   // PENDING-NAME GUARD (plain-names directive): the runtime pre-emits tool
   // calls before the name streams, naming them `pending-<n>`. That internal
   // placeholder must never reach the user ("Running Pending-0") — show a
@@ -484,12 +476,15 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
         {isComposio ? (
           <ComposioToolBadge branding={branding} size={14} />
         ) : (
-          <ToolIcon
+          <PremiumToolIcon
+            name={toolCall.name}
+            args={(toolCall.args ?? undefined) as Record<string, unknown> | undefined}
+            running={isRunning}
+            size={14}
             className={cn(
-              "h-3.5 w-3.5 shrink-0",
+              "shrink-0",
               isError ? "text-destructive/80" : "text-muted-foreground",
             )}
-            aria-hidden
           />
         )}
         {/* Platform identity chip — the app name rides next to the badge
@@ -546,11 +541,18 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
                 {toolCall.args.toolName.trim()}
               </span>
             ) : null}
-            {/* "Failed" badge — `isError` alone: it is mutually exclusive
-                with isCompleted, so the old `isCompleted && isError` guard
-                was always false and the badge never rendered. */}
-            {isError && (
-              <span className="text-destructive/90 ml-auto shrink-0 text-xs font-medium">Failed</span>
+            {/* Honest settle badge (PRD Part E §9) — errors, cancellations
+             *  and timeouts each state their real outcome; a dispatch that
+             *  never finished is never shown as done. */}
+            {settleBadge && (
+              <span
+                className={cn(
+                  "ml-auto shrink-0 text-xs font-medium",
+                  isError || isTimedOut ? "text-destructive/90" : "text-foreground/55",
+                )}
+              >
+                {settleBadge}
+              </span>
             )}
           </>
         )}
@@ -628,6 +630,10 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
               </span>
               {isError ? (
                 <span className="text-[11px] font-medium text-destructive">Failed</span>
+              ) : isCancelled ? (
+                <span className="text-[11px] font-medium text-foreground/60">Cancelled</span>
+              ) : isTimedOut ? (
+                <span className="text-[11px] font-medium text-destructive">Timed out</span>
               ) : isCompleted ? (
                 <span className="text-[11px] font-medium text-[var(--tool-ok)]">
                   Completed
@@ -973,47 +979,10 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
                         // render — the label is plain language.
                         toolDisplayName(toolCall.name);
 
-  const ToolIcon = isMediaGeneration
-    ? Sparkles
-    : isWebSessionResult
-    ? Globe
-    : isDateTime
-    ? Clock
-    : isRAGSearch
-      ? Search
-      : isWebSearch
-        ? Globe
-        : isChart
-          ? BarChart3
-          : isEditDiff
-            ? PenLine
-            : isMemorySave || isMemoryList || isMemorySearch
-              ? Brain
-              : isShowTodo
-            ? ListChecks
-            : isManageTodo
-              ? ListTodo
-              : isAskUser
-                ? MessageCircleQuestion
-                : isFileDownload
-                  ? Download
-                  : isRunPython || toolCall.name === "run_terminal"
-                    ? SquareTerminal
-                    : toolCall.name === "create_file" || toolCall.name === "write_file" || toolCall.name === "create_file_chunk"
-                      ? FilePlus
-                      : toolCall.name === "read_file" || toolCall.name === "read_file_section" || toolCall.name === "verify_path"
-                        ? FileSearch
-                        : toolCall.name === "list_folder" || toolCall.name === "list_files" || toolCall.name === "list_workspace_files"
-                          ? FolderOpen
-                          : toolCall.name === "delete_file" || toolCall.name === "delete_folder"
-                            ? FileMinus
-                            : toolCall.name === "create_folder"
-                              ? FolderPlus
-                              : toolCall.name === "move_file" || toolCall.name === "rename_file"
-                                ? ArrowRight
-                                : toolCall.name === "web_fetch" || toolCall.name === "fetch_url"
-                                  ? Globe
-                                  : Wrench;
+  // PREMIUM TOOL ICONS (PRD Part D): the technical row's glyph comes from
+  // the same hand-drawn SVG collection the simple row uses — consistent
+  // stroke system, per-tool categories (never a generic wrench fallback),
+  // animated only while this execution runs.
 
   const toggleExpanded = () => {
     setExpanded((prev) => {
@@ -1090,7 +1059,13 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             {isComposio ? (
               <ComposioToolBadge branding={branding} size={16} />
             ) : (
-              <ToolIcon className="text-muted-foreground h-3.5 w-3.5 shrink-0" aria-hidden />
+              <PremiumToolIcon
+                name={toolCall.name}
+                args={(toolCall.args ?? undefined) as Record<string, unknown> | undefined}
+                running={isRunning}
+                size={14}
+                className="text-muted-foreground shrink-0"
+              />
             )}
             {/* STATIC running caption (Realtime PRD §16) — no shimmer. */}
             <span className="text-foreground/90 min-w-0 truncate text-sm font-medium">
@@ -1102,12 +1077,15 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             {isComposio ? (
               <ComposioToolBadge branding={branding} size={16} />
             ) : (
-              <ToolIcon
+              <PremiumToolIcon
+                name={toolCall.name}
+                args={(toolCall.args ?? undefined) as Record<string, unknown> | undefined}
+                running={isRunning}
+                size={14}
                 className={cn(
-                  "h-3.5 w-3.5 shrink-0",
+                  "shrink-0",
                   isError ? "text-destructive/80" : "text-muted-foreground",
                 )}
-                aria-hidden
               />
             )}
             <span

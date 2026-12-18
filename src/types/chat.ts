@@ -116,10 +116,19 @@ export interface ToolCall {
   name: string;
   args: Record<string, unknown>;
   result?: unknown;
-  /** `awaiting_approval` (Task 2-d / PRD §13): the call is PAUSED at the HITL
-   *  approval gate — an approval card is rendered instead of a result until
-   *  the user decides (then the normal completed/error flow resumes). */
-  status: "pending" | "running" | "awaiting_approval" | "completed" | "error";
+  /** Execution states (PRD Part E §9 — every execution has a REAL status):
+   *  pending (queued) · running · awaiting_approval (HITL gate) ·
+   *  completed (an actual result arrived — dispatch alone never completes
+   *  a call) · error (failed) · cancelled (the task was interrupted before
+   *  the call finished) · timed_out. */
+  status:
+    | "pending"
+    | "running"
+    | "awaiting_approval"
+    | "completed"
+    | "error"
+    | "cancelled"
+    | "timed_out";
   /**
    * Live stdout/stderr chunks streamed from the tool while it's still
    * running. Populated by `tool_output` WSEvents. The UI's

@@ -292,10 +292,16 @@ export interface AddMessageInput {
     name: string;
     args: Record<string, unknown>;
     result?: unknown;
-    status?: "pending" | "running" | "completed" | "error";
+    /** Full execution-state union (PRD Part E §9) — matches
+     *  ToolCall["status"] in @/types/chat, HITL gate included. */
+    status?: import("@/types/chat").ToolCall["status"];
   }>;
   fileIds?: string[];
   modelName?: string;
+  /** CHAT BRANCHES: fork parent row id (the conversation's active leaf or
+   *  an explicit fork point) — consumed by addMessage / saveAgentCheckpoint
+   *  to place the row on its branch. */
+  parentId?: string | null;
   /** Checkpoint flag — true while the turn is still in flight (see
    *  saveAgentCheckpoint). Omitted on the final save. */
   isStreaming?: boolean;

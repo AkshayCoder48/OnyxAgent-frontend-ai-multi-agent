@@ -21,10 +21,12 @@
 //      copy/like/dislike — and the whole action row appears ONLY once the
 //      turn settles (done or stopped; the 2026-11-27 follow-up directive
 //      reversed the earlier same-day "pressable mid-stream" one).
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import React from "react";
 import { MessageItem } from "./message-item";
+import { useToolDisplayStore } from "@/stores/tool-display-store";
+import { useActivityBarStore } from "@/stores/activity-bar-store";
 import type { ChatMessage } from "@/types";
 
 vi.mock("@/hooks/use-data", () => ({
@@ -60,8 +62,11 @@ const toolPart = (
 });
 
 // Settled multi-tool turn (the PRD's own worked example shape): thinking
-// run → two completed tools → answer text. Stamps give the fallback
-// duration (first 1000 → last 4100 = 3.1s → "Worked 3s").
+// run → two completed tools → answer text. Stamps are EPOCH-MS (the
+// summary's stamp normalizer treats sub-1e11 values as runner clock
+// SECONDS and scales them — epoch-ms pass through untouched): first
+// T+1000 → last T+4100 = 3.1s → "Worked 3s".
+const T = 1_710_000_000_000;
 const settledMsg = {
   id: "m1",
   role: "assistant",
@@ -70,10 +75,10 @@ const settledMsg = {
   createdAt: new Date().toISOString(),
   conversationId: "c1",
   parts: [
-    { id: "p-think", type: "thinking", content: "Let me search.", roundStartedAt: 1000, reasoningEndedAt: 2500 },
-    toolPart("p-t1", "web_search", { query: "weather" }, "completed", 2600, 3200),
-    toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", 3300, 4100),
-    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: 4200, roundEndedAt: 5000 },
+    { id: "p-think", type: "thinking", content: "Let me search.", roundStartedAt: T + 1000, reasoningEndedAt: T + 2500 },
+    toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 2600, T + 3200),
+    toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", T + 3300, T + 4100),
+    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: T + 4200, roundEndedAt: T + 5000 },
   ],
 } as unknown as ChatMessage;
 
@@ -84,8 +89,8 @@ const streamingMsg = {
   id: "m2",
   isStreaming: true,
   parts: [
-    toolPart("p-t1", "web_search", { query: "weather" }, "completed", 2600, 3200),
-    { id: "p-text", type: "text", content: "Answering now", roundStartedAt: 4200 },
+    toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 2600, T + 3200),
+    { id: "p-text", type: "text", content: "Answering now", roundStartedAt: T + 4200 },
   ],
 } as unknown as ChatMessage;
 
@@ -107,7 +112,7 @@ const approvalMsg = {
   id: "m4",
   isStreaming: true,
   content: "",
-  parts: [toolPart("p-t1", "run_terminal", { command: "rm -rf /tmp/probe" }, "awaiting_approval", 2600)],
+  parts: [toolPart("p-t1", "run_terminal", { command: "rm -rf /tmp/probe" }, "awaiting_approval", T + 2600)],
 } as unknown as ChatMessage;
 
 // THE INTERLEAVE (user directive 2026-11-24): narration text arrives
@@ -119,10 +124,10 @@ const interleavedMsg = {
   id: "m5",
   content: "",
   parts: [
-    toolPart("p-t1", "web_search", { query: "weather" }, "completed", 2600, 3200),
-    { id: "p-mid", type: "text", content: "Let me also read a page about it.", roundStartedAt: 3300 },
-    toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", 3400, 4100),
-    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: 4200, roundEndedAt: 5000 },
+    toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 2600, T + 3200),
+    { id: "p-mid", type: "text", content: "Let me also read a page about it.", roundStartedAt: T + 3300 },
+    toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", T + 3400, T + 4100),
+    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: T + 4200, roundEndedAt: T + 5000 },
   ],
 } as unknown as ChatMessage;
 
@@ -142,6 +147,16 @@ const header = (container: HTMLElement) =>
 const panel = (container: HTMLElement) =>
   container.querySelector(".activity-bar .mb-collapse");
 
+// TECHNICAL MODE (PRD §18): the ActivityBar is the TECHNICAL Tool UI's
+// presentation adapter — every test in this file pins the mode so the
+// assertions target the detailed presentation (the Simple UI's minimal
+// disclosure has its own suite in simple-activity.test.tsx).
+beforeEach(() => {
+  cleanup();
+  useToolDisplayStore.getState().setMode("technical");
+  useActivityBarStore.getState().closeAll();
+});
+
 describe("Unified Activity Bar (PRD Part A)", () => {
   it("settled tool turn: rests FOLDED on the Worked summary; one click expands the timeline", () => {
     const { container } = render(
@@ -154,14 +169,13 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     const h = header(container)!;
     expect(h).toBeTruthy();
     expect(h.getAttribute("aria-expanded")).toBe("false"); // auto-folded on settle
-    // PERF: collapsed timeline rows are lazy-mounted (zero hidden tool cards
-    // until expanded) — expanding reveals them synchronously on click.
-    expect(text).not.toContain("Searched the web");
-    expect(panel(container)!.getAttribute("data-open")).toBe("false");
+    // PERF: collapsed timeline rows are lazy-mounted (the instant panel
+    // mounts ZERO hidden tool cards until expanded).
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
     fireEvent.click(h);
     expect(h.getAttribute("aria-expanded")).toBe("true");
-    expect(panel(container)!.getAttribute("data-open")).toBe("true");
-    expect(container.textContent ?? "").toContain("Searched the web");
+    // Expanding mounts the chronological timeline rows synchronously.
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(2);
     cleanup();
   });
 
@@ -177,28 +191,32 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     expect(h.getAttribute("aria-label")).not.toContain("Used 1 tool");
     // Starts FOLDED — the user enlarges to see the process…
     expect(h.getAttribute("aria-expanded")).toBe("false");
-    expect(panel(container)!.getAttribute("data-open")).toBe("false");
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
     // …the user's click expands it MID-STREAM…
     fireEvent.click(h);
     expect(h.getAttribute("aria-expanded")).toBe("true");
-    expect(panel(container)!.getAttribute("data-open")).toBe("true");
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(1);
     // …and folds it again on the next click.
     fireEvent.click(h);
     expect(h.getAttribute("aria-expanded")).toBe("false");
-    expect(panel(container)!.getAttribute("data-open")).toBe("false");
     cleanup();
   });
 
-  it("zero-generation window: NOTHING before the first part — no dot, no 'Thinking' (user directive 2026-11-23)", () => {
+  it("zero-generation window: no activity bar and no 'Thinking' — only the quiet Working status line (instant-feedback rule)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: emptyStreamingMsg }),
     );
-    // No activity bar, no status line, no "Thinking" dot — the turn is
-    // blank until the AI actually generates something.
+    // No activity bar, no "Thinking" reasoning UI, no tool rows — a turn
+    // that has generated nothing yet shows only the quiet "Working" status
+    // line (deriveAgentPhase's instant-feedback rule) until real content
+    // arrives.
     expect(header(container)).toBeNull();
-    expect(container.querySelector('[role="status"]')).toBeNull();
     expect(container.querySelector(".activity-bar")).toBeNull();
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
     expect(container.textContent ?? "").not.toContain("Thinking");
+    const status = container.querySelector('[role="status"]');
+    expect(status).toBeTruthy();
+    expect(status!.textContent).toContain("Working");
     cleanup();
   });
 
@@ -209,10 +227,18 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     const h = header(container)!;
     expect(h).toBeTruthy();
     expect(h.getAttribute("aria-expanded")).toBe("true");
-    expect(panel(container)!.getAttribute("data-open")).toBe("true");
+    // The approval surface (card, or its wait state before the gate
+    // publishes) stays mounted — never folded behind the summary row.
+    const approvalSurface = container.querySelector(
+      '.activity-bar [data-slot="approval-card"], .activity-bar [role="status"]',
+    );
+    expect(approvalSurface).toBeTruthy();
     fireEvent.click(h); // pinned: the interactive card must not fold away
     expect(h.getAttribute("aria-expanded")).toBe("true");
-    expect(panel(container)!.getAttribute("data-open")).toBe("true");
+    const after = container.querySelector(
+      '.activity-bar [data-slot="approval-card"], .activity-bar [role="status"]',
+    );
+    expect(after).toBeTruthy();
     cleanup();
   });
 
@@ -234,9 +260,10 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     const barText = bar.textContent ?? "";
     expect(barText).toContain("Let me also read a page about it.");
     // Chronology INSIDE the bar: tool1 → interleaved text → tool2.
-    const iSearch = barText.indexOf("Searched the web");
+    // (TECHNICAL mode labels: the tool rows show their technical names.)
+    const iSearch = barText.indexOf("Web Search");
     const iMid = barText.indexOf("Let me also read");
-    const iFetch = barText.indexOf("Read a web page");
+    const iFetch = barText.indexOf("Web Page");
     expect(iSearch).toBeGreaterThanOrEqual(0);
     expect(iMid).toBeGreaterThan(iSearch);
     expect(iFetch).toBeGreaterThan(iMid);
@@ -247,10 +274,31 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     // The terminal ANSWER ("Here is the answer.") renders AFTER the bar —
     // it is the answer, not tooling narration.
     const all = container.textContent ?? "";
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Read a web page"));
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Web Page"));
     // And the interleaved text is NOT after the whole bar (the old bug:
     // dumped below the last tool at the message bottom).
-    expect(all.indexOf("Let me also read")).toBeLessThan(all.indexOf("Read a web page"));
+    expect(all.indexOf("Let me also read")).toBeLessThan(all.indexOf("Web Page"));
+    cleanup();
+  });
+
+  it("SIMPLE mode interleave (PRD Part B): the narration text renders in the NORMAL conversation flow — never inside the activity disclosure", async () => {
+    useToolDisplayStore.getState().setMode("simple");
+    const { container } = render(
+      React.createElement(MessageItem, { message: interleavedMsg }),
+    );
+    // MarkdownContent is next/dynamic (ssr:false) — wait for the chunk.
+    await waitFor(() => {
+      expect(container.textContent ?? "").toContain("Let me also read a page about it.");
+    });
+    // Part B: the disclosure holds ONLY tool executions — the narration
+    // text lives outside it, in the normal assistant flow.
+    const disclosure = container.querySelector(".tool-activity-disclosure")!;
+    expect(disclosure).toBeTruthy();
+    expect(disclosure.textContent ?? "").not.toContain("Let me also read a page about it.");
+    const all = container.textContent ?? "";
+    // Narration order preserved: tool activity → narration → final answer.
+    expect(all.indexOf("Let me also read")).toBeGreaterThan(0);
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Let me also read"));
     cleanup();
   });
 
@@ -269,6 +317,12 @@ describe("Unified Activity Bar (PRD Part A)", () => {
 describe("Assistant footer — timer + pressable mid-stream (user directive 2026-11-27)", () => {
   const actionRow = (container: HTMLElement) =>
     container.querySelector('[data-slot="message-actions"]');
+
+  beforeEach(() => {
+    cleanup();
+    useToolDisplayStore.getState().setMode("technical");
+    useActivityBarStore.getState().closeAll();
+  });
 
   it("settled turn: the footer shows the timer chip + all five actions", () => {
     const { container } = render(

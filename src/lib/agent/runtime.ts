@@ -47,6 +47,10 @@ import type {
 } from "@/types";
 import { listTools, getTool, type ToolContext } from "@/lib/tools/registry";
 import { filterToolsForRequest, priorToolUseAnnotation, usedToolNamesFromHistory } from "@/lib/tools/request-scoping";
+import {
+  executionRegistry,
+  detectNoProgressLoop,
+} from "@/lib/agent/execution-registry";
 import "@/lib/tools"; // Side-effect: registers all built-in tools (datetime, chart, ask_user, e2b_*, etc.)
 import { ONYX_MD_DIGEST, ONYX_MD_DIGEST_TOOLS } from "@/lib/agent/onyx-md-digest";
 import { promptKb } from "@/lib/agent/tool-digest";
@@ -2333,6 +2337,14 @@ Each subagent has a lifecycle status surfaced in the UI:
 - **completed**: task finished (still available if non-disposable)
 - **disposed**: auto-removed (disposable agents only)
 
+### Response Formatting & Citation Integrity (final answers)
+When you write your FINAL response to the user:
+- Lead with a short introduction, then use descriptive **headings** for long explanations; keep paragraphs short (2-4 sentences); use bullet points for separate items and numbered lists for ordered steps; bold the important conclusions.
+- Use code blocks for code, inline code for filenames and variables.
+- Use tables only when they genuinely improve readability — never force tables into simple answers. Short conversational answers need NO headings or bullets.
+- Write clear, natural language — avoid unnecessarily complicated wording.
+- **Citations must be real.** NEVER write bare reference markers like [2][5][7] unless the numbered sources actually exist in this conversation's search results. If you cannot verify a claim, say so plainly instead of inventing support. Distinguish verified facts from your hypotheses.
+
 ### CRITICAL: Incremental File Writing Policy
 NEVER generate an entire large file in one operation. Large files MUST be written incrementally:
 
@@ -2676,9 +2688,14 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   let lastUsage: AgentTurnResult["usage"];
   // (allToolCalls is declared earlier — before the request-scoped tool
   // build that reads it — see "REQUEST-SCOPED TOOL EXPOSURE" above.)
-  // IDEMPOTENT TOOL EXECUTION (PRD §5): every toolCallId executes exactly
-  // once per turn — SSE reconnects, provider retries, React rerenders and
-  // event replays can never trigger a second execution.
+  // CENTRALIZED EXECUTION REGISTRY (PRD §12): the per-turn Set became a
+  // module-level registry claim — tool_call_id + generationId (the task
+  // id) is the idempotency key. Completed ids can never execute again
+  // (the recorded result replays to the model instead — a lost result
+  // delivery never triggers a blind re-execution); a call already in
+  // flight never dispatches twice (the second dispatcher waits for the
+  // in-flight record); history survives SSE reconnects and replays
+  // (records are created exactly once per call id).
   const executedToolCallIds = new Set<string>();
   // TRANSIENT RETRY POLICY (Browser-Tool Reliability PRD §9/§15/§19): the
   // turn has NO wall-clock budget and NO attempt cap for TRANSPORT-class
@@ -3466,6 +3483,10 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       } catch {
         /* non-fatal — the reader falls back to the newest branch */
       }
+      // END-OF-TASK REGISTRY CLEANUP (PRD §12): any execution still
+      // in flight for this task settles honestly as cancelled —
+      // an interrupted task never leaves phantom running records.
+      executionRegistry.cancelInFlight(generationId);
       emit({
         type: "final_result",
         data: { output: finalContent, tool_events: allToolCalls },
@@ -3556,6 +3577,10 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       } catch {
         /* non-fatal — the reader falls back to the newest branch */
       }
+      // END-OF-TASK REGISTRY CLEANUP (PRD §12): any execution still
+      // in flight for this task settles honestly as cancelled —
+      // an interrupted task never leaves phantom running records.
+      executionRegistry.cancelInFlight(generationId);
       emit({
         type: "final_result",
         data: { output: finalContent, tool_events: allToolCalls },
@@ -3729,9 +3754,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           return;
         }
 
-        // IDEMPOTENT EXECUTION (PRD §5): a toolCallId executes exactly
-        // once per turn — retries, rerenders and event replays can never
-        // double-execute. A repeat id resolves to the recorded result.
+        // CENTRALIZED EXECUTION REGISTRY CLAIM (PRD §12.1–§12.5): claim the
+        // execution BEFORE dispatch. A completed id replays its recorded
+        // result (never re-executes — lost result delivery never causes a
+        // blind re-run); a running id never double-dispatches (the model
+        // still receives a result through the normal protocol); a
+        // cancelled/timed_out id may revive when its task resumes.
         if (executedToolCallIds.has(tc.id)) {
           logWarn("agent", `Tool call ${tc.name} (${tc.id}) already executed this turn — skipping duplicate`, {
             context: { tool: tc.name, tool_call_id: tc.id },
@@ -3739,6 +3767,81 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           return;
         }
         executedToolCallIds.add(tc.id);
+        // Corrected (de-hallucinated) args, resolved BEFORE the claim so
+        // the registry's arguments hash matches what actually executes.
+        const effectiveArgs = execArgs;
+        const claim = executionRegistry.claimExecution({
+          toolCallId: tc.id,
+          taskId: generationId,
+          toolName: execName,
+          args: effectiveArgs,
+          sessionId: conversationId,
+          parentTaskId: null,
+        });
+        if (!claim.ok && claim.reason === "already_completed") {
+          // §12.1/§12.4: the recorded result replays to the model — the
+          // call does NOT execute a second time.
+          const recorded = claim.record;
+          const replayStr =
+            typeof recorded.result === "string"
+              ? recorded.result
+              : JSON.stringify(recorded.result ?? { ok: true });
+          logWarn("agent", `Tool call ${execName} (${tc.id}) already completed (state: ${recorded.state}) — replaying the recorded result instead of re-executing`, {
+            context: { tool: execName, tool_call_id: tc.id },
+          });
+          emit({
+            type: "tool_result",
+            data: {
+              tool_call_id: tc.id,
+              content: replayStr,
+              status: recorded.state === "failed" ? "error" : "completed",
+            },
+            timestamp: nowISO(),
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: replayStr,
+          });
+          allToolCalls.push({
+            id: tc.id,
+            name: execName,
+            args: effectiveArgs,
+            result: recorded.result,
+            status: recorded.state === "failed" ? "error" : "completed",
+          });
+          return;
+        }
+        if (!claim.ok && claim.reason === "already_running") {
+          // §12.2: an in-flight call never dispatches again — wait for the
+          // existing execution and surface its result when it lands.
+          const settled = await executionRegistry.waitForResult(tc.id);
+          const resultStr =
+            settled && settled.result !== undefined
+              ? typeof settled.result === "string"
+                ? settled.result
+                : JSON.stringify(settled.result)
+              : JSON.stringify({
+                  error: { code: "EXECUTION_IN_FLIGHT", message: "This tool call is already executing; its result will arrive when it completes." },
+                });
+          emit({
+            type: "tool_result",
+            data: {
+              tool_call_id: tc.id,
+              content: resultStr,
+              status: settled && settled.state === "failed" ? "error" : "completed",
+            },
+            timestamp: nowISO(),
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: resultStr,
+          });
+          return;
+        }
 
         if (!toolDef) {
           // ANTI-HALLUCINATION (user report 2026-10-19): a bare "not
@@ -3749,6 +3852,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           // self-corrects in ONE round.
           const corrective = unknownToolResult(tc.name, listTools());
           const fullResultStr = JSON.stringify(corrective);
+          // Registry: the claimed execution settles honestly as failed
+          // (PRD §9 — only an actual result establishes completion).
+          executionRegistry.settleExecution(tc.id, "failed", corrective);
           // Backfill the error onto the persisted part (see the persistence
           // fix in the success path below for rationale).
           for (const part of assistantParts) {
@@ -3759,7 +3865,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           }
           emit({
             type: "tool_result",
-            data: { tool_call_id: tc.id, content: fullResultStr },
+            data: { tool_call_id: tc.id, content: fullResultStr, status: "error" },
             timestamp: nowISO(),
           });
           messages.push({
@@ -3780,8 +3886,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           });
           return;
         }
-
-        const effectiveArgs = execArgs;
 
         // ── HITL APPROVAL GATE (Task 2-d / PRD §8.2 + §13) ───────────────
         // Resolve the effective permission (global policy + the
@@ -3804,6 +3908,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             gate.verdict === "denied" ? gate.reason : gate.result;
           const gateStatus: ToolCall["status"] =
             gate.verdict === "denied" ? "error" : gate.status;
+          // Registry: a denied / un-resolved gate call never executed —
+          // settle honestly (failed), never "completed" (PRD §9).
+          executionRegistry.settleExecution(tc.id, "failed", gateResult);
           // Same persistence backfill the other error paths use (see the
           // PERSISTENCE FIX comment in the success path below).
           for (const part of assistantParts) {
@@ -3815,7 +3922,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           }
           emit({
             type: "tool_result",
-            data: { tool_call_id: tc.id, content: gateResult },
+            data: { tool_call_id: tc.id, content: gateResult, status: gateStatus === "error" ? "error" : "completed" },
             timestamp: nowISO(),
           });
           messages.push({
@@ -3913,6 +4020,14 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             // Late-result injection (fire-and-forget; the race promise is
             // already settled so this closure runs detached).
             void handlerPromise.then((real) => {
+              // Registry: the real outcome lands when the background run
+              // finishes (§12.4 — the recorded result survives delivery
+              // failures and replays instead of re-executing).
+              executionRegistry.settleExecution(
+                tc.id,
+                real.status === "error" ? "failed" : "completed",
+                real.result,
+              );
               for (const part of assistantParts) {
                 if (part.type === "tool" && part.toolCall && part.toolCall.id === tc.id) {
                   part.toolCall.result = real.result;
@@ -3957,7 +4072,11 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               else allToolCalls.push(entry);
               emit({
                 type: "tool_result",
-                data: { tool_call_id: tc.id, content: realResultStr },
+                data: {
+                  tool_call_id: tc.id,
+                  content: realResultStr,
+                  status: real.status === "error" ? "error" : "completed",
+                },
                 timestamp: nowISO(),
               });
               clearSkipWait(conversationId, tc.id);
@@ -3985,6 +4104,17 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           outcome = await execHandler();
         }
         const { result, status } = outcome;
+
+        // REGISTRY SETTLEMENT (PRD §12): the outcome of an OWNED execution
+        // is recorded with its real state — only this settles "completed"
+        // (dispatch alone never does, §9). The recorded result also serves
+        // §12.4: if result delivery to the model fails later, the replay
+        // path re-sends it instead of re-executing the tool.
+        executionRegistry.settleExecution(
+          tc.id,
+          status === "error" ? "failed" : "completed",
+          result,
+        );
 
         // APPROVAL OUTCOME (PRD §13.6 — record the outcome): when this call
         // passed the gate via an APPROVAL, mark the approval row
@@ -4018,7 +4148,11 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         const resultStr = truncateResult(tc.name, fullResultStr);
         emit({
           type: "tool_result",
-          data: { tool_call_id: tc.id, content: fullResultStr },
+          data: {
+            tool_call_id: tc.id,
+            content: fullResultStr,
+            status: status === "error" ? "error" : "completed",
+          },
           timestamp: nowISO(),
         });
         messages.push({
@@ -4042,6 +4176,45 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     // next message. But each tool's result was already emitted above as it
     // completed — so the UI shows results progressively.
     await Promise.all(resultPromises);
+
+    // NO-PROGRESS LOOP DETECTION (PRD §13): inspect the registry's REAL
+    // execution history for the thresholds — 3 consecutive identical calls,
+    // 4 consecutive executions without meaningful progress, 3 identical
+    // failed retries. This is DETECTION, not suppression: the calls already
+    // ran (legitimate iteration is never blocked), and the agent receives
+    // the relevant history so it can change approach instead of repeating.
+    // The verdict rides the same one-time nudge slot as the round-signature
+    // guard below — whichever trips first wins; the model is told once.
+    if (!loopNudged) {
+      const loopVerdict = detectNoProgressLoop(
+        executionRegistry.taskHistory(generationId),
+      );
+      if (loopVerdict.tripped && loopVerdict.historyNote) {
+        loopNudged = true;
+        logWarn(
+          "agent",
+          `No-progress loop detected on round ${round} (${loopVerdict.reason}) — injecting the history-context nudge`,
+          {
+            context: {
+              round,
+              model: lastServedModel,
+              reason: String(loopVerdict.reason),
+              run_length: loopVerdict.run.length,
+            },
+          },
+        );
+        messages.push({ role: "system", content: loopVerdict.historyNote });
+        emit({
+          type: "rate_limited",
+          data: {
+            retryAfterMs: 1_000,
+            attempt: 1,
+            reason: "no-progress loop detected — the agent was given its execution history and told to change approach",
+          },
+          timestamp: nowISO(),
+        });
+      }
+    }
 
     // REPETITION LOOP GUARD — the one-time corrective nudge: three identical
     // full rounds (or four identical narrations) means the model is stuck in
@@ -4148,6 +4321,10 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   } catch {
     /* non-fatal — the reader falls back to the newest branch */
   }
+  // END-OF-TASK REGISTRY CLEANUP (PRD §12): any execution still
+  // in flight for this task settles honestly as cancelled —
+  // an interrupted task never leaves phantom running records.
+  executionRegistry.cancelInFlight(generationId);
   emit({
     type: "final_result",
     data: { output: lastAssistantContent, tool_events: allToolCalls },

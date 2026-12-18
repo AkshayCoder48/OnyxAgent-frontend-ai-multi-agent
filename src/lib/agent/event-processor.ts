@@ -216,6 +216,48 @@ export class AgentEventProcessor {
     this.toolOutputBuffer.clear();
   }
 
+  /**
+   * INTERRUPTED-EXECUTION SETTLEMENT (PRD Part E §9 — cancelled state): a
+   * turn that settles while tool calls are still live (user stop, stream
+   * error, task interruption) must never leave phantom "running"
+   * executions in its history. Every still-live tool part of the current
+   * message settles honestly as `cancelled` with its real stamps — the
+   * completion summary then counts it as cancelled, not completed.
+   * Idempotent: parts already settled keep their status.
+   */
+  private settleInterruptedToolExecutions(): void {
+    const mid = this.currentMessageId;
+    if (!mid) return;
+    const endTs = this.lastEventTs ?? Date.now();
+    const store = this.store.getState();
+    const msg = store.messages.find((m) => m.id === mid);
+    if (!msg?.parts) return;
+    const liveIds = msg.parts
+      .filter(
+        (p) =>
+          p.type === "tool" &&
+          p.toolCall &&
+          (p.toolCall.status === "pending" ||
+            p.toolCall.status === "running" ||
+            p.toolCall.status === "awaiting_approval"),
+      )
+      .map((p) => p.toolCall!.id);
+    for (const id of liveIds) {
+      store.updateToolCallPart(mid, id, {
+        status: "cancelled",
+        result: {
+          error: {
+            code: "TASK_INTERRUPTED",
+            message:
+              "The task was interrupted before this tool call finished.",
+          },
+        },
+        ...(endTs > 0 ? { endedAt: endTs } : {}),
+      });
+      timelineDebug(`tool_call ${id} settled as cancelled (task interrupted)`);
+    }
+  }
+
   private applyPendingReplayReset(roundHint?: number): void {
     if (!this.pendingReplayReset) return;
     this.pendingReplayReset = false;
@@ -1082,12 +1124,17 @@ export class AgentEventProcessor {
         const { tool_name, args, tool_call_id } = data;
         const isPreemit = !!data._preemit;
         const ts = typeof data.ts === "number" ? data.ts : undefined;
+        // Execution states (PRD §9): an explicit status rides the event —
+        // the approval gate's "awaiting_approval", a cancellation, a
+        // timeout. Absent → the pre-existing behavior.
         const explicitStatus =
           data.status === "pending" ||
           data.status === "running" ||
           data.status === "awaiting_approval" ||
           data.status === "completed" ||
-          data.status === "error"
+          data.status === "error" ||
+          data.status === "cancelled" ||
+          data.status === "timed_out"
             ? data.status
             : undefined;
         this.eventSeq += 1;
@@ -1189,10 +1236,14 @@ export class AgentEventProcessor {
       case "tool_result": {
         if (!isFromActiveGeneration()) break;
         if (this.currentMessageId) {
-          const { tool_call_id, content, ts } = wsEvent.data as {
+          const { tool_call_id, content, ts, status } = wsEvent.data as {
             tool_call_id: string;
             content: string;
             ts?: number;
+            /** PRD Part E §9: the honest outcome — an error/cancelled/
+             *  timed_out result must never render as "completed". Absent
+             *  (older runners) → the historical completed default. */
+            status?: "completed" | "error" | "cancelled" | "timed_out";
           };
           this.eventSeq += 1;
           if (this.toolOutputBuffer.has(tool_call_id)) {
@@ -1214,10 +1265,10 @@ export class AgentEventProcessor {
           // finished in the sandbox, never the browser-return gap.
           this.store.getState().updateToolCallPart(this.currentMessageId, tool_call_id, {
             result: content,
-            status: "completed",
+            status: status ?? "completed",
             ...(typeof ts === "number" && ts > 0 ? { endedAt: ts } : {}),
           });
-          timelineDebug(`tool_result ${tool_call_id} attached (${String(content).length} chars)`);
+          timelineDebug(`tool_result ${tool_call_id} attached (${String(content).length} chars${status ? ` [${status}]` : ""})`);
         }
         // Broadcast a window event so other components (e.g. FileSidebar)
         // can auto-refresh when the agent mutates the workspace.
@@ -1318,6 +1369,8 @@ export class AgentEventProcessor {
         const endTs = this.lastEventTs ?? Date.now();
         this.endActiveReasoning(this.activeRound, endTs);
         this.endActiveRound(this.activeRound, endTs);
+        // Interrupted executions settle honestly as cancelled (§9).
+        this.settleInterruptedToolExecutions();
         if (this.currentMessageId) {
           const { output } = wsEvent.data as { output: string };
           const fr = this.store.getState().messages.find((m) => m.id === this.currentMessageId);
@@ -1348,6 +1401,8 @@ export class AgentEventProcessor {
         // HONEST DURATIONS: same as `complete` — the runner's last `ts`
         // (when present) is when the work actually stopped.
         this.endActiveRound(this.activeRound, this.lastEventTs ?? undefined);
+        // A failed turn never leaves phantom running executions (§9).
+        this.settleInterruptedToolExecutions();
         // "Worked {time} · Failed" — the work done before the failure stays
         // inspectable in the collapsed panel (PRD §22).
         this.stampGeneration({ failed: true });
@@ -1541,6 +1596,9 @@ export class AgentEventProcessor {
         // time — so no away-gap leaks into the timeline stamps.
         const endTs = this.lastEventTs ?? Date.now();
         this.endActiveRound(this.activeRound, endTs);
+        // Interrupted executions settle honestly as cancelled (§9) — a
+        // completed turn whose tools all landed is a no-op here.
+        this.settleInterruptedToolExecutions();
         if (this.currentMessageId) {
           this.store.getState().updateMessage(this.currentMessageId, (m) => ({
             ...m,

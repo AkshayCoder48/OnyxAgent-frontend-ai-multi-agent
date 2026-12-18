@@ -6,6 +6,10 @@ import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
 import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
+import { ToolActivityDisclosure } from "./tool-activity-disclosure";
+import { deriveTaskActivity } from "@/lib/chat/task-activity";
+import { sanitizeFinalResponse } from "@/lib/agent/response-quality";
+import { useToolDisplayStore } from "@/stores/tool-display-store";
 import { deriveAgentPhase } from "@/lib/agent/timeline";
 import { useWordTypewriter } from "@/components/assistant-ui/elements/letter-stream";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
@@ -1062,6 +1066,15 @@ export const MessageItem = React.memo(function MessageItem({
   const openSources = useSourcesPanelStore((s) => s.open);
   const isGrouped = groupPosition && groupPosition !== "single";
 
+  // MODE ADAPTERS (PRD §18 — Simple UI / Technical UI compatibility): the
+  // SAME normalized message parts feed TWO presentation adapters. "simple"
+  // folds every tool execution into ONE minimal collapsible activity
+  // control and keeps all assistant text in the normal flow; "technical"
+  // keeps the detailed ActivityBar presentation. Switching modes is PURE
+  // presentation: no tool re-executes, no history resets, no execution ids
+  // change, no orchestration is touched.
+  const displayMode = useToolDisplayStore((s) => s.mode);
+
   // USER-MESSAGE EDITING (assistant-ui "Edit user message" flow): while
   // editing, the bubble is replaced by the inline editor (see the legacy
   // render path below) and the copy/edit row hides.
@@ -1289,17 +1302,14 @@ export const MessageItem = React.memo(function MessageItem({
         {(() => {
           // `parts` is memoized at the top of the component (above).
           //
-          // UNIFIED ACTIVITY BAR (PRD "Unified Activity Bar", Part A): a
-          // turn's ENTIRE execution — thinking runs, approved reasoning
-          // summaries, tool calls and their results — folds into ONE
-          // collapsible activity container whose header carries the
-          // dynamic summary ("Thinking…" / "Searching “q” · Used 2 tools"
-          // live; "Worked 2m 34s · Used 4 tools" settled; "Stopped after
-          // 42s · Used 3 tools" failed). The answer texts render after
-          // the bar, in order. Legacy (pre-parts) assistant messages
-          // synthesize the same items from their thinking/reasoning and
-          // toolCalls fields so EVERY turn shows the same single activity
-          // container — no duplicate per-tool panels.
+          // MODE ADAPTERS (PRD Part H): "simple" and "technical" render
+          // from the SAME normalized parts / event store. Technical keeps
+          // the Unified Activity Bar (the detailed presentation, unchanged);
+          // Simple folds tool executions into ONE minimal activity
+          // disclosure while every assistant text — including interleaved
+          // progress narration — stays in the normal conversation flow
+          // (Part B: progress text is never hidden, delayed, merged or
+          // mistaken for tool records).
 
           const streaming = isTurnLive;
           // (Derivation memoized above in `flow` — see PERF note there.)
@@ -1312,17 +1322,20 @@ export const MessageItem = React.memo(function MessageItem({
               ? lastItem.partId
               : null;
 
+          // RESPONSE QUALITY (PRD Part G, §14–§17): SETTLED assistant text
+          // passes through the deterministic sanitizer before display —
+          // ungrounded bare citations stripped, unclosed fences closed,
+          // wall-of-text paragraphs split. Zero LLM calls, meaning never
+          // changed, code/JSON/GenUI/tables untouched (protected segments).
+          // The LIVE streaming tail renders raw — sanitization is a
+          // display-settle concern, not a streaming concern.
+          const displayText = (text: string): string =>
+            !isUser && !streaming ? sanitizeFinalResponse(text, sources) : text;
+
           // ── Shared row renderer (both paths). ─────────────────────────
           // Live reasoning streams with its own header; settled thinking
-          // other tools keep their ToolCallCard; texts are full-ink
-          // assistant bubbles.
-          //
-          // IN-BAR TEXT REMOUNT (interleave fix): an interleaved text
-          // that moves from the after-bar tail into the bar REMOUNTS —
-          // the word-typewriter's identity reveal cache lets its cascade
-          // finish at paced speed in the new position instead of dumping
-          // the un-faded backlog at once (the "finish, don't flush"
-          // contract, for free via identityKey).
+          // rows keep their "Thought for Ns" summary; tools keep their
+          // ToolCallCard; texts are full-ink assistant bubbles.
           const renderItem = (
             it: FlowItem,
             index: number,
@@ -1350,7 +1363,7 @@ export const MessageItem = React.memo(function MessageItem({
             return (
               <React.Fragment key={it.partId}>
                 <TextBubble
-                  text={it.text}
+                  text={displayText(it.text)}
                   showCursor={isTail}
                   isUser={false}
                   onCiteClick={onCiteClick}
@@ -1383,17 +1396,104 @@ export const MessageItem = React.memo(function MessageItem({
 
           // ── Legacy fallback: user / pre-parts messages. ────────────────
           if (!useParts) {
-            // Synthesize the SAME activity items from the legacy fields so
-            // old messages fold into the ActivityBar identically.
             const legacyToolCalls = !isUser ? (message.toolCalls ?? []) : [];
             const legacyStillThinking =
               Boolean(message.isStreaming) &&
               !message.isHydrating &&
               !message.content &&
               legacyToolCalls.length === 0;
-            const legacyActivity: FlowItem[] = [];
+
+            // SIMPLE adapter (legacy): thinking rows + the ONE minimal
+            // activity disclosure + the answer text — the same information
+            // hierarchy the parts path renders.
+            if (displayMode === "simple") {
+              const legacyActivity = deriveTaskActivity(message);
+              const simpleLegacyRows: React.ReactNode[] = [];
+              if (!isUser && message.thinking) {
+                simpleLegacyRows.push(
+                  legacyStillThinking && !message.reasoning ? (
+                    <ThinkingBlock key="legacy-thinking" text={message.thinking} isStreaming />
+                  ) : (
+                    <PanelThinkingRun
+                      key="legacy-thinking"
+                      item={{
+                        kind: "thinking",
+                        partId: "legacy-thinking",
+                        text: message.thinking,
+                        variant: "thinking",
+                        open: false,
+                      }}
+                    />
+                  ),
+                );
+              }
+              if (!isUser && message.reasoning) {
+                simpleLegacyRows.push(
+                  <PanelThinkingRun
+                    key="legacy-reasoning"
+                    item={{
+                      kind: "thinking",
+                      partId: "legacy-reasoning",
+                      text: message.reasoning,
+                      variant: "reasoning",
+                      open: false,
+                    }}
+                  />,
+                );
+              }
+              if (legacyActivity.total > 0) {
+                simpleLegacyRows.push(
+                  <ToolActivityDisclosure
+                    key="legacy-activity"
+                    message={message}
+                    activity={legacyActivity}
+                  />,
+                );
+              }
+              const showLegacyContent =
+                !isUser &&
+                Boolean(message.content) &&
+                (legacyActivity.total === 0 || !isTurnLive);
+              return (
+                <>
+                  {isUser && editingUser ? (
+                    <UserMessageEditor
+                      initial={stripUploadTags(message.content || "")}
+                      onCancel={() => setEditingUser(false)}
+                      onSave={(text) => {
+                        setEditingUser(false);
+                        onEditUserMessage?.(message.id, text);
+                      }}
+                    />
+                  ) : showLegacyContent ? (
+                    <TextBubble
+                      text={displayText(message.content)}
+                      showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
+                      isUser={isUser}
+                      onCiteClick={onCiteClick}
+                      sources={sources}
+                      genuiNodes={!isTurnLive ? message.genui : undefined}
+                      isStreaming={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
+                      identityKey={message.isHydrating ? `${message.id}#hydrate` : message.id}
+                      message={message}
+                    />
+                  ) : null}
+                  {simpleLegacyRows}
+                  {/* No executions and no thinking (a pure-text turn) — the
+                      status circle narrates. */}
+                  {!isUser &&
+                    legacyActivity.total === 0 &&
+                    !message.thinking &&
+                    !message.reasoning && <AgentStatusLine message={message} />}
+                </>
+              );
+            }
+
+            // TECHNICAL adapter (legacy): the detailed ActivityBar
+            // presentation — preserved unchanged (PRD §18).
+            const legacyActivityItems: FlowItem[] = [];
             if (!isUser && message.thinking) {
-              legacyActivity.push({
+              legacyActivityItems.push({
                 kind: "thinking",
                 partId: "legacy-thinking",
                 text: message.thinking,
@@ -1404,7 +1504,7 @@ export const MessageItem = React.memo(function MessageItem({
               });
             }
             if (!isUser && message.reasoning) {
-              legacyActivity.push({
+              legacyActivityItems.push({
                 kind: "thinking",
                 partId: "legacy-reasoning",
                 text: message.reasoning,
@@ -1415,9 +1515,9 @@ export const MessageItem = React.memo(function MessageItem({
               });
             }
             for (const tc of legacyToolCalls) {
-              legacyActivity.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
+              legacyActivityItems.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
             }
-            const showLegacyBar = legacyActivity.length > 0;
+            const showLegacyBar = legacyActivityItems.length > 0;
             return (
               <>
                 {showLegacyBar ? (
@@ -1425,10 +1525,10 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                     toolCalls={legacyToolCalls}
                     toolUnitCount={countToolUnits(legacyToolCalls)}
-                    itemCount={legacyActivity.length}
-                    getItemKey={(idx) => legacyActivity[idx]?.partId ?? `legacy-${idx}`}
+                    itemCount={legacyActivityItems.length}
+                    getItemKey={(idx) => legacyActivityItems[idx]?.partId ?? `legacy-${idx}`}
                     renderItemAt={(idx) => {
-                      const it = legacyActivity[idx];
+                      const it = legacyActivityItems[idx];
                       if (!it) return null;
                       if (it.kind === "thinking") {
                         return it.open ? (
@@ -1441,7 +1541,7 @@ export const MessageItem = React.memo(function MessageItem({
                     }}
                   />
                 ) : (
-                  legacyActivity.map((it, idx) => (
+                  legacyActivityItems.map((it, idx) => (
                     <React.Fragment key={it.partId}>
                       {it.kind === "thinking" ? (
                         it.open ? (
@@ -1466,7 +1566,7 @@ export const MessageItem = React.memo(function MessageItem({
                   />
                 ) : message.content && (!showLegacyBar || legacyToolCalls.length === 0 || !isTurnLive) ? (
                   <TextBubble
-                    text={message.content}
+                    text={displayText(message.content)}
                     showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
                     isUser={isUser}
                     onCiteClick={onCiteClick}
@@ -1483,9 +1583,62 @@ export const MessageItem = React.memo(function MessageItem({
             );
           }
 
-          // ── Parts flow → ONE ActivityBar + the answer texts. ───────────
-          // Activity = everything except the answer texts; the bar hosts
-          // it all, the texts render after it in strict order.
+          // ── Parts flow → the mode adapter. ──────────────────────────────
+
+          // SIMPLE TOOL UI (PRD Parts A/B/C/E): every assistant text —
+          // including interleaved progress narration between tool calls —
+          // renders as a normal assistant bubble at its exact
+          // chronological position, and ALL of the task's tool executions
+          // fold into ONE minimal collapsible ToolActivityDisclosure
+          // anchored at the position of the FIRST tool run. The expanded
+          // disclosure lists the executions in execution order (never
+          // grouped by tool type — §4); its collapsed summary carries the
+          // live counts while running and the honest completion summary
+          // once settled ("Worked 5m 5s · 14 actions · 2 failed").
+          if (displayMode === "simple") {
+            const activity = deriveTaskActivity(message);
+            const simpleRows: React.ReactNode[] = [];
+            let emittedControl = false;
+            for (let i = 0; i < items.length; i++) {
+              const it = items[i]!;
+              if (it.kind === "tool") {
+                if (!emittedControl) {
+                  simpleRows.push(
+                    <ToolActivityDisclosure
+                      key={`activity-${message.id}`}
+                      message={message}
+                      activity={activity}
+                    />,
+                  );
+                  emittedControl = true;
+                }
+                // The execution renders INSIDE the one control.
+                continue;
+              }
+              simpleRows.push(renderItem(it, i));
+            }
+            // Pure narration turns (no tools, no thinking) keep the live
+            // status line; turns with activity narrate through the
+            // disclosure / thinking rows themselves.
+            const hasAnyActivity = items.some((it) => it.kind !== "text");
+            return (
+              <>
+                {/* The inline todo plan renders ABOVE everything (plan →
+                    work → answer). */}
+                {showTodoPanel && lastResearchPartId !== null
+                  ? renderTodoPanel("todo-plan")
+                  : null}
+                {simpleRows}
+                {!isUser && !hasAnyActivity && <AgentStatusLine message={message} />}
+              </>
+            );
+          }
+
+          // TECHNICAL TOOL UI (PRD §18): the existing detailed
+          // presentation — ONE ActivityBar with every execution card,
+          // thinking row and inspection surface, unchanged. Activity =
+          // everything except the answer texts; the bar hosts it all, the
+          // texts render after it in strict order.
           //
           // INTERLEAVED TEXTS (user directive 2026-11-24: "the caption
           // text it generate in tooling process is getting downward as ai
@@ -1495,8 +1648,7 @@ export const MessageItem = React.memo(function MessageItem({
           // chronological position (between the tool cards it came
           // between), NOT dumped after the bar at the total bottom. Only
           // the FINAL run of texts after the last activity renders after
-          // the bar as the answer. A turn with interleaving therefore
-          // shows: bar → interleaved texts in-position → answer texts.
+          // the bar as the answer.
           const activityItems = items.filter((it) => it.kind !== "text");
           const toolCallsForBar = activityItems
             .filter((it): it is Extract<FlowItem, { kind: "tool" }> => it.kind === "tool")
