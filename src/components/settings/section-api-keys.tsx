@@ -4,13 +4,16 @@ import * as React from "react";
 import { toast } from "sonner";
 
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Loader2,
   Plug,
+  RefreshCw,
   Save,
   Trash2,
   XCircle,
@@ -257,6 +260,59 @@ export function SectionApiKeys() {
   // ── Hugging Face workspace persistence ─────────────────────────────────
   const [testingHf, setTestingHf] = React.useState(false);
 
+  // LIVE PERSISTENCE STATUS (backup_list): what is actually in the
+  // snapshot store right now — unconfigured / empty / active. This is the
+  // "is it working?" answer at a glance, refreshed on mount + on demand.
+  type HfWorkspace = { workspaceKey: string; snapshotId: string | null; fileCount: number; byteLength: number; updatedAt: string | null };
+  type HfListing = { ok: boolean; configured?: boolean; supported?: boolean; backend?: string; workspaces?: HfWorkspace[]; error?: string };
+  const [hfListing, setHfListing] = React.useState<HfListing | null>(null);
+  const [hfListingLoading, setHfListingLoading] = React.useState(false);
+
+  async function refreshHfList() {
+    if (!userId) return;
+    setHfListingLoading(true);
+    try {
+      const { settingsService: svc } = await import("@/lib/services");
+      const apiKey = (await svc.getDecryptedSandboxKey(userId)) ?? "";
+      const hfToken = ((await svc.getDecryptedHfBackupToken(userId)) ?? "").trim();
+      const hfRepo = ((await svc.getHfBackupRepo(userId)) ?? "").trim();
+      const res = await fetch("/api/sandbox", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey,
+          action: "backup_list",
+          ...(hfToken || hfRepo
+            ? { ...(hfToken ? { hfToken } : {}), ...(hfRepo ? { hfRepo } : {}) }
+            : {}),
+        }),
+      });
+      setHfListing((await res.json().catch(() => ({}))) as HfListing);
+    } catch {
+      setHfListing(null);
+    } finally {
+      setHfListingLoading(false);
+    }
+  }
+
+  function hfTimeAgo(iso: string | null): string {
+    if (!iso) return "unknown time";
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms)) return "unknown time";
+    const min = Math.floor(ms / 60_000);
+    if (min < 1) return "just now";
+    if (min < 60) return `${min} min ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr} h ago`;
+    return `${Math.floor(hr / 24)} d ago`;
+  }
+
+  function hfSize(bytes: number): string {
+    if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${bytes} B`;
+  }
+
   async function saveHf() {
     const token = (values.hfToken ?? "").trim();
     const repo = (values.hfRepo ?? "").trim();
@@ -293,6 +349,7 @@ export function SectionApiKeys() {
       toast.success("Workspace persistence configured", {
         description: `Snapshots will be stored in the private dataset ${nextRepo}.`,
       });
+      void refreshHfList();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save");
     } finally {
@@ -334,6 +391,7 @@ export function SectionApiKeys() {
           description: `Verified as ${data.user ?? "your account"} — ${data.created ? `created the private dataset ${data.repo}` : `dataset ${data.repo} ready`}.`,
           icon: <CheckCircle2 className="size-4" />,
         });
+        void refreshHfList();
       } else {
         toast.error(data.error ?? "Verification failed", { icon: <XCircle className="size-4" /> });
       }
@@ -601,6 +659,78 @@ export function SectionApiKeys() {
                 <Trash2 className="mr-0.5 size-3.5" /> Clear
               </Button>
             )}
+
+            {/* LIVE STATUS — is persistence actually saving anything? */}
+            <div className="w-full basis-full">
+              <div className="flex items-center gap-2 text-xs">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 gap-1 px-2 text-xs text-muted-foreground"
+                  onClick={() => void refreshHfList()}
+                  disabled={hfListingLoading}
+                >
+                  {hfListingLoading ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="size-3.5" />
+                  )}
+                  {hfListing ? "Snapshot status" : "Check snapshot status"}
+                </Button>
+                {hfListing?.backend && hfListing.backend !== "unconfigured" && (
+                  <span className="font-mono text-[10px] text-muted-foreground">
+                    backend: {hfListing.backend}
+                  </span>
+                )}
+              </div>
+              {hfListing && hfListing.ok === false && hfListing.configured === false ? (
+                <p className="mt-1.5 flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    <strong>No snapshot storage configured</strong> — your agent's workspace is
+                    NOT being backed up. Save a Hugging Face token + repository above (or set
+                    them as server env vars), then use the agent; snapshots appear here.
+                  </span>
+                </p>
+              ) : hfListing && hfListing.ok === false && hfListing.error ? (
+                <p className="mt-1.5 flex items-start gap-1.5 text-xs text-destructive">
+                  <XCircle className="mt-0.5 size-3.5 shrink-0" />
+                  <span>Snapshot storage check failed: {hfListing.error}</span>
+                </p>
+              ) : hfListing && hfListing.supported === false ? (
+                <p className="mt-1.5 flex items-start gap-1.5 text-xs text-muted-foreground">
+                  <HardDrive className="mt-0.5 size-3.5 shrink-0" />
+                  <span>Storage is configured ({hfListing.backend}) but this backend cannot list snapshots.</span>
+                </p>
+              ) : hfListing && (hfListing.workspaces?.length ?? 0) > 0 ? (
+                <div className="mt-1.5 space-y-1">
+                  {hfListing.workspaces!.slice(0, 5).map((ws) => (
+                    <p key={ws.workspaceKey} className="flex items-start gap-1.5 text-xs text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
+                      <span>
+                        <strong>ACTIVE</strong> — {ws.workspaceKey}: {ws.fileCount} files ·{" "}
+                        {hfSize(ws.byteLength)} · last snapshot {hfTimeAgo(ws.updatedAt)}
+                        {ws.snapshotId ? ` (${ws.snapshotId.slice(0, 18)}…)` : ""}
+                      </span>
+                    </p>
+                  ))}
+                  {hfListing.workspaces!.length > 5 && (
+                    <p className="pl-5 text-[11px] text-muted-foreground">
+                      + {hfListing.workspaces!.length - 5} more workspace(s)
+                    </p>
+                  )}
+                </div>
+              ) : hfListing ? (
+                <p className="mt-1.5 flex items-start gap-1.5 text-xs text-muted-foreground">
+                  <HardDrive className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    Storage verified — the dataset has <strong>no snapshots yet</strong>. Use the
+                    agent (any code run or file edit) and the latest snapshot appears here
+                    automatically. You can also ask the agent to "push the workspace".
+                  </span>
+                </p>
+              ) : null}
+            </div>
           </KeyRow>
 
           {/* ── CloakBrowser: optional latest-binary key (row at the bottom);

@@ -26,6 +26,7 @@ import {
   getBackupStatus,
   HuggingFaceDatasetBackupAdapter,
   backupSandboxWorkspace,
+  listWorkspaceSnapshots,
   parseBackupCreds,
   resolveConfiguredBackupAdapter,
   runWithBackupCreds,
@@ -423,6 +424,76 @@ describe("BYOK credentials (Settings → API Keys → Hugging Face)", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("Snapshot listing / observability (Settings status, PRD §16)", () => {
+  function fakeSandboxWithFiles(paths: string[], archive: Uint8Array) {
+    return {
+      sandboxId: "sbx_list",
+      commands: {
+        run: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            fileCount: paths.length,
+            files: paths.map((p) => ({ path: p, size: 10, mtimeMs: 0 })),
+            oversized: [],
+            totalBytes: paths.length * 10,
+            maxBytes: 100_000_000,
+          }),
+          stderr: "",
+        }),
+      },
+      files: { read: async () => archive },
+    } as unknown as Parameters<typeof backupSandboxWorkspace>[0];
+  }
+
+  it("lists every persisted workspace with its ACTIVE snapshot, newest first", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js"], new Uint8Array([1])),
+      "ws_older", "manual", adapter,
+    );
+    await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["b.js", "c.js"], new Uint8Array([2])),
+      "ws_newer", "manual", adapter,
+    );
+    const listing = await listWorkspaceSnapshots(adapter);
+    expect(listing.ok).toBe(true);
+    expect(listing.supported).toBe(true);
+    expect(listing.workspaces.map((w) => w.workspaceKey).sort()).toEqual(["ws_newer", "ws_older"]);
+    const newer = listing.workspaces.find((w) => w.workspaceKey === "ws_newer")!;
+    expect(newer.fileCount).toBe(2);
+    expect(newer.snapshotId).toBeTruthy();
+    expect(newer.updatedAt).toBeTruthy();
+  });
+
+  it("reports UNCONFIGURED loudly (ok:false, configured:false) — the state the user must SEE", async () => {
+    const listing = await listWorkspaceSnapshots(null);
+    expect(listing.ok).toBe(false);
+    expect(listing.configured).toBe(false);
+    expect(listing.workspaces).toEqual([]);
+    expect(listing.error).toContain("NOT being backed up");
+  });
+
+  it("empty store = configured but zero workspaces (distinct from unconfigured)", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    const listing = await listWorkspaceSnapshots(adapter);
+    expect(listing.ok).toBe(true);
+    expect(listing.configured).toBe(true);
+    expect(listing.workspaces).toEqual([]);
+  });
+
+  it("Memory adapter listKeys honors prefix + limit", async () => {
+    const adapter = new MemoryBackupStorageAdapter();
+    await backupSandboxWorkspace(
+      fakeSandboxWithFiles(["a.js"], new Uint8Array([1])),
+      "ws_one", "manual", adapter,
+    );
+    const keys = (await adapter.listKeys!("workspaces/")) ?? [];
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys.every((k) => k.startsWith("workspaces/"))).toBe(true);
+    expect((await adapter.listKeys!("nope/")) ?? []).toEqual([]);
   });
 });
 

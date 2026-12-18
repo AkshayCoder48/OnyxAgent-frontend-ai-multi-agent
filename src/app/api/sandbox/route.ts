@@ -52,6 +52,7 @@ import {
 } from "@/lib/e2b/workspace-checkpoint-scheduler";
 import {
   bootstrapWorkspaceTemplate,
+  listWorkspaceSnapshots,
   parseBackupCreds,
   runWithBackupCreds,
   setWipeGuardLogger,
@@ -4437,6 +4438,16 @@ export async function POST(req: NextRequest) {
         }
         const verified = await verifyHuggingFaceBackupAccess({ token, repo });
         return NextResponse.json(verified);
+      }
+
+      case "backup_list": {
+        // Settings → API Keys → Hugging Face status block: what is
+        // ACTUALLY in the snapshot store right now (unconfigured / empty /
+        // active with the latest snapshot per workspace). BYOK creds ride
+        // the request (parseBackupCreds + ALS) and override server env.
+        const adapter = resolveConfiguredBackupAdapter();
+        const listing = await listWorkspaceSnapshots(adapter);
+        return NextResponse.json(listing);
       }
 
       default:

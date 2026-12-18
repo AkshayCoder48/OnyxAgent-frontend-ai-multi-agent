@@ -99,6 +99,9 @@ export interface WorkspaceBackupStorageAdapter {
   readonly backendName: "r2" | "huggingface" | "local" | "memory";
   putObject(key: string, data: Uint8Array, contentType: string): Promise<void>;
   getObject(key: string): Promise<Uint8Array | null>;
+  /** Best-effort key listing for observability (Settings status). Absent
+   *  = backend cannot list (callers treat that as "unsupported"). */
+  listKeys?(prefix: string, limit?: number): Promise<string[]>;
 }
 
 export interface BackupCommitResult {
@@ -243,6 +246,12 @@ export class MemoryBackupStorageAdapter implements WorkspaceBackupStorageAdapter
     const found = this.objects.get(key);
     return found ? new Uint8Array(found) : null;
   }
+
+  async listKeys(prefix: string, limit = 500): Promise<string[]> {
+    return Array.from(this.objects.keys())
+      .filter((k) => k.startsWith(prefix))
+      .slice(0, limit);
+  }
 }
 
 /** Confined local-disk adapter with atomic temp+rename writes. */
@@ -283,6 +292,24 @@ export class LocalDiskBackupAdapter implements WorkspaceBackupStorageAdapter {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
       throw err;
     }
+  }
+
+  async listKeys(prefix: string, limit = 500): Promise<string[]> {
+    const out: string[] = [];
+    const walk = async (rel: string): Promise<void> => {
+      if (out.length >= limit) return;
+      const entries = await fs
+        .readdir(path.join(this.rootDir, rel), { withFileTypes: true })
+        .catch(() => [] as Dirent[]);
+      for (const entry of entries) {
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) await walk(childRel);
+        else if (childRel.startsWith(prefix)) out.push(childRel);
+        if (out.length >= limit) return;
+      }
+    };
+    await walk("");
+    return out;
   }
 }
 
@@ -395,6 +422,81 @@ export class CloudflareR2BackupAdapter implements WorkspaceBackupStorageAdapter 
     }
     return new Uint8Array(await resp.arrayBuffer());
   }
+
+  /** S3 ListObjectsV2 (SigV4 with canonical query string). */
+  async listKeys(prefix: string, limit = 500): Promise<string[]> {
+    const emptyHash = computeSha256Hex("");
+    const out: string[] = [];
+    let continuationToken: string | null = null;
+    do {
+      const params = new Map<string, string>([
+        ["list-type", "2"],
+        ["max-keys", "1000"],
+        ["prefix", prefix],
+      ]);
+      if (continuationToken) params.set("continuation-token", continuationToken);
+      const canonicalQuery = [...params.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join("&");
+      const now = new Date();
+      const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+      const dateStamp = amzDate.slice(0, 8);
+      const host = this.endpoint.host;
+      const headerMap: Record<string, string> = {
+        host,
+        "x-amz-content-sha256": emptyHash,
+        "x-amz-date": amzDate,
+      };
+      const sortedKeys = Object.keys(headerMap).sort();
+      const canonicalHeaders = sortedKeys.map((k) => `${k}:${headerMap[k]}\n`).join("");
+      const signedHeaders = sortedKeys.join(";");
+      const canonicalRequest = [
+        "GET",
+        `/${encodeURIComponent(this.bucket)}/`,
+        canonicalQuery,
+        canonicalHeaders,
+        signedHeaders,
+        emptyHash,
+      ].join("\n");
+      const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`;
+      const stringToSign = [
+        "AWS4-HMAC-SHA256",
+        amzDate,
+        credentialScope,
+        computeSha256Hex(canonicalRequest),
+      ].join("\n");
+      const hmac = (key: Buffer | string, data: string) =>
+        crypto.createHmac("sha256", key).update(data).digest();
+      const kDate = hmac(`AWS4${this.secretAccessKey}`, dateStamp);
+      const kRegion = hmac(kDate, this.region);
+      const kService = hmac(kRegion, "s3");
+      const kSigning = hmac(kService, "aws4_request");
+      const signature = crypto.createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+      const resp = await fetch(
+        `${this.endpoint.origin}/${encodeURIComponent(this.bucket)}?${canonicalQuery}`,
+        {
+          method: "GET",
+          headers: {
+            ...headerMap,
+            Authorization:
+              `AWS4-HMAC-SHA256 Credential=${this.accessKeyId}/${credentialScope}, ` +
+              `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+          },
+        },
+      );
+      if (!resp.ok) throw new Error(`R2 LIST failed (${resp.status})`);
+      const xml = await resp.text();
+      out.push(
+        ...[...xml.matchAll(/<Key>([^<]+)<\/Key>/g)]
+          .map((m) => m[1])
+          .filter((k) => k.startsWith(prefix)),
+      );
+      const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
+      continuationToken = next ? next[1] : null;
+    } while (continuationToken && out.length < limit);
+    return out.slice(0, limit);
+  }
 }
 
 /**
@@ -487,6 +589,29 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
       return new Uint8Array(buf);
     }
     return new TextEncoder().encode(text);
+  }
+
+  /** Hub dataset tree listing (recursive, Link-header pagination). */
+  async listKeys(prefix: string, limit = 500): Promise<string[]> {
+    const out: string[] = [];
+    let url: string | null = `${this.apiBase}/api/datasets/${this.repo}/tree/main?recursive=true`;
+    while (url && out.length < limit) {
+      const resp: Response = await fetch(url, {
+        headers: { Authorization: `Bearer ${this.token}` },
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        throw new Error(`HuggingFace tree listing failed (${resp.status})`);
+      }
+      const items = (await resp.json()) as Array<{ path: string; type: string }>;
+      for (const item of items) {
+        if (item.type === "file" && item.path.startsWith(prefix)) out.push(item.path);
+      }
+      const link: string = resp.headers.get("link") ?? "";
+      const next = link.match(/<([^>]+)>;\s*rel="next"/);
+      url = next?.[1] ?? null;
+    }
+    return out.slice(0, limit);
   }
 }
 
@@ -902,6 +1027,92 @@ export async function createVerifiedSnapshot(opts: {
       byteLength: 0,
       fileCount: 0,
       attempts: totalAttempts + errAttempts,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** Per-workspace snapshot summary (observability: Settings status + the
+ *  backup_list action). Reads each workspace's active pointer. */
+export interface WorkspaceSnapshotSummary {
+  workspaceKey: string;
+  snapshotId: string | null;
+  fileCount: number;
+  byteLength: number;
+  updatedAt: string | null;
+}
+
+export interface WorkspaceSnapshotListing {
+  ok: boolean;
+  configured: boolean;
+  supported: boolean;
+  backend: string;
+  workspaces: WorkspaceSnapshotSummary[];
+  error?: string;
+}
+
+/** List every persisted workspace + its ACTIVE snapshot (PRD §16 — makes
+ *  "is persistence actually saving anything?" answerable at a glance:
+ *  unconfigured / empty / active are three VISIBLE states now). */
+export async function listWorkspaceSnapshots(
+  adapter: WorkspaceBackupStorageAdapter | null,
+): Promise<WorkspaceSnapshotListing> {
+  if (!adapter) {
+    return {
+      ok: false,
+      configured: false,
+      supported: false,
+      backend: "unconfigured",
+      workspaces: [],
+      error: "No snapshot storage configured — agent workspaces are NOT being backed up.",
+    };
+  }
+  if (!adapter.listKeys) {
+    return {
+      ok: true,
+      configured: true,
+      supported: false,
+      backend: adapter.backendName,
+      workspaces: [],
+      error: "This storage backend cannot list snapshots.",
+    };
+  }
+  try {
+    const keys = (await adapter.listKeys("workspaces/")) ?? [];
+    const pointers = keys.filter((k) => k.startsWith("workspaces/") && k.endsWith("/latest.json"));
+    const workspaces: WorkspaceSnapshotSummary[] = [];
+    for (const key of pointers.slice(0, 50)) {
+      const raw = await adapter.getObject(key).catch(() => null);
+      if (!raw) continue;
+      try {
+        const ptr = JSON.parse(new TextDecoder().decode(raw)) as Partial<LatestBackupPointer>;
+        workspaces.push({
+          workspaceKey: key.slice("workspaces/".length, -"/latest.json".length),
+          snapshotId: typeof ptr.snapshotId === "string" ? ptr.snapshotId : null,
+          fileCount: typeof ptr.fileCount === "number" ? ptr.fileCount : 0,
+          byteLength: typeof ptr.byteLength === "number" ? ptr.byteLength : 0,
+          // Pointers store epoch millis (LatestBackupPointer.updatedAt) —
+          // normalize both numeric and ISO-string forms to ISO 8601.
+          updatedAt:
+            typeof ptr.updatedAt === "number"
+              ? new Date(ptr.updatedAt).toISOString()
+              : typeof ptr.updatedAt === "string" && ptr.updatedAt
+                ? ptr.updatedAt
+                : null,
+        });
+      } catch {
+        // Skip unreadable pointers — never fail the whole listing.
+      }
+    }
+    workspaces.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
+    return { ok: true, configured: true, supported: true, backend: adapter.backendName, workspaces };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      supported: true,
+      backend: adapter.backendName,
+      workspaces: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }
