@@ -11,7 +11,8 @@ import { CollapsePanel } from "@/components/assistant-ui/elements/surfaces";
 import { useVirtualList } from "./list-virtualizer";
 import { ToolIcon } from "./tool-icons";
 import { ToolCallCard } from "./tool-call-card";
-import { timelineStepFor, toolRunRestingLabel } from "@/lib/agent-tool-steps";
+import { stackSummaryLabel } from "@/lib/tool-stack-summaries";
+import { timelineStepFor } from "@/lib/agent-tool-steps";
 import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
 
 /**
@@ -209,7 +210,13 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   // single tool names itself, several aggregate to counts. The live state
   // rides the native shimmer, never a "Working/Worked" caption here (the
   // message-level "Worked …" bar owns that summary).
-  const restingLabel = toolRunRestingLabel(records.map((r) => r.toolCall));
+  // Real names, never "Ran N tools" (user report 2026-12-19): the group
+  // bar uses the per-tool aggregation ("Fetched 2 Pages · Created 3 Files"),
+  // exactly like the technical-mode ToolStackGroup summary.
+  const failedCount = records.filter((r) => r.toolCall.status === "error").length;
+  const restingLabel =
+    stackSummaryLabel(records.map((r) => r.toolCall)) +
+    (failedCount > 0 ? ` · ${failedCount} failed` : "");
   const activeLabel = restingLabel;
 
   // Approval pin: an interactive approval card must never hide behind a
@@ -252,7 +259,7 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
           stats disabled — no file-statistics UI ever renders). */}
       <ToolTimeline
         steps={steps}
-        visibleSteps={steps.length}
+        visibleSteps={0}
         streaming={streaming}
         open={panelOpen}
         onOpenChange={setOpen}

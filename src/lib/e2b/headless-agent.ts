@@ -1712,6 +1712,11 @@ BRIDGE_DIR = HOME + "/.onyx/bridge"
 BRIDGE_DEFAULT_TIMEOUT = 240   # seconds — bridge tool result deadline
 BRIDGE_TIMEOUTS = {"ask_user": 900}  # an interactive question waits longest
 BRIDGE_ACK_FASTFAIL = 40      # no ack in 40s → nobody is listening
+# Workspace tools do not NEED the app session the way interactive browser
+# tools do — the app's auto-persistence covers the save on reconnect. They
+# fail FAST (10s) with an actionable message instead of a dead 40s wait
+# (user report 2026-12-19: "push workspace in background is errors").
+BRIDGE_FASTFAIL_OVERRIDES = {"push_workspace": 10, "retrieve_workspace": 10}
 
 def cleanup_stale_bridge_files(max_age_seconds=900):
     """Remove leftover bridge .req/.ack/.res files older than max_age_seconds."""
@@ -1912,7 +1917,11 @@ def tool_bridge(name, call_args, call_id):
                 ) % int(BRIDGE_TIMEOUTS.get(name, BRIDGE_DEFAULT_TIMEOUT)))
             if not acked:
                 acked = os.path.exists(ack_path)
-                if not acked and t - started >= BRIDGE_ACK_FASTFAIL:
+                if not acked and t - started >= BRIDGE_FASTFAIL_OVERRIDES.get(name, BRIDGE_ACK_FASTFAIL):
+                    if name in ("push_workspace", "retrieve_workspace"):
+                        return ("error: no open app session for %s (waited %ds). Nothing is lost — the workspace is"
+                                " auto-checkpointed by the app the moment the session reconnects. Continue your work;"
+                                " only retry now if the user explicitly wants an immediate cloud checkpoint." % (name, BRIDGE_FASTFAIL_OVERRIDES.get(name, 10)))
                     return ("error: no connected app session answered within %ds — this tool"
                             " executes in your open app session. Open the app and retry, or"
                             " continue with another approach." % BRIDGE_ACK_FASTFAIL)

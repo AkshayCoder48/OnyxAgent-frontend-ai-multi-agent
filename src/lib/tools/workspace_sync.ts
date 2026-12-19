@@ -74,7 +74,7 @@ async function resolveHfForCtx(ctx: { userId?: string }): Promise<ResolvedHf> {
 const NO_KEY_ERROR =
   "No E2B sandbox is available. Configure a key in Settings → Config → E2B Sandbox, then retry.";
 
-function stageToOutput(ctx: { onToolOutput?: (a: string, b: string, c: string) => void }) {
+function stageToOutput(ctx: { onToolOutput?: (text: string, detail: string, kind: string) => void } | Parameters<never[]> extends never ? never : never) {
   return (ev: StageEvent) => ctx.onToolOutput?.("", ev.detail, "stdout");
 }
 
@@ -175,39 +175,199 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
 );
 
 // ---------------------------------------------------------------------------
-// retrieve_workspace — explicit recovery (PRD §9.1)
+// retrieve_workspace — decision-first snapshot intelligence + recovery
 // ---------------------------------------------------------------------------
+// The AI can INSPECT before it restores (user directive 2026-12-19): with no
+// arguments the tool LISTS the available snapshots so the choice is made
+// BEFORE anything touches the workspace. It can browse any snapshot's file
+// tree, read individual files (codes + generated artifacts), inspect the
+// blob inventory, and restore the latest or any specific snapshot.
+
+interface RetrieveArgs {
+  action?: "list" | "restore" | "browse" | "read_file" | "blobs";
+  snapshot_id?: string;
+  path?: string;
+}
 
 registerTool(
   "retrieve_workspace",
-  `Restore the workspace from the latest ACTIVE snapshot in the user's Hugging Face repo. Incremental: files whose local copy already matches the snapshot (same path + SHA-256) are REUSED — only missing or changed blobs are downloaded (parallel), hash-verified BEFORE anything is written, and the final workspace is verified against the manifest. Extraneous local files are removed (replace semantics, not merge).
+  `Inspect and restore the workspace's Hugging Face snapshots.
 
-Use it when: the workspace is unexpectedly empty or stale, expected files are missing, the sandbox was replaced/reset, or the user explicitly asks to restore. Do NOT call it when the workspace is already valid and current — check with analyze_workspace first when unsure.
+DECIDE FIRST: with no arguments the tool LISTS every snapshot (id, generation, date, files, size, source, active flag). Review it and CHOOSE before restoring — ask the user when there are multiple plausible candidates.
 
-Every downloaded blob is hash-verified before restore; the result reports files_downloaded, files_reused, files_deleted and files_verified with timing metrics. Wait for the structured result and never claim restoration succeeded without it (status must be "success" or "already_up_to_date").`,
+Actions (all read-only except restore):
+- list (default) — every checkpoint + the active one.
+- browse — a snapshot's file listing at a path (dirs + files + sizes; snapshot_id, path defaults to the root).
+- read_file — one file's text content from a snapshot (snapshot_id + path; hash-verified, capped at 24 KB — for generated code/artifacts you want to inspect before restoring).
+- blobs — the snapshot's content-addressed blob inventory (sha, size, parts, which files reference it).
+- restore — restore the latest ACTIVE snapshot (default) or a specific snapshot_id. Incremental (matching files reused), every blob hash-verified BEFORE anything is written, extraneous files removed. Returns a structured result — never claim success without it.
+
+Use restore when the workspace is unexpectedly empty or stale, files are missing, or the user asks; use list/browse/read_file to investigate and pick the right recovery point first.`,
   {
     type: "object",
-    properties: {},
+    properties: {
+      action: {
+        type: "string",
+        enum: ["list", "restore", "browse", "read_file", "blobs"],
+        description: "What to do. Omit (or 'list') to list snapshots and decide first.",
+      },
+      snapshot_id: { type: "string", description: "Target snapshot id (from list). Defaults to the active snapshot." },
+      path: { type: "string", description: "Path for browse (directory) or read_file (file), workspace-relative." },
+    },
     additionalProperties: false,
   },
-  async (_args, ctx) => {
-    const sbx = await chatSandboxForCtx(ctx);
-    if (!sbx) {
-      return { ...EMPTY_RETRIEVE, errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }] } satisfies HfRetrieveResult;
-    }
+  async (args: RetrieveArgs, ctx) => {
     const creds = await resolveHfForCtx(ctx);
     if (!creds.ok || !creds.hf || !creds.userId) {
       return {
-        ...EMPTY_RETRIEVE,
-        status: "not_configured",
+        ok: false, status: "not_configured", tool: "retrieve_workspace", action: args.action ?? "list",
+        filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+        metrics: {}, durationMs: 0,
         errors: [creds.error ?? { code: "HF_NOT_CONFIGURED", message: "Hugging Face is not configured" }],
-      } satisfies HfRetrieveResult;
+      };
+    }
+    const hf = creds.hf.hf;
+    const action = args.action ?? "list";
+
+    // ── LIST: decide first — nothing is restored without a decision. ──
+    if (action === "list") {
+      const { listCheckpoints } = await import("@/lib/hf/workspace-snapshots");
+      try {
+        const { rows, pointer } = await listCheckpoints(hf);
+        return {
+          ok: true, status: "success", tool: "retrieve_workspace", action: "list",
+          activeSnapshotId: pointer?.snapshotId ?? null,
+          generation: pointer?.generation ?? null,
+          snapshots: rows
+            .filter((r) => r.kind === "snapshot")
+            .map((r) => ({
+              snapshot_id: r.id, generation: r.generation, created_at: r.createdAt,
+              files: r.totalFiles, bytes: r.totalBytes, source: r.source,
+              active: r.active, protected: !!r.protected,
+            })),
+          guidance:
+            "Decide BEFORE restoring: pick a snapshot by id (or restore the active one), or use browse/read_file to inspect a snapshot's contents first. When multiple recent snapshots exist and the choice matters, ask the user which to restore.",
+          durationMs: 0, errors: [],
+        };
+      } catch (e) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "list",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "listing failed" }],
+        };
+      }
+    }
+
+    // ── BROWSE: a snapshot's file tree at a path. ──────────────────────────
+    if (action === "browse") {
+      const { readManifest } = await import("@/lib/hf/workspace-snapshots");
+      try {
+        const snapId = args.snapshot_id ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
+        if (!snapId) throw new Error("No snapshot exists yet — push first, or pass snapshot_id from a list call.");
+        const manifest = await readManifest(hf, snapId);
+        if (!manifest) throw new Error(`Snapshot ${snapId} has no manifest.`);
+        const base = (args.path ?? "").replace(/^\/+/, "").replace(/\/+$/, "");
+        const prefix = base ? base + "/" : "";
+        const dirs = new Set<string>();
+        const files: Array<{ path: string; size: number }> = [];
+        for (const f of manifest.files) {
+          if (!f.path.startsWith(prefix)) continue;
+          const rest = f.path.slice(prefix.length);
+          const slash = rest.indexOf("/");
+          if (slash >= 0) dirs.add(rest.slice(0, slash));
+          else files.push({ path: f.path, size: f.size });
+        }
+        return {
+          ok: true, status: "success", tool: "retrieve_workspace", action: "browse",
+          snapshot_id: snapId, path: base || ".",
+          dirs: [...dirs].sort(),
+          files: files.sort((a, b) => a.path.localeCompare(b.path)).slice(0, 400),
+          fileCount: files.length,
+          guidance: "Navigate with path, or read_file for one file. Nothing is modified.",
+          durationMs: 0, errors: [],
+        };
+      } catch (e) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "browse",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "browse failed" }],
+        };
+      }
+    }
+
+    // ── READ_FILE: one file's verified content from a snapshot. ───────────
+    if (action === "read_file") {
+      const { readSnapshotFile } = await import("@/lib/hf/workspace-snapshots");
+      if (!args.path) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "read_file",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "VALIDATION", message: "read_file needs a path (browse first to find one)." }],
+        };
+      }
+      try {
+        const snapId = args.snapshot_id ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
+        if (!snapId) throw new Error("No snapshot exists yet — push first, or pass snapshot_id.");
+        const bytes = await readSnapshotFile(hf, snapId, args.path);
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 24_576));
+        const looksBinary = /\u0000/.test(text);
+        return {
+          ok: true, status: "success", tool: "retrieve_workspace", action: "read_file",
+          snapshot_id: snapId, path: args.path,
+          size: bytes.length,
+          content: looksBinary ? null : text,
+          truncated: bytes.length > 24_576,
+          note: looksBinary ? "Binary file — use restore or the Checkpoints UI to fetch it; content omitted." : undefined,
+          durationMs: 0, errors: [],
+        };
+      } catch (e) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "read_file",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "read_file failed" }],
+        };
+      }
+    }
+
+    // ── BLOBS: the content-addressed inventory. ───────────────────────────
+    if (action === "blobs") {
+      const { listSnapshotBlobs } = await import("@/lib/hf/workspace-snapshots");
+      try {
+        const inv = await listSnapshotBlobs(hf, args.snapshot_id);
+        return {
+          ok: true, status: "success", tool: "retrieve_workspace", action: "blobs",
+          ...inv,
+          note: inv.blobCount > inv.listed ? `Listing the ${inv.listed} largest blobs of ${inv.blobCount}.` : undefined,
+          durationMs: 0, errors: [],
+        };
+      } catch (e) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "blobs",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "blob listing failed" }],
+        };
+      }
+    }
+
+    // ── RESTORE: the verified, incremental restore. ────────────────────────
+    const sbx = await chatSandboxForCtx(ctx);
+    if (!sbx) {
+      return {
+        ...EMPTY_RETRIEVE,
+        errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }],
+      };
     }
     let result: HfRetrieveResult;
     try {
       result = await retrieveWorkspaceSnapshot({
         e2b: sbx.client,
-        hf: creds.hf.hf,
+        hf,
+        snapshotId: args.snapshot_id,
         onStage: stageToOutput(ctx),
         signal: ctx.signal,
       });
@@ -215,9 +375,7 @@ Every downloaded blob is hash-verified before restore; the result reports files_
       result = { ...EMPTY_RETRIEVE, errors: [{ code: "RESTORE_FAILED", message: e instanceof Error ? e.message : "retrieve failed" }] };
     }
     if (result.ok) {
-      // The workspace content now EXACTLY equals the snapshot — record the
-      // restore event, refresh caches, and mark the persist state clean.
-      await recordRestoreEvent(creds.hf.hf, result.snapshotId ?? "", result.generation ?? 0).catch(() => undefined);
+      await recordRestoreEvent(hf, result.snapshotId ?? "", result.generation ?? 0).catch(() => undefined);
       bumpWorkspaceVersion("files");
       markPersistedClean();
     }

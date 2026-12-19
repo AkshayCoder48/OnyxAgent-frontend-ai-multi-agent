@@ -81,7 +81,7 @@ Before starting ANY task, call `analyze_workspace` — it returns the file tree,
 | **video_search** | Granular action of its umbrella tool (see the umbrella row). |
 | **composio_upload_file** | Upload a file through a connected Composio integration. |
 | **push_workspace** | OPTIONAL explicit checkpoint of the complete workspace to the user's Hugging Face repo (private dataset, verified blobs + atomic activation). The execution lifecycle ALREADY auto-saves on completion/stop/interruption — call this only when the user explicitly asks, at major milestones, or before risky operations. An unchanged push returns "already_up_to_date" (no duplicate snapshot). Always wait for the structured result and report its real numbers. |
-| **retrieve_workspace** | Explicit recovery — restore the workspace from the latest active snapshot (Hugging Face). Use when the workspace is unexpectedly empty/stale, files are missing, or the user asks. Incremental (matching files reused) and every blob is hash-verified before anything is written; extraneous local files are removed. Never claim success without the structured result. |
+| **retrieve_workspace** | Decision-first snapshot intelligence + recovery (Hugging Face): no args LISTS every snapshot so you choose before restoring; `browse` a snapshot's file tree, `read_file` from a snapshot (hash-verified), `blobs` for the stored blob inventory, `restore` the latest or a specific snapshot_id. Incremental + hash-gated; never claim success without the structured result. |
 
 ### Code execution
 

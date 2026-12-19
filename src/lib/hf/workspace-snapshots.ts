@@ -2216,5 +2216,48 @@ export async function buildSnapshotZip(
   return { blob: new Blob([zipped as unknown as BlobPart], { type: "application/zip" }), size: zipped.length, fileCount: list.length };
 }
 
+/** Blob inventory for one (or the active) snapshot — what is actually
+ *  stored on Hugging Face, grouped by content (PRD: "list snapshots and
+ *  blobs too and see blobs too"). Capped listing, exact counts. */
+export interface SnapshotBlobInfo {
+  sha256: string;
+  size: number;
+  parts: number;
+  referencedBy: string[];
+}
+
+export async function listSnapshotBlobs(
+  hf: HfHubClient,
+  snapshotId?: string,
+): Promise<{
+  snapshotId: string;
+  blobCount: number;
+  totalBytes: number;
+  listed: number;
+  blobs: SnapshotBlobInfo[];
+}> {
+  const manifest = snapshotId
+    ? await readManifest(hf, snapshotId)
+    : (await (async () => {
+        const ptr = await readPointer(hf);
+        return ptr ? await readManifest(hf, ptr.snapshotId) : null;
+      })());
+  if (!manifest) throw new Error(snapshotId ? `Snapshot ${snapshotId} has no manifest` : "No active snapshot exists yet");
+  const bySha = new Map<string, SnapshotBlobInfo>();
+  for (const f of manifest.files) {
+    const cur = bySha.get(f.sha256) ?? { sha256: f.sha256, size: f.size, parts: f.parts, referencedBy: [] };
+    if (cur.referencedBy.length < 5) cur.referencedBy.push(f.path);
+    bySha.set(f.sha256, cur);
+  }
+  const blobs = [...bySha.values()].sort((a, b) => b.size - a.size);
+  return {
+    snapshotId: manifest.snapshotId,
+    blobCount: blobs.length,
+    totalBytes: blobs.reduce((acc, b) => acc + b.size, 0),
+    listed: Math.min(blobs.length, 100),
+    blobs: blobs.slice(0, 100),
+  };
+}
+
 /** Gzip helper retained for callers that compress payloads elsewhere. */
 export { gzipSync };

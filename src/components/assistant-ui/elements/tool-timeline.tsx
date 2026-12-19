@@ -36,7 +36,7 @@ export function TimelineStepRow({
 }) {
   const Icon = step.icon;
   return (
-    <div className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-[13.5px] duration-300 motion-reduce:animate-none">
+    <div className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none">
       <Icon className="text-muted-foreground size-3.5 shrink-0" />
       <ShimmerLabel active={active} className="relative inline-block leading-none">
         {step.verb}
