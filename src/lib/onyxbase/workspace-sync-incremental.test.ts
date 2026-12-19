@@ -248,13 +248,15 @@ describe("wiring — downloads + tool cadence", () => {
   it("push_workspace guidance: milestones + auto-persistence context (PRD §4.3), never 'after every task'", () => {
     const TOOL = read("src/lib/tools/workspace_sync.ts");
     expect(TOOL).not.toContain("Call this after every meaningful task");
-    expect(TOOL).toContain("substantial milestones");
-    expect(TOOL).toContain("Automatic persistence also snapshots after every completed job");
-    expect(TOOL).toContain("wipedWorkspace");
-    // And it runs through the SHARED engine (backup_snapshot action), not an
-    // independent OnyxBase workspace lane.
-    expect(TOOL).toContain('"backup_snapshot"');
-    expect(TOOL).toContain('"backup_restore"');
+    expect(TOOL).toContain("MAJOR milestone");
+    expect(TOOL).toContain("persisted AUTOMATICALLY by the execution lifecycle");
+    // The never-wipe guard + shared-engine wiring live in the HF snapshot
+    // engine (the v2 KV lane was replaced by the HF-only backend).
+    const ENGINE = read("src/lib/hf/workspace-snapshots.ts");
+    expect(ENGINE).toContain("EMPTY_PUSH_BLOCKED");
+    expect(TOOL).toContain('from "@/lib/hf/workspace-snapshots"');
+    // Reason + session are forwarded to the engine (checkpoint metadata).
+    expect(TOOL).toContain("?.trim().slice(0, 200)");
   });
 
   it("SSE opens are visible in the net log (reconnect storms are diagnosable)", () => {

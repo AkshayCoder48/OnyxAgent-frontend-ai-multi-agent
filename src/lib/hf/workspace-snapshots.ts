@@ -1,31 +1,73 @@
 "use client";
 
 /**
- * Hugging Face workspace snapshot engine (Workspace Persistence PRD §3-4, §10).
+ * Hugging Face workspace snapshot engine — v3 "fast + unified" architecture
+ * (High-Speed Workspace Persistence & Unified Snapshot Storage PRD).
+ *
+ * ════════════════════════════════════════════════════════════════════════
+ *  PERFORMANCE MODEL (why pushes used to take MINUTES — all fixed here):
+ *
+ *  v1 engine, every push:
+ *    1. re-READ every file's bytes through the browser (batched base64 JSON)
+ *       just to sha-256 them and discover nothing changed  ← dominant cost
+ *    2. re-read the CHANGED files a second time for upload staging
+ *    3. one HTTP HEAD per blob part before upload (existence pre-check)
+ *    4. SEQUENTIAL Hub commits, ≤6 files each
+ *    5. one HTTP HEAD per blob part after upload (verification storm)
+ *
+ *  v3 engine:
+ *    1. `walk_files_hashed` — sha256sum runs INSIDE the sandbox; only the
+ *       small hash list crosses the wire (≈70 bytes/file)
+ *    2. only CHANGED file bytes are fetched, exactly once
+ *    3. no pre-checks at all — a fresh snapshot's blob folder starts empty,
+ *       and an interrupted retry is resumed via ONE tree listing
+ *    4. PARALLEL commits (bounded pool) with per-batch retry + backoff
+ *    5. verification = ONE recursive tree listing (existence + sizes)
+ *
+ *  Fixed HTTP overhead per push: pointer + parent manifest + checkpoints +
+ *  (1 tree listing) + readback ≈ 5 small calls — everything else scales
+ *  with CHANGED content only.
+ * ════════════════════════════════════════════════════════════════════════
  *
  * THE STORAGE MODEL (one private dataset repo in the user's HF account):
  *
- *   snapshots/<snapshotId>/manifest.json   full file list (path, size, sha256)
- *   blobs/<sha[0:2]>/<sha256>/part-N       content-addressed raw byte parts
- *   pointer.json                           the ACTIVE snapshot (atomic flip)
- *   checkpoints.json                       checkpoint metadata + restore events
+ *   pointer.json                        the ACTIVE snapshot (atomic flip)
+ *   checkpoints.json                    checkpoint metadata + restore events
+ *   snapshots/
+ *     <snapshotId>/
+ *       manifest.json     v3: every file carries path/size/sha256/parts +
+ *                          an EXPLICIT blob path (own folder or inherited)
+ *       metadata.json     small human-readable summary
+ *       blobs/aa/<sha>…   NEW content for THIS snapshot
+ *                        (single file ≤ V3_PART_BYTES; p-N parts above)
  *
- * PUSH ORDER (PRD §3.1 — never reversed):
- *   walk → hash → diff vs active snapshot → HEAD-check existing blobs →
- *   upload missing blobs (batched commits) → VERIFY every part is stored →
- *   one ATOMIC commit (manifest + pointer + checkpoints) → readback verify.
- * The pointer can therefore only flip to a snapshot whose blobs are all
- * verified-stored. A crash mid-push leaves the previous snapshot active;
- * already-uploaded blobs are content-addressed so a re-push resumes cheaply.
+ *  UNIFIED SNAPSHOT STORAGE (PRD §4): every new blob lives INSIDE its
+ *  snapshot's own folder — there is no workspace-global blob directory on
+ *  the write path anymore. Unchanged files inherit the parent snapshot's
+ *  blob path EXPLICITLY in the manifest (content-hash dedup without
+ *  re-uploading), and cross-snapshot references are protected by
+ *  reference-counted GC (deleteSnapshot only removes blob paths that no
+ *  remaining manifest references) — a snapshot never loses data it needs
+ *  because another snapshot was deleted (§4.3 physical dedup rules).
  *
- * INTEGRITY: blob identity = sha256 of the RAW file bytes. Blobs are never
- * compressed — the address is the content, so dedup + verification are pure.
- * Every downloaded blob is hash-verified BEFORE anything is written to the
- * sandbox; restores assemble the complete set first (PRD §4.4 staging).
+ *  LEGACY LAYOUTS (still fully readable + inherited — the migration):
+ *    v1:  blobs/<aa>/<sha>/part-N at the repo root (this app's older engine)
+ *    v2:  workspaces/<key>/… (the deployed OnyxAgent engine, "blobs-v2")
+ *  A v3 push on top of a v1/v2 parent inherits its blobs by explicit
+ *  reference instead of re-uploading them (logical migration — never move
+ *  bytes that are already durably stored), so existing snapshots stay
+ *  recoverable while all NEW writes use the unified layout.
  *
- * This engine replaces the OnyxBase KV workspace sync for FILESYSTEM
- * persistence (PRD §5) — KV remains in use only for unrelated features
- * (skills cloud, knowledge base).
+ * PUSH ORDER (atomic creation, PRD §5 — never reversed):
+ *   hashed scan → diff vs active snapshot → plan (idempotent snapshotId)
+ *   → stage blobs into snapshots/<id>/blobs/ (invisible staging — a
+ *   snapshot exists only once its manifest is committed)
+ *   → verify via ONE tree listing → commit manifest + metadata
+ *   → ATOMIC activation (pointer + checkpoints in ONE commit)
+ *   → readback verification.
+ * A crash before activation leaves the previous snapshot active and the
+ * staging folder reusable — the next push with the same parent + content
+ * derives the SAME snapshotId and resumes where it left off.
  */
 
 import { gzipSync, zipSync } from "fflate";
@@ -38,6 +80,10 @@ import type { HfHubClient } from "./hub-client";
  *  the real `E2BClient` satisfies it; tests pass a fake. */
 export interface WorkspaceFsClient {
   walkFiles(): Promise<Array<{ path: string; size: number }>>;
+  /** Sandboxed-side hashed walk (sha256sum INSIDE the sandbox — only the
+   *  hash list crosses the wire). Optional: the engine falls back to the
+   *  browser read+hash path when the action is unavailable. */
+  walkFilesHashed?(): Promise<Array<{ path: string; size: number; sha256: string }>>;
   readFilesBatch(
     paths: string[],
   ): Promise<{
@@ -71,12 +117,21 @@ export interface SnapshotFileMeta {
   size: number;
   /** sha256 of the RAW file bytes — the blob identity. */
   sha256: string;
-  /** Number of 2 MB blob parts. */
+  /** Number of blob parts this file's content is stored as. */
   parts: number;
+  /**
+   * v3: EXPLICIT repo-relative blob location for this file's content.
+   *   parts === 1 → path of the blob FILE;
+   *   parts  > 1  → path of the blob FOLDER (p-0…p-(n-1) inside).
+   * Written by v3 pushes for every file (own blob or inherited reference
+   * into a parent / legacy snapshot's storage). Absent on v1/v2 manifests
+   * (readers construct the legacy paths from sha256/parts).
+   */
+  blob?: string;
 }
 
 export interface WorkspaceManifest {
-  v: 2;
+  v: 2 | 3;
   workspaceId: string;
   snapshotId: string;
   generation: number;
@@ -85,6 +140,16 @@ export interface WorkspaceManifest {
   files: SnapshotFileMeta[];
   totalFiles: number;
   totalBytes: number;
+  /* ── v3 fields (absent on v1/v2 records) ── */
+  /** Idempotency key: sha256(parent + content + deletions). Identical
+   *  state pushed twice ⇒ identical key ⇒ identical snapshotId. */
+  idempotencyKey?: string;
+  /** The snapshot this one was pushed on top of. */
+  parentSnapshotId?: string;
+  /** Paths present in the parent but deleted since (deletion records). */
+  deleted?: string[];
+  /** Session that produced this snapshot (background/foreground jobs). */
+  sessionId?: string;
 }
 
 export interface SnapshotPointer {
@@ -96,6 +161,8 @@ export interface SnapshotPointer {
   manifestSha256: string;
   totalFiles: number;
   totalBytes: number;
+  /* v3 activation also records the idempotency key (retry detection). */
+  idempotencyKey?: string;
 }
 
 export type PushSource = "ai_tool" | "auto" | "manual" | "restore";
@@ -114,6 +181,9 @@ export interface CheckpointMeta {
   restoredSnapshotId?: string;
   /** User protection against deletion + auto-cleanup (PRD §6.3). */
   protected?: boolean;
+  /* v3 rows: how much actually changed in this push. */
+  changedFiles?: number;
+  deletedFiles?: number;
 }
 
 interface CheckpointsFile {
@@ -130,6 +200,44 @@ export interface SyncErrorEntry {
   code?: string;
   message: string;
   path?: string;
+}
+
+/**
+ * Push diagnostics (PRD §7) — per-stage timings and counters. Internal
+ * observability: surfaced in the structured tool result and the console,
+ * never as verbose user-facing chatter.
+ */
+export interface PushMetrics {
+  scanMs: number;
+  cloudReadMs: number;
+  diffMs: number;
+  readMs: number;
+  uploadMs: number;
+  verifyMs: number;
+  manifestMs: number;
+  activationMs: number;
+  readbackMs: number;
+  totalMs: number;
+  filesScanned: number;
+  filesChanged: number;
+  filesUnchanged: number;
+  filesSkipped: number;
+  blobsPlanned: number;
+  blobsUploaded: number;
+  /** Content already stored (inherited from the parent snapshot). */
+  blobsInherited: number;
+  /** Staged blobs from an interrupted identical push (resumed, not re-uploaded). */
+  blobsResumed: number;
+  bytesPlanned: number;
+  bytesUploaded: number;
+  commitCount: number;
+  uploadConcurrency: number;
+  retries: number;
+  /** True when the sandbox-side hashed walk produced the hashes. */
+  sandboxHashing: boolean;
+  /** Present when the push exceeded the 30s engineering target: the
+   *  slowest stage + its measured duration (regression detection). */
+  hint?: string;
 }
 
 export interface HfPushResult {
@@ -151,6 +259,8 @@ export interface HfPushResult {
   durationMs: number;
   skippedFiles: SkippedFile[];
   errors: SyncErrorEntry[];
+  /** v3: stage-level diagnostics (performance regression detection). */
+  metrics?: PushMetrics;
 }
 
 export interface RetrieveMetrics {
@@ -187,16 +297,19 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 /** Whole-workspace ceiling — HF datasets can hold far more; this protects
  *  against pathological pushes. */
 const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
-/** Blob part size — 2 MB raw → ~2.7 MB base64, safely under the serverless
- *  body limits in BOTH directions (read_files_batch responses and
- *  batch_write_bytes requests). */
-const BLOB_PART_BYTES = 2 * 1024 * 1024;
+/**
+ * v3 blob part size — 10 MB raw. Files up to 10 MB are stored as ONE blob
+ * (no parts); larger files are split into p-N parts of ≤10 MB. The old
+ * engine split EVERY file into 2 MB parts (needed for the old browser-read
+ * transport, not for Hub commits).
+ */
+const V3_PART_BYTES = 10 * 1024 * 1024;
 /** read_files_batch batching: cumulative raw bytes per call. */
 const READ_BATCH_BYTES = 3 * 1024 * 1024;
 const READ_BATCH_FILES = 100;
-/** E2B read round-trips run in parallel — 3 keeps the shared /api/sandbox
- *  route polite while cutting big-walk latency ~3x vs sequential. */
-const READ_CONCURRENCY = 3;
+/** E2B read round-trips run in parallel — only CHANGED files are read now,
+ *  so 4 keeps the shared /api/sandbox route polite. */
+const READ_CONCURRENCY = 4;
 /** Large single files (a file alone > READ_BATCH_BYTES) are read in slices
  *  via runPython — slice size stays under the response body limit. */
 const PY_SLICE_BYTES = 2 * 1024 * 1024;
@@ -205,11 +318,28 @@ const DOWNLOAD_CONCURRENCY = 6;
 /** Restore write batching (request body ≤ ~2.5 MB base64). */
 const WRITE_BATCH_FILES = 300;
 const WRITE_BATCH_B64_BYTES = 2_500_000;
-/** Commit batching: ≤ 6 parts (~16 MB base64) per Hub commit. */
-const COMMIT_MAX_FILES = 6;
-const COMMIT_MAX_B64_BYTES = 16 * 1024 * 1024;
+/** Commit batching + concurrency. The Hub throttles COMMITS (token-bucket
+ *  per user — measured 2026-12-19: a burst of ~10 goes through, then each
+ *  commit waits ~20 s for a 429 Retry-After), so commit COUNT is the real
+ *  currency on the hot path: batch blobs at ≤64 files / ≤40 MB base64 per
+ *  commit, 3 commits in flight, and publish manifest + metadata + pointer
+ *  + checkpoints in ONE final commit. Per-batch retry with exponential
+ *  backoff — one failed batch never restarts the push. */
+const COMMIT_MAX_FILES = 64;
+const COMMIT_MAX_B64_BYTES = 40 * 1024 * 1024;
+const COMMIT_CONCURRENCY = 3;
+const COMMIT_RETRY_ATTEMPTS = 3;
+const COMMIT_RETRY_BASE_MS = 900;
 /** Hard wall-clock budget for one push (safe-abort, nothing committed). */
 export const PUSH_DEADLINE_MS = 10 * 60_000;
+/** Engineering target (PRD §2) — pushes slower than this get a diagnostic
+ *  hint naming the slowest stage. A TARGET, never a silent kill: a push
+ *  only reports success when all data is durably stored and verified. */
+export const PUSH_TARGET_MS = 30_000;
+/** Mass-deletion safety net: dropping more than this share of previously
+ *  synced files without force looks like a torn read, not a real edit. */
+const MASS_DELETE_SHARE = 0.5;
+const MASS_DELETE_MIN = 50;
 /** GC safety cap: only GC when the remaining manifest set is small enough
  *  to verify exhaustively — never guess about shared blobs. */
 const GC_MANIFEST_CAP = 60;
@@ -222,7 +352,13 @@ const CHECKPOINT_LIST_CAP = 200;
 const POINTER_PATH = "pointer.json";
 const CHECKPOINTS_PATH = "checkpoints.json";
 const manifestPath = (snapshotId: string) => `snapshots/${snapshotId}/manifest.json`;
+const metadataPath = (snapshotId: string) => `snapshots/${snapshotId}/metadata.json`;
 const blobPath = (sha: string, part: number) => `blobs/${sha.slice(0, 2)}/${sha}/part-${part}`;
+/** v1 blob FOLDER (parts live inside as part-N). */
+const v1BlobFolder = (sha: string) => `blobs/${sha.slice(0, 2)}/${sha}`;
+/** v3 own-blob location for a snapshot (file when parts===1, folder when >1). */
+const v3BlobPath = (snapshotId: string, sha: string) =>
+  `snapshots/${snapshotId}/blobs/${sha.slice(0, 2)}/${sha}`;
 
 // ── V2 LAYOUT (the deployed OnyxAgent engine — "blobs-v2") ────────────────
 //
@@ -237,7 +373,7 @@ const blobPath = (sha: string, part: number) => `blobs/${sha.slice(0, 2)}/${sha}
 // The app reads BOTH layouts everywhere (list, restore, browse, download,
 // delete) so a returning user's existing snapshots appear and import
 // (user report 2026-12-19: "0 snapshot even i have 6" + import failing).
-// Writes keep the v1 layout (root records + part-N blobs).
+// v3 pushes INHERIT v1/v2 blobs by explicit reference (logical migration).
 
 const V2_ROOT = "workspaces";
 const V2_MANIFEST_SUFFIX = "/manifest.json";
@@ -250,9 +386,9 @@ const v2BlobPath = (key: string, sha: string) =>
 const V2_FLAGS_PATH = "v2-flags.json";
 
 /** Which repo layout a resolved snapshot lives in. */
-export type SnapshotLayout = 1 | 2;
+export type SnapshotLayout = 1 | 2 | 3;
 
-/** A snapshot resolved from EITHER layout, with its addressing info. */
+/** A snapshot resolved from ANY layout, with its addressing info. */
 export interface ResolvedSnapshot {
   manifest: WorkspaceManifest;
   layout: SnapshotLayout;
@@ -369,7 +505,7 @@ function normalizeV2Manifest(rec: V2ManifestRecord): WorkspaceManifest {
   };
 }
 
-/** Normalize a raw v2 pointer record into the engine's pointer shape. */
+/** Normalize a raw v1 pointer record into the engine's pointer shape. */
 function normalizeV2Pointer(rec: V2PointerRecord): SnapshotPointer {
   return {
     v: 2,
@@ -398,35 +534,6 @@ async function readV2Pointer(hf: HfHubClient): Promise<SnapshotPointer | null> {
     try {
       const rec = await getRecordJson<V2PointerRecord>(hf, v2LatestPath(key));
       if (rec && rec.snapshotId) return normalizeV2Pointer(rec);
-    } catch {
-      /* try the next key */
-    }
-  }
-  return null;
-}
-
-/**
- * Resolve ONE snapshot from EITHER layout (v1 root path first, then a
- * bounded scan of the v2 workspace trees). Null when it does not exist.
- */
-export async function resolveSnapshot(
-  hf: HfHubClient,
-  snapshotId: string,
-): Promise<ResolvedSnapshot | null> {
-  // v1: plain-JSON manifest at the root path.
-  const v1 = await readV1Manifest(hf, snapshotId).catch(() => null);
-  if (v1) return { manifest: v1, layout: 1 };
-  // v2: scan workspace keys for the snapshot's manifest.
-  const keys = await listV2WorkspaceKeys(hf);
-  for (const key of keys) {
-    try {
-      const rec = await getRecordJson<V2ManifestRecord>(
-        hf,
-        v2ManifestPath(key, snapshotId),
-      );
-      if (rec && rec.snapshotId) {
-        return { manifest: normalizeV2Manifest(rec), layout: 2, workspaceKey: key };
-      }
     } catch {
       /* try the next key */
     }
@@ -472,18 +579,78 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
   await Promise.all(workers);
 }
 
+/** Exponential backoff retry for a single idempotent operation (a blob
+ *  commit). Transient Hub hiccups (429/5xx/network races between
+ *  concurrent commits) must never restart the whole push. */
+async function withRetry(
+  fn: () => Promise<void>,
+  opts: { attempts: number; baseMs: number; onRetry?: () => void },
+): Promise<void> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < opts.attempts; attempt++) {
+    try {
+      await fn();
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < opts.attempts - 1) {
+        opts.onRetry?.();
+        const jitter = Math.random() * 250;
+        await new Promise((r) => setTimeout(r, opts.baseMs * 2 ** attempt + jitter));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("operation failed after retries");
+}
+
 // ── Remote record readers ────────────────────────────────────────────────
 
-/** v1 manifest reader (plain JSON at the root path). */
-async function readV1Manifest(hf: HfHubClient, snapshotId: string): Promise<WorkspaceManifest | null> {
-  return hf.getJson<WorkspaceManifest>(manifestPath(snapshotId));
+/**
+ * Resolve ONE snapshot from ANY layout. v1 and v3 manifests live at the
+ * SAME root path (`snapshots/<id>/manifest.json`) — a parsed record with
+ * v3 fields (or any explicit blob reference) is layout 3, otherwise the
+ * legacy v1 shape. v2 manifests are found via a bounded scan of the
+ * `workspaces/` trees. Null when it does not exist.
+ */
+export async function resolveSnapshot(
+  hf: HfHubClient,
+  snapshotId: string,
+): Promise<ResolvedSnapshot | null> {
+  // v1 / v3: plain-JSON manifest at the root path (getRecordJson tolerates
+  // base64 payloads too).
+  const raw = await getRecordJson<WorkspaceManifest>(hf, manifestPath(snapshotId)).catch(() => null);
+  if (raw && Array.isArray(raw.files)) {
+    const isV3 = raw.v === 3 || raw.files.some((f) => typeof f.blob === "string");
+    const manifest: WorkspaceManifest = {
+      ...raw,
+      v: isV3 ? 3 : 2,
+      files: raw.files.map((f) => ({ ...f, parts: Math.max(1, f.parts ?? 1) })),
+    };
+    return { manifest, layout: isV3 ? 3 : 1 };
+  }
+  // v2: scan workspace keys for the snapshot's manifest.
+  const keys = await listV2WorkspaceKeys(hf);
+  for (const key of keys) {
+    try {
+      const rec = await getRecordJson<V2ManifestRecord>(
+        hf,
+        v2ManifestPath(key, snapshotId),
+      );
+      if (rec && rec.snapshotId) {
+        return { manifest: normalizeV2Manifest(rec), layout: 2, workspaceKey: key };
+      }
+    } catch {
+      /* try the next key */
+    }
+  }
+  return null;
 }
 
 /**
- * The ACTIVE pointer — v1 root record first; when the repo has none (the
- * deployed engine only ever wrote the v2 layout), the most recent v2
- * `latest.json` IS the active snapshot. Push diffs against it, restores
- * default to it, and the Checkpoints list marks it active.
+ * The ACTIVE pointer — v1/v3 root record first; when the repo has none
+ * (the deployed engine only ever wrote the v2 layout), the most recent
+ * v2 `latest.json` IS the active snapshot. Push diffs against it,
+ * restores default to it, and the Checkpoints list marks it active.
  */
 export async function readPointer(hf: HfHubClient): Promise<SnapshotPointer | null> {
   try {
@@ -496,7 +663,7 @@ export async function readPointer(hf: HfHubClient): Promise<SnapshotPointer | nu
 }
 
 /**
- * Read a manifest from EITHER layout (v1 root path, then the v2 tree).
+ * Read a manifest from ANY layout (v1/v3 root path, then the v2 tree).
  * Downloads must resolve the layout too — prefer `resolveSnapshot`.
  */
 export async function readManifest(hf: HfHubClient, snapshotId: string): Promise<WorkspaceManifest | null> {
@@ -538,36 +705,75 @@ async function writeV2Flags(hf: HfHubClient, flags: Set<string>, summary: string
   );
 }
 
+// ── Blob path resolution (layout-agnostic, EXACT — never guessed) ─────────
+
+/**
+ * The concrete repo paths that hold one manifest entry's content:
+ *  - v3 / any entry with an explicit blob ref: the blob field (file for
+ *    parts===1, folder + p-N for parts>1) — including inherited references
+ *    into parent/legacy snapshot storage;
+ *  - v2: the single-file workspaces/<key>/blobs/<aa>/<sha>;
+ *  - v1: the part-N files under blobs/<aa>/<sha>/.
+ */
+export function blobPathsFor(
+  entry: SnapshotFileMeta,
+  layout: SnapshotLayout,
+  workspaceKey?: string,
+): string[] {
+  if (entry.blob) {
+    return entry.parts > 1
+      ? Array.from({ length: entry.parts }, (_, i) => `${entry.blob}/part-${i}`)
+      : [entry.blob];
+  }
+  if (layout === 2) {
+    if (!workspaceKey) return [];
+    return [v2BlobPath(workspaceKey, entry.sha256)];
+  }
+  return Array.from({ length: entry.parts }, (_, i) => blobPath(entry.sha256, i));
+}
+
 // ── Local workspace reading ──────────────────────────────────────────────
 
 /** Read one LARGE file (single file > READ_BATCH_BYTES) in slices via
  *  runPython — read_files_batch returns whole files only, and a >4 MB
- *  base64 JSON response would blow the serverless body limit. */
+ *  base64 JSON response would blow the serverless body limit. Slices of
+ *  one file run in PARALLEL (measured: each runPython slice is an HTTP
+ *  round trip; 3-way parallelism cuts big-file staging ~3×). */
 async function readLargeFile(
   e2b: WorkspaceFsClient,
   path: string,
   size: number,
 ): Promise<Uint8Array> {
-  const parts: Uint8Array[] = [];
-  let offset = 0;
-  while (offset < size) {
-    const end = Math.min(offset + PY_SLICE_BYTES, size);
-    const code =
-      "import base64,json\n" +
-      `p=json.loads(${JSON.stringify(JSON.stringify(path))})\n` +
-      `a,b=${offset},${end}\n` +
-      "try:\n" +
-      "    d=open('/home/user/'+p,'rb').read()[a:b]\n" +
-      "    print('B64:'+base64.b64encode(d).decode())\n" +
-      "except Exception as e:\n" +
-      "    print('ERR:'+str(e))\n";
-    const res = await e2b.runPython(code, { timeout: 120_000 });
-    const out = (res.stdout ?? "").trim();
-    if (!out.startsWith("B64:")) {
-      throw new Error(`Chunked read failed for ${path}: ${out.replace(/^ERR:/, "") || res.stderr || "no output"}`);
-    }
-    parts.push(base64ToBytes(out.slice(4)));
-    offset = end;
+  const sliceCount = Math.ceil(size / PY_SLICE_BYTES);
+  const parts: Uint8Array[] = new Array(sliceCount);
+  let firstError: string | null = null;
+  await pool(
+    Array.from({ length: sliceCount }, (_, i) => i),
+    3,
+    async (i) => {
+      if (firstError) return; // one slice failed — stop paying for the rest
+      const offset = i * PY_SLICE_BYTES;
+      const end = Math.min(offset + PY_SLICE_BYTES, size);
+      const code =
+        "import base64,json\n" +
+        `p=json.loads(${JSON.stringify(JSON.stringify(path))})\n` +
+        `a,b=${offset},${end}\n` +
+        "try:\n" +
+        "    d=open('/home/user/'+p,'rb').read()[a:b]\n" +
+        "    print('B64:'+base64.b64encode(d).decode())\n" +
+        "except Exception as e:\n" +
+        "    print('ERR:'+str(e))\n";
+      const res = await e2b.runPython(code, { timeout: 120_000 });
+      const out = (res.stdout ?? "").trim();
+      if (!out.startsWith("B64:")) {
+        firstError = out.replace(/^ERR:/, "") || res.stderr || "no output";
+        return;
+      }
+      parts[i] = base64ToBytes(out.slice(4));
+    },
+  );
+  if (firstError || parts.some((p) => !p)) {
+    throw new Error(`Chunked read failed for ${path}: ${firstError ?? "incomplete read"}`);
   }
   const total = parts.reduce((s, p) => s + p.length, 0);
   const out = new Uint8Array(total);
@@ -579,9 +785,10 @@ async function readLargeFile(
   return out;
 }
 
-/** Read + sha256 EVERY syncable file. Files are batched for
- *  read_files_batch; large files go through the chunked reader. Runs
- *  batches in parallel (READ_CONCURRENCY). Returns per-path errors. */
+/** FALLBACK collector (no sandbox-side hashed walk available): read +
+ *  sha256 every syncable file through the browser. Batches run in
+ *  parallel. This is the v1 engine's slow path, kept only for
+ *  compatibility — production E2B clients always expose walkFilesHashed. */
 async function readAndHashWorkspace(
   e2b: WorkspaceFsClient,
   files: Array<{ path: string; size: number }>,
@@ -596,7 +803,6 @@ async function readAndHashWorkspace(
   const large: Array<{ path: string; size: number }> = [];
   for (const f of files) (f.size > READ_BATCH_BYTES ? large : small).push(f);
 
-  // Batches of ≤ READ_BATCH_BYTES cumulative / ≤ READ_BATCH_FILES.
   const batches: Array<Array<{ path: string; size: number }>> = [];
   let cur: Array<{ path: string; size: number }> = [];
   let curBytes = 0;
@@ -638,7 +844,6 @@ async function readAndHashWorkspace(
     }
   });
 
-  // Large files — sequential slices inside each file, files in parallel 2.
   await pool(large, 2, async (f) => {
     if (signal?.aborted) return;
     try {
@@ -651,6 +856,59 @@ async function readAndHashWorkspace(
   return { hashes, errors };
 }
 
+/** Read the raw bytes of ONLY the given files (batch reads + chunked large
+ *  reads, parallel) — used for changed-file staging during pushes. */
+async function readFilesBytes(
+  e2b: WorkspaceFsClient,
+  files: Array<{ path: string; size: number }>,
+  signal?: AbortSignal,
+): Promise<{ bytes: Map<string, Uint8Array>; errors: SyncErrorEntry[] }> {
+  const bytes = new Map<string, Uint8Array>();
+  const errors: SyncErrorEntry[] = [];
+  const small = files.filter((f) => f.size <= READ_BATCH_BYTES);
+  const large = files.filter((f) => f.size > READ_BATCH_BYTES);
+
+  const batches: Array<Array<{ path: string; size: number }>> = [];
+  let cur: Array<{ path: string; size: number }> = [];
+  let curBytes = 0;
+  for (const f of small) {
+    if ((cur.length >= READ_BATCH_FILES || curBytes + f.size > READ_BATCH_BYTES) && cur.length > 0) {
+      batches.push(cur);
+      cur = [];
+      curBytes = 0;
+    }
+    cur.push(f);
+    curBytes += f.size;
+  }
+  if (cur.length) batches.push(cur);
+
+  await pool(batches, READ_CONCURRENCY, async (batch) => {
+    if (signal?.aborted) return;
+    try {
+      const read = await e2b.readFilesBatch(batch.map((f) => f.path));
+      for (const f of read.files) bytes.set(f.path, base64ToBytes(f.base64));
+      for (const err of read.errors) {
+        errors.push({ path: err.path, code: "E2B_UNAVAILABLE", message: err.error });
+      }
+    } catch (e) {
+      for (const f of batch) {
+        errors.push({ path: f.path, code: "E2B_UNAVAILABLE", message: e instanceof Error ? e.message : "E2B read failed" });
+      }
+    }
+  });
+
+  await pool(large, 2, async (f) => {
+    if (signal?.aborted) return;
+    try {
+      bytes.set(f.path, await readLargeFile(e2b, f.path, f.size));
+    } catch (e) {
+      errors.push({ path: f.path, code: "E2B_UNAVAILABLE", message: e instanceof Error ? e.message : "chunked read failed" });
+    }
+  });
+
+  return { bytes, errors };
+}
+
 // ── PUSH ──────────────────────────────────────────────────────────────────
 
 export interface PushSnapshotOptions {
@@ -661,6 +919,17 @@ export interface PushSnapshotOptions {
   signal?: AbortSignal;
   force?: boolean;
   deadlineMs?: number;
+  /** Session that produced this push (manifest/metadata bookkeeping). */
+  sessionId?: string;
+  /** User/AI-stated reason for an explicit checkpoint (shown in metadata). */
+  reason?: string;
+}
+
+interface PendingPart {
+  /** Repo path of the blob file to commit. */
+  path: string;
+  b64: string;
+  sizeBytes: number;
 }
 
 export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<HfPushResult> {
@@ -669,6 +938,16 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   const stage = (s: SyncStage, detail: string) => onStage?.({ stage: s, detail });
   const deadlineAt = t0 + (opts.deadlineMs ?? PUSH_DEADLINE_MS);
   const timedOut = () => Date.now() > deadlineAt || signal?.aborted === true;
+
+  const metrics: PushMetrics = {
+    scanMs: 0, cloudReadMs: 0, diffMs: 0, readMs: 0, uploadMs: 0, verifyMs: 0,
+    manifestMs: 0, activationMs: 0, readbackMs: 0, totalMs: 0,
+    filesScanned: 0, filesChanged: 0, filesUnchanged: 0, filesSkipped: 0,
+    blobsPlanned: 0, blobsUploaded: 0, blobsInherited: 0, blobsResumed: 0,
+    bytesPlanned: 0, bytesUploaded: 0,
+    commitCount: 0, uploadConcurrency: COMMIT_CONCURRENCY, retries: 0,
+    sandboxHashing: false,
+  };
 
   const base: HfPushResult = {
     ok: false,
@@ -687,23 +966,40 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     durationMs: 0,
     skippedFiles: [],
     errors: [],
+    metrics,
   };
   const fail = (status: HfPushResult["status"], code: string, message: string): HfPushResult => {
     base.status = status;
     base.errors.push({ code, message });
-    base.durationMs = Date.now() - t0;
+    base.durationMs = metrics.totalMs = Date.now() - t0;
     return base;
   };
 
-  // 1. Walk + filter (ignore rules shared with the previous engine).
+  // ── 1. SCAN — sandbox-side hashed walk (the dominant v1 bottleneck FIXED:
+  //       sha256sum runs inside the sandbox; only the hash list crosses the
+  //       wire). Fallback: unhashed walk + browser hashing (compat only).
   stage("checking", "Checking workspace…");
-  let listing: Array<{ path: string; size: number }>;
+  let listing: Array<{ path: string; size: number; sha256?: string }>;
+  let sandboxHashing = false;
   try {
-    listing = await e2b.walkFiles();
+    if (typeof e2b.walkFilesHashed === "function") {
+      try {
+        listing = await e2b.walkFilesHashed();
+        sandboxHashing = true;
+      } catch {
+        listing = await e2b.walkFiles();
+      }
+    } else {
+      listing = await e2b.walkFiles();
+    }
   } catch (e) {
     return fail("error", "E2B_UNAVAILABLE", e instanceof Error ? e.message : "E2B workspace unavailable");
   }
-  const files: Array<{ path: string; size: number }> = [];
+  metrics.scanMs = Date.now() - t0;
+  metrics.sandboxHashing = sandboxHashing;
+  metrics.filesScanned = listing.length;
+
+  const files: Array<{ path: string; size: number; sha256?: string }> = [];
   let totalBytes = 0;
   for (const f of listing) {
     const p = f.path.replace(/^\/+/, "");
@@ -716,9 +1012,10 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       base.skippedFiles.push({ path: p, reason: "file_too_large" });
       continue;
     }
-    files.push({ path: p, size: f.size });
+    files.push({ path: p, size: f.size, sha256: f.sha256 });
     totalBytes += f.size;
   }
+  metrics.filesSkipped = base.skippedFiles.length;
   if (totalBytes > MAX_TOTAL_BYTES) {
     return fail(
       "error",
@@ -727,17 +1024,20 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     );
   }
 
-  // 2. Read the committed cloud state.
+  // ── 2. CLOUD STATE — pointer + parent manifest (small GETs).
+  const tCloud = Date.now();
   let pointer: SnapshotPointer | null = null;
-  let oldManifest: WorkspaceManifest | null = null;
+  let parent: ResolvedSnapshot | null = null;
   try {
     pointer = await readPointer(hf);
-    if (pointer) oldManifest = await readManifest(hf, pointer.snapshotId);
+    if (pointer) parent = await resolveSnapshot(hf, pointer.snapshotId);
   } catch (e) {
     return fail("error", "KV_READ_FAILED", e instanceof Error ? e.message : "failed to read the active snapshot");
   }
+  const parentManifest = parent?.manifest ?? null;
+  metrics.cloudReadMs = Date.now() - tCloud;
 
-  // 3. Empty-push guard (PRD safety: never wipe a surviving snapshot).
+  // ── 3. Empty-push guard (PRD safety: never wipe a surviving snapshot).
   if (files.length === 0 && pointer && pointer.totalFiles > 0 && !opts.force) {
     return fail(
       "empty_blocked",
@@ -746,64 +1046,137 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     );
   }
 
-  // 4. Read + hash every file (parallel batches).
-  stage("collecting", `Hashing ${files.length} files…`);
-  base.filesTotal = files.length;
-  const { hashes, errors: hashErrors } = await readAndHashWorkspace(
-    e2b,
-    files,
-    (done, total) => {
-      if (done % 25 === 0 || done === total) stage("collecting", `Hashing files… (${done}/${total})`);
-    },
-    signal,
-  );
-  base.errors.push(...hashErrors);
+  // ── 4. Hashes — from the sandbox walk (free), else the fallback read.
+  const tDiff = Date.now();
+  let hashes: Map<string, string> | null = null;
+  if (!sandboxHashing || files.some((f) => !f.sha256)) {
+    stage("collecting", `Hashing ${files.length} files…`);
+    const res = await readAndHashWorkspace(
+      e2b,
+      files,
+      (done, total) => {
+        if (done % 25 === 0 || done === total) stage("collecting", `Hashing files… (${done}/${total})`);
+      },
+      signal,
+    );
+    hashes = res.hashes;
+    base.errors.push(...res.errors);
 
-  // SAFETY: a file that WAS in the active snapshot but now fails to read
-  // must never silently disappear from a new snapshot — abort the push
-  // (nothing committed) instead of producing a torn snapshot.
-  const oldByPath = new Map((oldManifest?.files ?? []).map((f) => [f.path, f]));
-  const previouslySyncedReadFailure = hashErrors.some((e) => e.path && oldByPath.has(e.path));
-  if (previouslySyncedReadFailure) {
+    // SAFETY (fallback path only): a file that WAS in the active snapshot
+    // but now fails to read must never silently disappear — abort instead
+    // of producing a torn snapshot.
+    const oldByPath = new Map((parentManifest?.files ?? []).map((f) => [f.path, f]));
+    if (res.errors.some((e) => e.path && oldByPath.has(e.path))) {
+      return fail(
+        "partial",
+        "E2B_UNAVAILABLE",
+        "Some previously-synced files could not be read from the sandbox — nothing was committed (a torn snapshot would lose them). Re-run push_workspace once the workspace is readable.",
+      );
+    }
+  }
+  const digestOf = (f: { path: string; sha256?: string }): string | undefined =>
+    f.sha256 ?? hashes?.get(f.path);
+
+  // ── 5. DIFF vs the active snapshot (incremental change detection).
+  //       parentByPath: same path+content → inherit the parent's blob ref.
+  //       parentBySha:  same content anywhere in the parent (renames and
+  //                     recreated files) → inherit that blob ref too.
+  const parentByPath = new Map((parentManifest?.files ?? []).map((f) => [f.path, f] as const));
+  const parentBySha = new Map<string, SnapshotFileMeta>();
+  for (const f of parentManifest?.files ?? []) {
+    if (!parentBySha.has(f.sha256)) parentBySha.set(f.sha256, f);
+  }
+  /** The explicit blob ref for content already stored by the parent
+   *  (v3 refs pass through; v1/v2 parents get their legacy paths). */
+  const inheritedBlobFor = (donor: SnapshotFileMeta): string => {
+    if (donor.blob) return donor.blob;
+    if (parent?.layout === 2 && parent?.workspaceKey) return v2BlobPath(parent.workspaceKey, donor.sha256);
+    // v1 parent: single-part content lives at part-0 (a FILE), multi-part
+    // content lives in the folder — matching blobPathsFor's semantics.
+    return donor.parts > 1 ? v1BlobFolder(donor.sha256) : blobPath(donor.sha256, 0);
+  };
+
+  const newEntries: SnapshotFileMeta[] = [];
+  const changedEntries: SnapshotFileMeta[] = [];
+  let unchanged = 0;
+  let inherited = 0; // content already stored (dedup by hash)
+  const readOkPaths = new Set<string>();
+  for (const f of files) {
+    const sha = digestOf(f);
+    if (!sha) continue; // new-file read error already recorded
+    readOkPaths.add(f.path);
+    const prev = parentByPath.get(f.path);
+    if (prev && prev.sha256 === sha && prev.size === f.size) {
+      // Untouched → inherit the parent's ref, NORMALIZED to an explicit
+      // path so every v3 manifest is fully self-describing: v3 refs pass
+      // through; v1 parents get their root part paths; v2 parents get
+      // their workspaces/… single-file paths.
+      newEntries.push(
+        prev.blob
+          ? prev
+          : parent?.layout === 2 && parent.workspaceKey
+            ? { ...prev, blob: v2BlobPath(parent.workspaceKey, prev.sha256) }
+            : {
+                ...prev,
+                blob: prev.parts > 1 ? v1BlobFolder(prev.sha256) : blobPath(prev.sha256, 0),
+              },
+      );
+      unchanged++;
+      continue;
+    }
+    const donor = parentBySha.get(sha);
+    if (donor) {
+      // New/modified path whose CONTENT is already stored (rename, copy,
+      // or recreate) — inherit the donor's blob + its part structure.
+      newEntries.push({
+        path: f.path,
+        size: f.size,
+        sha256: sha,
+        parts: donor.parts,
+        blob: inheritedBlobFor(donor),
+      });
+      inherited++;
+      continue;
+    }
+    const entry: SnapshotFileMeta = {
+      path: f.path,
+      size: f.size,
+      sha256: sha,
+      parts: Math.max(1, Math.ceil(f.size / V3_PART_BYTES)),
+      blob: undefined, // own blob — assigned once the snapshotId is known
+    };
+    newEntries.push(entry);
+    changedEntries.push(entry);
+  }
+  const deletedPaths = [...parentByPath.keys()].filter(
+    (p) => !readOkPaths.has(p) && !isExcludedPath(p),
+  );
+  metrics.diffMs = Date.now() - tDiff;
+  metrics.filesChanged = changedEntries.length + inherited;
+  metrics.filesUnchanged = unchanged;
+  metrics.blobsInherited = inherited;
+  base.filesTotal = newEntries.length;
+  base.filesChanged = metrics.filesChanged;
+  base.filesUnchanged = unchanged;
+  base.blobsReused = inherited;
+
+  // ── 6. Deletion sanity net (hashed walks report omissions, not read
+  //       errors — a torn sandbox read would look like a mass delete).
+  if (
+    !opts.force &&
+    parentManifest &&
+    deletedPaths.length >= MASS_DELETE_MIN &&
+    deletedPaths.length > parentManifest.files.length * MASS_DELETE_SHARE
+  ) {
     return fail(
       "partial",
-      "E2B_UNAVAILABLE",
-      "Some previously-synced files could not be read from the sandbox — nothing was committed (a torn snapshot would lose them). Re-run push_workspace once the workspace is readable.",
+      "MASS_DELETE_BLOCKED",
+      `This push would delete ${deletedPaths.length} of ${parentManifest.files.length} previously-synced files, which looks like an unreadable sandbox rather than real edits — NOTHING was committed. Re-run push_workspace if the deletion is intentional after verify-ing the workspace (force=true confirms it).`,
     );
   }
 
-  // 5. Diff vs the active snapshot.
-  const readOkPaths = new Set(hashes.keys());
-  const deletedPaths = [...oldByPath.keys()].filter(
-    (p) => !readOkPaths.has(p) && !isExcludedPath(p),
-  );
-  const newMeta: SnapshotFileMeta[] = [];
-  const changed: SnapshotFileMeta[] = [];
-  let unchanged = 0;
-  for (const f of files) {
-    const digest = hashes.get(f.path);
-    if (!digest) continue; // new-file read error already recorded
-    const prev = oldByPath.get(f.path);
-    if (prev && prev.sha256 === digest && prev.size === f.size) {
-      newMeta.push(prev);
-      unchanged++;
-    } else {
-      const entry: SnapshotFileMeta = {
-        path: f.path,
-        size: f.size,
-        sha256: digest,
-        parts: Math.max(1, Math.ceil(f.size / BLOB_PART_BYTES)),
-      };
-      newMeta.push(entry);
-      changed.push(entry);
-    }
-  }
-
-  base.filesChanged = changed.length;
-  base.filesUnchanged = unchanged;
-
-  // 6. No-op push: nothing changed → do NOT create a duplicate snapshot.
-  if (changed.length === 0 && deletedPaths.length === 0 && pointer) {
+  // ── 7. No-op push: nothing changed → no duplicate snapshot.
+  if (changedEntries.length === 0 && inherited === 0 && deletedPaths.length === 0 && pointer) {
     base.ok = true;
     base.status = "already_up_to_date";
     base.snapshotId = pointer.snapshotId;
@@ -811,7 +1184,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     base.manifestCommitted = true;
     base.snapshotActivated = true;
     base.blobsVerified = 0;
-    base.durationMs = Date.now() - t0;
+    base.durationMs = metrics.totalMs = Date.now() - t0;
     stage("done", "Workspace already up to date");
     return base;
   }
@@ -820,190 +1193,136 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     return fail("partial", "DEADLINE", "The push budget elapsed before any upload started — nothing was committed. Re-run push_workspace; it resumes cheaply.");
   }
 
-  // 7. Blob staging — read changed file bytes, split into parts.
-  //    (Bytes were already read once for hashing; re-read only CHANGED
-  //    files — typically a small subset.)
-  stage("uploading", `Staging ${changed.length} changed file(s)…`);
-  const shaSet = new Set((oldManifest?.files ?? []).map((f) => f.sha256));
-  interface PendingPart {
-    sha: string;
-    part: number;
-    path: string; // repo path
-    b64: string;
-  }
-  // Keyed by repo path — files that share content (same sha) dedup to ONE
-  // part set (content addressing).
-  const pendingPartsMap = new Map<string, PendingPart>();
-  const missingReads: SnapshotFileMeta[] = [];
-  for (const entry of changed) {
-    if (shaSet.has(entry.sha256)) continue; // blob already stored for the active snapshot
-    missingReads.push(entry);
-  }
-
-  // Read changed files (re-use the batching machinery, single pass).
-  const changedBytes = new Map<string, Uint8Array>();
-  {
-    const toRead = missingReads.map((m) => ({ path: m.path, size: m.size }));
-    const readAll: Array<{ path: string; size: number }> = [];
-    for (const f of toRead) readAll.push(f);
-    // Small files via batch reads; large via chunked reads — reuse helpers.
-    const small = readAll.filter((f) => f.size <= READ_BATCH_BYTES);
-    const large = readAll.filter((f) => f.size > READ_BATCH_BYTES);
-    const batches: Array<Array<{ path: string; size: number }>> = [];
-    let cur: Array<{ path: string; size: number }> = [];
-    let curBytes = 0;
-    for (const f of small) {
-      if ((cur.length >= READ_BATCH_FILES || curBytes + f.size > READ_BATCH_BYTES) && cur.length > 0) {
-        batches.push(cur);
-        cur = [];
-        curBytes = 0;
-      }
-      cur.push(f);
-      curBytes += f.size;
-    }
-    if (cur.length) batches.push(cur);
-    await pool(batches, READ_CONCURRENCY, async (batch) => {
-      if (signal?.aborted) return;
-      try {
-        const read = await e2b.readFilesBatch(batch.map((f) => f.path));
-        for (const f of read.files) changedBytes.set(f.path, base64ToBytes(f.base64));
-        for (const err of read.errors) {
-          base.errors.push({ path: err.path, code: "E2B_UNAVAILABLE", message: err.error });
-        }
-      } catch (e) {
-        for (const f of batch) {
-          base.errors.push({ path: f.path, code: "E2B_UNAVAILABLE", message: e instanceof Error ? e.message : "E2B read failed" });
-        }
-      }
-    });
-    await pool(large, 2, async (f) => {
-      if (signal?.aborted) return;
-      try {
-        changedBytes.set(f.path, await readLargeFile(e2b, f.path, f.size));
-      } catch (e) {
-        base.errors.push({ path: f.path, code: "E2B_UNAVAILABLE", message: e instanceof Error ? e.message : "chunked read failed" });
-      }
-    });
-  }
-
-  const countedShas = new Set<string>();
-  for (const entry of missingReads) {
-    const bytes = changedBytes.get(entry.path);
-    if (!bytes) continue; // read error recorded above
-    for (let i = 0; i < entry.parts; i++) {
-      const part = bytes.subarray(i * BLOB_PART_BYTES, Math.min((i + 1) * BLOB_PART_BYTES, bytes.length));
-      pendingPartsMap.set(blobPath(entry.sha256, i), {
-        sha: entry.sha256,
-        part: i,
-        path: blobPath(entry.sha256, i),
-        b64: bytesToBase64(part),
-      });
-    }
-    if (!countedShas.has(entry.sha256)) {
-      countedShas.add(entry.sha256);
-      base.uploadedBytes += bytes.length;
-    }
-  }
-  const pendingParts = [...pendingPartsMap.values()];
-
-  // 8. Existence check — a previous interrupted push may have already
-  //    stored some parts; never re-upload what is already there (PRD §3.4:
-  //    a timeout must not restart the whole push).
-  const knownPresent = new Set<string>();
-  const toCheck = pendingParts.filter((p) => !shaSet.has(p.sha));
-  await pool(toCheck, 8, async (p) => {
-    try {
-      if (await hf.exists(p.path)) knownPresent.add(`${p.sha}:${p.part}`);
-    } catch {
-      /* treat as absent — worst case we re-upload a duplicate-safe blob */
-    }
-  });
-  const uploadParts = pendingParts.filter((p) => !knownPresent.has(`${p.sha}:${p.part}`));
-  base.blobsExpected = pendingParts.length;
-  base.blobsReused = pendingParts.length - uploadParts.length;
-
-  // 9. Upload missing parts in batched commits.
-  stage("uploading", `Uploading ${uploadParts.length} blob part(s)…`);
-  let uploaded = 0;
-  let batch: PendingPart[] = [];
-  let batchB64Bytes = 0;
-  const flushCommit = async () => {
-    if (!batch.length) return;
-    if (timedOut()) throw new HfDeadlineAbort();
-    await hf.commit(
-      batch.map((p) => ({ path: p.path, content: p.b64, encoding: "base64" as const })),
-      { summary: `OnyxAgent workspace blobs (${batch.length} parts)` },
-    );
-    uploaded += batch.length;
-    stage("uploading", `Uploaded blob parts ${uploaded}/${uploadParts.length}`);
-    batch = [];
-    batchB64Bytes = 0;
-  };
-  try {
-    for (const p of uploadParts) {
-      batch.push(p);
-      batchB64Bytes += p.b64.length;
-      if (batch.length >= COMMIT_MAX_FILES || batchB64Bytes >= COMMIT_MAX_B64_BYTES) {
-        await flushCommit();
-      }
-    }
-    await flushCommit();
-  } catch (e) {
-    if (e instanceof HfDeadlineAbort || timedOut()) {
-      base.status = "partial";
-      base.blobsUploaded = uploaded;
-      base.errors.push({
-        code: "DEADLINE",
-        message: `The push budget elapsed after uploading ${uploaded}/${uploadParts.length} part(s). NO commit was made — the previous snapshot stays active. Re-run push_workspace; already-uploaded blobs are reused automatically.`,
-      });
-      base.durationMs = Date.now() - t0;
-      return base;
-    }
-    return fail("error", "KV_WRITE_FAILED", e instanceof Error ? e.message : "blob upload failed");
-  }
-  base.blobsUploaded = uploaded;
-
-  // 10. VERIFY every referenced blob part is actually stored (PRD §3.2 —
-  //     a successful POST is not proof by itself).
-  stage("verifying", `Verifying ${pendingParts.length} blob part(s)…`);
-  let verified = 0;
-  let verifyFailed = 0;
-  await pool(pendingParts, 8, async (p) => {
-    try {
-      if (await hf.exists(p.path)) verified++;
-      else {
-        verifyFailed++;
-        base.errors.push({ code: "VERIFY_FAILED", message: `Blob missing after upload: ${p.path}` });
-      }
-    } catch (e) {
-      verifyFailed++;
-      base.errors.push({ code: "VERIFY_FAILED", message: e instanceof Error ? e.message : `verify failed for ${p.path}` });
-    }
-  });
-  base.blobsVerified = verified;
-  if (verifyFailed > 0) {
-    base.status = "partial";
-    base.errors.push({
-      code: "VERIFY_FAILED",
-      message: `${verifyFailed} blob part(s) could not be verified as stored — the snapshot was NOT activated. Re-run push_workspace; verified parts are reused.`,
-    });
-    base.durationMs = Date.now() - t0;
+  // ── 8. IDEMPOTENT snapshot identity: the same parent + the same content
+  //       + the same deletions ⇒ the same key ⇒ the same snapshotId ⇒ the
+  //       same staging folder. Retries resume; duplicate snapshots for one
+  //       completed operation are structurally impossible.
+  const generation = (pointer?.generation ?? 0) + 1;
+  const keySource =
+    `${parentManifest?.snapshotId ?? ""}\n` +
+    [...newEntries]
+      .sort((a, b) => (a.path < b.path ? -1 : 1))
+      .map((f) => `${f.path}\0${f.sha256}`)
+      .join("\n") +
+    `\ndel\n${[...deletedPaths].sort().join("\n")}`;
+  const idempotencyKey = await sha256Hex(new TextEncoder().encode(keySource));
+  const snapshotId = `snap_g${generation}_${idempotencyKey.slice(0, 10)}`;
+  if (pointer?.snapshotId === snapshotId) {
+    // The identical push already activated (e.g. the readback of a previous
+    // attempt failed at the network level after the commit landed).
+    base.ok = true;
+    base.status = "already_up_to_date";
+    base.snapshotId = snapshotId;
+    base.generation = generation;
+    base.manifestCommitted = true;
+    base.snapshotActivated = true;
+    base.durationMs = metrics.totalMs = Date.now() - t0;
+    stage("done", "Workspace already up to date");
     return base;
   }
+  // Own blobs now have a concrete home: inside THIS snapshot's folder.
+  for (const entry of changedEntries) entry.blob = v3BlobPath(snapshotId, entry.sha256);
+  // Report the identity even on later failure paths — it names the staging
+  // folder a retry will resume into (snapshotActivated stays false until
+  // the activation commit + readback succeed).
+  base.snapshotId = snapshotId;
+  base.generation = generation;
 
-  // 11. Atomic activation — ONE commit: manifest + pointer + checkpoints.
-  const generation = (pointer?.generation ?? 0) + 1;
-  const snapshotId = `snap_${Date.now().toString(36)}_g${generation}`;
+  // ── 9. STAGE — resume probe FIRST (one recursive tree listing of this
+  //        snapshot's blob folder — replaces the v1 per-part HTTP HEAD
+  //        storm entirely), then read ONLY the bytes that are not already
+  //        staged. A previous interrupted push with the same identity
+  //        left parts in this exact folder; re-reading them from the
+  //        sandbox would be wasted work.
+  stage("uploading", `Staging ${changedEntries.length} changed file(s)…`);
+  let stagedPaths = new Set<string>();
+  try {
+    const staged = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
+    stagedPaths = new Set(staged.filter((e) => e.type === "file").map((e) => e.path));
+  } catch {
+    /* absent folder — nothing staged yet */
+  }
+  /** A changed entry's own blob file paths (its parts inside the folder). */
+  const ownPartPaths = (entry: SnapshotFileMeta): string[] =>
+    entry.parts > 1
+      ? Array.from({ length: entry.parts }, (_, i) => `${entry.blob}/part-${i}`)
+      : [entry.blob as string];
+
+  const tRead = Date.now();
+  const toRead = changedEntries.filter(
+    (c) => !ownPartPaths(c).every((p) => stagedPaths.has(p)),
+  );
+  const { bytes: changedBytes, errors: readErrors } = await readFilesBytes(
+    e2b,
+    toRead.map((c) => ({ path: c.path, size: c.size })),
+    signal,
+  );
+  metrics.readMs = Date.now() - tRead;
+  for (const err of readErrors) {
+    base.errors.push({ path: err.path, code: "READ_FAILED", message: `${err.message} — the file was not uploaded; re-run push_workspace to retry it.` });
+  }
+  if (readErrors.length > 0) {
+    return fail(
+      "partial",
+      "READ_FAILED",
+      `${readErrors.length} changed file(s) could not be read from the sandbox — NOTHING was committed. Re-run push_workspace; it resumes cheaply.`,
+    );
+  }
+
+  // Dedup within the push: identical content (same sha) stages ONE blob.
+  const pendingByPath = new Map<string, PendingPart>();
+  for (const entry of changedEntries) {
+    const fileBytes = changedBytes.get(entry.path);
+    if (!fileBytes) continue; // fully staged in a previous attempt
+    for (let i = 0; i < entry.parts; i++) {
+      const part = fileBytes.subarray(i * V3_PART_BYTES, Math.min((i + 1) * V3_PART_BYTES, fileBytes.length));
+      const path = entry.parts > 1 ? `${entry.blob}/part-${i}` : (entry.blob as string);
+      if (stagedPaths.has(path)) continue; // resumed — already stored
+      pendingByPath.set(path, {
+        path,
+        b64: bytesToBase64(part),
+        sizeBytes: part.length,
+      });
+    }
+  }
+  metrics.bytesPlanned = [...pendingByPath.values()].reduce((s, p) => s + p.sizeBytes, 0);
+  /** Every DISTINCT own blob file path this snapshot needs + its exact
+   *  expected byte size (computable from the entry size). */
+  const plannedSizes = new Map<string, number>();
+  for (const entry of changedEntries) {
+    for (let i = 0; i < entry.parts; i++) {
+      const p = entry.parts > 1 ? `${entry.blob}/part-${i}` : (entry.blob as string);
+      if (!plannedSizes.has(p)) {
+        plannedSizes.set(p, Math.min(V3_PART_BYTES, entry.size - i * V3_PART_BYTES));
+      }
+    }
+  }
+  const plannedTotal = plannedSizes.size;
+  metrics.blobsResumed = [...plannedSizes.keys()].filter((p) => stagedPaths.has(p)).length;
+  metrics.blobsPlanned = plannedTotal;
+  const uploadParts = [...pendingByPath.values()];
+  base.blobsExpected = plannedTotal;
+  base.uploadedBytes = uploadParts.reduce((s, p) => s + p.sizeBytes, 0);
+  metrics.bytesUploaded = base.uploadedBytes;
+
+  // ── 10. PUBLICATION RECORDS — built up-front (both commit paths use them).
+  //        Manifest + metadata + pointer + checkpoints are always published
+  //        together in ONE atomic commit; only WHERE that commit happens in
+  //        the sequence differs between the fast path and the phased path.
   const manifest: WorkspaceManifest = {
-    v: 2,
+    v: 3,
     workspaceId: WORKSPACE_ID,
     snapshotId,
     generation,
     createdAt: new Date().toISOString(),
     source: opts.source,
-    files: newMeta.sort((a, b) => (a.path < b.path ? -1 : 1)),
-    totalFiles: newMeta.length,
-    totalBytes: newMeta.reduce((s, f) => s + f.size, 0),
+    idempotencyKey,
+    parentSnapshotId: parentManifest?.snapshotId,
+    deleted: deletedPaths.length ? deletedPaths : undefined,
+    sessionId: opts.sessionId,
+    files: newEntries.sort((a, b) => (a.path < b.path ? -1 : 1)),
+    totalFiles: newEntries.length,
+    totalBytes: newEntries.reduce((s, f) => s + f.size, 0),
   };
   const manifestJson = JSON.stringify(manifest);
   const newPointer: SnapshotPointer = {
@@ -1015,8 +1334,12 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     manifestSha256: await sha256Hex(new TextEncoder().encode(manifestJson)),
     totalFiles: manifest.totalFiles,
     totalBytes: manifest.totalBytes,
+    idempotencyKey,
   };
-  const checkpoints = (await readCheckpoints(hf).catch(() => null)) ?? { v: 2 as const, items: [] };
+  const originalCheckpoints = await readCheckpoints(hf).catch(() => null);
+  const checkpoints: CheckpointsFile = originalCheckpoints
+    ? { v: 2, items: originalCheckpoints.items.slice() }
+    : { v: 2 as const, items: [] };
   checkpoints.items = [
     ...checkpoints.items.filter((i) => i.kind !== "restore"),
     {
@@ -1027,46 +1350,289 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       totalFiles: manifest.totalFiles,
       totalBytes: manifest.totalBytes,
       source: opts.source,
+      changedFiles: changedEntries.length + inherited,
+      deletedFiles: deletedPaths.length,
     },
     ...checkpoints.items.filter((i) => i.kind === "restore"),
   ].slice(0, CHECKPOINT_LIST_CAP);
+  const metadata = {
+    snapshotId,
+    workspaceId: WORKSPACE_ID,
+    sessionId: opts.sessionId,
+    reason: opts.reason?.trim().slice(0, 200) || undefined,
+    createdAt: manifest.createdAt,
+    parentSnapshotId: manifest.parentSnapshotId,
+    layout: "snapshots-v3",
+    source: opts.source,
+    totalFiles: manifest.totalFiles,
+    totalBytes: manifest.totalBytes,
+    changedFiles: changedEntries.length + inherited,
+    deletedFiles: deletedPaths.length,
+    blobs: { count: plannedTotal, bytes: metrics.bytesUploaded },
+    idempotencyKey,
+  };
+  const publicationRecords = [
+    { path: manifestPath(snapshotId), content: manifestJson, encoding: "utf-8" as const },
+    { path: metadataPath(snapshotId), content: JSON.stringify(metadata), encoding: "utf-8" as const },
+    { path: POINTER_PATH, content: JSON.stringify(newPointer), encoding: "utf-8" as const },
+    { path: CHECKPOINTS_PATH, content: JSON.stringify(checkpoints), encoding: "utf-8" as const },
+  ];
+  const publicationSummary = `OnyxAgent snapshot ${snapshotId} ACTIVATED (${manifest.totalFiles} files, ${manifest.totalBytes} bytes, ${changedEntries.length + inherited} changed, ${deletedPaths.length} deleted, source: ${opts.source})`;
 
-  stage("committing", "Committing snapshot…");
-  try {
-    await hf.commit(
-      [
-        { path: manifestPath(snapshotId), content: manifestJson, encoding: "utf-8" },
-        { path: POINTER_PATH, content: JSON.stringify(newPointer), encoding: "utf-8" },
-        { path: CHECKPOINTS_PATH, content: JSON.stringify(checkpoints), encoding: "utf-8" },
-      ],
-      { summary: `OnyxAgent workspace snapshot ${snapshotId} (${manifest.totalFiles} files, ${manifest.totalBytes} bytes, source: ${opts.source})` },
-    );
-  } catch (e) {
-    return fail("error", "COMMIT_FAILED", e instanceof Error ? e.message : "snapshot commit failed — the previous snapshot stays active");
+  // ── 11. COMMIT — two paths:
+  //   FAST PATH (the common small/incremental push: everything fits in ONE
+  //   commit): blobs + publication records in a SINGLE atomic commit. The
+  //   Hub throttles COMMITS (token-bucket), so one commit instead of two
+  //   halves the worst-case latency; verification runs immediately after,
+  //   and a failed verification REVERTS the pointer to the previous
+  //   snapshot (PRD §5: keep the previous snapshot untouched on failure).
+  //   PHASED PATH (large pushes: > COMMIT_MAX_FILES / > COMMIT_MAX_B64_BYTES
+  //   of new blobs): blob commits first (parallel, per-batch retry —
+  //   interrupted staging is resumable), THEN the tree verification, THEN
+  //   the atomic publication commit. The pointer can only flip to a
+  //   snapshot whose blobs are all verified-stored.
+  const uploadBatches: PendingPart[][] = [];
+  let batch: PendingPart[] = [];
+  let batchB64 = 0;
+  for (const p of uploadParts) {
+    batch.push(p);
+    batchB64 += p.b64.length;
+    if (batch.length >= COMMIT_MAX_FILES || batchB64 >= COMMIT_MAX_B64_BYTES) {
+      uploadBatches.push(batch);
+      batch = [];
+      batchB64 = 0;
+    }
   }
-  base.manifestCommitted = true;
+  if (batch.length) uploadBatches.push(batch);
+  const singleCommit = uploadBatches.length <= 1;
 
-  // 12. Readback verification of the activation commit (PRD §3.3).
+  const tUpload = Date.now();
+  let uploadedCount = 0;
+  let uploadFailed: string | null = null;
+  const commitPart = (parts: PendingPart[]) =>
+    hf.commit(
+      parts.map((p) => ({ path: p.path, content: p.b64, encoding: "base64" as const })),
+      { summary: `OnyxAgent snapshot ${snapshotId} blobs (${parts.length} files)` },
+    );
+
+  if (singleCommit) {
+    stage("uploading", uploadParts.length > 0
+      ? `Publishing snapshot + ${uploadParts.length} blob(s) in one atomic commit…`
+      : "Publishing snapshot…");
+    try {
+      await withRetry(
+        async () => {
+          if (timedOut()) throw new Error("deadline");
+          await hf.commit(
+            [
+              ...uploadParts.map((p) => ({ path: p.path, content: p.b64, encoding: "base64" as const })),
+              ...publicationRecords,
+            ],
+            { summary: publicationSummary },
+          );
+        },
+        {
+          attempts: COMMIT_RETRY_ATTEMPTS,
+          baseMs: COMMIT_RETRY_BASE_MS,
+          onRetry: () => {
+            metrics.retries++;
+          },
+        },
+      );
+      metrics.commitCount++;
+      uploadedCount = uploadParts.length;
+    } catch (e) {
+      uploadFailed = e instanceof Error ? e.message : "publication commit failed";
+    }
+    metrics.uploadMs = Date.now() - tUpload;
+    metrics.activationMs = metrics.uploadMs;
+    base.blobsUploaded = uploadedCount;
+    if (uploadFailed) {
+      base.status = "partial";
+      base.errors.push({
+        code: "COMMIT_FAILED",
+        message: `The snapshot commit failed${uploadFailed ? `: ${uploadFailed}` : ""}. NO snapshot was activated — the previous snapshot stays active. Re-run push_workspace; it resumes cheaply.`,
+      });
+      base.durationMs = metrics.totalMs = Date.now() - t0;
+      return base;
+    }
+    base.manifestCommitted = true;
+    base.snapshotId = snapshotId;
+    base.generation = generation;
+  } else {
+    // Phased: blob commits in a parallel bounded pool.
+    stage("uploading", `Uploading ${uploadParts.length} blob(s) in ${uploadBatches.length} commit(s)…`);
+    await pool(uploadBatches, COMMIT_CONCURRENCY, async (parts) => {
+      if (uploadFailed || timedOut()) return;
+      await withRetry(
+        async () => {
+          if (timedOut()) throw new Error("deadline");
+          await commitPart(parts);
+          metrics.commitCount++;
+          uploadedCount += parts.length;
+          stage("uploading", `Uploaded blobs ${uploadedCount}/${uploadParts.length}`);
+        },
+        {
+          attempts: COMMIT_RETRY_ATTEMPTS,
+          baseMs: COMMIT_RETRY_BASE_MS,
+          onRetry: () => {
+            metrics.retries++;
+          },
+        },
+      ).catch((e) => {
+        uploadFailed = e instanceof Error ? e.message : "blob upload failed";
+      });
+    });
+    metrics.uploadMs = Date.now() - tUpload;
+    base.blobsUploaded = uploadedCount;
+    if (uploadFailed || uploadedCount < uploadParts.length) {
+      if (timedOut() && !uploadFailed) uploadFailed = "deadline";
+      base.status = "partial";
+      base.errors.push({
+        code: "DEADLINE_OR_UPLOAD_FAILED",
+        message: `Blob upload stopped after ${uploadedCount}/${uploadParts.length} file(s)${uploadFailed ? `: ${uploadFailed}` : ""}. NO snapshot was activated — the previous snapshot stays active and staged blobs are reused automatically. Re-run push_workspace.`,
+      });
+      base.durationMs = metrics.totalMs = Date.now() - t0;
+      return base;
+    }
+  }
+
+  // ── 12. VERIFY — one recursive tree listing of the snapshot's blob
+  //        folder: EVERY own part (uploaded now OR resumed from an
+  //        interrupted identical push) must exist with the right size —
+  //        expected part sizes are computable from the entry size, so
+  //        resumed parts are verified without re-reading their bytes
+  //        (PRD §5 step 5; a successful POST is not proof by itself).
+  //        Inherited refs were verified when their own snapshot was pushed.
+  stage("verifying", `Verifying ${plannedTotal} blob(s)…`);
+  const tVerify = Date.now();
+  const treeEntries = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
+  const treeByPath = new Map(treeEntries.filter((e) => e.type === "file").map((e) => [e.path, e] as const));
+  let verified = 0;
+  let verifyFailed = 0;
+  for (const [path, expectedSize] of plannedSizes) {
+    const treeEntry = treeByPath.get(path);
+    // Real content size: LFS entries report the pointer size in `size`
+    // and the content size in `lfs.size`; plain git files in `size`.
+    const realSize = treeEntry?.lfs?.size ?? treeEntry?.size;
+    if (treeEntry && realSize === expectedSize) {
+      verified++;
+    } else {
+      verifyFailed++;
+      base.errors.push({ code: "VERIFY_FAILED", message: `Blob missing or wrong size after upload: ${path}` });
+    }
+  }
+  metrics.verifyMs = Date.now() - tVerify;
+  base.blobsVerified = verified;
+  if (verifyFailed > 0) {
+    if (singleCommit) {
+      // The pointer already flipped (fast path) — revert to the previous
+      // snapshot so no incomplete snapshot is ever active (PRD §5).
+      try {
+        if (pointer && originalCheckpoints) {
+          await hf.commit(
+            [
+              { path: POINTER_PATH, content: JSON.stringify(pointer), encoding: "utf-8" },
+              { path: CHECKPOINTS_PATH, content: JSON.stringify(originalCheckpoints), encoding: "utf-8" },
+            ],
+            { summary: `OnyxAgent snapshot ${snapshotId} REVERTED (verification failed) — previous snapshot restored as active` },
+          );
+        } else {
+          await hf.deletePaths(
+            [POINTER_PATH, CHECKPOINTS_PATH],
+            { summary: `OnyxAgent snapshot ${snapshotId} REVERTED (verification failed)` },
+          );
+        }
+      } catch {
+        /* the error below still reports the real failure */
+      }
+      return fail("error", "VERIFY_FAILED", `${verifyFailed} blob(s) could not be verified as stored — the activation was REVERTED; the previous snapshot stays active. Re-run push_workspace.`);
+    }
+    base.status = "partial";
+    base.errors.push({
+      code: "VERIFY_FAILED",
+      message: `${verifyFailed} blob(s) could not be verified as stored — the snapshot was NOT activated. Re-run push_workspace; verified parts are reused.`,
+    });
+    base.durationMs = metrics.totalMs = Date.now() - t0;
+    return base;
+  }
+
+  // ── 13. PUBLICATION (phased path only — the fast path published in
+  //        step 11). One atomic commit: manifest + metadata + pointer +
+  //        checkpoints. A crash before it leaves the previous snapshot
+  //        active (staging blobs are inert without a manifest).
+  if (!singleCommit) {
+    stage("committing", "Publishing snapshot…");
+    const tActivate = Date.now();
+    try {
+      await withRetry(
+        async () => {
+          if (timedOut()) throw new Error("deadline");
+          await hf.commit(publicationRecords, { summary: publicationSummary });
+        },
+        {
+          attempts: COMMIT_RETRY_ATTEMPTS,
+          baseMs: COMMIT_RETRY_BASE_MS,
+          onRetry: () => {
+            metrics.retries++;
+          },
+        },
+      );
+      metrics.commitCount++;
+    } catch (e) {
+      return fail("error", "COMMIT_FAILED", e instanceof Error ? e.message : "activation commit failed — the previous snapshot stays active; re-run push_workspace to resume");
+    }
+    metrics.activationMs = Date.now() - tActivate;
+    base.manifestCommitted = true;
+    base.snapshotId = snapshotId;
+    base.generation = generation;
+  }
+
+  // ── 14. READBACK verification of the activation (PRD §3.3).
+  const tReadback = Date.now();
   try {
-    const [ptrCheck, manifestCheck] = await Promise.all([readPointer(hf), readManifest(hf, snapshotId)]);
+    const [ptrCheck, manifestCheck] = await Promise.all([readPointer(hf), getRecordJson<WorkspaceManifest>(hf, manifestPath(snapshotId))]);
     if (!ptrCheck || ptrCheck.snapshotId !== snapshotId || !manifestCheck) {
       return fail("error", "COMMIT_VERIFY_FAILED", "The activation commit did not read back — the previous snapshot stays active");
     }
   } catch (e) {
     return fail("error", "COMMIT_VERIFY_FAILED", e instanceof Error ? e.message : "post-commit verification failed");
   }
+  metrics.readbackMs = Date.now() - tReadback;
   base.snapshotActivated = true;
 
   base.ok = true;
   base.status = "success";
-  base.snapshotId = snapshotId;
-  base.generation = generation;
-  base.durationMs = Date.now() - t0;
-  stage("done", `Snapshot ${snapshotId} activated (${changed.length} changed, ${unchanged} reused)`);
+  base.durationMs = metrics.totalMs = Date.now() - t0;
+  if (metrics.totalMs > PUSH_TARGET_MS) {
+    metrics.hint = slowStageHint(metrics);
+  }
+  stage("done", `Snapshot ${snapshotId} activated (${changedEntries.length + inherited} changed, ${inherited} reused, ${deletedPaths.length} deleted) in ${(metrics.totalMs / 1000).toFixed(1)}s`);
   return base;
 }
 
-class HfDeadlineAbort extends Error {}
+/** Name the slowest stage when a push misses the 30-second target (PRD §7
+ *  regression detection — diagnostics, not a silent kill). */
+function slowStageHint(m: PushMetrics): string {
+  const stages: Array<[string, number]> = [
+    ["sandbox scan", m.scanMs],
+    ["cloud state read", m.cloudReadMs],
+    ["diff", m.diffMs],
+    ["changed-file read", m.readMs],
+    ["blob upload", m.uploadMs],
+    ["verify", m.verifyMs],
+    ["manifest commit", m.manifestMs],
+    ["activation commit", m.activationMs],
+    ["readback verify", m.readbackMs],
+  ];
+  stages.sort((a, b) => b[1] - a[1]);
+  const [name, ms] = stages[0] as [string, number];
+  return (
+    `Push took ${(m.totalMs / 1000).toFixed(1)}s (>30s target). Slowest stage: ${name} (${(ms / 1000).toFixed(1)}s). ` +
+    `${m.filesChanged} changed / ${m.filesUnchanged} unchanged files; ${m.blobsUploaded} blobs (${(m.bytesUploaded / 1048576).toFixed(1)} MB) uploaded across ${m.commitCount} commits (concurrency ${m.uploadConcurrency}, ${m.retries} retries).` +
+    (m.sandboxHashing ? "" : " NOTE: sandbox-side hashing was unavailable — the slow browser fallback hashed every file.")
+  );
+}
 
 // ── RETRIEVE ──────────────────────────────────────────────────────────────
 
@@ -1079,9 +1645,9 @@ export interface RetrieveSnapshotOptions {
   snapshotId?: string;
 }
 
-/** Assemble + hash-verify one file's bytes from its blob parts. Downloads
- *  the parts sequentially per file (files run in parallel). V1 blobs are
- *  part-N chunks at the root; V2 blobs are single files under
+/** Assemble + hash-verify one file's bytes from its blob(s). v3 manifests
+ *  carry EXPLICIT blob refs (own folder or inherited); v1 blobs are part-N
+ *  chunks at the root; v2 blobs are single files under
  *  `workspaces/<key>/blobs/<aa>/<sha>` (the deployed engine's layout). */
 async function downloadFileBytes(
   hf: HfHubClient,
@@ -1090,17 +1656,10 @@ async function downloadFileBytes(
   workspaceKey?: string,
 ): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
-  if (layout === 2) {
-    if (!workspaceKey) throw new Error(`V2 blob missing workspace key for ${entry.path}`);
-    const bytes = await hf.getBytes(v2BlobPath(workspaceKey, entry.sha256));
-    if (!bytes) throw new Error(`Blob missing: ${v2BlobPath(workspaceKey, entry.sha256)}`);
+  for (const p of blobPathsFor(entry, layout, workspaceKey)) {
+    const bytes = await hf.getBytes(p);
+    if (!bytes) throw new Error(`Blob missing: ${p}`);
     parts.push(bytes);
-  } else {
-    for (let i = 0; i < entry.parts; i++) {
-      const bytes = await hf.getBytes(blobPath(entry.sha256, i));
-      if (!bytes) throw new Error(`Blob part missing: ${blobPath(entry.sha256, i)}`);
-      parts.push(bytes);
-    }
   }
   const total = parts.reduce((s, p) => s + p.length, 0);
   const out = new Uint8Array(total);
@@ -1141,8 +1700,7 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
     return base;
   };
 
-  // 1. Find the target snapshot (default: the active pointer) — EITHER
-  //    layout (v1 root records or the deployed engine's v2 tree).
+  // 1. Find the target snapshot (default: the active pointer) — ANY layout.
   const m0 = Date.now();
   stage("retrieving", "Finding latest snapshot…");
   let resolved: ResolvedSnapshot | null;
@@ -1165,42 +1723,62 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   base.generation = manifest.generation;
   base.filesTotal = manifest.files.length;
 
-  // 2. Compare with the local workspace.
+  // 2. Compare with the local workspace — sandbox-side hashed walk when
+  //    available (ONE call: paths + sizes + hashes; no file bytes cross
+  //    the wire), else the unhashed walk + batched hashing fallback.
   stage("retrieving", "Comparing with the local workspace…");
-  let listing: Array<{ path: string; size: number }>;
+  let localByPath = new Map<string, number>();
+  let localShaByPath = new Map<string, string>();
+  let hashed = false;
   try {
-    listing = await e2b.walkFiles();
+    if (typeof e2b.walkFilesHashed === "function") {
+      try {
+        for (const f of await e2b.walkFilesHashed()) {
+          const p = f.path.replace(/^\/+/, "");
+          localByPath.set(p, f.size);
+          localShaByPath.set(p, f.sha256);
+        }
+        hashed = true;
+      } catch {
+        /* fall back below */
+      }
+    }
+    if (!hashed) {
+      for (const f of await e2b.walkFiles()) localByPath.set(f.path.replace(/^\/+/, ""), f.size);
+    }
   } catch (e) {
     return fail("E2B_UNAVAILABLE", e instanceof Error ? e.message : "E2B workspace unavailable");
   }
-  const localByPath = new Map(listing.map((f) => [f.path.replace(/^\/+/, ""), f.size]));
   const manifestByPath = new Map(manifest.files.map((f) => [f.path, f]));
 
-  // Files that can be REUSED locally: same path + same size → verify by
-  // hashing the local copy. Everything else downloads.
-  const reuseCandidates = manifest.files.filter(
-    (f) => localByPath.has(f.path) && (localByPath.get(f.path) ?? 0) === f.size,
-  );
-  const toDownload = manifest.files.filter(
-    (f) => !reuseCandidates.some((r) => r.path === f.path),
-  );
-
-  let reused = 0;
-  if (reuseCandidates.length > 0) {
+  // Files that can be REUSED locally: same path + same size (+ same hash
+  // when the hashed walk provided it). Everything else downloads.
+  let reuseCandidates: typeof manifest.files;
+  let toDownload: typeof manifest.files;
+  if (hashed) {
+    reuseCandidates = manifest.files.filter(
+      (f) => localShaByPath.get(f.path) === f.sha256 && localByPath.get(f.path) === f.size,
+    );
+    toDownload = manifest.files.filter(
+      (f) => !(localShaByPath.get(f.path) === f.sha256 && localByPath.get(f.path) === f.size),
+    );
+  } else {
+    reuseCandidates = manifest.files.filter(
+      (f) => localByPath.has(f.path) && (localByPath.get(f.path) ?? 0) === f.size,
+    );
+    toDownload = manifest.files.filter((f) => !localByPath.has(f.path) || (localByPath.get(f.path) ?? 0) !== f.size);
+    // Same size is not proof — verify candidates by hashing the local copy.
     const { hashes } = await readAndHashWorkspace(
       e2b,
       reuseCandidates.map((f) => ({ path: f.path, size: f.size })),
       undefined,
       signal,
     );
-    for (const f of reuseCandidates) {
-      if (hashes.get(f.path) === f.sha256) reused++;
-      else {
-        // Hash mismatch → local copy differs → must download.
-        if (!toDownload.some((d) => d.path === f.path)) toDownload.push(f);
-      }
-    }
+    const failedReuse = reuseCandidates.filter((f) => hashes.get(f.path) !== f.sha256);
+    reuseCandidates = reuseCandidates.filter((f) => !failedReuse.some((r) => r.path === f.path));
+    toDownload = [...toDownload, ...failedReuse];
   }
+  const reused = reuseCandidates.length;
   base.filesReused = reused;
 
   // Nothing to download and nothing extraneous → up to date.
@@ -1228,7 +1806,7 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   await pool(toDownload, DOWNLOAD_CONCURRENCY, async (f) => {
     if (signal?.aborted) return;
     try {
-      const bytes = await downloadFileBytes(hf, f, resolved.layout, resolved.workspaceKey);
+      const bytes = await downloadFileBytes(hf, f, resolved!.layout, resolved!.workspaceKey);
       verifiedDownloads.set(f.path, bytes);
       downloadedBytes += bytes.length;
     } catch (e) {
@@ -1251,49 +1829,108 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
     return base;
   }
 
-  // 4. Write the verified bytes (batched, parents auto-created).
+  // 4. Write the verified bytes (batched, parents auto-created). Workers
+  //    LOOP until the write list is drained — the batch caps (files per
+  //    request / base64 bytes per request) split the list into MANY
+  //    requests, and a workspace larger than one batch must still be
+  //    written COMPLETELY (bug fix 2026-12-19: the old single-pass worker
+  //    stopped at the first byte cap, silently dropping every file after
+  //    ~2.5 MB of a large restore).
   const mW = Date.now();
   stage("restoring", `Restoring ${verifiedDownloads.size} file(s)…`);
   const writeList = [...verifiedDownloads.entries()];
+  const totalWriteB64 = writeList.reduce((s, [, bytes]) => s + Math.ceil((bytes.length * 4) / 3), 0);
+  const writeWorkers = Math.max(
+    1,
+    Math.ceil(writeList.length / WRITE_BATCH_FILES),
+    Math.ceil(totalWriteB64 / WRITE_BATCH_B64_BYTES),
+  );
   let wIdx = 0;
   let writeErrors = 0;
   await pool(
-    Array.from({ length: Math.ceil(writeList.length / WRITE_BATCH_FILES) }, (_, i) => i),
+    Array.from({ length: writeWorkers }, (_, i) => i),
     2,
     async () => {
-      const batch: Array<{ path: string; base64: string }> = [];
-      let batchBytes = 0;
-      while (wIdx < writeList.length && batch.length < WRITE_BATCH_FILES && batchBytes < WRITE_BATCH_B64_BYTES) {
-        const [path, bytes] = writeList[wIdx] as [string, Uint8Array];
-        const b64 = bytesToBase64(bytes);
-        batchBytes += b64.length;
-        batch.push({ path, base64: b64 });
-        wIdx++;
-      }
-      if (!batch.length || signal?.aborted) return;
-      try {
-        const res = await e2b.batchWriteBytes(batch);
-        writeErrors += res.errors?.length ?? 0;
-        for (const err of res.errors ?? []) {
-          base.errors.push({ path: err.path, code: "RESTORE_FAILED", message: err.error });
+      for (;;) {
+        const wbatch: Array<{ path: string; base64: string }> = [];
+        let batchBytes = 0;
+        while (wIdx < writeList.length && wbatch.length < WRITE_BATCH_FILES && batchBytes < WRITE_BATCH_B64_BYTES) {
+          const [path, bytes] = writeList[wIdx] as [string, Uint8Array];
+          const b64 = bytesToBase64(bytes);
+          batchBytes += b64.length;
+          wbatch.push({ path, base64: b64 });
+          wIdx++;
         }
-      } catch (e) {
-        writeErrors += batch.length;
-        base.errors.push({ code: "RESTORE_FAILED", message: e instanceof Error ? e.message : "batch write failed" });
+        if (!wbatch.length) return; // drained
+        if (signal?.aborted) return;
+        try {
+          // Retrying a failed batch is safe (writes are idempotent — same
+          // bytes rewritten) and rescues transient E2B/network hiccups:
+          // measured in the REAL suite, ~2 of 120 restore writes failed
+          // with "fetch failed" and turned an otherwise-complete restore
+          // into a partial result.
+          await withRetry(
+            async () => {
+              const res = await e2b.batchWriteBytes(wbatch);
+              if ((res.errors?.length ?? 0) > 0) {
+                throw new Error(
+                  res.errors!.map((e) => `${e.path}: ${e.error}`).join("; ").slice(0, 200),
+                );
+              }
+            },
+            { attempts: 3, baseMs: 700 },
+          );
+        } catch (e) {
+          // A write error is NOT yet a failed restore — the E2B gateway
+          // can lose an HTTP RESPONSE while the write itself lands
+          // (measured 2026-12-19: "fetch failed" responses with all files
+          // present on disk). Step 5's walk is the arbiter.
+          writeErrors += wbatch.length;
+          base.errors.push({ code: "RESTORE_WRITE_WARNING", message: e instanceof Error ? e.message : "batch write failed" });
+        }
       }
     },
   );
   metrics.restoreMs = Date.now() - mW;
-  if (writeErrors > 0) {
-    base.durationMs = Date.now() - t0;
+
+  // 5. VERIFY the full manifest is present BEFORE deleting anything —
+  //    the final walk is the arbiter of restore completeness (a lost write
+  //    response is not a lost write; a genuinely missing file is). Only
+  //    after every file is verified do we touch extraneous files, so an
+  //    interrupted restore never leaves a workspace with deletions but
+  //    holes.
+  const mV = Date.now();
+  stage("verifying", "Verifying restored workspace…");
+  let verified = 0;
+  const missing: string[] = [];
+  let afterMap: Map<string, number> | null = null;
+  try {
+    const after = await e2b.walkFiles();
+    afterMap = new Map(after.map((f) => [f.path.replace(/^\/+/, ""), f.size] as const));
+  } catch (e) {
+    return fail("VERIFY_FAILED", e instanceof Error ? e.message : "post-restore walk failed");
+  }
+  for (const f of manifest.files) {
+    if (afterMap.get(f.path) === f.size) verified++;
+    else missing.push(f.path);
+  }
+  base.filesVerified = verified;
+  if (verified < manifest.files.length) {
+    base.status = "error";
     base.errors.push({
-      code: "RESTORE_FAILED",
-      message: `${writeErrors} file write(s) failed — the workspace may be PARTIALLY restored. Re-run retrieve_workspace to finish.`,
+      code: "RESTORE_INCOMPLETE",
+      message: `${missing.length} file(s) not confirmed present after restore (${writeErrors} write call(s) reported errors)${missing.length <= 5 ? `: ${missing.join(", ")}` : ""} — NOTHING was deleted; re-run retrieve_workspace to finish (it reuses everything already correct).`,
     });
+    base.durationMs = Date.now() - t0;
     return base;
   }
+  metrics.verifyMs = Date.now() - mV;
+  // Writes are all confirmed — drop the transient write warnings from the
+  // final error list (they were resolved by verification).
+  base.errors = base.errors.filter((e) => e.code !== "RESTORE_WRITE_WARNING");
 
-  // 5. Delete extraneous syncable files (replace semantics, PRD §4.4).
+  // 6. Delete extraneous syncable files (replace semantics, PRD §4.4) —
+  //    only now that every manifest file is verified present.
   for (const p of extraneous) {
     try {
       await e2b.deleteFile(p, true);
@@ -1302,31 +1939,6 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
       base.errors.push({ path: p, code: "RESTORE_FAILED", message: e instanceof Error ? e.message : "delete failed" });
     }
   }
-
-  // 6. Post-restore verification: final walk must match the manifest
-  //    (existence + size for every file).
-  const mV = Date.now();
-  stage("verifying", "Verifying restored workspace…");
-  try {
-    const after = await e2b.walkFiles();
-    const afterMap = new Map(after.map((f) => [f.path.replace(/^\/+/, ""), f.size]));
-    let verified = 0;
-    for (const f of manifest.files) {
-      if (afterMap.get(f.path) === f.size) verified++;
-    }
-    base.filesVerified = verified;
-    if (verified < manifest.files.length) {
-      base.errors.push({
-        code: "VERIFY_FAILED",
-        message: `Only ${verified}/${manifest.files.length} restored files verified present — re-run retrieve_workspace.`,
-      });
-      base.durationMs = Date.now() - t0;
-      return base;
-    }
-  } catch (e) {
-    base.errors.push({ code: "VERIFY_FAILED", message: e instanceof Error ? e.message : "post-restore walk failed" });
-  }
-  metrics.verifyMs = Date.now() - mV;
 
   base.ok = true;
   base.status = "success";
@@ -1342,10 +1954,10 @@ export interface CheckpointRow extends CheckpointMeta {
   active: boolean;
 }
 
-/** List all checkpoint rows (newest first) + the active pointer — from
- *  BOTH layouts: v1 rows from the root checkpoints.json plus v2 snapshots
- *  enumerated from the deployed engine's `workspaces/` trees (user
- *  report 2026-12-19: existing snapshots must appear, not "0 snapshots"). */
+/** List all checkpoint rows (newest first) + the active pointer — from ALL
+ *  layouts: v1/v3 rows from the root checkpoints.json plus v2 snapshots
+ *  enumerated from the deployed engine's `workspaces/` trees (user report
+ *  2026-12-19: existing snapshots must appear, not "0 snapshots"). */
 export async function listCheckpoints(hf: HfHubClient): Promise<{
   rows: CheckpointRow[];
   pointer: SnapshotPointer | null;
@@ -1356,7 +1968,7 @@ export async function listCheckpoints(hf: HfHubClient): Promise<{
     listV2CheckpointRows(hf),
   ]);
   const byId = new Map<string, CheckpointRow>();
-  // v2 rows first — a v1 row with the same id wins (it is the fresher
+  // v2 rows first — a v1/v3 row with the same id wins (it is the fresher
   // record this app itself wrote).
   for (const r of v2Rows) byId.set(r.id, { ...r, active: r.id === pointer?.snapshotId });
   for (const m of checkpoints?.items ?? []) {
@@ -1406,7 +2018,7 @@ export interface SnapshotTreeNode {
 
 /** Build a directory tree from a snapshot manifest (for the checkpoints
  *  file browser — same visual grammar as the Files sidebar). Works for
- *  EITHER layout. */
+ *  ANY layout. */
 export async function getSnapshotFileTree(
   hf: HfHubClient,
   snapshotId: string,
@@ -1440,7 +2052,7 @@ export async function getSnapshotFileTree(
 }
 
 /** Fetch + verify one historical file's bytes (view / download / edit-copy).
- *  Works for EITHER layout. */
+ *  Works for ANY layout. */
 export async function readSnapshotFile(
   hf: HfHubClient,
   snapshotId: string,
@@ -1454,7 +2066,7 @@ export async function readSnapshotFile(
 }
 
 /** Protect / unprotect a snapshot (PRD §6.3 — protected rows are exempt
- *  from deletion and automatic cleanup). v1 rows store the flag in
+ *  from deletion and automatic cleanup). v1/v3 rows store the flag in
  *  checkpoints.json; v2 rows (deployed-engine snapshots) in v2-flags.json. */
 export async function protectSnapshot(
   hf: HfHubClient,
@@ -1483,9 +2095,14 @@ export interface DeleteSnapshotResult {
   deletedBlobs: number;
 }
 
-/** Delete an eligible snapshot: never the ACTIVE one, never a PROTECTED
- *  one, never the LAST remaining one. Garbage-collects blobs that are
- *  referenced by no remaining checkpoint (bounded, exhaustive, safe). */
+/**
+ * Delete an eligible snapshot: never the ACTIVE one, never a PROTECTED
+ * one, never the LAST remaining one. GC is reference-counted by exact
+ * blob PATHS: a blob is removed only when no remaining manifest (of ANY
+ * layout — v1, v2, or v3, including cross-snapshot inherited refs)
+ * references its path. Shared content is never deleted while another
+ * snapshot references it (PRD §4.3).
+ */
 export async function deleteSnapshot(hf: HfHubClient, snapshotId: string): Promise<DeleteSnapshotResult> {
   const checkpoints = await readCheckpoints(hf);
   const pointer = await readPointer(hf);
@@ -1503,7 +2120,7 @@ export async function deleteSnapshot(hf: HfHubClient, snapshotId: string): Promi
     return { ok: false, error: "This is the only snapshot left — the system never deletes the last valid recovery copy.", deletedBlobs: 0 };
   }
 
-  // Remove the row + the manifest files, then GC unreferenced blobs.
+  // Remove the row; GC blobs by exact-path reference counting.
   const remaining = snapshotRows.filter((i) => i.id !== snapshotId);
   if (remaining.length > GC_MANIFEST_CAP) {
     // Too many manifests to verify exhaustively → skip GC (safe: blobs stay).
@@ -1512,29 +2129,50 @@ export async function deleteSnapshot(hf: HfHubClient, snapshotId: string): Promi
     return { ok: true, deletedBlobs: 0 };
   }
 
-  // Compute the union of blobs referenced by REMAINING snapshots.
-  const remainingShas = new Set<string>();
-  const remainingManifests = await Promise.all(remaining.map((r) => readManifest(hf, r.id).catch(() => null)));
-  for (const m of remainingManifests) {
-    for (const f of m?.files ?? []) remainingShas.add(f.sha256);
+  const removedResolved = await resolveSnapshot(hf, snapshotId).catch(() => null);
+  if (!removedResolved) {
+    checkpoints.items = checkpoints.items.filter((i) => i.id !== snapshotId);
+    await writeCheckpoints(hf, checkpoints, `OnyxAgent: delete snapshot ${snapshotId} (manifest already gone)`);
+    return { ok: true, deletedBlobs: 0 };
   }
 
-  const removedManifest = await readManifest(hf, snapshotId).catch(() => null);
-  const removedShas = new Set((removedManifest?.files ?? []).map((f) => f.sha256));
-  const gcShas = [...removedShas].filter((s) => !remainingShas.has(s));
+  // Union of blob PATHS referenced by every REMAINING snapshot (any layout,
+  // including v3 snapshots that inherited this one's blobs).
+  const remainingPaths = new Set<string>();
+  for (const r of remaining) {
+    const resolved = await resolveSnapshot(hf, r.id).catch(() => null);
+    for (const f of resolved?.manifest.files ?? []) {
+      for (const p of blobPathsFor(f, resolved?.layout ?? 1, resolved?.workspaceKey)) {
+        remainingPaths.add(p);
+      }
+    }
+  }
+
+  const removedPaths = new Set(
+    blobPathsFor2(removedResolved),
+  );
+  const gcPaths = [...removedPaths].filter((p) => !remainingPaths.has(p));
 
   checkpoints.items = checkpoints.items.filter((i) => i.id !== snapshotId);
-  const deletePaths = [manifestPath(snapshotId), ...gcShas.flatMap((s) => {
-    const entry = removedManifest?.files.find((f) => f.sha256 === s);
-    return Array.from({ length: entry?.parts ?? 1 }, (_, i) => blobPath(s, i));
-  })];
-  // Blob GC honors shared references by construction: only shas absent from
-  // every remaining manifest are deleted (PRD §3.5, §10).
+  const deletePaths = [
+    manifestPath(snapshotId),
+    metadataPath(snapshotId),
+    ...gcPaths,
+  ];
   if (deletePaths.length > 0) {
-    await hf.deletePaths(deletePaths, { summary: `OnyxAgent: delete snapshot ${snapshotId} + ${gcShas.length} unreferenced blob(s)` });
+    await hf.deletePaths(deletePaths, { summary: `OnyxAgent: delete snapshot ${snapshotId} + ${gcPaths.length} unreferenced blob(s)` });
   }
   await writeCheckpoints(hf, checkpoints, `OnyxAgent: delete snapshot ${snapshotId}`);
-  return { ok: true, deletedBlobs: gcShas.length };
+  return { ok: true, deletedBlobs: gcPaths.length };
+}
+
+/** Every blob path a resolved snapshot references. */
+function blobPathsFor2(resolved: ResolvedSnapshot): string[] {
+  const out: string[] = [];
+  for (const f of resolved.manifest.files) {
+    out.push(...blobPathsFor(f, resolved.layout, resolved.workspaceKey));
+  }
+  return out;
 }
 
 /** Record a restore event in the checkpoints list (PRD §6.3). */
@@ -1555,19 +2193,20 @@ export async function recordRestoreEvent(hf: HfHubClient, snapshotId: string, ge
 }
 
 /** Build a downloadable ZIP (store method — no recompression) of a whole
- *  snapshot. All files are hash-verified while assembling. */
+ *  snapshot. All files are hash-verified while assembling. Layout-aware
+ *  (v1 / v2 / v3). */
 export async function buildSnapshotZip(
   hf: HfHubClient,
   snapshotId: string,
 ): Promise<{ blob: Blob; size: number; fileCount: number }> {
-  const manifest = await readManifest(hf, snapshotId);
-  if (!manifest) throw new Error(`Snapshot ${snapshotId} has no manifest`);
+  const resolved = await resolveSnapshot(hf, snapshotId);
+  if (!resolved) throw new Error(`Snapshot ${snapshotId} has no manifest`);
   const entries: Record<string, Uint8Array> = {};
   let failed = 0;
-  const list = manifest.files.slice();
+  const list = resolved.manifest.files.slice();
   await pool(list, DOWNLOAD_CONCURRENCY, async (f) => {
     try {
-      entries[f.path] = await downloadFileBytes(hf, f);
+      entries[f.path] = await downloadFileBytes(hf, f, resolved.layout, resolved.workspaceKey);
     } catch {
       failed++;
     }

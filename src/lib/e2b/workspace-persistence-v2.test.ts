@@ -341,7 +341,8 @@ describe("Reliability fixes — source contracts (bridge, runner, orchestration)
 
   it("push_workspace forwards the user's reason and the GC triggers are wired", () => {
     const tool = read("src/lib/tools/workspace_sync.ts");
-    expect(tool).toContain("reason: args.reason.trim().slice(0, 200)");
+    expect(tool).toContain("reason: (args.reason as string | undefined)?.trim().slice(0, 200)");
+    expect(tool).toContain("sessionId: ctx.conversationId");
     const sched = read("src/lib/e2b/workspace-checkpoint-scheduler.ts");
     expect(sched).toContain("scheduleSnapshotGcIfDue");
     const route = read("src/app/api/sandbox/route.ts");

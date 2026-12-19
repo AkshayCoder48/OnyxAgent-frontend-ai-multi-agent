@@ -64,6 +64,11 @@ async function repoHasSnapshotContent(token: string, repoId: string): Promise<bo
  * Resolve the HF client + repo for the user's workspace snapshots.
  * Returns null when the user has not configured an HF token yet.
  * Throws HfHubError on a broken token / unreachable repo — callers surface it.
+ *
+ * PERFORMANCE: pushes fire on every finished AI job, so the cached default
+ * repo is resolved with at most ONE repo-existence call — the legacy
+ * content probes run only during first-time adoption, never per push (the
+ * v1 behavior burned 3 extra round-trips on every auto-persist).
  */
 export async function resolveHfWorkspace(userId: string): Promise<ResolvedHfWorkspace | null> {
   const { settingsService } = await import("@/lib/services");
@@ -86,7 +91,11 @@ export async function resolveHfWorkspace(userId: string): Promise<ResolvedHfWork
   }
 
   const cached = window.localStorage.getItem(DEFAULT_REPO_CACHE_KEY);
-  if (cached && (await repoHasSnapshotContent(token, cached))) {
+  const verified = window.localStorage.getItem(REPO_VERIFIED_KEY);
+  if (cached && verified === cached) {
+    // Previously VERIFIED repo (legacy or canonical) — zero probes per
+    // push. A deleted repo surfaces as a push error, which the settings
+    // "Test connection" / clearHfRepoCaches path recovers from.
     return { hf: new HfHubClient(token, cached), repoId: cached };
   }
 
@@ -99,10 +108,12 @@ export async function resolveHfWorkspace(userId: string): Promise<ResolvedHfWork
   // when it carries real snapshots — the user's existing data shows up.
   if (legacy !== cached && (await repoHasSnapshotContent(token, legacy))) {
     window.localStorage.setItem(DEFAULT_REPO_CACHE_KEY, legacy);
+    window.localStorage.setItem(REPO_VERIFIED_KEY, legacy);
     return { hf: new HfHubClient(token, legacy), repoId: legacy };
   }
   if (cached && (await new HfHubClient(token, cached).repoExists())) {
     // Cached but empty (freshly created, no snapshots yet) — keep it.
+    window.localStorage.setItem(REPO_VERIFIED_KEY, cached);
     return { hf: new HfHubClient(token, cached), repoId: cached };
   }
 
@@ -111,6 +122,7 @@ export async function resolveHfWorkspace(userId: string): Promise<ResolvedHfWork
   const hf = new HfHubClient(token, repoId);
   await hf.ensureRepo(HF_DEFAULT_REPO_NAME);
   window.localStorage.setItem(DEFAULT_REPO_CACHE_KEY, repoId);
+  window.localStorage.setItem(REPO_VERIFIED_KEY, repoId);
   return { hf, repoId };
 }
 

@@ -154,6 +154,8 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
         e2b: sbx.client,
         hf: creds.hf.hf,
         source,
+        sessionId: ctx.conversationId,
+        reason: (args.reason as string | undefined)?.trim().slice(0, 200),
         onStage: stageToOutput(ctx),
         signal: ctx.signal,
         force: args.force === true,

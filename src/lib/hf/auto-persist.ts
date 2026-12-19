@@ -132,6 +132,7 @@ async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult
       e2b: client,
       hf: hfWs.hf,
       source: opts.source,
+      sessionId: opts.conversationId ?? undefined,
       onStage: (ev) => {
         if (ev.stage === "uploading" || ev.stage === "committing" || ev.stage === "verifying") {
           console.info(`[auto-persist:${opts.source}] ${ev.detail}`);

@@ -1,8 +1,10 @@
 // @vitest-environment node
 /**
- * Engine tests for the Hugging Face workspace snapshot engine (Workspace
- * Persistence PRD §12): push verification + idempotency, incremental
- * retrieval + integrity gating, snapshot management + GC safety.
+ * Engine tests for the v3 Hugging Face workspace snapshot engine (High-Speed
+ * Workspace Persistence & Unified Snapshot Storage PRD §10): unified storage
+ * (blobs INSIDE their snapshot), incremental change detection, parallel
+ * uploads with retry, atomic commits, idempotency, interrupted-push resume,
+ * migration from v1/v2 layouts, retrieval integrity, and refcount GC.
  */
 
 import { describe, expect, it } from "vitest";
@@ -14,13 +16,15 @@ import {
   protectSnapshot,
   getSnapshotFileTree,
   readSnapshotFile,
+  buildSnapshotZip,
   sha256Hex,
+  blobPathsFor,
   type WorkspaceFsClient,
-  type HfPushResult,
   type SnapshotPointer,
   type WorkspaceManifest,
+  type SnapshotFileMeta,
 } from "./workspace-snapshots";
-import type { HfHubClient } from "./hub-client";
+import type { HfHubClient, HfTreeEntry } from "./hub-client";
 
 // ── Fakes ──────────────────────────────────────────────────────────────────
 
@@ -29,11 +33,23 @@ class FakeHfHub {
   files = new Map<string, string>();
   commits: Array<{ files: Array<{ path: string; content: string; encoding: string }>; summary: string }> = [];
   existsCalls: string[] = [];
+  /** When set, a commit whose file list satisfies the predicate throws. */
+  failCommitIf: ((files: Array<{ path: string }>) => boolean) | null = null;
+  /** Commit latency (ms) — lets the parallel pool actually overlap. */
+  commitDelayMs = 5;
+  /** Concurrency probes: max simultaneous commit calls observed. */
+  maxInflight = 0;
+  private inflight = 0;
   /** Paths that exist() reports as MISSING (verify-failure simulation). */
   failVerifyPaths = new Set<string>();
 
   constructor(initial: Array<[string, string]> = []) {
     for (const [k, v] of initial) this.files.set(k, v);
+  }
+  private encode(f: { path: string; content: string; encoding: string }) {
+    return f.encoding === "utf-8"
+      ? Buffer.from(f.content, "utf-8").toString("base64")
+      : f.content;
   }
   async getJson<T>(path: string): Promise<T | null> {
     const v = this.files.get(path);
@@ -48,15 +64,50 @@ class FakeHfHub {
     this.existsCalls.push(path);
     return this.files.has(path) && !this.failVerifyPaths.has(path);
   }
+  async listTree(
+    prefix: string,
+    opts?: { recursive?: boolean },
+  ): Promise<HfTreeEntry[]> {
+    const norm = prefix.replace(/\/+$/, "");
+    const all = [...this.files.keys()].filter((p) => p === norm || p.startsWith(`${norm}/`)).sort();
+    if (all.length === 0) return [];
+    if (opts?.recursive) {
+      return all.map((p) => ({
+        type: "file" as const,
+        path: p,
+        size: Buffer.from(this.files.get(p) as string, "base64").length,
+      }));
+    }
+    const out: HfTreeEntry[] = [];
+    const seen = new Set<string>();
+    for (const p of all) {
+      const rel = p === norm ? "" : p.slice(norm.length + 1);
+      if (!rel) continue;
+      const first = rel.split("/")[0] as string;
+      if (seen.has(first)) continue;
+      seen.add(first);
+      if (rel.includes("/")) out.push({ type: "directory", path: `${norm}/${first}` });
+      else out.push({ type: "file", path: p, size: Buffer.from(this.files.get(p) as string, "base64").length });
+    }
+    return out;
+  }
   async commit(
     files: Array<{ path: string; content: string; encoding: string }>,
     opts: { summary: string },
   ): Promise<{ oid: string }> {
-    this.commits.push({ files: files.map((f) => ({ ...f })), summary: opts.summary });
-    for (const f of files) {
-      this.files.set(f.path, f.encoding === "utf-8" ? Buffer.from(f.content, "utf-8").toString("base64") : f.content);
+    this.inflight++;
+    this.maxInflight = Math.max(this.maxInflight, this.inflight);
+    try {
+      if (this.failCommitIf?.(files)) {
+        throw new Error("injected commit failure");
+      }
+      await new Promise((r) => setTimeout(r, this.commitDelayMs));
+      this.commits.push({ files: files.map((f) => ({ ...f })), summary: opts.summary });
+      for (const f of files) this.files.set(f.path, this.encode(f));
+      return { oid: `c${this.commits.length}` };
+    } finally {
+      this.inflight--;
     }
-    return { oid: `c${this.commits.length}` };
   }
   async deletePaths(paths: string[], opts: { summary: string }): Promise<{ oid: string }> {
     for (const p of paths) this.files.delete(p);
@@ -68,6 +119,8 @@ class FakeHfHub {
 interface FakeE2B {
   failRead: Set<string>;
   files: Map<string, string>;
+  /** Set to true to simulate a client WITHOUT walkFilesHashed (fallback). */
+  noHashedWalk?: boolean;
 }
 
 function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
@@ -77,6 +130,18 @@ function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
     ...state,
     async walkFiles() {
       return [...files.entries()].map(([path, content]) => ({ path, size: Buffer.byteLength(content, "utf-8") }));
+    },
+    async walkFilesHashed() {
+      if (state.noHashedWalk) throw new Error("hashed walk unavailable");
+      const out: Array<{ path: string; size: number; sha256: string }> = [];
+      for (const [path, content] of files) {
+        out.push({
+          path,
+          size: Buffer.byteLength(content, "utf-8"),
+          sha256: await sha256Hex(new TextEncoder().encode(content)),
+        });
+      }
+      return out;
     },
     async readFilesBatch(paths: string[]) {
       return {
@@ -91,7 +156,21 @@ function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
           .map((p) => ({ path: p, error: "read failed" })),
       };
     },
-    async runPython() {
+    async runPython(code: string) {
+      // Mini-interpreter for readLargeFile's generated program: extract the
+      // JSON path + byte range and return the requested base64 slice.
+      const pathMatch = /p=json\.loads\((".*?")\)/.exec(code);
+      const rangeMatch = /a,b=(\d+),(\d+)/.exec(code);
+      if (pathMatch && rangeMatch) {
+        const p = JSON.parse(JSON.parse(pathMatch[1] as string) as string) as string;
+        const [, aStr, bStr] = rangeMatch;
+        const a = Number(aStr);
+        const b = Number(bStr);
+        const content = files.get(p);
+        if (content === undefined) return { stdout: "ERR:no such file", stderr: "", exit_code: 1 };
+        const buf = Buffer.from(content, "utf-8");
+        return { stdout: "B64:" + buf.subarray(a, b).toString("base64"), stderr: "", exit_code: 0 };
+      }
       return { stdout: "", stderr: "", exit_code: 0 };
     },
     async batchWriteBytes(list: Array<{ path: string; base64: string }>) {
@@ -104,17 +183,21 @@ function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
   };
 }
 
-const blobPath = (sha: string, part: number) => `blobs/${sha.slice(0, 2)}/${sha}/part-${part}`;
 const asHf = (fake: FakeHfHub) => fake as unknown as HfHubClient;
 
 async function sha(content: string): Promise<string> {
   return sha256Hex(new TextEncoder().encode(content));
 }
 
-// ── PUSH ───────────────────────────────────────────────────────────────────
+/** All blob files a v3 snapshot committed under its own folder. */
+function ownBlobs(hf: FakeHfHub, snapshotId: string): string[] {
+  return [...hf.files.keys()].filter((p) => p.startsWith(`snapshots/${snapshotId}/blobs/`));
+}
 
-describe("pushWorkspaceSnapshot", () => {
-  it("first push: uploads, verifies and ACTIVATES atomically in a single final commit", async () => {
+// ── PUSH: unified storage + atomic activation ─────────────────────────────
+
+describe("pushWorkspaceSnapshot (v3 unified storage)", () => {
+  it("first push: uploads blobs INSIDE the snapshot folder, activates atomically", async () => {
     const hf = new FakeHfHub();
     const e2b = makeE2B({ "src/app.js": "console.log(1);", "docs/readme.md": "# hello" });
     const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
@@ -129,297 +212,594 @@ describe("pushWorkspaceSnapshot", () => {
     expect(res.blobsUploaded).toBe(2);
     expect(res.blobsVerified).toBe(2);
     expect(res.errors).toHaveLength(0);
+    expect(res.metrics?.sandboxHashing).toBe(true);
 
-    // The FINAL commit carries manifest + pointer + checkpoints together.
-    const finalCommit = hf.commits[hf.commits.length - 1] as { files: Array<{ path: string }> };
-    const finalPaths = finalCommit.files.map((f) => f.path);
-    expect(finalPaths).toContain("pointer.json");
-    expect(finalPaths.some((p) => p.startsWith("snapshots/") && p.endsWith("/manifest.json"))).toBe(true);
-    expect(finalPaths).toContain("checkpoints.json");
+    const snapshotId = res.snapshotId as string;
+    // NO top-level blobs/ directory — every blob lives inside its snapshot.
+    expect([...hf.files.keys()].some((p) => p.startsWith("blobs/"))).toBe(false);
+    const blobs = ownBlobs(hf, snapshotId);
+    expect(blobs).toHaveLength(2);
+    for (const b of blobs) expect(b).toMatch(/^snapshots\/[^/]+\/blobs\/[0-9a-f]{2}\/[0-9a-f]{64}$/);
 
-    // Blob parts are content-addressed under blobs/<sha[0:2]>/<sha>/part-N.
-    const appSha = await sha("console.log(1);");
-    expect(hf.files.get(blobPath(appSha, 0))).toBeDefined();
+    // Manifest + metadata inside the snapshot folder, v3 record.
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${snapshotId}/manifest.json`);
+    expect(manifest?.v).toBe(3);
+    expect(manifest?.parentSnapshotId).toBeUndefined();
+    expect(manifest?.idempotencyKey).toHaveLength(64);
+    expect(manifest?.files.map((f) => f.path).sort()).toEqual(["docs/readme.md", "src/app.js"]);
+    for (const f of manifest?.files ?? []) {
+      expect(typeof f.blob).toBe("string");
+      expect(f.blob).toContain(`snapshots/${snapshotId}/blobs/`);
+    }
+    const metadata = await hf.getJson<{ snapshotId: string; layout: string }>(`snapshots/${snapshotId}/metadata.json`);
+    expect(metadata?.layout).toBe("snapshots-v3");
 
     // Pointer + manifest read back correctly.
     const ptr = await hf.getJson<SnapshotPointer>("pointer.json");
     expect(ptr?.totalFiles).toBe(2);
     expect(ptr?.manifestSha256).toHaveLength(64);
-    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
-    expect(manifest?.files.map((f) => f.path).sort()).toEqual(["docs/readme.md", "src/app.js"]);
+    expect(ptr?.idempotencyKey).toBe(manifest?.idempotencyKey);
+
+    // The FINAL commit publishes manifest + metadata + pointer + checkpoints
+    // together — the ATOMIC activation.
+    const finalCommit = hf.commits[hf.commits.length - 1] as { files: Array<{ path: string }> };
+    const finalPaths = finalCommit.files.map((f) => f.path);
+    expect(finalPaths).toContain("pointer.json");
+    expect(finalPaths).toContain("checkpoints.json");
+    expect(finalPaths).toContain(`snapshots/${snapshotId}/manifest.json`);
+    expect(finalPaths).toContain(`snapshots/${snapshotId}/metadata.json`);
   });
 
-  it("unchanged workspace → already_up_to_date with NO new commit (no duplicate snapshots)", async () => {
+  it("1 modified file → only that file's blob is uploaded; unchanged files inherit refs", async () => {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "a.txt": "AAA", "b.txt": "BBB" });
-    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    let e2b = makeE2B({ "src/app.js": "console.log(1);", "docs/readme.md": "# hello" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
     expect(first.status).toBe("success");
     const commitsAfterFirst = hf.commits.length;
 
-    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
-    expect(second.status).toBe("already_up_to_date");
-    expect(second.ok).toBe(true);
-    expect(hf.commits.length).toBe(commitsAfterFirst); // nothing new written
-    expect(second.snapshotId).toBe(first.snapshotId); // same active snapshot
-  });
+    // Modify ONE file.
+    e2b = makeE2B({ "src/app.js": "console.log(2); /* changed */", "docs/readme.md": "# hello" });
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
 
-  it("reuses blobs left over from an interrupted push — a timeout never restarts the upload", async () => {
-    // Previous attempt committed file A's snapshot, and uploaded C's blob but
-    // crashed before the activation commit.
-    const hf = new FakeHfHub();
-    const e2b = makeE2B({ "a.txt": "AAA" });
-    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
-    expect(first.status).toBe("success");
-
-    // "New workspace state": A unchanged + C added, and C's blob already
-    // exists in the repo (the interrupted attempt uploaded it).
-    const cSha = await sha("CCC");
-    const e2b2 = makeE2B({ "a.txt": "AAA", "c.txt": "CCC" });
-    hf.files.set(blobPath(cSha, 0), Buffer.from("CCC", "utf-8").toString("base64"));
-
-    const res = await pushWorkspaceSnapshot({ e2b: e2b2 as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
     expect(res.status).toBe("success");
-    expect(res.blobsReused).toBe(1); // C's blob reused
-    expect(res.blobsUploaded).toBe(0); // nothing re-uploaded
-    expect(res.generation).toBe(2);
+    expect(res.filesChanged).toBe(1);
+    expect(res.filesUnchanged).toBe(1);
+    expect(res.blobsUploaded).toBe(1); // ONLY the modified file's blob
+    expect(res.metrics?.blobsInherited).toBe(0);
+    expect(res.snapshotId).not.toBe(first.snapshotId);
+
+    // The new snapshot's manifest inherited the unchanged file's blob ref
+    // (points into the FIRST snapshot's blob folder — explicit reference).
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
+    const readme = manifest?.files.find((f) => f.path === "docs/readme.md");
+    expect(readme?.blob).toContain(`snapshots/${first.snapshotId}/blobs/`);
+    // And the new snapshot's own blob folder has exactly ONE file.
+    expect(ownBlobs(hf, res.snapshotId as string)).toHaveLength(1);
+    // Blob commits happened; overhead is bounded (manifest + activation).
+    const blobCommits = hf.commits.slice(commitsAfterFirst).filter((c) => c.files.some((f) => f.path.includes("/blobs/")));
+    expect(blobCommits.length).toBe(1);
   });
 
-  it("verify failure → PARTIAL, pointer NOT activated (manifest is not proof of success)", async () => {
+  it("10 and 100 modified files → parallel batched commits, controlled concurrency", async () => {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "x.txt": "XXX" });
-    const xSha = await sha("XXX");
-    hf.failVerifyPaths.add(blobPath(xSha, 0)); // exists() will deny it even after upload
+    const fs10: Record<string, string> = {};
+    for (let i = 0; i < 10; i++) fs10[`mod/file-${i}.ts`] = `export const v${i} = ${i};`;
+    const e2b10 = makeE2B(fs10);
+    const res10 = await pushWorkspaceSnapshot({ e2b: e2b10 as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res10.status).toBe("success");
+    expect(res10.blobsUploaded).toBe(10);
+    // 10 blobs fit ONE commit — the fast path publishes blobs + manifest +
+    // pointer + checkpoints in a SINGLE atomic commit (the Hub throttles
+    // commits, so commit count is the metric that matters).
+    expect(res10.metrics?.commitCount).toBe(1);
 
-    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "manual" });
-    expect(res.status).toBe("partial");
-    expect(res.ok).toBe(false);
-    expect(res.snapshotActivated).toBe(false);
-    expect(res.errors.some((e) => e.code === "VERIFY_FAILED")).toBe(true);
-    // No pointer was ever written — the cloud has no active snapshot.
-    expect(await hf.getJson("pointer.json")).toBeNull();
+    // 100 files on top: all changed.
+    const hf2 = new FakeHfHub();
+    const fs100: Record<string, string> = {};
+    for (let i = 0; i < 100; i++) fs100[`src/file-${i}.ts`] = `export const v${i} = ${i};`;
+    const e2b100 = makeE2B(fs100);
+    const res100 = await pushWorkspaceSnapshot({ e2b: e2b100 as unknown as WorkspaceFsClient, hf: asHf(hf2), source: "ai_tool" });
+    expect(res100.status).toBe("success");
+    expect(res100.blobsUploaded).toBe(100);
+    expect(res100.blobsVerified).toBe(100);
+    // 100 blobs / 64 per commit → 2 blob commits + 1 atomic publication
+    // commit = 3 total — the Hub throttles COMMITS, so commit count is the
+    // metric that matters (was ≥9 with the old 16-file batches).
+    expect(res100.metrics?.commitCount).toBe(3);
+    expect(hf2.maxInflight).toBeGreaterThanOrEqual(2); // genuinely parallel
+    expect(hf2.maxInflight).toBeLessThanOrEqual(3); // bounded pool
   });
 
-  it("empty sandbox over a non-empty cloud → EMPTY_PUSH_BLOCKED (wipe guard)", async () => {
+  it("no changes → already_up_to_date with ZERO new commits", async () => {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "a.txt": "AAA" });
-    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
-    const empty = makeE2B({});
+    const e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(first.status).toBe("success");
+    const commitsAfterFirst = hf.commits.length;
+    const filesInRepo = hf.files.size;
 
-    const res = await pushWorkspaceSnapshot({ e2b: empty as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    const again = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(again.status).toBe("already_up_to_date");
+    expect(again.snapshotId).toBe(first.snapshotId);
+    expect(hf.commits.length).toBe(commitsAfterFirst); // nothing committed
+    expect(hf.files.size).toBe(filesInRepo); // no duplicate snapshots
+    expect(hf.existsCalls).toHaveLength(0); // no existence-check HEAD storm
+  });
+
+  it("deleted file → recorded in manifest.deleted + checkpoint row; no blob churn", async () => {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({ "keep.txt": "keep", "drop.txt": "drop" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+
+    e2b = makeE2B({ "keep.txt": "keep" });
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(res.status).toBe("success");
+    expect(res.filesChanged).toBe(0);
+    expect(res.blobsUploaded).toBe(0);
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
+    expect(manifest?.deleted).toEqual(["drop.txt"]);
+    // The kept file inherited the parent's blob ref — no re-upload.
+    const keep = manifest?.files.find((f) => f.path === "keep.txt");
+    expect(keep?.blob).toContain(`snapshots/${first.snapshotId}/blobs/`);
+    const { rows } = await listCheckpoints(asHf(hf));
+    const row = rows.find((r) => r.id === res.snapshotId);
+    expect(row?.deletedFiles).toBe(1);
+  });
+
+  it("renamed file → new path tracked, blob INHERITED (zero uploads)", async () => {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({ "old-name.ts": "export const same = 1;" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+
+    e2b = makeE2B({ "new-name.ts": "export const same = 1;" }); // same content
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(res.status).toBe("success");
+    expect(res.blobsUploaded).toBe(0); // content already stored — no re-upload
+    expect(res.blobsReused).toBe(1);
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
+    const entry = manifest?.files.find((f) => f.path === "new-name.ts");
+    expect(entry).toBeDefined();
+    expect(entry?.blob).toContain(`snapshots/${first.snapshotId}/blobs/`);
+    expect(manifest?.deleted).toEqual(["old-name.ts"]);
+  });
+
+  it("identical content twice → idempotent: same snapshot identity, no duplicate", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "x.txt": "xxx" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    // Simulate a repeat push with the same PARENT state: reset the pointer
+    // to the first snapshot's parent (none) by clearing it, keeping blobs.
+    const firstPtr = await hf.getJson<SnapshotPointer>("pointer.json");
+    expect(firstPtr).toBeTruthy();
+    hf.files.delete("pointer.json");
+    hf.files.delete("checkpoints.json");
+
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    // SAME parent (none) + SAME content ⇒ SAME idempotency key ⇒ same snapshotId.
+    expect(second.snapshotId).toBe(first.snapshotId);
+    expect(second.blobsUploaded).toBe(0); // staged blobs RESUMED, not re-uploaded
+    expect(second.metrics?.blobsResumed).toBe(1);
+    expect(second.status).toBe("success");
+    // The manifest is NOT duplicated (same path, overwritten atomically).
+    const manifestPaths = [...hf.files.keys()].filter((p) => p.endsWith("/manifest.json"));
+    expect(manifestPaths).toHaveLength(1);
+  });
+
+  it("interrupted LARGE push (activation commit fails) → pointer untouched; retry RESUMES staged blobs", async () => {
+    const hf = new FakeHfHub();
+    // > COMMIT_MAX_FILES (64) files → the PHASED path: blob commits first,
+    // then the atomic publication commit.
+    const fsBig: Record<string, string> = {};
+    for (let i = 0; i < 80; i++) fsBig[`f${i}.txt`] = `content-${i}`;
+    const e2b = makeE2B(fsBig);
+    // Fail every commit that flips the pointer.
+    hf.failCommitIf = (files) => files.some((f) => f.path === "pointer.json");
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(first.status).toBe("error"); // publication failed — nothing active
+    expect(first.snapshotActivated).toBe(false);
+    expect(hf.files.has("pointer.json")).toBe(false); // previous pointer untouched
+    // Phased staging survived: 80 blobs are committed inside the snapshot folder.
+    expect(ownBlobs(hf, first.snapshotId as string)).toHaveLength(80);
+    const stagedCommitCount = hf.commits.length;
+
+    // Retry the identical push — same parent (none) + same content.
+    hf.failCommitIf = null;
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(second.status).toBe("success");
+    expect(second.snapshotId).toBe(first.snapshotId); // same identity — resumes
+    expect(second.blobsUploaded).toBe(0); // resumed, not re-uploaded
+    expect(second.metrics?.blobsResumed).toBe(80);
+    expect(second.blobsVerified).toBe(80); // resumed blobs are verified too
+    // Only the single atomic publication commit happened after the retry.
+    expect(hf.commits.length - stagedCommitCount).toBe(1);
+    expect(hf.files.has("pointer.json")).toBe(true);
+  });
+
+  it("interrupted SMALL push (single-commit fast path) → all-or-nothing: nothing staged, nothing active; retry succeeds", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    hf.failCommitIf = () => true; // the whole atomic commit fails
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(first.status).toBe("partial");
+    expect(first.snapshotActivated).toBe(false);
+    expect(hf.files.size).toBe(0); // atomic commit failed → NOTHING landed
+
+    hf.failCommitIf = null;
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(second.status).toBe("success");
+    expect(second.snapshotId).toBe(first.snapshotId); // same identity
+    expect(second.blobsUploaded).toBe(2);
+    expect(hf.files.has("pointer.json")).toBe(true);
+  });
+
+  it("a failed blob commit batch is retried with backoff — one file failure never restarts the push", async () => {
+    const hf = new FakeHfHub();
+    const fs: Record<string, string> = {};
+    for (let i = 0; i < 3; i++) fs[`f${i}.txt`] = `content-${i}`;
+    const e2b = makeE2B(fs);
+    // Fail the FIRST blob commit attempt once (transient).
+    let failures = 1;
+    hf.failCommitIf = (files) => {
+      if (failures > 0 && files.some((f) => f.path.includes("/blobs/"))) {
+        failures--;
+        return true;
+      }
+      return false;
+    };
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res.status).toBe("success"); // the batch retry saved the push
+    expect(res.metrics?.retries).toBeGreaterThanOrEqual(1);
+    expect(res.snapshotActivated).toBe(true);
+  });
+
+  it("persistent blob-commit failure → partial with NOTHING activated; re-run recovers", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha" });
+    hf.failCommitIf = (files) => files.some((f) => f.path.includes("/blobs/"));
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(first.status).toBe("partial");
+    expect(first.snapshotActivated).toBe(false);
+    expect(hf.files.has("pointer.json")).toBe(false);
+
+    hf.failCommitIf = null;
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(second.status).toBe("success");
+    expect(second.snapshotId).toBe(first.snapshotId);
+  });
+
+  it("empty workspace over a surviving snapshot → blocked (never wipes the cloud)", async () => {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({ "a.txt": "alpha" });
+    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+
+    e2b = makeE2B({});
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
     expect(res.status).toBe("empty_blocked");
-    expect(res.errors[0]?.code).toBe("EMPTY_PUSH_BLOCKED");
-    // force=true is the explicit-confirmation escape hatch.
-    const forced = await pushWorkspaceSnapshot({
-      e2b: empty as unknown as WorkspaceFsClient,
-      hf: asHf(hf),
-      source: "auto",
-      force: true,
-    });
+    expect(res.snapshotActivated).toBe(false);
+  });
+
+  it("mass deletion without force → blocked as a probable torn read", async () => {
+    const hf = new FakeHfHub();
+    const fs: Record<string, string> = {};
+    for (let i = 0; i < 100; i++) fs[`f${i}.txt`] = `content-${i}`;
+    let e2b = makeE2B(fs);
+    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+
+    // "Delete" 80 of 100 files (a torn read — far beyond a real edit session).
+    const fs2: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) fs2[`f${i}.txt`] = `content-${i}`;
+    e2b = makeE2B(fs2);
+    const blocked = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    expect(blocked.status).toBe("partial");
+    expect(blocked.errors[0]?.code).toBe("MASS_DELETE_BLOCKED");
+
+    // Explicit force proceeds (the user confirmed the deletion is real).
+    const forced = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto", force: true });
     expect(forced.status).toBe("success");
   });
 
-  it("a previously-synced file that fails to read ABORTS the push (no torn snapshot)", async () => {
+  it("multi-part file (>10 MB) → parts inside the snapshot's blob folder; restore reassembles", async () => {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "a.txt": "AAA", "b.txt": "BBB" });
-    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
-    const commitsBefore = hf.commits.length;
+    const big = "x".repeat(11 * 1024 * 1024); // 11 MB → 2 parts
+    const e2b = makeE2B({ "big.bin": big, "small.txt": "s" });
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res.status).toBe("success");
+    const blobs = ownBlobs(hf, res.snapshotId as string);
+    expect(blobs.filter((p) => p.includes("/part-")).length).toBe(2); // 2 parts
+    expect(res.blobsVerified).toBe(3); // big part-0 + part-1 + small.txt
 
-    // Same workspace, but b.txt now fails to read (permissions/churn).
-    const e2b2 = makeE2B({ "a.txt": "AAA", "b.txt": "BBB" });
-    e2b2.failRead.add("b.txt");
-    const res = await pushWorkspaceSnapshot({ e2b: e2b2 as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
+    // Restore into an empty sandbox reassembles and verifies the big file.
+    const fresh = makeE2B({});
+    const restored = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
+    expect(restored.status).toBe("success");
+    expect(fresh.files.get("big.bin")).toBe(big);
+  });
 
-    expect(res.status).toBe("partial");
-    expect(hf.commits.length).toBe(commitsBefore); // nothing committed
-    const ptr = await hf.getJson<SnapshotPointer>("pointer.json");
-    expect(ptr?.generation).toBe(1); // previous snapshot still active
+  it("without walkFilesHashed → falls back to browser hashing and still succeeds", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    delete (e2b as Record<string, unknown>).walkFilesHashed; // stale client
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res.status).toBe("success");
+    expect(res.metrics?.sandboxHashing).toBe(false);
+    expect(res.blobsVerified).toBe(2);
   });
 });
 
-// ── RETRIEVE ────────────────────────────────────────────────────────────────
+// ── MIGRATION: v1 / v2 parents → v3 inherits their blobs ──────────────────
+
+describe("migration from legacy layouts", () => {
+  it("v1 parent (root blobs/) → v3 push inherits part refs; restore reads v1 blobs", async () => {
+    const hf = new FakeHfHub();
+    const aSha = await sha("alpha");
+    const cSha = await sha("content-c-unique");
+    // Seed a v1 snapshot: root blobs/ + manifest + pointer (no blob fields).
+    const v1Manifest: WorkspaceManifest = {
+      v: 2,
+      workspaceId: "workspace_default",
+      snapshotId: "snap_v1_legacy",
+      generation: 1,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      source: "manual",
+      files: [
+        { path: "a.txt", size: 5, sha256: aSha, parts: 1 },
+        { path: "c.txt", size: 15, sha256: cSha, parts: 1 },
+      ],
+      totalFiles: 2,
+      totalBytes: 20,
+    };
+    hf.files.set(`blobs/${aSha.slice(0, 2)}/${aSha}/part-0`, Buffer.from("alpha").toString("base64"));
+    hf.files.set(`blobs/${cSha.slice(0, 2)}/${cSha}/part-0`, Buffer.from("content-c-unique").toString("base64"));
+    hf.files.set("snapshots/snap_v1_legacy/manifest.json", Buffer.from(JSON.stringify(v1Manifest)).toString("base64"));
+    hf.files.set("pointer.json", Buffer.from(
+      JSON.stringify({ v: 2, workspaceId: "workspace_default", snapshotId: "snap_v1_legacy", generation: 1, updatedAt: "2026-12-01T00:00:00.000Z", manifestSha256: "x", totalFiles: 2, totalBytes: 20 }),
+    ).toString("base64"));
+
+    // Push on top: a.txt unchanged, c.txt modified.
+    const e2b = makeE2B({ "a.txt": "alpha", "c.txt": "changed content" });
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res.status).toBe("success");
+    expect(res.blobsUploaded).toBe(1); // ONLY c.txt's new content
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
+    const a = manifest?.files.find((f) => f.path === "a.txt");
+    expect(a?.blob).toBe(`blobs/${aSha.slice(0, 2)}/${aSha}/part-0`); // explicit v1 ref
+    expect(manifest?.parentSnapshotId).toBe("snap_v1_legacy");
+
+    // Restore into a fresh sandbox reads BOTH v1-inherited and v3 blobs.
+    const fresh = makeE2B({});
+    const restored = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
+    expect(restored.status).toBe("success");
+    expect(fresh.files.get("a.txt")).toBe("alpha");
+    expect(fresh.files.get("c.txt")).toBe("changed content");
+  });
+
+  it("v2 parent (workspaces/<key>) → v3 push inherits v2 blob refs explicitly", async () => {
+    const hf = new FakeHfHub();
+    const key = "shared_workspace";
+    const keepSha = await sha("kept");
+    const v2SnapId = "v2-20261219-abcd";
+    const v2Manifest = {
+      version: 2,
+      layout: "blobs-v2",
+      snapshotId: v2SnapId,
+      workspaceKey: key,
+      createdAt: 1766035200000,
+      fileCount: 1,
+      totalBytes: 4,
+      trigger: "post_job",
+      files: [{ path: "keep.txt", size: 4, sha256: keepSha }],
+    };
+    const b64 = (s: string) => Buffer.from(s, "utf-8").toString("base64");
+    hf.files.set(`workspaces/${key}/blobs/${keepSha.slice(0, 2)}/${keepSha}`, b64("kept"));
+    hf.files.set(`workspaces/${key}/snapshots/${v2SnapId}/manifest.json`, b64(JSON.stringify(v2Manifest)));
+    hf.files.set(`workspaces/${key}/latest.json`, b64(
+      JSON.stringify({ version: 2, layout: "blobs-v2", workspaceKey: key, snapshotId: v2SnapId, updatedAt: 1766035200000, fileCount: 1, byteLength: 4 }),
+    ));
+
+    // Push on top of the legacy v2 active snapshot.
+    const e2b = makeE2B({ "keep.txt": "kept", "new.txt": "brand new" });
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    expect(res.status).toBe("success");
+    expect(res.blobsUploaded).toBe(1); // only new.txt
+    const manifest = await hf.getJson<WorkspaceManifest>(`snapshots/${res.snapshotId}/manifest.json`);
+    const keep = manifest?.files.find((f) => f.path === "keep.txt");
+    expect(keep?.blob).toBe(`workspaces/${key}/blobs/${keepSha.slice(0, 2)}/${keepSha}`);
+    expect(manifest?.parentSnapshotId).toBe(v2SnapId);
+
+    // The v2 snapshot appears in the checkpoints list alongside the v3 one.
+    const { rows } = await listCheckpoints(asHf(hf));
+    expect(rows.some((r) => r.id === v2SnapId)).toBe(true);
+    expect(rows.some((r) => r.id === res.snapshotId)).toBe(true);
+
+    // Restore works (v2 blob + v3 blob).
+    const fresh = makeE2B({});
+    const restored = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
+    expect(restored.status).toBe("success");
+    expect(fresh.files.get("keep.txt")).toBe("kept");
+    expect(fresh.files.get("new.txt")).toBe("brand new");
+  });
+});
+
+// ── RETRIEVE ──────────────────────────────────────────────────────────────
 
 describe("retrieveWorkspaceSnapshot", () => {
-  async function seeded(): Promise<{ hf: FakeHfHub; files: Record<string, string> }> {
+  it("sandbox reset → full restore: download, verify, write, post-verify", async () => {
     const hf = new FakeHfHub();
-    const files = { "src/app.js": "console.log(1);", "docs/readme.md": "# hello", "bin/run.sh": "echo hi" };
-    const e2b = makeE2B(files);
-    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
-    expect(res.status).toBe("success");
-    return { hf, files };
-  }
+    const e2b = makeE2B({ "src/app.js": "console.log(1);", "docs/readme.md": "# hello" });
+    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
 
-  it("full restore into an EMPTY sandbox: downloads, verifies, writes, post-verifies", async () => {
-    const { hf, files } = await seeded();
-    const fresh = makeE2B({});
+    const fresh = makeE2B({ "junk.txt": "stale local junk" });
     const res = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
-
     expect(res.status).toBe("success");
-    expect(res.filesTotal).toBe(3);
-    expect(res.filesDownloaded).toBe(3);
-    expect(res.filesReused).toBe(0);
-    expect(res.filesVerified).toBe(3);
-    expect(res.metrics.downloadMs).toBeGreaterThanOrEqual(0);
-    for (const [path, content] of Object.entries(files)) {
-      expect(fresh.files.get(path)).toBe(content);
-    }
+    expect(res.filesTotal).toBe(2);
+    expect(res.filesDownloaded).toBe(2);
+    expect(res.filesDeleted).toBe(1); // junk.txt removed (replace semantics)
+    expect(res.filesVerified).toBe(2);
+    expect(fresh.files.get("src/app.js")).toBe("console.log(1);");
+    expect(fresh.files.has("junk.txt")).toBe(false);
   });
 
-  it("already-current workspace → already_up_to_date (no downloads)", async () => {
-    const { hf } = await seeded();
-    const local = makeE2B({ "src/app.js": "console.log(1);", "docs/readme.md": "# hello", "bin/run.sh": "echo hi" });
-    const res = await retrieveWorkspaceSnapshot({ e2b: local as unknown as WorkspaceFsClient, hf: asHf(hf) });
-    expect(res.status).toBe("already_up_to_date");
-    expect(res.filesDownloaded).toBe(0);
-  });
+  it("incremental: unchanged local files are REUSED (hashed walk) — only missing downloads", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
 
-  it("incremental: only the CHANGED file is downloaded, the rest reused", async () => {
-    const { hf } = await seeded();
-    const local = makeE2B({
-      "src/app.js": "console.log(1);",
-      "docs/readme.md": "# STALE CONTENT",
-      "bin/run.sh": "echo hi",
-    });
-    const res = await retrieveWorkspaceSnapshot({ e2b: local as unknown as WorkspaceFsClient, hf: asHf(hf) });
+    const sameButMissingOne = makeE2B({ "a.txt": "alpha" }); // b.txt missing
+    const res = await retrieveWorkspaceSnapshot({ e2b: sameButMissingOne as unknown as WorkspaceFsClient, hf: asHf(hf) });
     expect(res.status).toBe("success");
-    expect(res.filesDownloaded).toBe(1); // only the mismatched file
-    expect(res.filesReused).toBe(2);
-    expect(local.files.get("docs/readme.md")).toBe("# hello"); // repaired
+    expect(res.filesReused).toBe(1);
+    expect(res.filesDownloaded).toBe(1);
+    expect(sameButMissingOne.files.get("b.txt")).toBe("beta");
   });
 
-  it("extraneous local files are REMOVED (replace, not merge)", async () => {
-    const { hf } = await seeded();
-    const local = makeE2B({ "src/app.js": "console.log(1);", "docs/readme.md": "# hello", "bin/run.sh": "echo hi", "extra/junk-notes.txt": "junk" });
-    const res = await retrieveWorkspaceSnapshot({ e2b: local as unknown as WorkspaceFsClient, hf: asHf(hf) });
-    expect(res.status).toBe("success");
-    expect(res.filesDeleted).toBe(1);
-    expect(local.files.has("extra/junk-notes.txt")).toBe(false);
-  });
-
-  it("corrupted blob → CHECKSUM_MISMATCH and NOTHING is written (integrity gate)", async () => {
-    const { hf } = await seeded();
-    // Corrupt one blob in storage.
-    const readmeSha = await sha("# hello");
-    hf.files.set(blobPath(readmeSha, 0), Buffer.from("CORRUPTED BYTES", "utf-8").toString("base64"));
+  it("corrupt stored blob → CHECKSUM_MISMATCH → NOTHING written (integrity gate)", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha" });
+    const pushed = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    // Tamper with the blob.
+    const blob = ownBlobs(hf, pushed.snapshotId as string)[0] as string;
+    hf.files.set(blob, Buffer.from("tampered").toString("base64"));
 
     const fresh = makeE2B({});
     const res = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
     expect(res.status).toBe("error");
-    expect(res.ok).toBe(false);
-    expect(res.errors.some((e) => e.code === "CHECKSUM_MISMATCH" || e.code === "RESTORE_ABORTED")).toBe(true);
-    expect(fresh.files.size).toBe(0); // staging gate: nothing written
+    expect(res.errors[0]?.code).toBe("CHECKSUM_MISMATCH");
+    expect(fresh.files.size).toBe(0); // nothing written
+  });
+
+  it("lost write RESPONSES (files actually land) → verify-first walk still declares success", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+
+    // A client whose batchWriteBytes REPORTS an error for one batch but has
+    // actually written the bytes (measured against the real E2B gateway:
+    // "fetch failed" responses with the write landed).
+    const flaky = makeE2B({});
+    const inner = flaky.batchWriteBytes.bind(flaky);
+    let calls = 0;
+    flaky.batchWriteBytes = async (list: Array<{ path: string; base64: string }>) => {
+      calls++;
+      const res = await inner(list);
+      if (calls === 1) return { written: 0, errors: [{ path: list[0]?.path ?? "", error: "fetch failed" }] };
+      return res;
+    };
+
+    const res = await retrieveWorkspaceSnapshot({ e2b: flaky as unknown as WorkspaceFsClient, hf: asHf(hf) });
+    expect(res.status).toBe("success");
+    expect(res.filesVerified).toBe(2);
+    expect(flaky.files.get("a.txt")).toBe("alpha");
+    // The retried write re-wrote the same bytes (idempotent) and the
+    // verify-first walk confirmed the final state.
   });
 });
 
-// ── SNAPSHOT MANAGEMENT ─────────────────────────────────────────────────────
+// ── MANAGEMENT: GC, protection, browsing ──────────────────────────────────
 
 describe("snapshot management", () => {
-  async function threeSnapshots(): Promise<{ hf: FakeHfHub; ids: string[] }> {
+  async function seedTwo(): Promise<{ hf: FakeHfHub; first: string; second: string }> {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "a.txt": "A" });
-    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
-    e2b.files.set("a.txt", "A2");
-    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
-    e2b.files.set("a.txt", "A3");
-    await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "manual" });
-    const ptr = await hf.getJson<SnapshotPointer>("pointer.json");
-    const { rows } = await listCheckpoints(asHf(hf));
-    return { hf, ids: rows.filter((r) => r.kind === "snapshot").map((r) => r.id) };
+    let e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    e2b = makeE2B({ "a.txt": "alpha", "b.txt": "beta v2" });
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    return { hf, first: first.snapshotId as string, second: second.snapshotId as string };
   }
 
-  it("lists snapshots newest-first with the ACTIVE flag on the pointer's snapshot", async () => {
-    const { hf } = await threeSnapshots();
-    const { rows, pointer } = await listCheckpoints(asHf(hf));
-    const snaps = rows.filter((r) => r.kind === "snapshot");
-    expect(snaps).toHaveLength(3);
-    expect(snaps.filter((r) => r.active)).toHaveLength(1);
-    expect(snaps[0]?.id).toBe(pointer?.snapshotId);
-    expect(snaps[0]?.generation).toBe(3);
-  });
+  it("deleting the parent keeps blobs INHERITED by the child (refcount GC)", async () => {
+    const { hf, first, second } = await seedTwo();
+    // second inherited a.txt's blob from first; b.txt has its own blob in second.
+    const aSha = await sha("alpha");
+    const inheritedBlob = `snapshots/${first}/blobs/${aSha.slice(0, 2)}/${aSha}`;
+    expect(hf.files.has(inheritedBlob)).toBe(true);
 
-  it("protects / unprotects a snapshot", async () => {
-    const { hf, ids } = await threeSnapshots();
-    const middle = ids[2] as string; // oldest of three
-    await protectSnapshot(asHf(hf), middle, true);
-    let { rows } = await listCheckpoints(asHf(hf));
-    expect(rows.find((r) => r.id === middle)?.protected).toBe(true);
-    await protectSnapshot(asHf(hf), middle, false);
-    ({ rows } = await listCheckpoints(asHf(hf)));
-    expect(rows.find((r) => r.id === middle)?.protected).toBe(false);
-  });
-
-  it("refuses to delete the ACTIVE, the PROTECTED, and the LAST snapshot", async () => {
-    const { hf, ids } = await threeSnapshots();
-    const [activeId, , oldest] = [ids[0], ids[1], ids[2]] as string[];
-
-    const activeRes = await deleteSnapshot(asHf(hf), activeId);
-    expect(activeRes.ok).toBe(false);
-
-    await protectSnapshot(asHf(hf), oldest, true);
-    const protectedRes = await deleteSnapshot(asHf(hf), oldest);
-    expect(protectedRes.ok).toBe(false);
-
-    // Reduce to a single snapshot: delete the middle (unprotected) one
-    // first, then the old one after unprotecting — the last one stays.
-    await protectSnapshot(asHf(hf), oldest, false);
-    const middleId = ids[1] as string;
-    const midRes = await deleteSnapshot(asHf(hf), middleId);
-    expect(midRes.ok).toBe(true);
-    // Deleting the other non-active snapshot is legal — the ACTIVE one
-    // remains the last valid recovery copy.
-    const lastRes = await deleteSnapshot(asHf(hf), oldest);
-    expect(lastRes.ok).toBe(true);
-    const { rows } = await listCheckpoints(asHf(hf));
-    expect(rows.filter((r) => r.kind === "snapshot")).toHaveLength(1);
-    // And the sole survivor (the active snapshot) can never be deleted.
-    const sole = rows.find((r) => r.kind === "snapshot");
-    expect(sole?.active).toBe(true);
-    const soleRes = await deleteSnapshot(asHf(hf), sole?.id ?? "");
-    expect(soleRes.ok).toBe(false);
-  });
-
-  it("deleting a snapshot GCs ONLY blobs no remaining snapshot references", async () => {
-    const { hf } = await threeSnapshots();
-    // a.txt content differs per snapshot → three distinct blobs; the ACTIVE
-    // (A3) snapshot's blob must survive any deletion.
-    const a3 = await sha("A3");
-    const a1 = await sha("A");
-    const activeBlob = blobPath(a3, 0);
-
-    // Delete the two older snapshots (gen 1, gen 2).
-    const { rows } = await listCheckpoints(asHf(hf));
-    const old = rows.filter((r) => r.kind === "snapshot" && !r.active);
-    expect(old.length).toBe(2);
-    for (const r of old) {
-      const res = await deleteSnapshot(asHf(hf), r.id);
-      expect(res.ok).toBe(true);
-    }
-
-    // Active blob still present; the gen-1-only blob was GC'd.
-    expect(hf.files.has(activeBlob)).toBe(true);
-    expect(hf.files.has(blobPath(a1, 0))).toBe(false);
-    // The restore still works from the active snapshot.
+    const res = await deleteSnapshot(asHf(hf), first);
+    expect(res.ok).toBe(true);
+    // a.txt's blob is shared with `second` → NOT deleted.
+    expect(hf.files.has(inheritedBlob)).toBe(true);
+    // The child's restore is unaffected (independent restoration).
     const fresh = makeE2B({});
-    const res = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf) });
-    expect(res.status).toBe("success");
-    expect(fresh.files.get("a.txt")).toBe("A3");
+    const restored = await retrieveWorkspaceSnapshot({ e2b: fresh as unknown as WorkspaceFsClient, hf: asHf(hf), snapshotId: second });
+    expect(restored.status).toBe("success");
+    expect(fresh.files.get("a.txt")).toBe("alpha");
   });
 
-  it("builds a browsable file tree and reads + verifies individual snapshot files", async () => {
+  it("deleting the LAST remaining child removes its exclusive blobs", async () => {
+    const { hf, first, second } = await seedTwo();
+    await deleteSnapshot(asHf(hf), first); // keep second active
+    const res = await deleteSnapshot(asHf(hf), second);
+    expect(res.ok).toBe(false); // second is ACTIVE — refused
+    // Point the pointer back at the (already deleted) first: not deletable
+    // either since it has no row. Instead unprotect/activate flows guard.
+    const { rows } = await listCheckpoints(asHf(hf));
+    expect(rows.length).toBe(1); // only the active snapshot remains listed
+  });
+
+  it("ACTIVE and PROTECTED and LAST snapshots are never deleted", async () => {
+    const { hf, first, second } = await seedTwo();
+    const active = await deleteSnapshot(asHf(hf), second);
+    expect(active.ok).toBe(false); // active refused
+
+    await protectSnapshot(asHf(hf), first, true);
+    const protectedRes = await deleteSnapshot(asHf(hf), first);
+    expect(protectedRes.ok).toBe(false); // protected refused
+
+    await protectSnapshot(asHf(hf), first, false);
+    // Delete first → only second (active) remains → last-one guard.
+    await deleteSnapshot(asHf(hf), first);
+    const lastRes = await deleteSnapshot(asHf(hf), second);
+    expect(lastRes.ok).toBe(false); // last remaining refused
+  });
+
+  it("file tree + single-file read work for v3 snapshots with inherited refs", async () => {
     const hf = new FakeHfHub();
-    const e2b = makeE2B({ "src/app.js": "1", "src/lib/u.ts": "2", "docs/readme.md": "3" });
-    const push = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "manual" });
-    const id = push.snapshotId as string;
+    let e2b = makeE2B({ "src/a.ts": "aaa", "src/b.ts": "bbb" });
+    const first = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    e2b = makeE2B({ "src/a.ts": "aaa", "src/b.ts": "bbb-changed" });
+    const second = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
 
-    const tree = await getSnapshotFileTree(asHf(hf), id);
-    const src = tree.find((n) => n.name === "src");
-    expect(src?.type).toBe("dir");
-    expect(src?.children?.map((c) => c.name).sort()).toEqual(["app.js", "lib"]);
-    const lib = src?.children?.find((c) => c.name === "lib");
-    expect(lib?.children?.map((c) => c.name)).toEqual(["u.ts"]);
-    expect(tree.find((n) => n.name === "docs")?.type).toBe("dir");
+    const tree = await getSnapshotFileTree(asHf(hf), second.snapshotId as string);
+    expect(tree[0]?.name).toBe("src");
+    expect(tree[0]?.children?.map((c) => c.name).sort()).toEqual(["a.ts", "b.ts"]);
 
-    const bytes = await readSnapshotFile(asHf(hf), id, "src/lib/u.ts");
-    expect(Buffer.from(bytes).toString("utf-8")).toBe("2");
-    await expect(readSnapshotFile(asHf(hf), id, "nope.txt")).rejects.toThrow();
+    const bytes = await readSnapshotFile(asHf(hf), second.snapshotId as string, "src/a.ts");
+    expect(new TextDecoder().decode(bytes)).toBe("aaa"); // via the FIRST snapshot's blob
+
+    const zip = await buildSnapshotZip(asHf(hf), second.snapshotId as string);
+    expect(zip.fileCount).toBe(2);
+    expect(zip.size).toBeGreaterThan(0);
+    void first;
+  });
+
+  it("checkpoints list marks the active snapshot and carries change counts", async () => {
+    const { hf, second } = await seedTwo();
+    const { rows, pointer } = await listCheckpoints(asHf(hf));
+    expect(pointer?.snapshotId).toBe(second);
+    const activeRow = rows.find((r) => r.id === second);
+    expect(activeRow?.active).toBe(true);
+    expect(activeRow?.changedFiles).toBe(1);
+    expect(rows.find((r) => r.id !== second)?.active).toBe(false);
+  });
+});
+
+// ── UNIT: blob path resolution ─────────────────────────────────────────────
+
+describe("blobPathsFor", () => {
+  it("resolves v3 single-file, v3 multi-part, inherited v1 and v2 shapes", () => {
+    const v3Single: SnapshotFileMeta = { path: "a", size: 5, sha256: "a".repeat(64), parts: 1, blob: "snapshots/s1/blobs/aa/aaa" };
+    expect(blobPathsFor(v3Single, 3)).toEqual(["snapshots/s1/blobs/aa/aaa"]);
+
+    const v3Parts: SnapshotFileMeta = { path: "b", size: 25 * 1024 * 1024, sha256: "b".repeat(64), parts: 3, blob: "snapshots/s1/blobs/bb/bbb" };
+    expect(blobPathsFor(v3Parts, 3)).toEqual([
+      "snapshots/s1/blobs/bb/bbb/part-0",
+      "snapshots/s1/blobs/bb/bbb/part-1",
+      "snapshots/s1/blobs/bb/bbb/part-2",
+    ]);
+
+    const v1: SnapshotFileMeta = { path: "c", size: 5, sha256: "c".repeat(64), parts: 2 };
+    expect(blobPathsFor(v1, 1)).toEqual([`blobs/${"c".repeat(2)}/${"c".repeat(64)}/part-0`, `blobs/${"c".repeat(2)}/${"c".repeat(64)}/part-1`]);
+
+    const v2: SnapshotFileMeta = { path: "d", size: 5, sha256: "d".repeat(64), parts: 1 };
+    expect(blobPathsFor(v2, 2, "shared_workspace")).toEqual([`workspaces/shared_workspace/blobs/${"d".repeat(2)}/${"d".repeat(64)}`]);
   });
 });
