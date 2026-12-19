@@ -280,7 +280,66 @@ export class HfHubClient {
     if (res.status === 404) return false;
     throw new HfHubError(`HEAD ${path} failed (${res.status})`, res.status);
   }
+
+  // ── Tree listing ─────────────────────────────────────────────────────
+
+  /**
+   * List repo paths under a prefix (the Hub tree API). Cursor-paginated
+   * via the Link header; `recursive` walks subtrees in one call. Used by
+   * the v2-layout reader to enumerate `workspaces/<key>/snapshots/*`
+   * without downloading any blobs.
+   */
+  async listTree(
+    prefix: string,
+    opts?: HfRequestOptions & { recursive?: boolean },
+  ): Promise<HfTreeEntry[]> {
+    const out: HfTreeEntry[] = [];
+    let url: string | null = `${HF_API_BASE}/api/datasets/${this.repoId}/tree/main/${prefix
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}${opts?.recursive ? "?recursive=true" : ""}`;
+    // Follow cursor pages (Link: <url>; rel="next") — bounded at 50 pages
+    // (50,000 entries) as a runaway guard.
+    for (let page = 0; url && page < 50; page++) {
+      const res = await this.request("GET", url, null, opts ?? {});
+      if (res.status === 404) return out; // prefix absent — empty, not an error
+      if (!res.ok) throw new HfHubError(`Tree listing failed (${res.status})`, res.status);
+      const entries = (await res.json().catch(() => [])) as HfTreeEntry[];
+      if (!Array.isArray(entries)) break;
+      out.push(...entries);
+      const link = res.headers.get("link") ?? res.headers.get("Link");
+      url = parseNextLink(link);
+    }
+    return out;
+  }
+}
+
+export interface HfTreeEntry {
+  type: "file" | "directory";
+  path: string;
+  size?: number;
+  oid?: string;
+  lfs?: { oid?: string; size?: number };
+}
+
+/** Extract the rel="next" cursor URL from a Link header, if present. */
+function parseNextLink(link: string | null): string | null {
+  if (!link) return null;
+  for (const part of link.split(",")) {
+    const m = /<([^>]+)>\s*;\s*rel="?next"?/.exec(part.trim());
+    if (m?.[1]) return m[1];
+  }
+  return null;
 }
 
 /** Default dataset repo name (without namespace) for workspace snapshots. */
 export const HF_DEFAULT_REPO_NAME = "onyxagent-workspace";
+
+/**
+ * LEGACY repo name — the deployed OnyxAgent engine (workspace-backup.ts,
+ * "blobs-v2" layout) writes its snapshots to `<user>/onyx-agent-workspaces`
+ * (plural). resolution probes it first so a returning user's EXISTING
+ * snapshots show up instead of a fresh empty repo (user report 2026-12-19:
+ * "showing 0 snapshot even i have 6 snapshot").
+ */
+export const HF_LEGACY_REPO_NAME = "onyx-agent-workspaces";

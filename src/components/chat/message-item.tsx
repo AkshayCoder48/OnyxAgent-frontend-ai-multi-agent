@@ -8,10 +8,10 @@ import { ToolCallCard } from "./tool-call-card";
 import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
 import { ToolRunTimeline } from "./tool-run-timeline";
 import { ThinkingBar } from "./thinking-bar";
+import { WorkedProcess } from "./worked-process";
 import { buildFlowSegments } from "@/lib/chat/tool-run-utils";
 import {
   deriveTaskActivity,
-  taskActivitySummary,
   type TaskActivity,
 } from "@/lib/chat/task-activity";
 import { sanitizeFinalResponse } from "@/lib/agent/response-quality";
@@ -121,50 +121,11 @@ function AgentStatusLine({ message }: { message: ChatMessage }) {
 }
 
 /**
- * TaskSummaryLine — the concise completion summary (PRD1 Part C / MASTER
- * PRD Part 3): "Worked 5m 5s · 14 actions", with honest "· N failed" /
- * "· N cancelled" suffixes and "Stopped after …" / "Failed after …" for
- * interrupted turns. A thin, quiet row in the conversation's own
- * typography — exactly ONE per assistant task, rendered right after the
- * last tool run. Counts come from unique execution records only
- * (task-activity deduplicates by tool_call_id: replays, duplicates and
- * undispatched intentions never inflate them).
+ * TaskSummaryLine is RETIRED (user directive 2026-12-19) — the concise
+ * "Worked Xm Xs · N actions" summary is now the WorkedProcess disclosure
+ * header: ONE collapsible row per process run that expands back to the
+ * full chronological process (thinking bars + tool timelines).
  */
-function TaskSummaryLine({
-  activity,
-  message,
-}: {
-  activity: TaskActivity;
-  message: ChatMessage;
-}) {
-  const summary = taskActivitySummary(activity, message);
-  const failedGen =
-    message.generation?.failed || message.generation?.stopped || false;
-  return (
-    <div
-      className="task-summary-line flex min-h-7 w-full items-center gap-2 px-1 py-1"
-      data-task-summary={message.id}
-      data-task-actions={activity.total}
-    >
-      {failedGen ? (
-        <CircleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden />
-      ) : (
-        <Check
-          className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400"
-          aria-hidden
-        />
-      )}
-      <span
-        className={cn(
-          "min-w-0 truncate text-sm font-medium",
-          failedGen ? "text-destructive/90" : "text-muted-foreground",
-        )}
-      >
-        {summary}
-      </span>
-    </div>
-  );
-}
 
 function TextBubble({
   text,
@@ -1296,17 +1257,29 @@ export const MessageItem = React.memo(function MessageItem({
           // an update can never be misread as a new call.
           const renderToolRows = (
             seg: { groupKey: string; items: Extract<FlowItem, { kind: "tool" }>[] },
-            activity: TaskActivity,
-            isLastGroup: boolean,
           ) => {
             const calls = seg.items.map((it) => it.toolCall);
+            // The message's LAST tool part — the last group stays "active"
+            // (shimmer) while the turn is live because it may still grow.
+            let lastToolPartId: string | undefined;
+            for (let i = items.length - 1; i >= 0; i--) {
+              if (items[i]!.kind === "tool") {
+                lastToolPartId = items[i]!.partId;
+                break;
+              }
+            }
+            const isLastGroup =
+              lastToolPartId !== undefined &&
+              seg.items[seg.items.length - 1]?.partId === lastToolPartId;
             const rows: React.ReactNode[] = [];
-            // §6 Example E — an ISOLATED tool call keeps the existing
-            // individual presentation (no timeline container for one call).
-            // TECHNICAL mode keeps the detailed individual cards for every
-            // call (PRD1 Part H) — with full inputs, outputs, technical
-            // metadata and inspection, unchanged.
-            if (displayMode === "simple" && calls.length >= 2) {
+            // UNIFIED PRESENTATION (user directive 2026-12-19): EVERY run
+            // renders as the official ToolTimeline — a single call reads as
+            // the action itself ("Read report.md"), several aggregate
+            // ("Read 2 Files · Ran 3 Commands"), same verbs + same premium
+            // icons either way. TECHNICAL mode keeps the detailed individual
+            // cards for every call (PRD1 Part H) — full inputs, outputs,
+            // technical metadata and inspection, unchanged.
+            if (displayMode === "simple") {
               rows.push(
                 <ToolRunTimeline
                   key={seg.groupKey}
@@ -1326,17 +1299,10 @@ export const MessageItem = React.memo(function MessageItem({
                 );
               }
             }
-            // PRD1 Part C — the concise completion summary renders right
-            // after the LAST tool run, once the task settles.
-            if (isLastGroup && !isUser && !streaming && activity.total > 0) {
-              rows.push(
-                <TaskSummaryLine
-                  key={`summary-${message.id}`}
-                  activity={activity}
-                  message={message}
-                />,
-              );
-            }
+            // PRD1 Part C / user directive 2026-12-19: the concise
+            // completion summary is now the WorkedProcess header (ONE
+            // "Worked Xm Xs · N actions" disclosure per process run) —
+            // rendered by the caller, not as a separate trailing row.
             return rows;
           };
 
@@ -1352,9 +1318,10 @@ export const MessageItem = React.memo(function MessageItem({
               !message.content &&
               legacyToolCalls.length === 0;
             const legacyActivity = deriveTaskActivity(message);
-            const legacyRows: React.ReactNode[] = [];
+            const legacyThinkingRows: React.ReactNode[] = [];
+            const legacyToolRows: React.ReactNode[] = [];
             if (!isUser && message.thinking) {
-              legacyRows.push(
+              legacyThinkingRows.push(
                 <ThinkingBar
                   key="legacy-thinking"
                   partId="legacy-thinking"
@@ -1365,7 +1332,7 @@ export const MessageItem = React.memo(function MessageItem({
               );
             }
             if (!isUser && message.reasoning) {
-              legacyRows.push(
+              legacyThinkingRows.push(
                 <ThinkingBar
                   key="legacy-reasoning"
                   partId="legacy-reasoning"
@@ -1376,19 +1343,15 @@ export const MessageItem = React.memo(function MessageItem({
               );
             }
             if (!isUser && legacyToolCalls.length > 0) {
-              legacyRows.push(
-                ...renderToolRows(
-                  {
-                    groupKey: "legacy-tools",
-                    items: legacyToolCalls.map((tc) => ({
-                      kind: "tool" as const,
-                      partId: `legacy-tool-${tc.id}`,
-                      toolCall: tc,
-                    })),
-                  },
-                  legacyActivity,
-                  true,
-                ),
+              legacyToolRows.push(
+                ...renderToolRows({
+                  groupKey: "legacy-tools",
+                  items: legacyToolCalls.map((tc) => ({
+                    kind: "tool" as const,
+                    partId: `legacy-tool-${tc.id}`,
+                    toolCall: tc,
+                  })),
+                }),
               );
             }
             const showLegacyContent =
@@ -1420,7 +1383,26 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                   />
                 ) : null}
-                {legacyRows}
+                {/* The legacy process also folds into ONE "Worked …" run
+                    (user directive 2026-12-19) — thinking + tools together. */}
+                {legacyToolRows.length > 0 && !isUser ? (
+                  <WorkedProcess
+                    message={message}
+                    items={legacyToolCalls.map((tc) => ({
+                      kind: "tool" as const,
+                      partId: `legacy-tool-${tc.id}`,
+                      toolCall: tc,
+                    }))}
+                    turnLive={isTurnLive}
+                    isLastRun
+                    runKey="legacy-process"
+                  >
+                    {legacyThinkingRows}
+                    {legacyToolRows}
+                  </WorkedProcess>
+                ) : (
+                  legacyThinkingRows
+                )}
                 {/* No executions and no thinking (a pure-text turn) — the
                     status circle narrates. */}
                 {!isUser &&
@@ -1432,26 +1414,95 @@ export const MessageItem = React.memo(function MessageItem({
           }
 
           // ── Parts flow → the flat chronological timeline. ──────────────
+          // (MASTER PRD §11.2 + user directive 2026-12-19) Segments walk in
+          // order; CONSECUTIVE process items (thinking runs + tool runs)
+          // merge into ONE WorkedProcess run — a single "Worked Xm Xs · N
+          // actions" disclosure that expands to the whole chronological
+          // process. Assistant text breaks the process (it renders at its
+          // exact position BETWEEN runs — never moved, never hidden).
           const segments = buildFlowSegments(items);
-          const lastToolGroupKey = (() => {
-            for (let i = segments.length - 1; i >= 0; i--) {
-              const s = segments[i]!;
-              if (s.kind === "tool-group") return s.groupKey;
+          const hasAnyTool = items.some((it) => it.kind === "tool");
+
+          interface ProcessRun {
+            runKey: string;
+            flowItems: FlowItem[]; // thinking/tool flow items (for the summary)
+            children: React.ReactNode[]; // rendered rows
+          }
+          /** The ordered output units — text bubbles and process runs keep
+           *  their exact chronological interleaving. */
+          type OutputUnit =
+            | { kind: "text"; node: React.ReactNode }
+            | { kind: "run"; run: ProcessRun };
+
+          const units: OutputUnit[] = [];
+          let current: ProcessRun | null = null;
+          const flushRun = () => {
+            if (!current) return;
+            if (current.flowItems.some((it) => it.kind === "tool")) {
+              units.push({ kind: "run", run: current });
+            } else {
+              // A thinking-only run never gets container chrome — its thin
+              // bars ARE the presentation ("Thought for Ns").
+              for (const c of current.children) units.push({ kind: "text", node: c });
+            }
+            current = null;
+          };
+          for (const seg of segments) {
+            if (seg.kind === "tool-group") {
+              if (!current) {
+                current = { runKey: `run-${seg.groupKey}`, flowItems: [], children: [] };
+              }
+              current.flowItems.push(...(seg.items as FlowItem[]));
+              current.children.push(
+                ...renderToolRows({
+                  groupKey: seg.groupKey,
+                  items: seg.items,
+                }),
+              );
+            } else if (seg.item.kind === "thinking") {
+              if (!current) {
+                current = { runKey: `run-${seg.item.partId}`, flowItems: [], children: [] };
+              }
+              current.flowItems.push(seg.item);
+              current.children.push(renderThinkingItem(seg.item));
+            } else {
+              // TEXT — renders at its exact position; the process run
+              // ends here (the next process item opens a fresh run).
+              flushRun();
+              units.push({ kind: "text", node: renderTextItem(seg.item) });
+            }
+          }
+          flushRun();
+
+          // The LAST process run (used for the live-edge open state).
+          const lastRunKey = (() => {
+            for (let i = units.length - 1; i >= 0; i--) {
+              const u = units[i]!;
+              if (u.kind === "run") return u.run.runKey;
             }
             return null;
           })();
-          const taskActivity = deriveTaskActivity(message);
 
+          // Emit the units in order — each process run folds into ONE
+          // "Worked …" disclosure at its exact chronological position.
           const rows: React.ReactNode[] = [];
-          for (const seg of segments) {
-            if (seg.kind === "tool-group") {
-              rows.push(
-                ...renderToolRows(seg, taskActivity, seg.groupKey === lastToolGroupKey),
-              );
-            } else if (seg.item.kind === "thinking") {
-              rows.push(renderThinkingItem(seg.item));
+          for (const u of units) {
+            if (u.kind === "text") {
+              rows.push(u.node);
             } else {
-              rows.push(renderTextItem(seg.item));
+              rows.push(
+                <WorkedProcess
+                  key={u.run.runKey}
+                  message={message}
+                  items={u.run.flowItems}
+                  turnLive={isTurnLive}
+                  isLastRun={u.run.runKey === lastRunKey}
+                  runKey={u.run.runKey}
+                  defaultOpen={displayMode === "technical"}
+                >
+                  {u.run.children}
+                </WorkedProcess>,
+              );
             }
           }
 
@@ -1465,11 +1516,8 @@ export const MessageItem = React.memo(function MessageItem({
               {rows}
               {/* Live narration: technical turns (individual cards carry no
                   aggregate label) and tool-less turns — settled messages
-                  render nothing (the summary line owns the settle state). */}
-              {!isUser &&
-                (displayMode === "technical" || lastToolGroupKey === null) && (
-                  <AgentStatusLine message={message} />
-                )}
+                  render nothing (the Worked header owns the settle state). */}
+              {!isUser && !hasAnyTool && <AgentStatusLine message={message} />}
             </>
           );
 

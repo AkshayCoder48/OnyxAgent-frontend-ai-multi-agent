@@ -185,8 +185,24 @@ const failedToolMsg = {
 const groups = (container: HTMLElement) =>
   Array.from(container.querySelectorAll("[data-tool-run-timeline]"));
 const groupCount = (container: HTMLElement) => groups(container).length;
-const summaryLine = (container: HTMLElement) =>
-  container.querySelector("[data-task-summary]");
+
+/** The "Worked Xm Xs · N actions" disclosure headers (user directive
+ *  2026-12-19: the full process folds into ONE row per process run). */
+const workedHeaders = (container: HTMLElement) =>
+  Array.from(container.querySelectorAll("[data-worked-process]"));
+
+/** Expand every settled WorkedProcess (simple mode starts folded). */
+async function openWorked(container: HTMLElement): Promise<void> {
+  for (const h of workedHeaders(container)) {
+    const row = h.querySelector<HTMLElement>("[role='button']");
+    if (row && row.getAttribute("aria-expanded") !== "true") fireEvent.click(row);
+  }
+  await waitFor(() => {
+    for (const h of workedHeaders(container)) {
+      expect(h.querySelector("[role='button']")!.getAttribute("aria-expanded")).toBe("true");
+    }
+  });
+}
 
 beforeEach(() => {
   cleanup();
@@ -198,10 +214,34 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     useToolDisplayStore.getState().setMode("simple");
   });
 
-  it("ONE ToolTimeline for 2 consecutive calls; ONE for 10 — no artificial cap (§7)", () => {
+  it("settled turn folds into ONE 'Worked … · N actions' row; clicking expands it (2026-12-19)", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
+    // The whole process folds into the summary row — no detail rows mounted.
+    const headers = workedHeaders(container);
+    expect(headers.length).toBe(1);
+    expect(headers[0]!.textContent ?? "").toContain("Worked");
+    expect(headers[0]!.textContent ?? "").toContain("2 actions");
+    // Collapsed: the group is not mounted.
+    expect(groupCount(container)).toBe(0);
+    // THE FIX for "collapsed tool call aren't able to expand": the click
+    // reliably opens the disclosure.
+    await openWorked(container);
+    expect(groupCount(container)).toBe(1);
+    // Collapsing back works too.
+    fireEvent.click(headers[0]!.querySelector("[role='button']")!);
+    await waitFor(() => {
+      expect(groupCount(container)).toBe(0);
+    });
+    cleanup();
+  });
+
+  it("ONE ToolTimeline for 2 consecutive calls; ONE for 10 — no artificial cap (§7)", async () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: settledMsg }),
+    );
+    await openWorked(container);
     expect(groupCount(container)).toBe(1);
     const group = groups(container)[0]!;
     expect(group.getAttribute("data-tool-run-count")).toBe("2");
@@ -215,22 +255,48 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     cleanup();
 
     const ten = render(React.createElement(MessageItem, { message: tenCallMsg }));
+    await openWorked(ten.container);
     expect(groupCount(ten.container)).toBe(1);
     expect(ten.container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("10");
     expect((ten.container.textContent ?? "")).toContain("Ran 10 Commands");
     cleanup();
   });
 
-  it("tool → text → tool: TWO separate ToolTimelines, text between them (§6 Example B)", async () => {
+  it("a SINGLE tool call renders as the SAME ToolTimeline presentation — unified verbs + icons (2026-12-19)", async () => {
+    const single = {
+      ...settledMsg,
+      id: "m-single",
+      content: "",
+      parts: [
+        toolPart("p-t1", "read_file", { path: "report.md" }, "completed", T + 100, T + 200),
+        { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: single }),
+    );
+    await openWorked(container);
+    // Not an individual card — the SAME official ToolTimeline, one step.
+    expect(groupCount(container)).toBe(1);
+    const group = groups(container)[0]!;
+    expect(group.getAttribute("data-tool-run-count")).toBe("1");
+    // The single-call resting label reads as the action itself.
+    expect(group.textContent ?? "").toContain("Read report.md");
+    cleanup();
+  });
+
+  it("tool → text → tool: TWO process runs, text between them (§6 Example B)", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
     await waitFor(() => {
       expect(container.textContent ?? "").toContain("Let me also read a page about it.");
     });
+    // Two runs — each with its own Worked header and its own group.
+    expect(workedHeaders(container).length).toBe(2);
+    await openWorked(container);
     expect(groupCount(container)).toBe(2);
-    // The narration renders OUTSIDE both groups, between them (Part 5) —
-    // never inside a ToolTimeline, never at the total bottom.
+    // The narration renders OUTSIDE both runs, between them (Part 5).
     const [g1, g2] = groups(container);
     expect(g1!.textContent ?? "").not.toContain("Let me also read");
     expect(g2!.textContent ?? "").not.toContain("Let me also read");
@@ -246,54 +312,66 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     cleanup();
   });
 
-  it("tool → thinking → tool: TWO separate groups with the collapsible thinking bar between them (§6 Example C)", async () => {
+  it("tool → thinking → tool: two runs with the collapsible thinking bar between them (§6 Example C)", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: thinkBetweenMsg }),
     );
+    await openWorked(container);
     await waitFor(() => {
       expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
     });
-    // The first run (2 calls) is a ToolTimeline; the isolated call after
-    // the thinking keeps its individual card — the thinking SPLIT them.
-    expect(groupCount(container)).toBe(1);
-    const cards = container.querySelectorAll('[data-slot="tool-call"]');
-    expect(cards.length).toBe(1);
-    // Thinking renders as its OWN collapsible bar, outside the groups.
-    const bars = container.querySelectorAll("[data-thinking-bar]");
-    expect(bars.length).toBeGreaterThanOrEqual(1);
-    const reasoningBar = Array.from(bars).find((b) =>
-      b.getAttribute("data-thinking-variant") === "reasoning",
+    // Thinking between tool runs SPLITS the process: run 1 (2 calls) →
+    // thinking bar → run 2 (single call, also a ToolTimeline).
+    expect(groupCount(container)).toBe(2);
+    expect(container.querySelectorAll("[data-thinking-bar]").length).toBe(1);
+    const reasoningBar = container.querySelector(
+      "[data-thinking-variant='reasoning']",
     )!;
     expect(reasoningBar).toBeTruthy();
-    expect(reasoningBar.textContent ?? "").not.toContain("web_fetch");
-    // Strict order: tool group → thinking bar → isolated tool → answer.
+    // Strict order: tool group → thinking bar → tool group → answer.
     const all = container.textContent ?? "";
     expect(all.indexOf("Searched Web")).toBeGreaterThanOrEqual(0);
-    expect(all.indexOf("Reasoning")).toBeGreaterThan(all.indexOf("Searched Web"));
-    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoning"));
+    expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("Searched Web"));
+    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoned"));
     expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("example.com"));
     cleanup();
   });
 
-  it("an isolated tool call keeps the individual presentation — no timeline container (§6 Example E)", () => {
-    const single = {
+  it("thinking bars: live shows 'Thinking…', settled shows 'Thought for Ns' — no raw text preview (2026-12-19)", async () => {
+    const live = {
       ...settledMsg,
-      id: "m-single",
+      id: "m-think-live",
+      isStreaming: true,
       content: "",
       parts: [
-        toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 100, T + 200),
-        { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
+        { id: "p-think", type: "thinking", content: "Planning the implementation carefully.", roundStartedAt: (T + 1000) / 1000 },
       ],
     } as unknown as ChatMessage;
     const { container } = render(
-      React.createElement(MessageItem, { message: single }),
+      React.createElement(MessageItem, { message: live }),
     );
-    expect(groupCount(container)).toBe(0);
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(1);
+    const bar = container.querySelector("[data-thinking-bar]")!;
+    expect(bar).toBeTruthy();
+    expect(bar.textContent ?? "").toContain("Thinking");
+    expect(bar.textContent ?? "").not.toContain("Planning the implementation");
+    cleanup();
+
+    // Settled: the state CHANGES to past tense with the honest duration.
+    const settled = render(
+      React.createElement(MessageItem, { message: settledMsg }),
+    );
+    await openWorked(settled.container);
+    const bars = settled.container.querySelectorAll("[data-thinking-bar]");
+    expect(bars.length).toBe(1);
+    const label = bars[0]!.textContent ?? "";
+    expect(label).toContain("Thought for ");
+    expect(label).not.toMatch(/Thinking ·/);
+    expect(label).not.toContain("Let me search.");
+    expect(label).not.toMatch(/· \d+s/);
     cleanup();
   });
 
-  it("a tool RESULT UPDATE updates the existing execution — never a new call (§6 Example D)", () => {
+  it("a tool RESULT UPDATE updates the existing execution — never a new call (§6 Example D)", async () => {
     const before = {
       ...settledMsg,
       id: "m-d",
@@ -306,6 +384,7 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     const { container, rerender } = render(
       React.createElement(MessageItem, { message: before }),
     );
+    // LIVE: the process is open by default; the group shows both calls.
     expect(groupCount(container)).toBe(1);
     expect(container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("2");
     // The SAME tool_call_ids settle with results — the count never grows.
@@ -317,6 +396,7 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
       ],
     } as unknown as ChatMessage;
     rerender(React.createElement(MessageItem, { message: after }));
+    await openWorked(container);
     expect(groupCount(container)).toBe(1);
     expect(container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("2");
     cleanup();
@@ -326,16 +406,15 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     const { container } = render(
       React.createElement(MessageItem, { message: failedToolMsg }),
     );
-    const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group).toBeTruthy();
-    // The resting label keeps the aggregate; the task summary is honest.
-    const summary = summaryLine(container);
-    expect(summary).toBeTruthy();
-    expect(summary!.textContent).toContain("1 failed");
+    // The Worked header is the honest summary — failures surface there.
+    const header = container.querySelector("[data-worked-process]")!;
+    expect(header).toBeTruthy();
+    expect(header.textContent ?? "").toContain("2 actions");
+    expect(header.textContent ?? "").toContain("1 failed");
     cleanup();
   });
 
-  it("live group shows the Working active label; settled group shows the resting aggregate (§5)", () => {
+  it("live group shows the Working active label (§5)", () => {
     const liveTurn = {
       ...settledMsg,
       id: "m-live",
@@ -349,28 +428,32 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     const { container } = render(
       React.createElement(MessageItem, { message: liveTurn }),
     );
+    // LIVE: the process stays open — the group carries the active label.
     const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group).toBeTruthy();
     expect(group.textContent ?? "").toContain("Working · 2 actions");
-    // No settled summary line while live.
-    expect(summaryLine(container)).toBeNull();
     cleanup();
   });
 
-  it("exactly ONE task summary after the LAST group once settled (PRD1 Part C)", () => {
+  it("each process run carries its own Worked header once settled (PRD1 Part C + 2026-12-19)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
-    const summaries = container.querySelectorAll("[data-task-summary]");
-    expect(summaries.length).toBe(1);
+    const headers = workedHeaders(container);
+    // Two runs (split by the narration text) — each with its own summary.
+    expect(headers.length).toBe(2);
+    // Run 1: two searches → "2 actions". Run 2: fetch + terminal → "2 actions".
+    expect(headers[0]!.textContent ?? "").toContain("2 actions");
+    expect(headers[1]!.textContent ?? "").toContain("2 actions");
+    // The second run's header renders AFTER the narration text.
     const all = container.textContent ?? "";
-    // The summary counts EVERY unique execution across both groups (4) —
-    // replays and undispatched intentions never inflate it.
-    expect(summaries[0]!.textContent).toContain("4 actions");
-    expect(all.indexOf("4 actions")).toBeGreaterThan(all.indexOf("Let me also read"));
+    expect(all.indexOf("2 actions", all.indexOf("Let me also read"))).toBeGreaterThan(
+      all.indexOf("Let me also read"),
+    );
     cleanup();
   });
 
-  it("approval gate PINS the group open — the fold click cannot hide the card", () => {
+  it("approval gate PINS the process open — the fold click cannot hide the card", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: approvalMsg }),
     );
@@ -398,13 +481,15 @@ describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6,
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
+    await openWorked(container);
     await waitFor(() => {
       expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
     });
     const all = container.textContent ?? "";
-    // thinking → tool group → answer, in order.
-    expect(all.indexOf("Thinking")).toBeGreaterThanOrEqual(0);
-    expect(all.indexOf("Searched Web")).toBeGreaterThan(all.indexOf("Thinking"));
+    // thinking → tool group → answer, in order (the settled bar reads in
+    // past tense — "Thought for Ns").
+    expect(all.indexOf("Thought for")).toBeGreaterThanOrEqual(0);
+    expect(all.indexOf("Searched Web")).toBeGreaterThan(all.indexOf("Thought for"));
     expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Searched Web"));
     cleanup();
   });
@@ -415,10 +500,12 @@ describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
     useToolDisplayStore.getState().setMode("technical");
   });
 
-  it("every execution keeps its detailed individual card, in order, with the task summary", () => {
+  it("every execution keeps its detailed individual card, in order, inside the Worked runs", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
+    // Technical mode stays EXPANDED by default (the fold is available,
+    // the detail is the point).
     // No grouped timeline in technical mode — individual cards.
     expect(groupCount(container)).toBe(0);
     const cards = container.querySelectorAll('[data-slot="tool-call"]');
@@ -432,9 +519,8 @@ describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
     expect(iSearch).toBeGreaterThanOrEqual(0);
     expect(iMid).toBeGreaterThan(iSearch);
     expect(iFetch).toBeGreaterThan(iMid);
-    // The one task summary.
-    expect(summaryLine(container)).toBeTruthy();
-    expect(summaryLine(container)!.textContent).toContain("4 actions");
+    // The technical runs carry their Worked headers too.
+    expect(workedHeaders(container).length).toBe(2);
     cleanup();
   });
 
@@ -448,8 +534,8 @@ describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
     const cards = container.querySelectorAll('[data-slot="tool-call"]');
     expect(cards.length).toBe(3);
     const all = container.textContent ?? "";
-    expect(all.indexOf("Reasoning")).toBeGreaterThan(all.indexOf("weather"));
-    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoning"));
+    expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("weather"));
+    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoned"));
     cleanup();
   });
 });
@@ -467,7 +553,7 @@ describe("all-text turn (no activity): every text renders — no vanishing rows"
       expect(container.textContent ?? "").toContain("Just an answer.");
     });
     expect(groupCount(container)).toBe(0);
-    expect(container.querySelector("[data-task-summary]")).toBeNull();
+    expect(container.querySelector("[data-worked-process]")).toBeNull();
     cleanup();
   });
 });

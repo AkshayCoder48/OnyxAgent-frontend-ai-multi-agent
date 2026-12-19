@@ -1,21 +1,22 @@
 // @vitest-environment jsdom
 // ThinkingBar — the thin collapsible thinking/reasoning bar (MASTER PRD
-// Part 4): collapsed summary, expand/collapse, live "Thinking · Working"
-// shimmer vs. fully static settled bar, independent bars per event, and
+// Part 4 + user directive 2026-12-19): live "Thinking…" shimmer vs.
+// settled "Thought for Ns" state change (never a raw text preview, never
+// a "· Ns" tail), expand/collapse, independent bars per event, and
 // in-place updates for a growing run.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import React from "react";
 import { ThinkingBar } from "./thinking-bar";
 
-describe("ThinkingBar (MASTER PRD Part 4)", () => {
+describe("ThinkingBar (MASTER PRD Part 4 + 2026-12-19)", () => {
   beforeEach(() => {
     cleanup();
     vi.restoreAllMocks();
   });
   afterEach(() => cleanup());
 
-  it("collapsed (settled): shows 'Thinking · <first-sentence summary>' with duration", () => {
+  it("settled: the state CHANGES to 'Thought for Ns' — no raw text preview (2026-12-19)", () => {
     const { container } = render(
       React.createElement(ThinkingBar, {
         partId: "p1",
@@ -29,9 +30,13 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
     const bar = container.querySelector("[data-thinking-bar='p1']")!;
     expect(bar).toBeTruthy();
     const text = bar.textContent ?? "";
-    expect(text).toContain("Thinking");
-    expect(text).toContain("Planning the implementation carefully");
-    expect(text).toContain("12s");
+    // Past-tense state + honest duration — the state change the user asked for.
+    expect(text).toContain("Thought for 12s");
+    // NEVER the raw thinking text preview in the collapsed bar.
+    expect(text).not.toContain("Planning the implementation carefully");
+    // And never the old "Thinking · … · 12s" shape.
+    expect(text).not.toMatch(/Thinking ·/);
+    expect(text).not.toMatch(/· 12s/);
     // Collapsed by default; no expanded content mounted.
     expect(bar.textContent ?? "").not.toContain("Then I will verify");
     expect(bar.querySelector("button")!.getAttribute("aria-expanded")).toBe("false");
@@ -64,7 +69,7 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
     });
   });
 
-  it("live bar shows 'Thinking · Working' (shimmer label); settles into the static summary", () => {
+  it("live bar shows 'Thinking…' (shimmer); settles into 'Thought for Ns'", () => {
     const { container, rerender } = render(
       React.createElement(ThinkingBar, {
         partId: "p2",
@@ -76,12 +81,12 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
     );
     const live = container.textContent ?? "";
     expect(live).toContain("Thinking");
-    expect(live).toContain("Working");
     // No duration noise while live, no fabricated summary.
     expect(live).not.toContain("Analyzing the results");
+    expect(live).not.toContain("Thought");
     // The shimmer class marks the active label (native tw-shimmer).
     expect(container.querySelector(".shimmer")).toBeTruthy();
-    // Settle: the shimmer disappears and the real summary appears.
+    // Settle: the shimmer disappears and the past-tense state appears.
     rerender(
       React.createElement(ThinkingBar, {
         partId: "p2",
@@ -93,7 +98,7 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
       }),
     );
     const settled = container.textContent ?? "";
-    expect(settled).toContain("Analyzing the results so far");
+    expect(settled).toContain("Thought for 9s");
     expect(container.querySelector(".shimmer")).toBeNull();
   });
 
@@ -113,10 +118,10 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
           key: "b",
           partId: "pb",
           text: "Verifying the implementation.",
-          variant: "thinking",
+          variant: "reasoning",
           isStreaming: false,
           startedAt: 3,
-          endedAt: 4,
+          endedAt: 8,
         }),
       ]),
     );
@@ -124,10 +129,11 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
     expect(bars.length).toBe(2);
     const a = bars[0]!.textContent ?? "";
     const b = bars[1]!.textContent ?? "";
-    expect(a).toContain("Planning the change");
-    expect(a).not.toContain("Verifying");
-    expect(b).toContain("Verifying the implementation");
-    expect(b).not.toContain("Planning");
+    // Independent bars — each with its own past-tense state and duration.
+    expect(a).toContain("Thought for 1s");
+    expect(b).toContain("Reasoned for 5s");
+    expect(a).not.toContain("Reasoned");
+    expect(b).not.toContain("Thought for 1s");
   });
 
   it("an update to a growing run updates the SAME bar (no second bar)", () => {
@@ -162,20 +168,18 @@ describe("ThinkingBar (MASTER PRD Part 4)", () => {
     expect(container.querySelector("[data-thinking-bar]")).toBeNull();
   });
 
-  it("truncates very long summaries with an ellipsis", () => {
-    const long = "This is an extremely long thinking sentence that goes on and on and should be summarized much shorter in the collapsed bar header label.";
+  it("long durations format compactly (1m 04s style, tabular)", () => {
     const { container } = render(
       React.createElement(ThinkingBar, {
-        partId: "pe",
-        text: long,
+        partId: "pf",
+        text: "A long thinking run that took over a minute of wall time.",
         variant: "thinking",
         isStreaming: false,
-        startedAt: 1,
-        endedAt: 3,
+        startedAt: 0,
+        endedAt: 64,
       }),
     );
-    const label = (container.querySelector("button")!.textContent ?? "").trim();
-    expect(label.length).toBeLessThan(long.length);
-    expect(label).toContain("…");
+    const bar = container.querySelector("[data-thinking-bar='pf']")!;
+    expect(bar.textContent ?? "").toContain("Thought for 1m 04s");
   });
 });

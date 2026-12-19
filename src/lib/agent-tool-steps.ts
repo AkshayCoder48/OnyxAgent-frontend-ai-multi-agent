@@ -631,6 +631,34 @@ export function toolGroupActiveLabel(calls: readonly ToolCall[]): string {
 }
 
 /**
+ * The resting label for a SINGLE-call run (user directive 2026-12-19: a
+ * lone tool call must look exactly like the grouped ToolTimelines — same
+ * vocabulary, same icons — never a different presentation). One call reads
+ * as the step itself: verb + primary target.
+ *
+ *   "Read report.md"  ·  "Ran ls -la"  ·  "Searched AI agents 2026"
+ */
+export function toolSingleCallLabel(call: ToolCall): string {
+  const eff = presentationToolCall(call);
+  const rule = VERB_RULES[eff.name ?? ""] ?? { verb: humanize(eff.name ?? ""), icon: Wrench };
+  const chip = toolChip(eff);
+  return `${rule.verb} ${chip}`;
+}
+
+/**
+ * The resting label for any run — one call reads as the action itself,
+ * several calls aggregate into family segments ("Read 2 Files · Ran 3
+ * Commands"). One vocabulary across EVERY tool row (single or grouped).
+ */
+export function toolRunRestingLabel(calls: readonly ToolCall[]): string {
+  const real = calls.filter(
+    (c) => c && c.name && !c.name.startsWith("pending-") && c.id,
+  );
+  if (real.length === 1) return toolSingleCallLabel(real[0]!);
+  return toolGroupRestingLabel(calls);
+}
+
+/**
  * One TimelineStep for a tool call, with its STABLE IDENTITY — the
  * tool_call_id (never an array index; MASTER PRD §5) — plus the verb/chip
  * pair from this registry.

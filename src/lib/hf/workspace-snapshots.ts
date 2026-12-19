@@ -224,6 +224,216 @@ const CHECKPOINTS_PATH = "checkpoints.json";
 const manifestPath = (snapshotId: string) => `snapshots/${snapshotId}/manifest.json`;
 const blobPath = (sha: string, part: number) => `blobs/${sha.slice(0, 2)}/${sha}/part-${part}`;
 
+// ── V2 LAYOUT (the deployed OnyxAgent engine — "blobs-v2") ────────────────
+//
+// The DEPLOYED engine (src/lib/e2b/workspace-backup.ts) persists the
+// SAME content-addressed model under a namespaced prefix, with base64
+// JSON records and single-file blobs:
+//
+//   workspaces/<key>/latest.json                        ← the active pointer
+//   workspaces/<key>/snapshots/<id>/manifest.json       ← base64 JSON manifest
+//   workspaces/<key>/blobs/<sha[0:2]>/<sha256>          ← raw blob (no parts)
+//
+// The app reads BOTH layouts everywhere (list, restore, browse, download,
+// delete) so a returning user's existing snapshots appear and import
+// (user report 2026-12-19: "0 snapshot even i have 6" + import failing).
+// Writes keep the v1 layout (root records + part-N blobs).
+
+const V2_ROOT = "workspaces";
+const V2_MANIFEST_SUFFIX = "/manifest.json";
+const v2LatestPath = (key: string) => `${V2_ROOT}/${key}/latest.json`;
+const v2ManifestPath = (key: string, snapshotId: string) =>
+  `${V2_ROOT}/${key}/snapshots/${snapshotId}${V2_MANIFEST_SUFFIX}`;
+const v2BlobPath = (key: string, sha: string) =>
+  `${V2_ROOT}/${key}/blobs/${sha.slice(0, 2)}/${sha}`;
+/** Root record for v2-snapshot protection flags (delete-safety). */
+const V2_FLAGS_PATH = "v2-flags.json";
+
+/** Which repo layout a resolved snapshot lives in. */
+export type SnapshotLayout = 1 | 2;
+
+/** A snapshot resolved from EITHER layout, with its addressing info. */
+export interface ResolvedSnapshot {
+  manifest: WorkspaceManifest;
+  layout: SnapshotLayout;
+  /** v2 only — the workspace key prefix (blob addressing). */
+  workspaceKey?: string;
+}
+
+/** Raw v2 latest.json record (base64 JSON on the Hub). */
+interface V2PointerRecord {
+  version: 2;
+  layout: "blobs-v2";
+  workspaceKey: string;
+  snapshotId: string;
+  contentSha256?: string;
+  archiveSha256?: string;
+  byteLength?: number;
+  fileCount?: number;
+  updatedAt: number;
+  previousSnapshotId?: string;
+}
+
+/** Raw v2 manifest record (base64 JSON on the Hub). */
+interface V2ManifestRecord {
+  version: 2;
+  layout: "blobs-v2";
+  snapshotId: string;
+  workspaceKey: string;
+  sandboxId?: string;
+  createdAt: number;
+  contentSha256?: string;
+  fileCount: number;
+  totalBytes: number;
+  trigger?: string;
+  files: Array<{ path: string; size: number; mtimeMs?: number; sha256: string }>;
+}
+
+/** Map the deployed engine's trigger vocabulary onto PushSource. */
+function v2Source(trigger: string | undefined): PushSource {
+  switch (trigger) {
+    case "manual":
+      return "manual";
+    case "restore":
+      return "restore";
+    case "pre_pause":
+    case "periodic":
+    case "post_job":
+      return "auto";
+    default:
+      return "auto";
+  }
+}
+
+/** Decode a Hub record that may be plain JSON OR base64-wrapped JSON (the
+ *  v2 engine writes base64 text payloads). */
+async function getRecordJson<T>(hf: HfHubClient, path: string): Promise<T | null> {
+  const bytes = await hf.getBytes(path);
+  if (!bytes) return null;
+  const text = new TextDecoder().decode(bytes).trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    /* base64-wrapped — decode below */
+  }
+  try {
+    const decoded = base64ToBytes(text.replace(/\s+/g, ""));
+    return JSON.parse(new TextDecoder().decode(decoded)) as T;
+  } catch {
+    throw new Error(`Corrupt record at ${path}`);
+  }
+}
+
+/** All workspace keys present in the repo's v2 tree (["shared_workspace", …]). */
+async function listV2WorkspaceKeys(hf: HfHubClient): Promise<string[]> {
+  try {
+    const entries = await hf.listTree(V2_ROOT);
+    return entries
+      .filter((e) => e.type === "directory")
+      .map((e) => e.path.split("/")[1] ?? "")
+      .filter((k) => k.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Every v2 snapshot id under one workspace key. */
+async function listV2SnapshotIds(hf: HfHubClient, key: string): Promise<string[]> {
+  try {
+    const entries = await hf.listTree(`${V2_ROOT}/${key}/snapshots`, { recursive: true });
+    const ids = new Set<string>();
+    for (const e of entries) {
+      if (e.type !== "file" || !e.path.endsWith(V2_MANIFEST_SUFFIX)) continue;
+      const id = e.path.split("/")[3];
+      if (id) ids.add(id);
+    }
+    return [...ids];
+  } catch {
+    return [];
+  }
+}
+
+/** Normalize a raw v2 manifest record into the engine's manifest shape. */
+function normalizeV2Manifest(rec: V2ManifestRecord): WorkspaceManifest {
+  return {
+    v: 2,
+    workspaceId: rec.workspaceKey,
+    snapshotId: rec.snapshotId,
+    generation: 0,
+    createdAt: new Date(rec.createdAt).toISOString(),
+    source: v2Source(rec.trigger),
+    files: rec.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256, parts: 1 })),
+    totalFiles: rec.files.length,
+    totalBytes: rec.totalBytes,
+  };
+}
+
+/** Normalize a raw v2 pointer record into the engine's pointer shape. */
+function normalizeV2Pointer(rec: V2PointerRecord): SnapshotPointer {
+  return {
+    v: 2,
+    workspaceId: rec.workspaceKey,
+    snapshotId: rec.snapshotId,
+    generation: 0,
+    updatedAt: new Date(rec.updatedAt).toISOString(),
+    manifestSha256: rec.contentSha256 ?? "",
+    totalFiles: rec.fileCount ?? 0,
+    totalBytes: rec.byteLength ?? 0,
+  };
+}
+
+/**
+ * Resolve a v2 pointer — the most recent `latest.json` across workspace
+ * keys (the shared workspace wins ties). Returns null when the repo has
+ * no v2 pointers (a v1-only or empty repo).
+ */
+async function readV2Pointer(hf: HfHubClient): Promise<SnapshotPointer | null> {
+  const keys = await listV2WorkspaceKeys(hf);
+  const ordered = [
+    ...keys.filter((k) => k === "shared_workspace"),
+    ...keys.filter((k) => k !== "shared_workspace"),
+  ];
+  for (const key of ordered) {
+    try {
+      const rec = await getRecordJson<V2PointerRecord>(hf, v2LatestPath(key));
+      if (rec && rec.snapshotId) return normalizeV2Pointer(rec);
+    } catch {
+      /* try the next key */
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve ONE snapshot from EITHER layout (v1 root path first, then a
+ * bounded scan of the v2 workspace trees). Null when it does not exist.
+ */
+export async function resolveSnapshot(
+  hf: HfHubClient,
+  snapshotId: string,
+): Promise<ResolvedSnapshot | null> {
+  // v1: plain-JSON manifest at the root path.
+  const v1 = await readV1Manifest(hf, snapshotId).catch(() => null);
+  if (v1) return { manifest: v1, layout: 1 };
+  // v2: scan workspace keys for the snapshot's manifest.
+  const keys = await listV2WorkspaceKeys(hf);
+  for (const key of keys) {
+    try {
+      const rec = await getRecordJson<V2ManifestRecord>(
+        hf,
+        v2ManifestPath(key, snapshotId),
+      );
+      if (rec && rec.snapshotId) {
+        return { manifest: normalizeV2Manifest(rec), layout: 2, workspaceKey: key };
+      }
+    } catch {
+      /* try the next key */
+    }
+  }
+  return null;
+}
+
 // ── Byte helpers (chunked — no stack overflow on MB-scale data) ─────────
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -264,12 +474,34 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
 
 // ── Remote record readers ────────────────────────────────────────────────
 
-export async function readPointer(hf: HfHubClient): Promise<SnapshotPointer | null> {
-  return hf.getJson<SnapshotPointer>(POINTER_PATH);
+/** v1 manifest reader (plain JSON at the root path). */
+async function readV1Manifest(hf: HfHubClient, snapshotId: string): Promise<WorkspaceManifest | null> {
+  return hf.getJson<WorkspaceManifest>(manifestPath(snapshotId));
 }
 
+/**
+ * The ACTIVE pointer — v1 root record first; when the repo has none (the
+ * deployed engine only ever wrote the v2 layout), the most recent v2
+ * `latest.json` IS the active snapshot. Push diffs against it, restores
+ * default to it, and the Checkpoints list marks it active.
+ */
+export async function readPointer(hf: HfHubClient): Promise<SnapshotPointer | null> {
+  try {
+    const v1 = await hf.getJson<SnapshotPointer>(POINTER_PATH);
+    if (v1) return v1;
+  } catch {
+    /* fall through to the v2 probe */
+  }
+  return readV2Pointer(hf);
+}
+
+/**
+ * Read a manifest from EITHER layout (v1 root path, then the v2 tree).
+ * Downloads must resolve the layout too — prefer `resolveSnapshot`.
+ */
 export async function readManifest(hf: HfHubClient, snapshotId: string): Promise<WorkspaceManifest | null> {
-  return hf.getJson<WorkspaceManifest>(manifestPath(snapshotId));
+  const resolved = await resolveSnapshot(hf, snapshotId);
+  return resolved?.manifest ?? null;
 }
 
 async function readCheckpoints(hf: HfHubClient): Promise<CheckpointsFile | null> {
@@ -279,6 +511,29 @@ async function readCheckpoints(hf: HfHubClient): Promise<CheckpointsFile | null>
 async function writeCheckpoints(hf: HfHubClient, file: CheckpointsFile, summary: string): Promise<void> {
   await hf.commit(
     [{ path: CHECKPOINTS_PATH, content: JSON.stringify(file), encoding: "utf-8" }],
+    { summary },
+  );
+}
+
+/** v2 protection flags (delete-safety for snapshots the deployed engine
+ *  wrote — they have no checkpoints.json rows of their own). */
+interface V2FlagsFile {
+  v: 1;
+  protected: string[];
+}
+
+async function readV2Flags(hf: HfHubClient): Promise<Set<string>> {
+  try {
+    const file = await hf.getJson<V2FlagsFile>(V2_FLAGS_PATH);
+    return new Set(file?.protected ?? []);
+  } catch {
+    return new Set();
+  }
+}
+
+async function writeV2Flags(hf: HfHubClient, flags: Set<string>, summary: string): Promise<void> {
+  await hf.commit(
+    [{ path: V2_FLAGS_PATH, content: JSON.stringify({ v: 1, protected: [...flags] }), encoding: "utf-8" }],
     { summary },
   );
 }
@@ -825,13 +1080,27 @@ export interface RetrieveSnapshotOptions {
 }
 
 /** Assemble + hash-verify one file's bytes from its blob parts. Downloads
- *  the parts sequentially per file (files run in parallel). */
-async function downloadFileBytes(hf: HfHubClient, entry: SnapshotFileMeta): Promise<Uint8Array> {
+ *  the parts sequentially per file (files run in parallel). V1 blobs are
+ *  part-N chunks at the root; V2 blobs are single files under
+ *  `workspaces/<key>/blobs/<aa>/<sha>` (the deployed engine's layout). */
+async function downloadFileBytes(
+  hf: HfHubClient,
+  entry: SnapshotFileMeta,
+  layout: SnapshotLayout = 1,
+  workspaceKey?: string,
+): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
-  for (let i = 0; i < entry.parts; i++) {
-    const bytes = await hf.getBytes(blobPath(entry.sha256, i));
-    if (!bytes) throw new Error(`Blob part missing: ${blobPath(entry.sha256, i)}`);
+  if (layout === 2) {
+    if (!workspaceKey) throw new Error(`V2 blob missing workspace key for ${entry.path}`);
+    const bytes = await hf.getBytes(v2BlobPath(workspaceKey, entry.sha256));
+    if (!bytes) throw new Error(`Blob missing: ${v2BlobPath(workspaceKey, entry.sha256)}`);
     parts.push(bytes);
+  } else {
+    for (let i = 0; i < entry.parts; i++) {
+      const bytes = await hf.getBytes(blobPath(entry.sha256, i));
+      if (!bytes) throw new Error(`Blob part missing: ${blobPath(entry.sha256, i)}`);
+      parts.push(bytes);
+    }
   }
   const total = parts.reduce((s, p) => s + p.length, 0);
   const out = new Uint8Array(total);
@@ -872,24 +1141,26 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
     return base;
   };
 
-  // 1. Find the target snapshot (default: the active pointer).
+  // 1. Find the target snapshot (default: the active pointer) — EITHER
+  //    layout (v1 root records or the deployed engine's v2 tree).
   const m0 = Date.now();
   stage("retrieving", "Finding latest snapshot…");
-  let manifest: WorkspaceManifest | null;
+  let resolved: ResolvedSnapshot | null;
   try {
     if (opts.snapshotId) {
-      manifest = await readManifest(hf, opts.snapshotId);
+      resolved = await resolveSnapshot(hf, opts.snapshotId);
     } else {
       const ptr = await readPointer(hf);
-      manifest = ptr ? await readManifest(hf, ptr.snapshotId) : null;
+      resolved = ptr ? await resolveSnapshot(hf, ptr.snapshotId) : null;
     }
   } catch (e) {
     return fail("KV_READ_FAILED", e instanceof Error ? e.message : "failed to read the active snapshot");
   }
   metrics.manifestLookupMs = Date.now() - m0;
-  if (!manifest) {
+  if (!resolved) {
     return fail("WORKSPACE_NOT_FOUND", "No workspace snapshot exists in the Hugging Face repo yet — push first.");
   }
+  const manifest = resolved.manifest;
   base.snapshotId = manifest.snapshotId;
   base.generation = manifest.generation;
   base.filesTotal = manifest.files.length;
@@ -957,7 +1228,7 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   await pool(toDownload, DOWNLOAD_CONCURRENCY, async (f) => {
     if (signal?.aborted) return;
     try {
-      const bytes = await downloadFileBytes(hf, f);
+      const bytes = await downloadFileBytes(hf, f, resolved.layout, resolved.workspaceKey);
       verifiedDownloads.set(f.path, bytes);
       downloadedBytes += bytes.length;
     } catch (e) {
@@ -1071,17 +1342,58 @@ export interface CheckpointRow extends CheckpointMeta {
   active: boolean;
 }
 
-/** List all checkpoint rows (newest first) + the active pointer. */
+/** List all checkpoint rows (newest first) + the active pointer — from
+ *  BOTH layouts: v1 rows from the root checkpoints.json plus v2 snapshots
+ *  enumerated from the deployed engine's `workspaces/` trees (user
+ *  report 2026-12-19: existing snapshots must appear, not "0 snapshots"). */
 export async function listCheckpoints(hf: HfHubClient): Promise<{
   rows: CheckpointRow[];
   pointer: SnapshotPointer | null;
 }> {
-  const [checkpoints, pointer] = await Promise.all([readCheckpoints(hf), readPointer(hf)]);
-  const rows = (checkpoints?.items ?? [])
-    .slice()
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-    .map((m) => ({ ...m, active: m.kind === "snapshot" && m.id === pointer?.snapshotId }));
-  return { rows, pointer };
+  const [checkpoints, pointer, v2Rows] = await Promise.all([
+    readCheckpoints(hf).catch(() => null),
+    readPointer(hf),
+    listV2CheckpointRows(hf),
+  ]);
+  const byId = new Map<string, CheckpointRow>();
+  // v2 rows first — a v1 row with the same id wins (it is the fresher
+  // record this app itself wrote).
+  for (const r of v2Rows) byId.set(r.id, { ...r, active: r.id === pointer?.snapshotId });
+  for (const m of checkpoints?.items ?? []) {
+    byId.set(m.id, { ...m, active: m.kind === "snapshot" && m.id === pointer?.snapshotId });
+  }
+  const rows = [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  return { rows: rows.slice(0, CHECKPOINT_LIST_CAP), pointer };
+}
+
+/** Enumerate the v2 tree into checkpoint rows (real metadata only — every
+ *  field comes from the snapshot's own manifest record). */
+async function listV2CheckpointRows(hf: HfHubClient): Promise<CheckpointMeta[]> {
+  const keys = await listV2WorkspaceKeys(hf);
+  const flags = await readV2Flags(hf);
+  const rows: CheckpointMeta[] = [];
+  for (const key of keys) {
+    const ids = await listV2SnapshotIds(hf, key);
+    for (const id of ids) {
+      try {
+        const rec = await getRecordJson<V2ManifestRecord>(hf, v2ManifestPath(key, id));
+        if (!rec || !rec.snapshotId) continue;
+        rows.push({
+          id: rec.snapshotId,
+          kind: "snapshot",
+          createdAt: new Date(rec.createdAt).toISOString(),
+          generation: 0,
+          totalFiles: rec.fileCount ?? rec.files?.length ?? 0,
+          totalBytes: rec.totalBytes ?? 0,
+          source: v2Source(rec.trigger),
+          protected: flags.has(rec.snapshotId) || undefined,
+        });
+      } catch {
+        /* unreadable manifest — skip the row, never the whole list */
+      }
+    }
+  }
+  return rows;
 }
 
 export interface SnapshotTreeNode {
@@ -1093,13 +1405,15 @@ export interface SnapshotTreeNode {
 }
 
 /** Build a directory tree from a snapshot manifest (for the checkpoints
- *  file browser — same visual grammar as the Files sidebar). */
+ *  file browser — same visual grammar as the Files sidebar). Works for
+ *  EITHER layout. */
 export async function getSnapshotFileTree(
   hf: HfHubClient,
   snapshotId: string,
 ): Promise<SnapshotTreeNode[]> {
-  const manifest = await readManifest(hf, snapshotId);
-  if (!manifest) throw new Error(`Snapshot ${snapshotId} has no manifest`);
+  const resolved = await resolveSnapshot(hf, snapshotId);
+  if (!resolved) throw new Error(`Snapshot ${snapshotId} has no manifest`);
+  const manifest = resolved.manifest;
   const root: SnapshotTreeNode = { name: "", path: "", type: "dir", children: [] };
   for (const f of manifest.files) {
     const segs = f.path.split("/");
@@ -1125,32 +1439,42 @@ export async function getSnapshotFileTree(
   return sortTree(root.children ?? []);
 }
 
-/** Fetch + verify one historical file's bytes (view / download / edit-copy). */
+/** Fetch + verify one historical file's bytes (view / download / edit-copy).
+ *  Works for EITHER layout. */
 export async function readSnapshotFile(
   hf: HfHubClient,
   snapshotId: string,
   path: string,
 ): Promise<Uint8Array> {
-  const manifest = await readManifest(hf, snapshotId);
-  if (!manifest) throw new Error(`Snapshot ${snapshotId} has no manifest`);
-  const entry = manifest.files.find((f) => f.path === path);
+  const resolved = await resolveSnapshot(hf, snapshotId);
+  if (!resolved) throw new Error(`Snapshot ${snapshotId} has no manifest`);
+  const entry = resolved.manifest.files.find((f) => f.path === path);
   if (!entry) throw new Error(`${path} is not in snapshot ${snapshotId}`);
-  return downloadFileBytes(hf, entry);
+  return downloadFileBytes(hf, entry, resolved.layout, resolved.workspaceKey);
 }
 
 /** Protect / unprotect a snapshot (PRD §6.3 — protected rows are exempt
- *  from deletion and automatic cleanup). */
+ *  from deletion and automatic cleanup). v1 rows store the flag in
+ *  checkpoints.json; v2 rows (deployed-engine snapshots) in v2-flags.json. */
 export async function protectSnapshot(
   hf: HfHubClient,
   snapshotId: string,
   protect: boolean,
 ): Promise<void> {
   const checkpoints = await readCheckpoints(hf);
-  if (!checkpoints) throw new Error("No checkpoints record exists");
-  const row = checkpoints.items.find((i) => i.id === snapshotId);
-  if (!row) throw new Error(`Snapshot ${snapshotId} not found`);
-  row.protected = protect;
-  await writeCheckpoints(hf, checkpoints, `OnyxAgent: ${protect ? "protect" : "unprotect"} ${snapshotId}`);
+  const row = checkpoints?.items.find((i) => i.id === snapshotId);
+  if (row) {
+    row.protected = protect;
+    await writeCheckpoints(hf, checkpoints!, `OnyxAgent: ${protect ? "protect" : "unprotect"} ${snapshotId}`);
+    return;
+  }
+  // v2 row (deployed engine) — its protection lives in the flags record.
+  const resolved = await resolveSnapshot(hf, snapshotId);
+  if (!resolved) throw new Error(`Snapshot ${snapshotId} not found`);
+  const flags = await readV2Flags(hf);
+  if (protect) flags.add(snapshotId);
+  else flags.delete(snapshotId);
+  await writeV2Flags(hf, flags, `OnyxAgent: ${protect ? "protect" : "unprotect"} ${snapshotId}`);
 }
 
 export interface DeleteSnapshotResult {

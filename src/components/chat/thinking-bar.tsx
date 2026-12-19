@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   CollapsePanel,
@@ -11,28 +11,25 @@ import { HorizontalReasoningStream } from "@/components/assistant-ui/elements/ho
 
 /**
  * ThinkingBar — the thin collapsible thinking/reasoning bar (MASTER PRD
- * Part 4).
+ * Part 4 + user directive 2026-12-19).
  *
- *   Thinking · Planning implementation          ⌄   ← settled, summarised
- *   Thinking · Working                             ← live, native shimmer
+ *   Thinking…                      ← live: the label itself shimmers
+ *   Thought for 12s             ⌄  ← settled: past-tense state + duration
+ *   Reasoned for 4s             ⌄
  *
- * Thinking content renders SEPARATELY from ToolTimeline, at its exact
- * chronological position, in the same visual language as the ToolTimeline
- * trigger row (13.5px muted text, rotating chevron, no card, no borders, no
- * background panel). It reuses the existing HorizontalReasoningStream body
- * (the app's established reasoning renderer) instead of duplicating a
- * markdown system.
+ * The collapsed bar NEVER previews raw thinking text (user directive
+ * 2026-12-19: "thinking showing a bit thinking text and time it thinked"
+ * was noise) — it carries exactly two states:
  *
- * - Collapsed by default; click the header to expand/collapse smoothly.
- * - Live bars shimmer; completed bars are completely static (§8: no active
- *   animation after settle).
- * - Updates (deltas) update THIS event — the parent keys the bar by part id,
- *   so a growing run never spawns a second bar (§8: "Thinking updates must
- *   update their existing event").
- * - Multiple thinking events stay independent — one bar per run, each keyed
- *   by its own part id.
- * - Only real content from the reasoning/event system is rendered; nothing
- *   is fabricated.
+ *   LIVE      "Thinking…" / "Reasoning…"  — native shimmer, no timer.
+ *   SETTLED   "Thought for 12s" / "Reasoned for 12s" — the state CHANGES
+ *             to past tense with the honest duration from the round
+ *             stamps ("Thought for 12s", never "Thinking · 12s").
+ *
+ * The full reasoning content stays one click away: the expanded body is
+ * the app's established HorizontalReasoningStream renderer. Deltas update
+ * THIS bar in place (keyed by part id upstream); multiple thinking runs
+ * stay independent bars.
  */
 
 export interface ThinkingBarProps {
@@ -44,14 +41,13 @@ export interface ThinkingBarProps {
   variant: "thinking" | "reasoning";
   /** True while this run is still generating. */
   isStreaming: boolean;
-  /** Round start / reasoning-end stamps (seconds — "Thought for Ns"). */
+  /** Round start / reasoning-end stamps (seconds or ms — normalized). */
   startedAt?: number;
   endedAt?: number;
 }
 
-/** Normalize thinking text into display sentences (same normalization the
- *  existing ThinkingReasoning element applies — whitespace only, never a
- *  blanket trim that would damage legitimate formatting). */
+/** Normalize thinking text into display sentences (whitespace only — never
+ *  a blanket trim that would damage legitimate formatting). */
 function splitSentences(text: string): string[] {
   const normalized = (text ?? "")
     .replace(/\n{3,}/g, "\n\n")
@@ -64,15 +60,17 @@ function splitSentences(text: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-/** A short collapsed summary from the run's first meaningful sentence —
- *  "Thinking · Planning implementation" style. Never fabricated: derived
- *  from the actual content. */
-function summarizeFirstSentence(sentences: readonly string[], max = 48): string {
-  const first = sentences.find((s) => s.length > 3) ?? sentences[0];
-  if (!first) return "";
-  const clean = first.replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  if (!clean) return "";
-  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+/** "12s" / "1m 04s" / "2m" — the same duration vocabulary the Worked
+ *  summary uses (compact, tabular, no bullet separators). */
+function formatThinkDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return seconds > 0 ? `${minutes}m ${String(seconds).padStart(2, "0")}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem > 0 ? `${hours}h ${String(rem).padStart(2, "0")}m` : `${hours}h`;
 }
 
 export const ThinkingBar = React.memo(function ThinkingBar({
@@ -84,81 +82,71 @@ export const ThinkingBar = React.memo(function ThinkingBar({
   endedAt,
 }: ThinkingBarProps) {
   const [open, setOpen] = useState(false);
-  const [userToggled, setUserToggled] = useState(false);
 
   const sentences = useMemo(() => splitSentences(text), [text]);
   const joined = useMemo(() => sentences.join(" "), [sentences]);
+  // An EMPTY run renders nothing (never an empty bar — never fabricated
+  // thinking, even briefly at the live edge before the first delta).
   if (sentences.length === 0) return null;
 
-  const label = variant === "thinking" ? "Thinking" : "Reasoning";
+  const liveLabel = variant === "thinking" ? "Thinking" : "Reasoning";
+  const pastLabel = variant === "thinking" ? "Thought" : "Reasoned";
+
   // Stamps arrive in seconds (runner wall-clock) or milliseconds —
   // normalize both (same heuristic the task-activity durations use).
   const normTs = (t: number | undefined) =>
     t === undefined || !Number.isFinite(t) ? undefined : t < 1e11 ? t : t / 1000;
   const startedS = normTs(startedAt);
   const endedS = normTs(endedAt);
-  const durationS =
+  const durationMs =
     startedS !== undefined && endedS !== undefined && endedS > startedS
-      ? Math.max(1, Math.round(endedS - startedS))
+      ? (endedS - startedS) * 1000
       : null;
 
-  // While streaming the bar stays folded unless the user opened it; once
-  // settled it stays wherever the user left it — new deltas update the
-  // existing bar in place, never re-collapsing under the reader.
-  const expanded = userToggled ? open : false;
-
-  const summary = summarizeFirstSentence(sentences);
-  const collapsedTitle = durationS !== null ? `${label} · ${summary} · ${durationS}s` : summary ? `${label} · ${summary}` : label;
+  // SETTLED LABEL — the state change the user asked for: past tense +
+  // honest duration ("Thought for 12s"), never a raw "· 12s" tail.
+  const settledLabel =
+    durationMs !== null && durationMs >= 500
+      ? `${pastLabel} for ${formatThinkDuration(durationMs)}`
+      : pastLabel;
 
   return (
     <div className="w-full" data-thinking-bar={partId} data-thinking-variant={variant}>
       {/* THE thin bar — same visual language as the ToolTimeline trigger. */}
       <button
         type="button"
-        aria-expanded={expanded}
-        aria-label={`Toggle ${label.toLowerCase()}`}
-        onClick={() => {
-          setUserToggled(true);
-          setOpen(!expanded);
-        }}
+        aria-expanded={open}
+        aria-label={`Toggle ${liveLabel.toLowerCase()}`}
+        onClick={() => setOpen(!open)}
         className="group/think flex w-full cursor-pointer select-none items-center gap-1.5 rounded-md py-1 text-start text-[13.5px] text-muted-foreground transition-colors outline-none hover:text-foreground/90"
       >
-        <ChevronRight
-          className={cn(
-            "size-3.5 shrink-0 opacity-60 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]",
-            expanded && "rotate-90",
-          )}
+        {/* Leading glyph — same geometry as the ToolTimeline's step icons
+            (size-3.5), so the rows read as ONE system. */}
+        <Brain
+          className={cn("size-3.5 shrink-0 opacity-70", isStreaming && "animate-pulse")}
           aria-hidden
         />
         {isStreaming ? (
-          // LIVE (MASTER PRD §8): "Thinking · Working" — the native shimmer
-          // (tw-shimmer), identical motion language to the ToolTimeline's
-          // active label. Stops the moment the run settles.
-          <span className="flex min-w-0 items-center gap-1.5 leading-none">
-            <span className="tabular-nums">{label}</span>
-            <ShimmerLabel active className="relative inline-block leading-none">
-              Working
-            </ShimmerLabel>
-          </span>
+          // LIVE: the label itself shimmers (identical motion language to
+          // the ToolTimeline's active label).
+          <ShimmerLabel active className="relative inline-block leading-none">
+            {liveLabel}…
+          </ShimmerLabel>
         ) : (
-          <span className="min-w-0 truncate tabular-nums" title={collapsedTitle}>
-            {summary ? (
-              <>
-                {label} · <span className="text-foreground/70">{summary}</span>
-              </>
-            ) : (
-              label
-            )}
-            {durationS !== null && (
-              <span className="text-muted-foreground/70"> · {durationS}s</span>
-            )}
+          <span className="min-w-0 truncate tabular-nums" title={settledLabel}>
+            {settledLabel}
           </span>
         )}
+        <ChevronRight
+          className="ml-auto size-3.5 shrink-0 opacity-60 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]"
+          style={open ? { transform: "rotate(90deg)" } : undefined}
+          aria-hidden
+        />
       </button>
       {/* The expanded content — the run's actual reasoning sentences, via
           the existing horizontal reasoning stream. */}
       <CollapsePanel
-        open={expanded}
+        open={open}
         unmountWhenClosed
         instant
         renderContent={() => (
@@ -167,7 +155,7 @@ export const ThinkingBar = React.memo(function ThinkingBar({
               text={joined}
               active={isStreaming}
               identityKey={partId}
-              ariaLabel={label}
+              ariaLabel={liveLabel}
             />
           </div>
         )}

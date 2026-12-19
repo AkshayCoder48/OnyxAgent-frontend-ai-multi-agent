@@ -8,9 +8,23 @@
  * explicit `hf_repo` setting or the default `<username>/onyxagent-workspace`
  * (created private on first use). Both are resolved at CALL time — never
  * stored in localStorage plaintext, never sent through the sandbox/LLM.
+ *
+ * LEGACY REPO ADOPTION (user report 2026-12-19: "showing 0 snapshot even i
+ * have 6 snapshot"): the DEPLOYED OnyxAgent engine (workspace-backup.ts,
+ * "blobs-v2" layout) writes snapshots to `<username>/onyx-agent-workspaces`
+ * (plural). When no explicit repo is configured, resolution now probes the
+ * LEGACY name first — if it exists WITH snapshot content, it is adopted
+ * (and cached) so the user's existing snapshots appear. A cached default
+ * with real content always wins; an empty cached default defers to the
+ * legacy probe.
  */
 
-import { HfHubClient, HF_DEFAULT_REPO_NAME, HfHubError } from "./hub-client";
+import {
+  HfHubClient,
+  HF_DEFAULT_REPO_NAME,
+  HF_LEGACY_REPO_NAME,
+  HfHubError,
+} from "./hub-client";
 
 const DEFAULT_REPO_CACHE_KEY = "onyx:hf:default-repo";
 const REPO_VERIFIED_KEY = "onyx:hf:repo-verified";
@@ -18,6 +32,32 @@ const REPO_VERIFIED_KEY = "onyx:hf:repo-verified";
 export interface ResolvedHfWorkspace {
   hf: HfHubClient;
   repoId: string;
+}
+
+/** Does this repo exist AND hold snapshot content (v1 pointer, v1
+ *  checkpoints record, or a v2 `workspaces/` tree)? Never throws — a
+ *  probe failure reads as "no content". */
+async function repoHasSnapshotContent(token: string, repoId: string): Promise<boolean> {
+  const client = new HfHubClient(token, repoId);
+  try {
+    if (!(await client.repoExists())) return false;
+  } catch {
+    return false;
+  }
+  try {
+    // v1 layout: root pointer record.
+    if (await client.getJson("pointer.json")) return true;
+  } catch {
+    /* probe */
+  }
+  try {
+    // v2 layout (deployed engine): any workspaces/ tree.
+    const tree = await client.listTree("workspaces");
+    if (tree.length > 0) return true;
+  } catch {
+    /* probe */
+  }
+  return false;
 }
 
 /**
@@ -32,37 +72,45 @@ export async function resolveHfWorkspace(userId: string): Promise<ResolvedHfWork
 
   const settings = await settingsService.get(userId);
   let repoId = (settings.hf_repo ?? "").trim();
-  if (!repoId) {
-    const cached = window.localStorage.getItem(DEFAULT_REPO_CACHE_KEY);
-    if (cached) {
-      repoId = cached;
-    } else {
-      // First use: derive the default repo from the token owner and create
-      // it (private) if it does not exist yet.
-      const me = await new HfHubClient(token, "none/none").whoami();
-      repoId = `${me.name}/${HF_DEFAULT_REPO_NAME}`;
-      const hf = new HfHubClient(token, repoId);
-      await hf.ensureRepo(HF_DEFAULT_REPO_NAME);
-      window.localStorage.setItem(DEFAULT_REPO_CACHE_KEY, repoId);
-    }
-  }
-
-  const hf = new HfHubClient(token, repoId);
-  // One-time (per repo) existence check, cached — keeps pushes fast while
-  // still failing loudly if the repo was deleted out from under us.
-  if (window.localStorage.getItem(REPO_VERIFIED_KEY) !== repoId) {
-    if (!(await hf.repoExists())) {
-      if (repoId === window.localStorage.getItem(DEFAULT_REPO_CACHE_KEY)) {
-        // The cached default was deleted — recreate it transparently.
-        await hf.ensureRepo(HF_DEFAULT_REPO_NAME);
-      } else {
+  if (repoId) {
+    const hf = new HfHubClient(token, repoId);
+    if (window.localStorage.getItem(REPO_VERIFIED_KEY) !== repoId) {
+      if (!(await hf.repoExists())) {
         throw new HfHubError(
           `Dataset repo ${repoId} does not exist — create it in Hugging Face, or clear the Workspace repo setting in Settings → API Keys.`,
         );
       }
+      window.localStorage.setItem(REPO_VERIFIED_KEY, repoId);
     }
-    window.localStorage.setItem(REPO_VERIFIED_KEY, repoId);
+    return { hf, repoId };
   }
+
+  const cached = window.localStorage.getItem(DEFAULT_REPO_CACHE_KEY);
+  if (cached && (await repoHasSnapshotContent(token, cached))) {
+    return { hf: new HfHubClient(token, cached), repoId: cached };
+  }
+
+  // Derive the owner's username (needed to build candidate repo ids).
+  const me = await new HfHubClient(token, "none/none").whoami();
+  const canonical = `${me.name}/${HF_DEFAULT_REPO_NAME}`;
+  const legacy = `${me.name}/${HF_LEGACY_REPO_NAME}`;
+
+  // LEGACY ADOPTION: the deployed engine's repo (blobs-v2 layout) wins
+  // when it carries real snapshots — the user's existing data shows up.
+  if (legacy !== cached && (await repoHasSnapshotContent(token, legacy))) {
+    window.localStorage.setItem(DEFAULT_REPO_CACHE_KEY, legacy);
+    return { hf: new HfHubClient(token, legacy), repoId: legacy };
+  }
+  if (cached && (await new HfHubClient(token, cached).repoExists())) {
+    // Cached but empty (freshly created, no snapshots yet) — keep it.
+    return { hf: new HfHubClient(token, cached), repoId: cached };
+  }
+
+  // First use: create the canonical private dataset.
+  repoId = canonical;
+  const hf = new HfHubClient(token, repoId);
+  await hf.ensureRepo(HF_DEFAULT_REPO_NAME);
+  window.localStorage.setItem(DEFAULT_REPO_CACHE_KEY, repoId);
   return { hf, repoId };
 }
 

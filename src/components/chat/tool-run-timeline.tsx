@@ -14,15 +14,18 @@ import { ToolCallCard } from "./tool-call-card";
 import {
   timelineStepFor,
   toolGroupActiveLabel,
-  toolGroupRestingLabel,
+  toolRunRestingLabel,
 } from "@/lib/agent-tool-steps";
 import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
 
 /**
  * ToolRunTimeline — ONE official assistant-ui ToolTimeline per run of
- * CONSECUTIVE tool calls (MASTER PRD Parts 2–3).
+ * CONSECUTIVE tool calls (MASTER PRD Parts 2–3), including a SINGLE-call
+ * run (user directive 2026-12-19: one tool must look exactly like the
+ * grouped ones — same verbs, same premium icons, same disclosure).
  *
- *   [ Read 2 Files · Ran 3 Commands ⌄ ]        ← collapsed, one thin line
+ *   [ Read report.md ⌄ ]                       ← single call, same anatomy
+ *   [ Read 2 Files · Ran 3 Commands ⌄ ]         ← several calls
  *   (expanded) → the official step trace (icon · verb · chip, stable ids),
  *                then every individual execution in CHRONOLOGICAL order as
  *                the SAME ToolCallCard rows the chat always used — full
@@ -35,6 +38,9 @@ import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
  *   - stats={[]} (MASTER PRD §4): the file-change statistics row is
  *     disabled; it renders nothing at all (the component's own guard).
  *   - Stable identities: every step's id IS its tool_call_id (§5).
+ *   - PREMIUM ICONS resolve by the EFFECTIVE TOOL NAME + args (never the
+ *     verb) — every step shows its real category SVG, animated only while
+ *     that execution actually runs.
  *   - streaming: native shimmer on the active label + the latest step —
  *     no additional artificial animation system.
  *   - The user's fold preference persists while the group grows (new
@@ -45,23 +51,20 @@ import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
 // ── premium icon adapters ───────────────────────────────────────────────────
 
 /**
- * Adapter cache: category+running → LucideIcon-compatible component that
- * renders the premium custom SVG (PRD1 Part D / PRD2 Part B). The official
- * ToolTimeline renders <Icon className="size-3.5">, so the adapter accepts
- * Lucide props and forwards the className. Cached per category so the
- * component identity is STABLE across renders (no remount churn), and the
- * icon animates ONLY while its execution actually runs (§8).
+ * Adapter: a LucideIcon-compatible component rendering the premium custom
+ * SVG (PRD1 Part D / PRD2 Part B) for one step. The official ToolTimeline
+ * renders <Icon className="size-3.5">, so the adapter accepts Lucide props
+ * and forwards the className. The icon animates ONLY while its execution
+ * actually runs (§8). Component identity is stabilized by the surrounding
+ * `steps` useMemo (same records → same array → same adapters), so no
+ * module-level cache is needed (a cache keyed only by name would leak one
+ * call's `args` into every other call of the same tool).
  */
-const stepIconCache = new Map<string, LucideIcon>();
-
 function premiumStepIcon(
   name: string,
   args: Record<string, unknown> | null | undefined,
   running: boolean,
 ): LucideIcon {
-  const key = `${name}|${running ? "1" : "0"}`;
-  const cached = stepIconCache.get(key);
-  if (cached) return cached;
   const Icon = (props: LucideProps) => (
     <ToolIcon
       name={name}
@@ -73,9 +76,7 @@ function premiumStepIcon(
     />
   );
   Icon.displayName = `ToolStepIcon(${name}${running ? ",running" : ""})`;
-  const typed = Icon as unknown as LucideIcon;
-  stepIconCache.set(key, typed);
-  return typed;
+  return Icon as unknown as LucideIcon;
 }
 
 // ── the virtualized detail layer ────────────────────────────────────────────
@@ -132,7 +133,8 @@ function GroupExecutionList({
 
 export interface ToolRunTimelineProps {
   /** The run's tool calls, in execution order (already deduplicated by the
-   *  parts store — replays never reach here twice). */
+   *  parts store — replays never reach here twice). ONE call is valid: it
+   *  renders as a single-step ToolTimeline (unified presentation). */
   calls: readonly ToolCall[];
   /** True while the whole assistant turn is still streaming. */
   turnLive: boolean;
@@ -170,12 +172,21 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   }, [calls]);
 
   // The official steps: stable id (tool_call_id) + verb/chip from the
-  // centralized registry + the premium per-category icon.
+  // centralized registry + the premium per-category icon resolved by the
+  // EFFECTIVE TOOL NAME (never the verb — the verb is not a tool name and
+  // would collapse every step onto the generic fallback).
   const steps: TimelineStep[] = useMemo(
     () =>
       records.map((r) => {
         const step = timelineStepFor(r.toolCall);
-        return { ...step, icon: premiumStepIcon(step.verb, undefined, false) };
+        return {
+          ...step,
+          icon: premiumStepIcon(
+            r.toolCall.name,
+            (r.toolCall.args ?? undefined) as Record<string, unknown> | undefined,
+            isLiveToolStatus(r.toolCall.status),
+          ),
+        };
       }),
     [records],
   );
@@ -188,7 +199,9 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   // and this is the last group (it may still grow).
   const streaming = groupLive || (turnLive && isLastGroup);
 
-  const restingLabel = toolGroupRestingLabel(records.map((r) => r.toolCall));
+  // ONE vocabulary for every run: a single call reads as the action itself
+  // ("Read report.md"), several aggregate ("Read 2 Files · Ran 3 Commands").
+  const restingLabel = toolRunRestingLabel(records.map((r) => r.toolCall));
   const activeLabel = toolGroupActiveLabel(records.map((r) => r.toolCall));
 
   // Approval pin: an interactive approval card must never hide behind a
