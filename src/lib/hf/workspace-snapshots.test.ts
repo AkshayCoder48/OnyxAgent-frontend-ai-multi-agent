@@ -121,13 +121,20 @@ interface FakeE2B {
   files: Map<string, string>;
   /** Set to true to simulate a client WITHOUT walkFilesHashed (fallback). */
   noHashedWalk?: boolean;
+  /** Simulated EMPTY directories (walkDirs). */
+  emptyDirs: string[];
+  /** Directories created by ensureEmptyDirs' runPython (restore side). */
+  createdDirs: string[];
 }
 
 function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
   const files = new Map(Object.entries(fs));
-  const state: FakeE2B = { failRead: new Set(), files };
+  const state: FakeE2B = { failRead: new Set(), files, emptyDirs: [], createdDirs: [] };
   return {
     ...state,
+    async walkDirs() {
+      return [...state.emptyDirs];
+    },
     async walkFiles() {
       return [...files.entries()].map(([path, content]) => ({ path, size: Buffer.byteLength(content, "utf-8") }));
     },
@@ -170,6 +177,13 @@ function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
         if (content === undefined) return { stdout: "ERR:no such file", stderr: "", exit_code: 1 };
         const buf = Buffer.from(content, "utf-8");
         return { stdout: "B64:" + buf.subarray(a, b).toString("base64"), stderr: "", exit_code: 0 };
+      }
+      // ensureEmptyDirs' generated program: record the makedirs calls.
+      const dirsMatch = /base64\.b64decode\("([^"]+)"\)/.exec(code);
+      if (dirsMatch && code.includes("makedirs")) {
+        const dirs = JSON.parse(Buffer.from(dirsMatch[1] as string, "base64").toString("utf-8")) as string[];
+        state.createdDirs.push(...dirs);
+        return { stdout: "", stderr: "", exit_code: 0 };
       }
       return { stdout: "", stderr: "", exit_code: 0 };
     },
@@ -801,5 +815,109 @@ describe("blobPathsFor", () => {
 
     const v2: SnapshotFileMeta = { path: "d", size: 5, sha256: "d".repeat(64), parts: 1 };
     expect(blobPathsFor(v2, 2, "shared_workspace")).toEqual([`workspaces/shared_workspace/blobs/${"d".repeat(2)}/${"d".repeat(64)}`]);
+  });
+});
+
+// ── ROUND 9: corrupt-blob resilience + empty-folder persistence ──────────
+
+describe("corrupt-blob resilience (round 9)", () => {
+  async function pushThree(): Promise<{ hf: FakeHfHub; snapshotId: string }> {
+    const e2b = makeE2B({ "a.txt": "aaa", "b.txt": "bbb", "c.txt": "ccc" });
+    const hf = new FakeHfHub();
+    const pushed = await pushWorkspaceSnapshot({ e2b, hf: asHf(hf), source: "ai_tool" });
+    expect(pushed.status).toBe("success");
+    return { hf, snapshotId: pushed.snapshotId as string };
+  }
+
+  function manifestOf(hf: FakeHfHub, snapshotId: string): WorkspaceManifest {
+    const raw = hf.files.get(`snapshots/${snapshotId}/manifest.json`) as string;
+    return JSON.parse(Buffer.from(raw, "base64").toString("utf-8")) as WorkspaceManifest;
+  }
+
+  /** Tamper the stored blob backing one file's content. */
+  async function corruptBlobFor(hf: FakeHfHub, manifest: WorkspaceManifest, path: string): Promise<void> {
+    const entry = manifest.files.find((f) => f.path === path) as SnapshotFileMeta;
+    const blobPath = entry.parts > 1 ? `${entry.blob}/part-0` : (entry.blob as string);
+    hf.files.set(blobPath, Buffer.from("CORRUPTED BYTES", "utf-8").toString("base64"));
+  }
+
+  it("ONE corrupt blob no longer aborts the restore — everything else IS restored (status partial)", async () => {
+    const { hf, snapshotId } = await pushThree();
+    const manifest = manifestOf(hf, snapshotId);
+    await corruptBlobFor(hf, manifest, "b.txt");
+
+    // Fresh/reset sandbox: stale a.txt, missing b/c, one extraneous file.
+    const e2b2 = makeE2B({ "a.txt": "STALE", "d.txt": "extra" });
+    const res = await retrieveWorkspaceSnapshot({ e2b: e2b2, hf: asHf(hf) });
+
+    // The user's real-world bug: one corrupt blob (.onyx/agent-state.json)
+    // aborted the ENTIRE 742-file restore every time, leaving the sandbox
+    // stale/default. Now the rest IS restored.
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("partial");
+    expect(res.filesSkipped).toEqual(["b.txt"]);
+    expect(e2b2.files.get("a.txt")).toBe("aaa");
+    expect(e2b2.files.get("c.txt")).toBe("ccc");
+    expect(e2b2.files.has("d.txt")).toBe(false); // extraneous still removed
+    expect(res.errors.some((e) => e.code === "RESTORE_PARTIAL")).toBe(true);
+    expect(res.errors.some((e) => e.code === "CHECKSUM_MISMATCH" && e.path === "b.txt")).toBe(true);
+  });
+
+  it("TOTAL download failure still aborts with nothing written", async () => {
+    const { hf, snapshotId } = await pushThree();
+    const manifest = manifestOf(hf, snapshotId);
+    await corruptBlobFor(hf, manifest, "a.txt");
+    await corruptBlobFor(hf, manifest, "b.txt");
+    await corruptBlobFor(hf, manifest, "c.txt");
+
+    const e2b2 = makeE2B({ "a.txt": "STALE" });
+    const res = await retrieveWorkspaceSnapshot({ e2b: e2b2, hf: asHf(hf) });
+    expect(res.status).toBe("error");
+    expect(res.ok).toBe(false);
+    expect(e2b2.files.get("a.txt")).toBe("STALE"); // untouched
+    expect(res.errors.some((e) => e.code === "RESTORE_ABORTED")).toBe(true);
+  });
+});
+
+describe("empty-folder persistence (round 9)", () => {
+  it("empty dirs are captured in the manifest and created on restore", async () => {
+    const e2b = makeE2B({ "a.txt": "aaa" });
+    e2b.emptyDirs.push("docs/empty", "notes");
+    const hf = new FakeHfHub();
+    const pushed = await pushWorkspaceSnapshot({ e2b, hf: asHf(hf), source: "ai_tool" });
+    expect(pushed.status).toBe("success");
+
+    const raw = hf.files.get(`snapshots/${pushed.snapshotId}/manifest.json`) as string;
+    const manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf-8")) as WorkspaceManifest;
+    expect(manifest.dirs).toEqual(["docs/empty", "notes"]);
+
+    const e2b2 = makeE2B({ "x.txt": "stale" });
+    const res = await retrieveWorkspaceSnapshot({ e2b: e2b2, hf: asHf(hf) });
+    expect(res.status).toBe("success");
+    expect(e2b2.createdDirs).toEqual(["docs/empty", "notes"]);
+  });
+
+  it("an up-to-date workspace still gets its empty dirs (reset sandbox reused files)", async () => {
+    const e2b = makeE2B({ "a.txt": "aaa" });
+    e2b.emptyDirs.push("keep");
+    const hf = new FakeHfHub();
+    await pushWorkspaceSnapshot({ e2b, hf: asHf(hf), source: "ai_tool" });
+
+    const e2b2 = makeE2B({ "a.txt": "aaa" }); // identical content
+    const res = await retrieveWorkspaceSnapshot({ e2b: e2b2, hf: asHf(hf) });
+    expect(res.status).toBe("already_up_to_date");
+    expect(e2b2.createdDirs).toEqual(["keep"]);
+  });
+
+  it("a NEW empty dir is a real change — not 'already_up_to_date'", async () => {
+    const e2b = makeE2B({ "a.txt": "aaa" });
+    const hf = new FakeHfHub();
+    const r1 = await pushWorkspaceSnapshot({ e2b, hf: asHf(hf), source: "ai_tool" });
+    expect(r1.status).toBe("success");
+
+    e2b.emptyDirs.push("brand/new-dir");
+    const r2 = await pushWorkspaceSnapshot({ e2b, hf: asHf(hf), source: "ai_tool" });
+    expect(r2.status).toBe("success"); // NOT already_up_to_date
+    expect(r2.snapshotId).not.toBe(r1.snapshotId);
   });
 });

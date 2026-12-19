@@ -84,6 +84,11 @@ export interface WorkspaceFsClient {
    *  hash list crosses the wire). Optional: the engine falls back to the
    *  browser read+hash path when the action is unavailable. */
   walkFilesHashed?(): Promise<Array<{ path: string; size: number; sha256: string }>>;
+  /** EMPTY directories only (workspace-relative), for manifest capture —
+   *  non-empty dirs are implied by their files. Optional transport: when
+   *  absent, manifests keep file-only semantics (empty folders lost, as
+   *  before). See manifest.dirs. */
+  walkDirs?(): Promise<string[]>;
   readFilesBatch(
     paths: string[],
   ): Promise<{
@@ -148,6 +153,11 @@ export interface WorkspaceManifest {
   parentSnapshotId?: string;
   /** Paths present in the parent but deleted since (deletion records). */
   deleted?: string[];
+  /** EMPTY directories preserved by this snapshot (2026-12-19 user report:
+   *  empty folders vanished on restore — a manifest is a file list, so a
+   *  folder with no files had nothing to restore from). Paths are
+   *  workspace-relative; non-empty dirs are implied by their files. */
+  dirs?: string[];
   /** Session that produced this snapshot (background/foreground jobs). */
   sessionId?: string;
 }
@@ -274,7 +284,11 @@ export interface RetrieveMetrics {
 
 export interface HfRetrieveResult {
   ok: boolean;
-  status: "success" | "already_up_to_date" | "error" | "not_configured";
+  /** "partial" — restore completed EXCEPT files whose stored blobs are
+   *  corrupt/unreadable (listed in filesSkipped); everything else was
+   *  restored. The workspace is usable; a later push re-uploads clean
+   *  copies of the skipped files. */
+  status: "success" | "already_up_to_date" | "partial" | "error" | "not_configured";
   tool: "retrieve_workspace";
   snapshotId?: string;
   generation?: number;
@@ -283,6 +297,8 @@ export interface HfRetrieveResult {
   filesDownloaded: number;
   filesDeleted: number;
   filesVerified: number;
+  /** Paths NOT restored because their stored blob failed verification. */
+  filesSkipped?: string[];
   metrics: Partial<RetrieveMetrics>;
   durationMs: number;
   errors: SyncErrorEntry[];
@@ -581,16 +597,16 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
 
 /** Exponential backoff retry for a single idempotent operation (a blob
  *  commit). Transient Hub hiccups (429/5xx/network races between
- *  concurrent commits) must never restart the whole push. */
-async function withRetry(
-  fn: () => Promise<void>,
+ *  concurrent commits) must never restart the whole push. Generic so it
+ *  can also retry VALUE-returning calls (downloadFileBytes). */
+async function withRetry<T>(
+  fn: () => Promise<T>,
   opts: { attempts: number; baseMs: number; onRetry?: () => void },
-): Promise<void> {
+): Promise<T> {
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < opts.attempts; attempt++) {
     try {
-      await fn();
-      return;
+      return await fn();
     } catch (e) {
       lastErr = e;
       if (attempt < opts.attempts - 1) {
@@ -1016,6 +1032,25 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     totalBytes += f.size;
   }
   metrics.filesSkipped = base.skippedFiles.length;
+
+  // EMPTY-DIRECTORY CAPTURE (2026-12-19 user report: empty folders were not
+  // saved — manifests are file lists, so a folder with no files vanished on
+  // restore). walkDirs (optional transport) lists every EMPTY directory;
+  // non-empty dirs are implied by their files.
+  let emptyDirs: string[] = [];
+  if (typeof e2b.walkDirs === "function") {
+    try {
+      emptyDirs = [
+        ...new Set(
+          (await e2b.walkDirs())
+            .map((d) => d.replace(/^\/+/, ""))
+            .filter((d) => d && !isExcludedPath(d)),
+        ),
+      ].sort();
+    } catch {
+      /* transport without dir listing — file-only semantics, as before */
+    }
+  }
   if (totalBytes > MAX_TOTAL_BYTES) {
     return fail(
       "error",
@@ -1175,8 +1210,16 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     );
   }
 
-  // ── 7. No-op push: nothing changed → no duplicate snapshot.
-  if (changedEntries.length === 0 && inherited === 0 && deletedPaths.length === 0 && pointer) {
+  // ── 7. No-op push: nothing changed → no duplicate snapshot. Empty-dir
+  //       changes count as REAL changes (a folder created empty must not
+  //       be dropped by an "unchanged" shortcut).
+  if (
+    changedEntries.length === 0 &&
+    inherited === 0 &&
+    deletedPaths.length === 0 &&
+    pointer &&
+    (parentManifest?.dirs ?? []).join("\n") === emptyDirs.join("\n")
+  ) {
     base.ok = true;
     base.status = "already_up_to_date";
     base.snapshotId = pointer.snapshotId;
@@ -1204,7 +1247,8 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       .sort((a, b) => (a.path < b.path ? -1 : 1))
       .map((f) => `${f.path}\0${f.sha256}`)
       .join("\n") +
-    `\ndel\n${[...deletedPaths].sort().join("\n")}`;
+    `\ndel\n${[...deletedPaths].sort().join("\n")}` +
+    `\ndirs\n${emptyDirs.join("\n")}`;
   const idempotencyKey = await sha256Hex(new TextEncoder().encode(keySource));
   const snapshotId = `snap_g${generation}_${idempotencyKey.slice(0, 10)}`;
   if (pointer?.snapshotId === snapshotId) {
@@ -1319,6 +1363,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     idempotencyKey,
     parentSnapshotId: parentManifest?.snapshotId,
     deleted: deletedPaths.length ? deletedPaths : undefined,
+    dirs: emptyDirs.length ? emptyDirs : undefined,
     sessionId: opts.sessionId,
     files: newEntries.sort((a, b) => (a.path < b.path ? -1 : 1)),
     totalFiles: newEntries.length,
@@ -1696,6 +1741,24 @@ async function downloadFileBytes(
   return out;
 }
 
+/** Create the manifest's (empty) directories — idempotent, best-effort:
+ *  empty dirs carry no content, so a failure here NEVER fails a restore.
+ *  One runPython call (base64-JSON list) — no per-dir round trips. */
+async function ensureEmptyDirs(e2b: WorkspaceFsClient, dirs: string[] | undefined): Promise<void> {
+  if (!dirs?.length) return;
+  try {
+    const b64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(dirs)));
+    await e2b.runPython(
+      `import os, json, base64\n` +
+        `for d in json.loads(base64.b64decode("${b64}")):\n` +
+        `    os.makedirs(os.path.join("/home/user", d), exist_ok=True)\n`,
+      { timeout: 60_000 },
+    );
+  } catch {
+    /* best-effort — empty dirs are metadata, not file content */
+  }
+}
+
 export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): Promise<HfRetrieveResult> {
   const t0 = Date.now();
   const { e2b, hf, onStage, signal } = opts;
@@ -1807,6 +1870,9 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
     (p) => !manifestByPath.has(p) && !isExcludedPath(p),
   );
   if (toDownload.length === 0 && extraneous.length === 0) {
+    // Even an up-to-date workspace may be missing its EMPTY dirs (a reset
+    // sandbox recreated the files via reuse but not the empty folders).
+    await ensureEmptyDirs(e2b, manifest.dirs);
     base.ok = true;
     base.status = "already_up_to_date";
     base.filesVerified = reuseCandidates.length;
@@ -1827,7 +1893,12 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   await pool(toDownload, DOWNLOAD_CONCURRENCY, async (f) => {
     if (signal?.aborted) return;
     try {
-      const bytes = await downloadFileBytes(hf, f, resolved!.layout, resolved!.workspaceKey);
+      // One retry absorbs transient CDN/network hiccups before a blob is
+      // declared corrupt.
+      const bytes = await withRetry(
+        () => downloadFileBytes(hf, f, resolved!.layout, resolved!.workspaceKey),
+        { attempts: 2, baseMs: 500 },
+      );
       verifiedDownloads.set(f.path, bytes);
       downloadedBytes += bytes.length;
     } catch (e) {
@@ -1840,11 +1911,33 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   metrics.downloadMs = Date.now() - mDl;
   metrics.downloadedBytes = downloadedBytes;
   base.filesDownloaded = verifiedDownloads.size;
-  if (downloadErrors.length > 0) {
+
+  // CORRUPT-BLOB RESILIENCE (user report 2026-12-19: ONE unreadable blob —
+  // CHECKSUM_MISMATCH on .onyx/agent-state.json — aborted the ENTIRE
+  // 742-file restore EVERY attempt, leaving the workspace stale/default
+  // and the AI reading the old sandbox files instead of the snapshot).
+  // New semantics: a blob that still fails after retry is SKIPPED and
+  // every OTHER file IS restored — status "partial" + filesSkipped lists
+  // exactly what was left behind (with its pre-restore local copy, if
+  // any). Only a TOTAL download failure still aborts with nothing written.
+  const skippedPaths = toDownload
+    .filter((f) => !verifiedDownloads.has(f.path))
+    .map((f) => f.path);
+  base.filesSkipped = skippedPaths;
+  if (downloadErrors.length > 0 && verifiedDownloads.size > 0) {
+    base.errors.push(...downloadErrors);
+    base.errors.push({
+      code: "RESTORE_PARTIAL",
+      message:
+        `${skippedPaths.length} file(s) skipped — their stored blobs are corrupt/unreadable: ` +
+        `${skippedPaths.slice(0, 5).join(", ")}${skippedPaths.length > 5 ? "…" : ""}. ` +
+        `Everything else WAS restored and the workspace IS usable; a later push re-uploads clean copies of the skipped files.`,
+    });
+  } else if (downloadErrors.length > 0) {
     base.errors.push(...downloadErrors);
     base.errors.push({
       code: "RESTORE_ABORTED",
-      message: `${downloadErrors.length} file(s) failed hash verification — NOTHING was written to the workspace (integrity gate). The existing workspace is untouched.`,
+      message: `${downloadErrors.length} file(s) failed hash verification and NOTHING could be verified — nothing was written to the workspace (integrity gate). The existing workspace is untouched.`,
     });
     base.durationMs = Date.now() - t0;
     return base;
@@ -1931,16 +2024,18 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   } catch (e) {
     return fail("VERIFY_FAILED", e instanceof Error ? e.message : "post-restore walk failed");
   }
+  const skippedSet = new Set(skippedPaths);
   for (const f of manifest.files) {
+    if (skippedSet.has(f.path)) continue; // known-skipped (corrupt blob) — not a restore hole
     if (afterMap.get(f.path) === f.size) verified++;
     else missing.push(f.path);
   }
   base.filesVerified = verified;
-  if (verified < manifest.files.length) {
+  if (verified + skippedSet.size < manifest.files.length) {
     base.status = "error";
     base.errors.push({
       code: "RESTORE_INCOMPLETE",
-      message: `${missing.length} file(s) not confirmed present after restore (${writeErrors} write call(s) reported errors)${missing.length <= 5 ? `: ${missing.join(", ")}` : ""} — NOTHING was deleted; re-run retrieve_workspace to finish (it reuses everything already correct).`,
+      message: `${missing.length} file(s) not confirmed present after restore (${writeErrors} write call(s) reported errors)${missing.length <= 5 ? `: ${missing.join(", ")}` : ""} — NOTHING was deleted; re-run retrieve_workspace (git_pull) to finish (it reuses everything already correct).`,
     });
     base.durationMs = Date.now() - t0;
     return base;
@@ -1949,6 +2044,10 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   // Writes are all confirmed — drop the transient write warnings from the
   // final error list (they were resolved by verification).
   base.errors = base.errors.filter((e) => e.code !== "RESTORE_WRITE_WARNING");
+
+  // 5b. Restore the snapshot's EMPTY directories (after files — parents
+  //     of empty dirs may just have been created by the file writes).
+  await ensureEmptyDirs(e2b, manifest.dirs);
 
   // 6. Delete extraneous syncable files (replace semantics, PRD §4.4) —
   //    only now that every manifest file is verified present.
@@ -1962,10 +2061,13 @@ export async function retrieveWorkspaceSnapshot(opts: RetrieveSnapshotOptions): 
   }
 
   base.ok = true;
-  base.status = "success";
+  base.status = skippedPaths.length > 0 ? "partial" : "success";
   metrics.totalMs = Date.now() - t0;
   base.durationMs = Date.now() - t0;
-  stage("done", `Workspace restored from ${manifest.snapshotId} (${verifiedDownloads.size} downloaded, ${reused} reused)`);
+  stage(
+    "done",
+    `Workspace restored from ${manifest.snapshotId} (${verifiedDownloads.size} downloaded, ${reused} reused${skippedPaths.length > 0 ? `, ${skippedPaths.length} skipped (corrupt blob)` : ""})`,
+  );
   return base;
 }
 

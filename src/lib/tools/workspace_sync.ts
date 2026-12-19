@@ -35,6 +35,7 @@ import {
   type StageEvent,
 } from "@/lib/hf/workspace-snapshots";
 import { resolveHfWorkspace, stampHfLastPushed } from "@/lib/hf/workspace-creds";
+import { isExcludedPath } from "@/lib/onyxbase/ignore";
 import { finalizeWorkspaceCheckpoint, markPersistedClean } from "@/lib/hf/auto-persist";
 
 // ---------------------------------------------------------------------------
@@ -175,6 +176,68 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
 );
 
 // ---------------------------------------------------------------------------
+// LOCAL WORKSPACE STATE — the "is this an empty / default / reset sandbox?"
+// intelligence (user directive 2026-12-19): when a sandbox resets, its files
+// are the DEFAULT bootstrap set, not the user's work — the model must see
+// that clearly and RESTORE from a snapshot instead of rebuilding from
+// scratch (which loses everything the snapshots hold).
+// ---------------------------------------------------------------------------
+
+/** Sandbox bootstrap/system files — present on a FRESH default sandbox,
+ *  never evidence of the user's actual work. */
+const SYSTEM_FILE_RE =
+  /^(?:\.onyx\/|headless_runner\.py|agent_status\.json|chat_history\.json|background\.log|todos\.json|cron_output\.log|\.gitkeep$|\.env$)/;
+
+export type LocalWorkspaceState = "empty" | "default" | "has_work";
+
+/** Classify the local sandbox: "empty" = no syncable files at all,
+ *  "default" = only bootstrap/system files (a fresh or RESET sandbox),
+ *  "has_work" = real user content present. */
+export function classifyWorkspaceState(paths: string[]): LocalWorkspaceState {
+  const syncable = paths
+    .map((p) => p.replace(/^\/+/, ""))
+    .filter((p) => p && !isExcludedPath(p));
+  if (syncable.length === 0) return "empty";
+  if (syncable.length <= 20 && syncable.every((p) => SYSTEM_FILE_RE.test(p))) {
+    return "default";
+  }
+  return "has_work";
+}
+
+/** ---------------------------------------------------------------------------
+ * git_commit / git_pull — GitHub-style aliases (user directive 2026-12-19:
+ * "change this system name to GitHub like things"). A snapshot IS a commit;
+ * the active snapshot is the default branch; generation is the commit number.
+ * Both aliases run the SAME handlers as push_workspace / retrieve_workspace
+ * so behavior, results and tests stay identical.
+ * -------------------------------------------------------------------------*/
+
+registerTool(
+  "git_commit",
+  `git_commit — commit + push the workspace (GitHub-style alias of push_workspace). Creates a verified, immutable snapshot (a "commit") of the COMPLETE current workspace and makes it the active checkpoint ("default branch") in the user's Hugging Face repo (private dataset).
+
+OPTIONAL TOOL — the workspace auto-saves when a run completes/stops/fails; commit only when the user asks, at major milestones, or before risky operations. An unchanged commit returns status "already_up_to_date" (no duplicate). Wait for the structured result and report its real numbers; never claim you committed without it.`,
+  {
+    type: "object",
+    properties: {
+      force: {
+        type: "boolean",
+        description: "Commit even when the sandbox is empty while the cloud still holds files. ONLY with the user's explicit confirmation.",
+        default: false,
+      },
+      reason: { type: "string", description: "Commit message — why this checkpoint is being made (stored in its metadata)." },
+    },
+    additionalProperties: false,
+  },
+  async (args: { force?: boolean; reason?: string }, ctx) => {
+    const { executeToolByName } = await import("./registry");
+    return executeToolByName("push_workspace", args, ctx);
+  },
+  false,
+  "workspace",
+);
+
+// ---------------------------------------------------------------------------
 // retrieve_workspace — decision-first snapshot intelligence + recovery
 // ---------------------------------------------------------------------------
 // The AI can INSPECT before it restores (user directive 2026-12-19): with no
@@ -244,10 +307,38 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
       const { listCheckpoints } = await import("@/lib/hf/workspace-snapshots");
       try {
         const { rows, pointer } = await listCheckpoints(hf);
+        // LOCAL WORKSPACE STATE (best-effort, user directive 2026-12-19):
+        // classify the sandbox so the model KNOWS when it is looking at an
+        // empty / default / RESET sandbox — and restores from a snapshot
+        // instead of rebuilding the user's work from scratch.
+        let localState: LocalWorkspaceState | "unknown" = "unknown";
+        let localFiles: number | null = null;
+        try {
+          const sbx = await chatSandboxForCtx(ctx);
+          if (sbx) {
+            const paths = (await sbx.client.walkFiles()).map((f) => f.path);
+            localFiles = paths.length;
+            localState = classifyWorkspaceState(paths);
+          }
+        } catch {
+          /* no sandbox attached — stays "unknown" */
+        }
+        const resetLike =
+          (localState === "empty" || localState === "default") && (pointer?.totalFiles ?? 0) > 0;
         return {
           ok: true, status: "success", tool: "retrieve_workspace", action: "list",
           activeSnapshotId: pointer?.snapshotId ?? null,
           generation: pointer?.generation ?? null,
+          workspace: {
+            localState,
+            localFiles,
+            snapshotFiles: pointer?.totalFiles ?? null,
+            guidance: resetLike
+              ? `The local sandbox looks ${localState === "empty" ? "EMPTY" : "DEFAULT/reset"} (${localFiles ?? 0} file(s)) while the cloud holds ${pointer?.totalFiles} file(s) — the sandbox was RESET. RESTORE (action: "restore", or git_pull) instead of rebuilding work from scratch.`
+              : localState === "has_work"
+                ? "Local workspace has real content — compare before restoring; restoring replaces extraneous files."
+                : undefined,
+          },
           snapshots: rows
             .filter((r) => r.kind === "snapshot")
             .map((r) => ({
@@ -255,8 +346,9 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
               files: r.totalFiles, bytes: r.totalBytes, source: r.source,
               active: r.active, protected: !!r.protected,
             })),
-          guidance:
-            "Decide BEFORE restoring: pick a snapshot by id (or restore the active one), or use browse/read_file to inspect a snapshot's contents first. When multiple recent snapshots exist and the choice matters, ask the user which to restore.",
+          guidance: resetLike
+            ? "The sandbox was RESET — restore the snapshot (action: 'restore') BEFORE doing any work, or your rebuild will lose the snapshot's content."
+            : "Decide BEFORE restoring: pick a snapshot by id (or restore the active one), or use browse/read_file to inspect a snapshot's contents first. When multiple recent snapshots exist and the choice matters, ask the user which to restore.",
           durationMs: 0, errors: [],
         };
       } catch (e) {
@@ -414,6 +506,39 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
       markPersistedClean();
     }
     return result;
+  },
+  false,
+  "workspace",
+);
+
+registerTool(
+  "git_pull",
+  `git_pull — inspect and restore the workspace's snapshots (GitHub-style alias of retrieve_workspace).
+
+DECIDE FIRST: no arguments LISTS every commit/snapshot (id, generation, date, files, size, active flag) plus the local workspace state — if the sandbox reports "empty" or "default" (a reset sandbox), restore instead of rebuilding work from scratch.
+- action list (default) — every commit + the active one (git log).
+- action browse — a snapshot's file tree at a path (git ls-tree).
+- action read_file — one file's content from a snapshot (git show).
+- action blobs — the content-addressed blob inventory.
+- action restore — restore the latest active snapshot (git pull) or a specific snapshot_id (git checkout). Incremental, hash-verified; one corrupt blob no longer aborts the restore — everything else is restored and the corrupt file is listed in filesSkipped.
+
+Use it whenever the workspace looks empty/stale/reset, files are missing, or the user asks to pull/restore their work.`,
+  {
+    type: "object",
+    properties: {
+      action: {
+        type: "string",
+        enum: ["list", "restore", "browse", "read_file", "blobs"],
+        description: "What to do. Omit (or 'list') to list commits and decide first.",
+      },
+      snapshot_id: { type: "string", description: "Target snapshot id (from list). Defaults to the active snapshot." },
+      path: { type: "string", description: "Path for browse (directory) or read_file (file), workspace-relative." },
+    },
+    additionalProperties: true,
+  },
+  async (args: Record<string, unknown>, ctx) => {
+    const { executeToolByName } = await import("./registry");
+    return executeToolByName("retrieve_workspace", args, ctx);
   },
   false,
   "workspace",

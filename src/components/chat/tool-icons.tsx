@@ -167,8 +167,10 @@ export function resolveToolIconCategory(
 
     // ── Workspace persistence ─────────────────────────────────────────
     case "push_workspace":
+    case "git_commit":
       return "workspace_push";
     case "retrieve_workspace":
+    case "git_pull":
       return "workspace_retrieve";
     case "analyze_workspace":
       return "checkpoint";

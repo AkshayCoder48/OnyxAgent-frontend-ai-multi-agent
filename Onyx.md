@@ -21,7 +21,7 @@ Before starting ANY task, call `analyze_workspace` — it returns the file tree,
 
 ---
 
-## Tool Compendium (74 tools)
+## Tool Compendium (70 tools)
 
 > This compendium is the source for the TOOL DIGEST injected into every
 > system prompt (`scripts/gen-onyx-md.ts` derives it automatically). Keep
@@ -72,16 +72,12 @@ Before starting ANY task, call `analyze_workspace` — it returns the file tree,
 | **video_tools** | Video processing utilities (trim, convert, extract audio). |
 | **image_tools** | Image processing utilities (resize, convert, filters). |
 | **control_scheduled_task** | Create/manage the sandbox's scheduled (cron) tasks. |
-| **delete** | Granular action of its umbrella tool (see the umbrella row). |
-| **list** | Granular action of its umbrella tool (see the umbrella row). |
-| **pin** | Granular action of its umbrella tool (see the umbrella row). |
-| **save** | Granular action of its umbrella tool (see the umbrella row). |
-| **search** | Granular action of its umbrella tool (see the umbrella row). |
-| **update** | Granular action of its umbrella tool (see the umbrella row). |
 | **video_search** | Granular action of its umbrella tool (see the umbrella row). |
 | **composio_upload_file** | Upload a file through a connected Composio integration. |
-| **push_workspace** | OPTIONAL explicit checkpoint of the complete workspace to the user's Hugging Face repo (private dataset, verified blobs + atomic activation). The execution lifecycle ALREADY auto-saves on completion/stop/interruption — call this only when the user explicitly asks, at major milestones, or before risky operations. An unchanged push returns "already_up_to_date" (no duplicate snapshot). Always wait for the structured result and report its real numbers. |
-| **retrieve_workspace** | Decision-first snapshot intelligence + recovery (Hugging Face): no args LISTS every snapshot so you choose before restoring; `browse` a snapshot's file tree, `read_file` from a snapshot (hash-verified), `blobs` for the stored blob inventory, `restore` the latest or a specific snapshot_id. Incremental + hash-gated; never claim success without the structured result. |
+| **push_workspace** | Commit + push the complete workspace to the user's Hugging Face repo (private dataset — GitHub-style: a snapshot IS a commit, verified blobs + atomic activation, the active snapshot is the default branch). OPTIONAL explicit checkpoint: the execution lifecycle ALREADY auto-saves on completion/stop/interruption — call it only when the user explicitly asks, at major milestones, or before risky operations. An unchanged commit returns "already_up_to_date" (no duplicate). Always wait for the structured result and report its real numbers. |
+| **git_commit** | GitHub-style alias of push_workspace — same handler, same result. Commit + push the workspace in one step (verified, atomic, content-addressed). |
+| **retrieve_workspace** | Snapshot intelligence + recovery (Hugging Face): no args LISTS every commit/snapshot PLUS the local workspace state — if the sandbox reports "empty" or "default" (a RESET sandbox), RESTORE instead of rebuilding. `browse` a snapshot's file tree, `read_file` from a snapshot (hash-verified), `blobs` for the stored blob inventory, `restore` the latest or a specific snapshot_id. Incremental + hash-gated; one corrupt blob no longer aborts the restore — everything else IS restored and the corrupt file is listed in filesSkipped. Never claim success without the structured result. |
+| **git_pull** | GitHub-style alias of retrieve_workspace — same handler, same actions: list (git log), browse (ls-tree), read_file (git show), restore (git pull / git checkout a snapshot_id). Use it whenever the workspace looks empty/stale/reset or the user asks to pull their work. |
 
 ### Code execution
 
@@ -167,6 +163,10 @@ When the user connects Composio (Settings → Integrations), you can use externa
 - \>200 lines → incremental: `verify_path` (dirs + empty file) → `create_file_chunk` (mode `"create"`, chunk_index 0, 2–4 KB / 50–200 lines) → `create_file_chunk` (mode `"append"`, increasing indexes) → `read_file_section` to verify. Split on structural boundaries (functions, classes, components) — never mid-JSON/mid-function/mid-JSX. Never regenerate written chunks; retry only the failed one.
 
 **Error recovery:** missing dir → `verify_path` auto-creates; failed write → retry that chunk only; all writes fail → park content in `./useless/` (never discard).
+
+**Workspace reset recovery (CRITICAL):** sandboxes reset — when yours does, the files you see are the DEFAULT bootstrap set, not the user's work. Signals: `retrieve_workspace`/`git_pull` list reports workspace.localState "empty" or "default" while the cloud holds snapshots; or you find none of the project's files. Then: CALL `git_pull` (list → restore) and CONTINUE from the restored work — NEVER rebuild the project from scratch (a rebuild silently discards everything the snapshots hold). Corrupt-blob restores return status "partial" with filesSkipped — the workspace IS usable; continue and note what was skipped.
+
+**Work report (WORKREPORT.md):** maintain `/home/user/WORKREPORT.md` — the running report of EVERYTHING: a "## Completed" section (what was done, with dates), a "## To Do" section (user-requested tasks not yet finished) and a "## Future" section (suggested next steps / open ideas). Update it at the END of every significant task (edit_file) — move finished items to Completed, add every task the user requested, keep Future current. It rides in every snapshot (so it survives resets — after a git_pull restore it is right there) and the app injects its latest content into your context each turn as REFERENCE, not new instructions. After restoring a reset workspace, read it first to re-orient. This report is also what the user reads to see the full state of their work — keep it truthful and specific, never claim work that was not verified.
 
 **Tool calling rules:** always function-calling (never ReAct "Thought:/Action:" text); parallelize independent calls; chain when output feeds input. Tool names are EXACT — never dotted and never invented (`media_generation.operation` is NOT a tool): multi-function tools take ONE name with the subtool as the `action`/`operation` ARGUMENT. If a tool result reports an unknown name, read its `did_you_mean` + `how_to_call` correction and re-issue with the exact real tool — never keep guessing names or predicting tool definitions.
 

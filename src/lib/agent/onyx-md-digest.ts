@@ -8,8 +8,8 @@
 // know their complete tool surface, and the availability rules make
 // "I don't have that tool" claims about registered tools a prompt violation.
 //
-// UMBRELLA CONSOLIDATION: the surface is 32 tools — 12 action-based
-// umbrella tools + 20 standalone keepers. Each umbrella takes ONE
+// UMBRELLA CONSOLIDATION: the surface is 28 tools — 12 action-based
+// umbrella tools + 16 standalone keepers. Each umbrella takes ONE
 // required `action` argument whose value is the exact granular operation
 // name. The granular tools remain REGISTERED + callable (umbrella dispatch,
 // legacy calls) but are hidden from the model-visible list. The generator
@@ -24,7 +24,7 @@
 // UMBRELLAS map + src/lib/agent/tool-umbrella.ts, then re-run the generator.
 
 /** Must start with this heading — injection sites use it as the idempotency marker. */
-export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (32 total)
+export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (28 total)
 
 Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final word on what is callable THIS turn.
 
@@ -53,14 +53,10 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - video_tools — Video processing utilities (trim, convert, extract audio).
 - image_tools — Image processing utilities (resize, convert, filters).
 - control_scheduled_task — Create/manage the sandbox's scheduled (cron) tasks.
-- delete — Granular action of its umbrella tool (see the umbrella row).
-- list — Granular action of its umbrella tool (see the umbrella row).
-- pin — Granular action of its umbrella tool (see the umbrella row).
-- save — Granular action of its umbrella tool (see the umbrella row).
-- search — Granular action of its umbrella tool (see the umbrella row).
-- update — Granular action of its umbrella tool (see the umbrella row).
-- push_workspace — OPTIONAL explicit checkpoint of the complete workspace to the user's Hugging Face repo (private dataset, verified blobs + atomic activation). The execution lifecycle ALREADY…
-- retrieve_workspace — Decision-first snapshot intelligence + recovery (Hugging Face): no args LISTS every snapshot so you choose before restoring; browse a snapshot's file tree, read_file from a…
+- push_workspace — Commit + push the complete workspace to the user's Hugging Face repo (private dataset — GitHub-style: a snapshot IS a commit, verified blobs + atomic activation, the active…
+- git_commit — GitHub-style alias of push_workspace — same handler, same result. Commit + push the workspace in one step (verified, atomic, content-addressed).
+- retrieve_workspace — Snapshot intelligence + recovery (Hugging Face): no args LISTS every commit/snapshot PLUS the local workspace state — if the sandbox reports "empty" or "default" (a RESET…
+- git_pull — GitHub-style alias of retrieve_workspace — same handler, same actions: list (git log), browse (ls-tree), read_file (git show), restore (git pull / git checkout a snapshot_id). Use…
 - ask_user — When the user says "ask me …", "quiz me" or wants ANY questions (MCQ, survey, checklist), ALWAYS call ask_user and GENERATE the questions yourself — never as plain text. Supply…
 - current_datetime — Current UTC date/time in ISO 8601 — whenever time matters.
 
@@ -70,7 +66,7 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - Be honest BOTH ways: never deny a tool you have; never claim or call a tool that is absent from your definitions this turn.
 - Detailed usage, execution policies and the full GenUI reference: \`/home/user/Onyx.md\` — read it (the files umbrella's read_file action) when you need more than this digest.`;
 
-/** Every model-visible tool name: the 12 umbrellas + 20 keepers
+/** Every model-visible tool name: the 12 umbrellas + 16 keepers
  * (digest ⇄ registry parity is test-enforced against listTools() — hidden
  * granular tools are excluded by design). */
-export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","manage_skill","manage_mcp","workflow","list_skill","local_ocr","video_to_frames","video_tools","image_tools","control_scheduled_task","delete","list","pin","save","search","update","push_workspace","retrieve_workspace","ask_user","current_datetime"];
+export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","manage_skill","manage_mcp","workflow","list_skill","local_ocr","video_to_frames","video_tools","image_tools","control_scheduled_task","push_workspace","git_commit","retrieve_workspace","git_pull","ask_user","current_datetime"];

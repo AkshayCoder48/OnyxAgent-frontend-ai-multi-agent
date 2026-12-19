@@ -65,8 +65,9 @@ const CLAIM_VERBS: Record<string, ClaimCategory[]> = {
   ran: ["command"], executed: ["command"], built: ["command"], compiled: ["command"], packaged: ["command"], zipped: ["command"], archived: ["command"],
   tested: ["browser", "http"],
   uploaded: ["upload"], published: ["upload"],
-  pushed: ["workspace_push"],
+  pushed: ["workspace_push"], committed: ["workspace_push"],
   retrieved: ["workspace_retrieve"], restored: ["workspace_retrieve"],
+  pulled: ["workspace_retrieve"],
   deployed: ["deployment"],
 };
 
@@ -115,8 +116,8 @@ export function familyOf(toolName: string): ClaimCategory | null {
   if (/browser|navigate|click_|screenshot|web_vision/.test(n)) return "browser";
   if (/web_fetch|fetch_url|http_|api_test/.test(n)) return "http";
   if (/upload/.test(n)) return "upload";
-  if (/push_workspace|workspace_push|publish/.test(n)) return "workspace_push";
-  if (/retrieve_workspace|workspace_retrieve|workspace_restore/.test(n)) return "workspace_retrieve";
+  if (/push_workspace|workspace_push|publish|^git_commit$|^git_push$/.test(n)) return "workspace_push";
+  if (/retrieve_workspace|workspace_retrieve|workspace_restore|^git_pull$|^git_checkout$/.test(n)) return "workspace_retrieve";
   if (/deploy/.test(n)) return "deployment";
   if (/(^|_)(read|inspect|verify_path)/.test(n)) return "read";
   if (/(^|_)(write|create|edit|delete|remove|apply_patch|save)/.test(n)) return "write";
@@ -149,7 +150,7 @@ function stripCode(text: string): string {
 
 /** First-person past-tense claim: "I uploaded", "we have already tested". */
 const ACTIVE_CLAIM_RE =
-  /\b(?:i|we)\s+(?:have\s+|'ve\s+|already\s+)*(inspected|read|checked|reviewed|examined|found|created|wrote|edited|updated|modified|fixed|deleted|removed|saved|ran|executed|built|compiled|packaged|zipped|archived|tested|uploaded|published|pushed|retrieved|restored|deployed)\b/i;
+  /\b(?:i|we)\s+(?:have\s+|'ve\s+|already\s+)*(inspected|read|checked|reviewed|examined|found|created|wrote|edited|updated|modified|fixed|deleted|removed|saved|ran|executed|built|compiled|packaged|zipped|archived|tested|uploaded|published|pushed|committed|retrieved|restored|pulled|deployed)\b/i;
 
 /** Passive completion: "the archive was uploaded successfully". */
 const PASSIVE_CLAIM_RE =

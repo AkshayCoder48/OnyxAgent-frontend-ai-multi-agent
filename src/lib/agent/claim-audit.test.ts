@@ -181,3 +181,31 @@ describe("claim-audit v2 — the fake push report (user round 8)", () => {
     expect(ids.size).toBe(3);
   });
 });
+
+// ── round 9 — GitHub-style alias tools map to the same audit families ─────
+describe("git alias families (round 9)", () => {
+  it("git_commit / git_push are workspace_push; git_pull / git_checkout are workspace_retrieve", () => {
+    expect(familyOf("git_commit")).toBe("workspace_push");
+    expect(familyOf("git_push")).toBe("workspace_push");
+    expect(familyOf("git_pull")).toBe("workspace_retrieve");
+    expect(familyOf("git_checkout")).toBe("workspace_retrieve");
+  });
+
+  it("'I committed the workspace' audits against a real git_commit execution", () => {
+    const ok = auditExecutionClaims("I committed the workspace.", [
+      { name: "git_commit", status: "completed" },
+    ]);
+    expect(ok.unsupported).toHaveLength(0);
+    const fake = auditExecutionClaims("I committed the workspace.", []);
+    expect(fake.unsupported.map((u) => u.category)).toContain("workspace_push");
+  });
+
+  it("'I pulled the snapshot' audits against a real git_pull execution", () => {
+    const ok = auditExecutionClaims("I pulled the workspace from the snapshot.", [
+      { name: "git_pull", status: "completed" },
+    ]);
+    expect(ok.unsupported).toHaveLength(0);
+    const fake = auditExecutionClaims("I pulled the workspace from the snapshot.", []);
+    expect(fake.unsupported.map((u) => u.category)).toContain("workspace_retrieve");
+  });
+});

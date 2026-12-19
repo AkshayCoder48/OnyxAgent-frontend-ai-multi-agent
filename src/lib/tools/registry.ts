@@ -163,6 +163,21 @@ export function updateTool(
  * immediately. Registering the same name again later works (fresh slot,
  * appended in registration order).
  */
+/** Execute a registered tool by name with the given args/ctx — used by
+ *  GitHub-style ALIASES (git_commit/git_pull) so the alias and the primary
+ *  tool share ONE handler (behavior, results, tests stay identical). */
+export async function executeToolByName(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: unknown,
+): Promise<unknown> {
+  const def = _registry.get(name);
+  if (!def) {
+    return { ok: false, status: "error", errors: [{ code: "TOOL_NOT_FOUND", message: `Tool ${name} is not registered` }] };
+  }
+  return (def.handler as (a: Record<string, unknown>, c: unknown) => Promise<unknown>)(args, ctx);
+}
+
 export function unregisterTool(name: string): boolean {
   const deleted = _registry.delete(name);
   if (deleted) {

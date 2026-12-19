@@ -672,6 +672,13 @@ export class E2BClient {
     return (r.files ?? []).map((f) => ({ path: f.path, size: f.size ?? 0 }));
   }
 
+  /** List every EMPTY directory (workspace-relative) — for snapshot
+   *  manifest capture (empty folders must survive a restore). */
+  async walkDirs(): Promise<string[]> {
+    const r = await this.call<{ dirs?: string[] }>("walk_dirs");
+    return r.dirs ?? [];
+  }
+
   /** Read N files as base64 in ONE HTTP round-trip. Keep batches small
    *  (≤ ~2 MB cumulative base64) so the JSON response stays under the
    *  serverless body limit. */

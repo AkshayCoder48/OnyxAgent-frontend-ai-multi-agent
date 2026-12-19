@@ -3004,6 +3004,25 @@ export async function POST(req: NextRequest) {
         });
       }
 
+      case "walk_dirs": {
+        // EMPTY DIRECTORIES ONLY (2026-12-19 user report: snapshots dropped
+        // empty folders — manifests are file lists, so a folder with no
+        // files vanished on restore). Same prune set as the hashed walk.
+        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
+        const PRUNE_D = WALK_HASH_PRUNE_DIRS.map((d) => `-name ${d}`).join(" -o ");
+        const cmdD =
+          `cd /home/user && find . \\( ${PRUNE_D} \\) -prune -o -type d -empty -print 2>/dev/null`;
+        const runD = await sandbox.commands.run(cmdD, {
+          cwd: DEFAULT_CWD,
+          timeoutMs: 60_000,
+        });
+        const dirs = (runD.stdout ?? "")
+          .split("\n")
+          .map((l) => l.trim().replace(/^\.\//, ""))
+          .filter(Boolean);
+        return NextResponse.json({ sandboxId: sandbox.sandboxId, ok: true, dirs });
+      }
+
       case "read_files_batch": {
         // Binary-safe batch read: N files → ONE HTTP round-trip, each file
         // returned as base64. The client keeps request batches small enough
