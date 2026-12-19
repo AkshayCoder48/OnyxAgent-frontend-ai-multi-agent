@@ -772,3 +772,57 @@ describe("Assistant footer — timer + actions (user directive 2026-11-27)", () 
     cleanup();
   });
 });
+
+// ── STATUS PILL — top placement while streaming (user bug 2026-12-19) ───
+// The live status line ("Working / Thinking / Writing…") LEADS the
+// message; on non-thinking models it used to sink under the streaming
+// text because the text arrived before any tool existed. It is the
+// element that converts into the "Worked Xm Xs" bar once tools run.
+describe("STATUS PILL — top placement while streaming (user bug 2026-12-19)", () => {
+  it("text-only live turn: the pill precedes the streamed text in the DOM", () => {
+    const textOnlyStreamingMsg = {
+      id: "m-pill",
+      role: "assistant",
+      content: "",
+      isStreaming: true,
+      createdAt: new Date().toISOString(),
+      conversationId: "c1",
+      parts: [
+        { id: "p-text", type: "text", content: "Streaming answer body", roundStartedAt: T + 500 },
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: textOnlyStreamingMsg }),
+    );
+    const pill = container.querySelector('[role="status"]');
+    expect(pill).toBeTruthy();
+    const textEl = Array.from(
+      container.querySelectorAll<HTMLElement>("div,span,p"),
+    ).find((el) => el.textContent === "Streaming answer body");
+    expect(textEl).toBeTruthy();
+    // DOM order: the pill comes BEFORE the streamed answer text.
+    expect(
+      pill!.compareDocumentPosition(textEl!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    cleanup();
+  });
+
+  it("settled pure-text turn: no pill lingers (nothing ran, nothing converts)", () => {
+    const textOnlySettledMsg = {
+      id: "m-pill-2",
+      role: "assistant",
+      content: "All done here.",
+      isStreaming: false,
+      createdAt: new Date().toISOString(),
+      conversationId: "c1",
+      parts: [
+        { id: "p-text", type: "text", content: "All done here.", roundStartedAt: T + 500, roundEndedAt: T + 900 },
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: textOnlySettledMsg }),
+    );
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    cleanup();
+  });
+});

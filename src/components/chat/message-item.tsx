@@ -1440,6 +1440,12 @@ export const MessageItem = React.memo(function MessageItem({
                     }}
                   />
                 ) : null}
+                {/* STATUS PILL AT TOP (user bug 2026-12-19): the live
+                    status line leads the message, never trails it. */}
+                {!isUser &&
+                  legacyActivity.total === 0 &&
+                  !message.thinking &&
+                  !message.reasoning && <AgentStatusLine message={message} />}
                 {/* The assistant process — inside the ONE disclosure when
                     tools ran, inline (thinking only) otherwise. */}
                 {!isUser && legacyHasTool ? (
@@ -1470,12 +1476,6 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                   />
                 ) : null}
-                {/* No executions and no thinking (a pure-text turn) — the
-                    status circle narrates. */}
-                {!isUser &&
-                  legacyActivity.total === 0 &&
-                  !message.thinking &&
-                  !message.reasoning && <AgentStatusLine message={message} />}
               </>
             );
           }
@@ -1514,17 +1514,19 @@ export const MessageItem = React.memo(function MessageItem({
 
           return (
             <>
-              {/* The inline todo plan renders ABOVE everything (plan →
-                  work → answer). */}
+              {/* STATUS PILL AT TOP (user bug report 2026-12-19): the live
+                  status line ("Working / Thinking / Writing…") LEADS the
+                  message — it sank to the BOTTOM while text streamed
+                  because non-thinking models emit text before any tool
+                  exists. It is the element that converts into the
+                  "Worked Xm Xs" bar once real tools run. Once tools exist
+                  the WorkedProcess bar (also at top) owns the narration. */}
+              {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
+              {/* The inline todo plan (plan → work → answer). */}
               {showTodoPanel && lastResearchPartId !== null
                 ? renderTodoPanel("todo-plan")
                 : null}
               {rows}
-              {/* Live narration: the turn has NO real tool executions yet
-                  (pure text, thinking-only, or pre-emit placeholders) — the
-                  status circle narrates. Once real tools exist, the ONE
-                  Worked bar above owns the narration. */}
-              {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
             </>
           );
 

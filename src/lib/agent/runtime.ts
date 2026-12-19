@@ -221,6 +221,8 @@ const RATE_LIMIT_MAX_ATTEMPTS = 8;
  *  forward-looking promises ("I'll now…", "next step…") look unfinished;
  *  substantive text without forward promises reads as finished. Used to
  *  decide whether to CHALLENGE the round before allowing the turn to end. */
+import { auditExecutionClaims } from "./claim-audit";
+
 function looksLikeFinalAnswer(content: string): boolean {
   const t = String(content || "").trim();
   if (!t) return false;
@@ -3432,7 +3434,32 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       }
       // If the content is empty (e.g. aborted before any text arrived),
       // use a minimal placeholder so the DB row isn't empty.
-      const finalContent = roundResult.content || (roundResult.aborted ? "" : "");
+      const rawFinalContent = roundResult.content || (roundResult.aborted ? "" : "");
+      // EVIDENCE-GROUNDED FINAL RESPONSE (user PRD 2026-12-19 §7 — Fix
+      // Fabricated Execution): audit the model's completion claims against
+      // the turn's REAL tool executions. Narration is never execution — an
+      // unsupported claim gets an honest appended note, never a silent
+      // success. The claim list is conservative (first-person past tense,
+      // passive "was uploaded successfully", "the upload succeeded");
+      // future promises and code blocks never flag.
+      const claimAudit = auditExecutionClaims(rawFinalContent, allToolCalls);
+      if (claimAudit.notice) {
+        logWarn(
+          "agent",
+          `Final response contained ${claimAudit.unsupported.length} unsupported execution claim(s): ${claimAudit.unsupported.map((c) => c.category).join(", ")} — appended the honest execution note`,
+          {
+            context: {
+              round,
+              model: lastServedModel,
+              tool_calls: allToolCalls.length,
+              categories: claimAudit.unsupported.map((c) => c.category).join(", "),
+            },
+          },
+        );
+      }
+      const finalContent = claimAudit.notice
+        ? `${rawFinalContent}\n\n${claimAudit.notice}`
+        : rawFinalContent;
       // Use accumulated assistantParts (correct multi-round ordering) if
       // available, otherwise fall back to buildAssistantParts.
       const finalParts = assistantParts.length > 0
