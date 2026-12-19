@@ -658,3 +658,24 @@ export function timelineStepFor(toolCall: ToolCall): TimelineStep & { id: string
     icon: rule.icon,
   };
 }
+
+
+/** Present participle of a past-tense step verb ("Ran" → "Running") — the
+ *  LIVE narration form (user directive 2026-12-19: a call still executing
+ *  says "Fetching …", never the settled past "Fetched"). Regular -ed verbs
+ *  shed the suffix ("Fetched" → "Fetching", "Planned" → "Planning"); the
+ *  irregulars are mapped explicitly. */
+const IRREGULAR_GERUNDS: Record<string, string> = {
+  Ran: "Running",
+  Wrote: "Writing",
+  Built: "Building",
+  Set: "Setting",
+  Used: "Using",
+  Read: "Reading",
+};
+export function gerundOf(verb: string): string {
+  const irregular = IRREGULAR_GERUNDS[verb];
+  if (irregular) return irregular;
+  if (/ed$/.test(verb)) return `${verb.slice(0, -2)}ing`;
+  return `${verb}ing`;
+}

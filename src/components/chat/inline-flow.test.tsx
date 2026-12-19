@@ -513,7 +513,7 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     expect(groupCount(container)).toBe(1);
     // The group NEVER says Working/Worked — real aggregated names.
     const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group.textContent ?? "").toContain("Ran 2 Web Searches");
+    expect(group.textContent ?? "").toContain("Running 2 Web Searches");
     expect(group.textContent ?? "").not.toContain("Worked");
     // The message-level bar carries the live narration instead.
     const header = container.querySelector("[data-worked-process]")!;

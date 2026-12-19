@@ -39,6 +39,11 @@ import {
 } from "./tool-results";
 
 interface ToolCallCardProps {
+  /** Detail-only mode for rows that already have their own trigger (the
+   *  timeline's step rows, 2026-12-19): the card's summary row is HIDDEN
+   *  and the details disclosure starts OPEN — the special payload UI
+   *  (charts, media, memory chips, downloads) renders directly. */
+  embedded?: boolean;
   toolCall: ToolCall;
   /** Conversation id — used by the todo tools to read the LIVE todo store
    *  so TodoPreview statuses update in real time (PRD §7). */
@@ -254,6 +259,7 @@ function LiveWritePreview({
 export const ToolCallCard = React.memo(function ToolCallCard({
   toolCall,
   turnId,
+  embedded = false,
 }: ToolCallCardProps) {
   const displayMode = useToolDisplayStore((s) => s.mode);
   // HITL APPROVAL GATE (Task 2-d / PRD §13.4): while the call is PAUSED at
@@ -271,7 +277,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({
     );
   }
   if (displayMode === "simple") {
-    return <SimpleToolCallCard toolCall={toolCall} turnId={turnId} />;
+    return <SimpleToolCallCard toolCall={toolCall} turnId={turnId} embedded={embedded} />;
   }
   return <TechnicalToolCallCard toolCall={toolCall} turnId={turnId} />;
 });
@@ -282,7 +288,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({
 
 
 
-function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps) {
+function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }: ToolCallCardProps) {
   // UMBRELLA RESOLUTION (tool consolidation): an umbrella call like
   // `files {action:"read_file", path}` renders EXACTLY like a granular
   // `read_file` call — every name-matching flag, verb and spec parser below
@@ -448,7 +454,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
   // tapping anywhere on it reveals the tool's details (name · status ·
   // duration · arguments · output) exactly like the technical row, just
   // with the friendly sentence as the label.
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(embedded);
 
   return (
     <div data-slot="tool-call" className={cn(isRunning && "step-card-in", "min-w-0 max-w-full")}>
@@ -456,6 +462,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
           the details (no chevron, no separate button). A div with
           role="button" (NOT a native <button>): keeps full a11y while the
           nested details may hold interactive elements. */}
+      {!embedded && (
       <div
         role="button"
         tabIndex={0}
@@ -557,6 +564,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
           </>
         )}
       </div>
+      )}
 
       {/* LIVE WRITING PREVIEW — the payload being written, streaming in
           real time while the arguments are still generating. */}

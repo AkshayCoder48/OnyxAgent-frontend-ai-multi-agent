@@ -18,6 +18,7 @@
  */
 
 import type { ToolCall } from "@/types";
+import { gerundOf } from "./agent-tool-steps";
 import { effectiveToolName } from "@/lib/agent/tool-umbrella";
 
 /** One summary rule: "Created" + 1 → "File", n → "Files". */
@@ -233,6 +234,7 @@ function landed(tc: ToolCall): boolean {
  */
 export function stackSummarySegments(
   toolCalls: readonly ToolCall[],
+  live = false,
 ): string[] {
   const counts = new Map<string, { rule: SummaryRule; n: number }>();
   let usedCount = 0;
@@ -255,10 +257,10 @@ export function stackSummarySegments(
 
   const segments: string[] = [];
   for (const { rule: r, n } of counts.values()) {
-    segments.push(`${r.verb} ${n} ${n === 1 ? r.one : r.many}`);
+    segments.push(`${live ? gerundOf(r.verb) : r.verb} ${n} ${n === 1 ? r.one : r.many}`);
   }
   if (usedCount > 0) {
-    segments.push(`Used ${usedCount} ${usedCount === 1 ? "Tool" : "Tools"}`);
+    segments.push(`${live ? "Using" : "Used"} ${usedCount} ${usedCount === 1 ? "Tool" : "Tools"}`);
   }
   return segments;
 }
@@ -268,7 +270,7 @@ export function stackSummarySegments(
  * falling back to "Tools" when nothing landed. (The "· N failed" suffix is
  * appended by the row component — it is not part of this label.)
  */
-export function stackSummaryLabel(toolCalls: readonly ToolCall[]): string {
-  const segments = stackSummarySegments(toolCalls);
+export function stackSummaryLabel(toolCalls: readonly ToolCall[], opts?: { live?: boolean }): string {
+  const segments = stackSummarySegments(toolCalls, opts?.live);
   return segments.length > 0 ? segments.join(" · ") : "Tools";
 }

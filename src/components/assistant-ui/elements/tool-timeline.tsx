@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -9,12 +10,16 @@ import {
 } from "./collapsible-root";
 import { collapsePanel, ShimmerLabel, SwapLabel } from "./surfaces";
 import { take } from "../utils/range";
+import { gerundOf } from "@/lib/agent-tool-steps";
 
 export interface TimelineStep {
   id?: string;
   verb: string;
   chip: string;
   icon: LucideIcon;
+  /** Optional expandable detail (user bug 2026-12-19: "we can't expand
+   *  them inside grouped ones") — the tool's special expanded UI. */
+  detail?: React.ReactNode;
 }
 
 export interface TimelineStat {
@@ -35,19 +40,49 @@ export function TimelineStepRow({
   active?: boolean;
 }) {
   const Icon = step.icon;
-  return (
-    <div
-      data-tool-run-step
-      className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-foreground/75 flex items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none"
-    >
+  // EXPANDABLE DETAIL: a step with a `detail` node is its own nested
+  // disclosure — the row is the trigger, the tool's special UI renders
+  // beneath it, mounted on first open (heavy payloads never mount for a
+  // folded group). The row keeps the shared anatomy (icon · verb · chip).
+  const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const onOpenChange = (v: boolean) => {
+    setOpen(v);
+    if (v) setMounted(true);
+  };
+  const rowClasses =
+    "fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-foreground/75 flex w-full items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none";
+  const rowInner = (
+    <>
       <Icon className="text-muted-foreground size-3.5 shrink-0" />
       <ShimmerLabel active={active} className="relative inline-block leading-none">
-        {step.verb}
+        {/* LIVE rows speak the present participle ("Fetching …"), settled
+            rows keep the past ("Fetched") — 2026-12-19 directive. */}
+        {active ? `${gerundOf(step.verb)}…` : step.verb}
       </ShimmerLabel>
       <span className="bg-foreground/[0.06] text-foreground/70 rounded-md px-1.5 py-0.5 font-mono text-[11px]">
         {step.chip}
       </span>
-    </div>
+    </>
+  );
+  if (!step.detail) {
+    return <div data-tool-run-step className={rowClasses}>{rowInner}</div>;
+  }
+  return (
+    <Collapsible open={open} onOpenChange={onOpenChange} className="w-full">
+      <CollapsibleTrigger
+        data-tool-run-step
+        aria-expanded={open}
+        className={`${rowClasses} cursor-pointer rounded-lg px-1 py-1 transition-colors hover:bg-accent/40`}
+      >
+        {rowInner}
+      </CollapsibleTrigger>
+      {mounted && (
+        <CollapsibleContent className={cn(collapsePanel, "outline-none ps-4")}>
+          {step.detail}
+        </CollapsibleContent>
+      )}
+    </Collapsible>
   );
 }
 

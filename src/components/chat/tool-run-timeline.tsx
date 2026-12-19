@@ -140,6 +140,12 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
             (r.toolCall.args ?? undefined) as Record<string, unknown> | undefined,
             isLiveToolStatus(r.toolCall.status),
           ),
+          // The step row expands into the call's FULL presentation —
+          // args, output and every specialized renderer (the "we can't
+          // expand them inside grouped ones" fix, 2026-12-19).
+          detail: (
+            <ToolCallCard toolCall={r.toolCall} turnId={turnId} embedded />
+          ),
         };
       }),
     [records],
@@ -165,7 +171,12 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   const restingLabel =
     stackSummaryLabel(records.map((r) => r.toolCall)) +
     (failedCount > 0 ? ` · ${failedCount} failed` : "");
-  const activeLabel = restingLabel;
+  // LIVE GERUND LABEL (2026-12-19 directive: a group still executing says
+  // "Running 2 Commands…", never the settled past "Ran 2 Commands").
+  const activeLabel = streaming
+    ? stackSummaryLabel(records.map((r) => r.toolCall), { live: true }) +
+      (failedCount > 0 ? ` · ${failedCount} failed` : "")
+    : restingLabel;
 
   // The group glyph = the most-used tool's own SVG (2026-12-19): a run of
   // fetches shows the globe, a file batch the file glyph — the bar reads
