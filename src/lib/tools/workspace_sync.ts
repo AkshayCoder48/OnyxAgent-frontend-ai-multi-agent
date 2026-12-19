@@ -74,7 +74,7 @@ async function resolveHfForCtx(ctx: { userId?: string }): Promise<ResolvedHf> {
 const NO_KEY_ERROR =
   "No E2B sandbox is available. Configure a key in Settings → Config → E2B Sandbox, then retry.";
 
-function stageToOutput(ctx: { onToolOutput?: (text: string, detail: string, kind: string) => void } | Parameters<never[]> extends never ? never : never) {
+function stageToOutput(ctx: { onToolOutput?: (toolCallId: string, output: string, type: "stdout" | "stderr" | "prompt") => void }) {
   return (ev: StageEvent) => ctx.onToolOutput?.("", ev.detail, "stdout");
 }
 
