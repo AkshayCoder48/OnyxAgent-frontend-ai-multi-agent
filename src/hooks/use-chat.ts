@@ -1037,6 +1037,11 @@ export function useChat(options: UseChatOptions = {}) {
         },
         onProgress: async (st) => {
           recordProofStatus(st);
+          // ADOPTION HEARTBEAT (workspace-lock fix, MASTER PRD Part 10):
+          // every poll tick re-confirms this run is alive so its workspace
+          // lock lease stays fresh — a stale run must never keep the
+          // filesystem locked after the AI stops.
+          useDetachedRunStore.getState().patchRun(convId, {});
           // The poll NEVER rewrites the streaming row's parts (that would
           // clobber the streamed timeline the processor owns) —
           // refreshConversationRows protects live streaming rows and only
@@ -1863,6 +1868,10 @@ export function useChat(options: UseChatOptions = {}) {
             },
             onProgress: async (st) => {
               recordProofStatus(st);
+              // ADOPTION HEARTBEAT (workspace-lock fix, MASTER PRD Part 10):
+              // every poll tick re-confirms this run is alive so its
+              // workspace lock lease stays fresh.
+              useDetachedRunStore.getState().patchRun(turnId, {});
               // The poll NEVER rewrites the claimed bubble's parts (the
               // replay owns the timeline; the empty-bubble liveness line
               // above already covers the pre-replay window).

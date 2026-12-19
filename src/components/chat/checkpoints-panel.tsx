@@ -43,6 +43,12 @@ import {
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
+  getHfProviderState,
+  invalidateHfProvider,
+  subscribeHfProvider,
+  type HfProviderState,
+} from "@/lib/hf/hf-provider";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -105,6 +111,10 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
   const [rows, setRows] = React.useState<CheckpointRow[] | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [notConfigured, setNotConfigured] = React.useState(false);
+  // HF provider state (key-sync fix, MASTER PRD Part 11): the panel and
+  // Settings now read the SAME authoritative configuration, with explicit
+  // provider states — a network failure is never "not configured".
+  const [providerState, setProviderState] = React.useState<HfProviderState | null>(null);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [globalBusy, setGlobalBusy] = React.useState(false);
 
@@ -119,13 +129,22 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
   const [confirmDelete, setConfirmDelete] = React.useState<CheckpointRow | null>(null);
 
   // ── HF client resolution (BYOK from the vault) ──────────────────────
+  // The client is cached only on SUCCESS — a failure is never cached
+  // (the old code cached `null` forever, so a key saved in Settings never
+  // showed up here). Failures are classified via the provider state.
   const hfRef = React.useRef<Awaited<ReturnType<typeof import("@/lib/hf/workspace-creds").resolveHfWorkspace>> | null>(null);
   const ensureHf = React.useCallback(async () => {
     if (hfRef.current) return hfRef.current;
     if (!userId) return null;
     const { resolveHfWorkspace } = await import("@/lib/hf/workspace-creds");
+    // Classify EVERY failure through the provider state — a network error
+    // is surfaced as connection_error with a Retry, never as "missing
+    // key" (PRD §16.2).
+    const state = await getHfProviderState(userId);
+    setProviderState(state);
+    if (state.status !== "ready") return null;
     const hf = await resolveHfWorkspace(userId).catch(() => null);
-    hfRef.current = hf ?? null;
+    if (hf) hfRef.current = hf;
     return hf;
   }, [userId]);
 
@@ -150,6 +169,16 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
 
   React.useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  // §16.3 SYNCHRONIZATION: when a key is saved (or cleared) in Settings,
+  // the provider cache is invalidated — this panel re-resolves immediately
+  // and the newly saved key appears without a remount.
+  React.useEffect(() => {
+    return subscribeHfProvider(() => {
+      hfRef.current = null; // the cached client is stale too
+      void refresh();
+    });
   }, [refresh]);
 
   // ── Snapshot detail browsing (virtual tree, read-only) ──────────────
@@ -566,6 +595,33 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading checkpoints…
+          </div>
+        ) : notConfigured && (providerState?.status === "connection_error" || providerState?.status === "invalid") ? (
+          // A NETWORK/VALIDATION FAILURE IS NOT A MISSING KEY (§16.2): the
+          // stored key still exists — surface the real reason + Retry.
+          <div className="px-3 py-8 text-center text-xs text-muted-foreground space-y-2">
+            {providerState.status === "invalid" ? (
+              <ShieldOff className="h-5 w-5 mx-auto opacity-50" />
+            ) : (
+              <RefreshCw className="h-5 w-5 mx-auto opacity-50" />
+            )}
+            <p className="font-medium">
+              {providerState.status === "invalid"
+                ? "The Hugging Face token is not usable"
+                : "Could not reach Hugging Face"}
+            </p>
+            <p className="text-[10px]">{providerState.reason ?? "Unexpected provider error"}</p>
+            <p className="text-[10px]">Your saved key is still configured in Settings → API Keys.</p>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-[10px]"
+              onClick={() => {
+                invalidateHfProvider();
+              }}
+            >
+              <RefreshCw className="h-3 w-3" /> Retry
+            </Button>
           </div>
         ) : notConfigured ? (
           <div className="px-3 py-8 text-center text-xs text-muted-foreground space-y-2">

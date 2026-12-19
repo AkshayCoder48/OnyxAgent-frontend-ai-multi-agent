@@ -53,8 +53,7 @@ import {
   type UploadedFileRecord,
 } from "@/lib/uploads/registry";
 import { CheckpointsPanel } from "@/components/chat/checkpoints-panel";
-import { useRunningExecutions } from "@/lib/agent/execution-hub";
-import { useDetachedRunStore } from "@/stores/detached-run-store";
+import { useWorkspaceLock } from "@/lib/hf/workspace-lock";
 import {
   pushWorkspaceSnapshot,
   retrieveWorkspaceSnapshot,
@@ -230,15 +229,16 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   // use (chatSandboxForCtx): conversationId when separate, shared otherwise.
   const conversationId = useConversationStore((s) => s.currentConversationId);
 
-  // ── AI-WORKING LOCK (Workspace Persistence PRD §7) ────────────────────
-  // While any execution lane is live (foreground run, detached run), all
-  // user-initiated workspace MUTATIONS are disabled — a restore/delete
-  // racing the agent would corrupt its work. Browsing stays available.
-  const runningExecutions = useRunningExecutions();
-  const detachedActive = useDetachedRunStore((s) =>
-    Object.values(s.runs ?? {}).some((r) => r.status === "starting" || r.status === "running"),
-  );
-  const aiWorking = runningExecutions.length > 0 || detachedActive;
+  // ── AI-WORKING LOCK (Workspace Persistence PRD §7 + MASTER PRD Part 10) ─
+  // While any GENUINELY ACTIVE execution lane holds the workspace lock
+  // (foreground run, freshly-heartbeated detached run), all user-initiated
+  // workspace MUTATIONS are disabled — a restore/delete racing the agent
+  // would corrupt its work. Browsing stays available. STALE lanes (a run
+  // that finished while the browser was closed, a leaked execution
+  // record) no longer lock the filesystem — the lock derivation carries
+  // ownership + a lease (see lib/hf/workspace-lock.ts).
+  const workspaceLock = useWorkspaceLock();
+  const aiWorking = workspaceLock?.status === "active";
 
   // ── CHECKPOINTS VIEW + PUSH/RETRIEVE OPS (PRD §2, §6) ─────────────────
   type SidebarView = "files" | "checkpoints";
@@ -845,7 +845,9 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                 </span>
               </>
             ) : (
-              <span className="truncate">{WORKSPACE_LOCKED_MESSAGE}</span>
+              <span className="truncate">
+                {workspaceLock?.reason ?? WORKSPACE_LOCKED_MESSAGE}
+              </span>
             )}
           </div>
         )}

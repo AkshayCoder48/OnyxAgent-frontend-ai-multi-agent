@@ -326,10 +326,15 @@ export function SectionApiKeys() {
     if (!token || !userId) return;
     setRowBusy("hf", true);
     try {
+      // §16.3 SAVE FLOW: persist securely → update configuration state →
+      // invalidate stale caches → refresh provider status → the Checkpoints
+      // sidebar (mounted anywhere) updates via its subscription.
       await setHfToken(token);
       // A new token invalidates the cached default repo derivation.
       const { clearHfRepoCaches } = await import("@/lib/hf/workspace-creds");
       clearHfRepoCaches();
+      const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
+      invalidateHfProvider();
       setValue("hf", "");
       toast.success("Hugging Face token saved");
     } catch (err) {
@@ -370,6 +375,8 @@ export function SectionApiKeys() {
       await updateSettings({ hf_repo: (values.hfRepo ?? "").trim() });
       const { clearHfRepoCaches } = await import("@/lib/hf/workspace-creds");
       clearHfRepoCaches();
+      const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
+      invalidateHfProvider();
       setValue("hfRepo", "");
       toast.success("Snapshot repo updated");
     } catch (err) {
@@ -614,7 +621,16 @@ export function SectionApiKeys() {
                 size="sm"
                 variant="ghost"
                 className="text-destructive hover:text-destructive"
-                onClick={() => void setHfToken(null)}
+                onClick={() => {
+                  // §16.3: clearing the key also invalidates the provider
+                  // state so Checkpoints stops treating it as configured.
+                  void setHfToken(null).then(async () => {
+                    const { clearHfRepoCaches } = await import("@/lib/hf/workspace-creds");
+                    clearHfRepoCaches();
+                    const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
+                    invalidateHfProvider();
+                  });
+                }}
                 disabled={busy.hf}
               >
                 <Trash2 className="mr-0.5 size-3.5" /> Clear

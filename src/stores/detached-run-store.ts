@@ -15,6 +15,14 @@ export interface DetachedRunView {
   currentTool?: string | null;
   startedAt: number;
   error?: string | null;
+  /** ADOPTION HEARTBEAT (workspace-lock fix, MASTER PRD Part 10): last
+   *  time this session confirmed the run is alive (poll tick, progress,
+   *  status patch). A "running" row whose heartbeat is older than the
+   *  detached lease is STALE for lock purposes — it finished while the
+   *  browser was closed, or never landed — and must never keep the
+   *  workspace locked. The adoption loop re-stamps this every ~2s while
+   *  it is genuinely watching the run. */
+  updatedAt?: number;
 }
 
 interface DetachedRunState {
@@ -57,12 +65,21 @@ function createDetachedRunStore() {
         toggleDetachedMode: () => set((s) => ({ detachedMode: !s.detachedMode })),
         runs: {},
         setRun: (conversationId, run) =>
-          set((s) => ({ runs: { ...s.runs, [conversationId]: run } })),
+          set((s) => ({
+            runs: {
+              ...s.runs,
+              [conversationId]: { ...run, updatedAt: run.updatedAt ?? Date.now() },
+            },
+          })),
         patchRun: (conversationId, patch) =>
           set((s) => {
             const cur = s.runs[conversationId];
             if (!cur) return s;
-            return { runs: { ...s.runs, [conversationId]: { ...cur, ...patch } } };
+            // Every patch is a liveness heartbeat (the workspace-lock lease
+            // reads updatedAt — see the field's doc above).
+            return {
+              runs: { ...s.runs, [conversationId]: { ...cur, ...patch, updatedAt: Date.now() } },
+            };
           }),
         clearRun: (conversationId) =>
           set((s) => {

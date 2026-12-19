@@ -13,6 +13,7 @@ import { useParams, useRouter } from "next/navigation";
 import { EyeOff, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ChatWorkspace } from "@/components/chat/chat-workspace";
+import { useConversations } from "@/hooks";
 import { useConversationStore } from "@/stores";
 import { db } from "@/lib/db";
 import type { Conversation } from "@/types";
@@ -22,7 +23,18 @@ export default function HiddenChatPage() {
   const router = useRouter();
   const chatId = params?.chatId ?? null;
 
-  const selectConversation = useConversationStore((s) => s.selectConversation);
+  // THE GUARDED LOADER (hidden-chat navigation fix, MASTER PRD Part 9):
+  // the shared loadConversationMessages — the exact select+fetch path the
+  // sidebar rows use. The old code called the RAW store action
+  // (selectConversation on the store), which switches the id but never
+  // fetches messages: on this route the ?id= auto-hydration never runs
+  // (the id is a PATH param) and the container's mount-refresh skips
+  // un-hydrated selections — so opening a hidden chat rendered an EMPTY
+  // thread. The guarded loader selects, fetches the tail window, resets
+  // conversation-specific state on switch, and works regardless of how
+  // many normal chats exist (the normal chat list is never consulted).
+  // skipUrlParam: the id lives in the path — no ?id= query param here.
+  const { selectConversation } = useConversations();
   const setTemporaryMode = useConversationStore((s) => s.setTemporaryMode);
 
   // Select the hidden conversation (the store drives ChatWorkspace; hidden
@@ -43,7 +55,7 @@ export default function HiddenChatPage() {
         router.replace("/en/hiddens");
         return;
       }
-      selectConversation(chatId, { loading: true });
+      await selectConversation(chatId, { skipUrlParam: true });
     })();
     return () => {
       alive = false;

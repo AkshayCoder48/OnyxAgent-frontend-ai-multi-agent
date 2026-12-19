@@ -15,7 +15,20 @@
  * owns all user mutations. The AI's own tools do NOT take the lease — the
  * AI is, by definition, the workspace owner during execution; the lease
  * exists to stop the USER from racing it.
+ *
+ * STALE-LOCK FIX (MASTER PRD Part 10): "the AI is working" is decided by the
+ * lease-aware lock derivation in workspace-lock.ts — a leaked hub record or
+ * a detached run that finished while the browser was closed (no fresh
+ * adoption heartbeat) is STALE and must NOT keep the workspace locked.
+ * Only a genuinely ACTIVE lock blocks user mutations.
  */
+
+import {
+  deriveWorkspaceLock,
+  isWorkspaceLocked,
+  type WorkspaceLockRecord,
+} from "./workspace-lock";
+import { __setWorkspaceLeaseState } from "./workspace-lease-state";
 
 export interface LeaseAcquireResult {
   ok: boolean;
@@ -35,28 +48,54 @@ export class WorkspaceLeaseError extends Error {
   }
 }
 
-/** True while ANY execution lane is live: a foreground agent turn
- *  (running status), a detached (background) run, or an automatic
- *  persistence pass in flight. */
+/** The lanes that may hold a workspace lock (all async-loaded modules). */
+async function collectLockInputs() {
+  const [{ useHubStore }, { useDetachedRunStore }, { isAutoPersisting }, { getWorkspaceLeaseState }] =
+    await Promise.all([
+      import("@/lib/agent/execution-hub"),
+      import("@/stores/detached-run-store"),
+      import("./auto-persist"),
+      import("./workspace-lease-state"),
+    ]);
+  return {
+    hubExecutions: Object.values(useHubStore.getState().byExecution ?? {}),
+    detachedRuns: Object.values(useDetachedRunStore.getState().runs ?? {}),
+    userLease: getWorkspaceLeaseState(),
+    autoPersisting: isAutoPersisting(),
+  };
+}
+
+/**
+ * True while a GENUINELY ACTIVE execution lane holds the workspace (§15.2):
+ * a foreground agent turn, a freshly-heartbeated detached (background)
+ * run, or an automatic persistence pass in flight. Stale records never
+ * count — this is the fix for the permanent "Workspace is locked" state.
+ */
 export async function isAiWorking(): Promise<boolean> {
-  const [{ useHubStore }, { useDetachedRunStore }, { isAutoPersisting }] = await Promise.all([
-    import("@/lib/agent/execution-hub"),
-    import("@/stores/detached-run-store"),
-    import("./auto-persist"),
-  ]);
-  const hubRunning = Object.values(useHubStore.getState().byExecution ?? {}).some(
-    (e) => e.status === "running",
-  );
-  const detachedRunning = Object.values(useDetachedRunStore.getState().runs ?? {}).some(
-    (r) => r.status === "starting" || r.status === "running",
-  );
-  return hubRunning || detachedRunning || isAutoPersisting();
+  const inputs = await collectLockInputs();
+  return isWorkspaceLocked(inputs);
+}
+
+/** The full lock record (ownership + lease + status), or null. */
+export async function getWorkspaceLock(): Promise<WorkspaceLockRecord | null> {
+  const inputs = await collectLockInputs();
+  return deriveWorkspaceLock(inputs);
 }
 
 let holder: string | null = null;
+let holderAcquiredAt: number | null = null;
 
-/** Try to take the exclusive user-mutation lease. Rejects while the AI is
- *  working or another user operation (push/retrieve/restore/delete) runs. */
+function syncLeaseState(): void {
+  __setWorkspaceLeaseState({
+    held: holder !== null,
+    op: holder,
+    acquiredAt: holderAcquiredAt,
+  });
+}
+
+/** Try to take the exclusive user-mutation lease. Rejects while a
+ *  GENUINELY ACTIVE AI lane is working (stale locks never block) or
+ *  another user operation runs. */
 export async function acquireWorkspaceLease(op: string): Promise<LeaseAcquireResult> {
   if (holder) {
     return { ok: false, reason: `Another filesystem operation is running (${holder}). Wait for it to finish.` };
@@ -65,11 +104,15 @@ export async function acquireWorkspaceLease(op: string): Promise<LeaseAcquireRes
     return { ok: false, reason: WORKSPACE_LOCKED_MESSAGE };
   }
   holder = op;
+  holderAcquiredAt = Date.now();
+  syncLeaseState();
   return { ok: true };
 }
 
 export function releaseWorkspaceLease(): void {
   holder = null;
+  holderAcquiredAt = null;
+  syncLeaseState();
 }
 
 /** Run a user-initiated mutation under the lease; re-throws lease

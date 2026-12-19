@@ -167,7 +167,7 @@ export function useConversations() {
   //    list and drops the selection when the conversation no longer exists
   //    (PRD §18.3 — verify activeChatId exists).
   const loadConversationMessages = useCallback(
-    async (id: string, opts?: { verifyInList?: boolean }) => {
+    async (id: string, opts?: { verifyInList?: boolean; skipUrlParam?: boolean }) => {
       // Already the selected AND loaded conversation — no destructive reload.
       const state0 = useConversationStore.getState();
       if (state0.currentConversationId === id && state0.hydratedConversationId === id) {
@@ -211,7 +211,12 @@ export function useConversations() {
       if (state0.currentConversationId !== id) {
         clearMessages();
       }
-      setUrlParam("id", targetIsTemporary ? null : id);
+      // PATH-ROUTE CHATS (hidden chats at /hiddens/<chatId> — the hidden-chat
+      // navigation fix, MASTER PRD Part 9): the conversation id lives in the
+      // PATH, not the ?id= query param — never write the query param there.
+      if (!opts?.skipUrlParam) {
+        setUrlParam("id", targetIsTemporary ? null : id);
+      }
       setError(null);
       try {
         // WINDOWED HYDRATION (large-conversation perf): fetch only the
