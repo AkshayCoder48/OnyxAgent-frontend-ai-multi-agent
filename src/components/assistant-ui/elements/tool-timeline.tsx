@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRightIcon, type LucideIcon } from "lucide-react";
+import { type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   CollapsibleRoot as Collapsible,
@@ -36,7 +36,10 @@ export function TimelineStepRow({
 }) {
   const Icon = step.icon;
   return (
-    <div className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none">
+    <div
+      data-tool-run-step
+      className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none"
+    >
       <Icon className="text-muted-foreground size-3.5 shrink-0" />
       <ShimmerLabel active={active} className="relative inline-block leading-none">
         {step.verb}
@@ -58,6 +61,9 @@ export interface ToolTimelineProps {
   activeLabel: string;
   stats: TimelineStat[];
   className?: string;
+  /** Optional leading glyph — callers pass the most-used tool's icon so
+   *  the bar reads as what the run was about (2026-12-19 directive). */
+  icon?: LucideIcon;
 }
 
 export function ToolTimeline({
@@ -70,6 +76,7 @@ export function ToolTimeline({
   activeLabel,
   stats,
   className,
+  icon: Icon,
 }: ToolTimelineProps) {
   return (
     <Collapsible
@@ -78,11 +85,17 @@ export function ToolTimeline({
       onOpenChange={onOpenChange}
       className={cn("w-full max-w-sm", className)}
     >
-      <CollapsibleTrigger className="group/trigger text-muted-foreground hover:text-foreground/90 flex items-center gap-1.5 rounded-md py-1 text-[13.5px] transition-colors outline-none">
-        <ChevronRightIcon className="size-3.5 shrink-0 opacity-60 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] group-data-open/trigger:rotate-90 group-data-panel-open/trigger:rotate-90 motion-reduce:transition-none" />
+      {/* The bar mirrors the single ToolCallCard row EXACTLY (2026-12-19
+          directive): same text-sm font-medium, same gap-2 rhythm, same
+          min-h/rounded/hover chrome — and NO chevron arrow; the leading
+          glyph is the run's most-used tool SVG. */}
+      <CollapsibleTrigger className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left text-sm font-medium text-foreground/75 transition-colors hover:bg-accent/40 outline-none">
+        {Icon ? (
+          <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+        ) : null}
         <SwapLabel
           active={streaming ? 0 : 1}
-          className="text-start tabular-nums"
+          className="min-w-0 truncate text-start tabular-nums"
         >
           <ShimmerLabel
             active={streaming}

@@ -86,7 +86,7 @@ describe("Heavy-chat performance & seamless zero-limit virtualization", () => {
     expect((container.textContent ?? "")).not.toMatch(/Show all/i);
     // In jsdom (viewportHeight === 0 fallback) all 120 executions are
     // reachable seamlessly through the virtualized detail list.
-    const rows = container.querySelectorAll("[data-tool-run-execution]");
+    const rows = container.querySelectorAll("[data-tool-run-step]");
     expect(rows.length).toBe(120);
   });
 

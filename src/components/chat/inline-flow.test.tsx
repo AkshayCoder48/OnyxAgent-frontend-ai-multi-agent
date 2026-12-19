@@ -297,8 +297,8 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     const all = container.textContent ?? "";
     expect(all.indexOf("Worked")).toBeGreaterThanOrEqual(0);
     expect(all.indexOf("Thought for")).toBeGreaterThan(all.indexOf("Worked"));
-    expect(all.indexOf("Ran 2 tools")).toBeGreaterThan(all.indexOf("Thought for"));
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Ran 2 tools"));
+    expect(all.indexOf("Ran 1 Web Search · Fetched 1 Page")).toBeGreaterThan(all.indexOf("Thought for"));
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Ran 1 Web Search · Fetched 1 Page"));
     cleanup();
   });
 
@@ -310,8 +310,8 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     expect(groupCount(container)).toBe(1);
     const group = groups(container)[0]!;
     expect(group.getAttribute("data-tool-run-count")).toBe("2");
-    // web_search + web_fetch are both tools → "Ran 2 tools".
-    expect(group.textContent ?? "").toContain("Ran 2 tools");
+    // web_search + web_fetch aggregate to REAL names (2026-12-19).
+    expect(group.textContent ?? "").toContain("Ran 1 Web Search · Fetched 1 Page");
     expect(group.textContent ?? "").not.toContain("Worked");
     expect(group.textContent ?? "").not.toContain("Working");
     // NO file-change statistics UI — stats are disabled (§4).
@@ -330,12 +330,12 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
       ten.container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count"),
     ).toBe("10");
     expect(ten.container.querySelector("[data-tool-run-timeline]")!.textContent ?? "").toContain(
-      "Ran 10 commands",
+      "Ran 10 Commands",
     );
     // All 10 executions are reachable on expand — no artificial cap (§7).
     await openGroup(ten.container);
     expect(
-      ten.container.querySelectorAll("[data-tool-run-execution]").length,
+      ten.container.querySelectorAll("[data-tool-run-step]").length,
     ).toBe(10);
     cleanup();
   });
@@ -389,9 +389,9 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     await openWorked(container);
     expect(groupCount(container)).toBe(2);
     const all = container.textContent ?? "";
-    const iG1 = all.indexOf("Ran 2 tools");
+    const iG1 = all.indexOf("Ran 2 Web Searches");
     const iMid = all.indexOf("Let me also read");
-    const iG2 = all.indexOf("Ran 1 command · 1 tool");
+    const iG2 = all.indexOf("Fetched 1 Page · Ran 1 Command");
     expect(iG1).toBeGreaterThanOrEqual(0);
     expect(iMid).toBeGreaterThan(iG1);
     expect(iG2).toBeGreaterThan(iMid);
@@ -412,8 +412,8 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     // Thinking between tool runs SPLITS the groups — both inside the fold.
     expect(groupCount(container)).toBe(2);
     const all = container.textContent ?? "";
-    expect(all.indexOf("Ran 2 tools")).toBeGreaterThan(all.indexOf("3 actions"));
-    expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("Ran 2 tools"));
+    expect(all.indexOf("Ran 2 Web Searches")).toBeGreaterThan(all.indexOf("3 actions"));
+    expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("Ran 2 Web Searches"));
     // The lone call AFTER the thinking is a self-collapsible single card.
     const second = groups(container)[1]!;
     expect(second.getAttribute("data-tool-run-single")).toBe("true");
@@ -511,9 +511,9 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     );
     // Auto-open: the process is visible WITHOUT any click.
     expect(groupCount(container)).toBe(1);
-    // The group NEVER says Working/Worked — its label stays "Ran …".
+    // The group NEVER says Working/Worked — real aggregated names.
     const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group.textContent ?? "").toContain("Ran 2 tools");
+    expect(group.textContent ?? "").toContain("Ran 2 Web Searches");
     expect(group.textContent ?? "").not.toContain("Worked");
     // The message-level bar carries the live narration instead.
     const header = container.querySelector("[data-worked-process]")!;
@@ -560,11 +560,13 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     expect(header).toBeTruthy();
     expect(header.textContent ?? "").toContain("2 actions");
     expect(header.textContent ?? "").toContain("1 failed");
-    // The failed execution ALSO keeps its card behind the group's own fold
-    // (honest failure inspection on expand).
+    // The failed count rides the group bar; the step trace is the
+    // inspectable detail layer on expand (2026-12-19).
     await openWorked(container);
+    const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group.textContent ?? "").toContain("1 failed");
     await openGroup(container);
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll("[data-tool-run-step]").length).toBeGreaterThan(0);
     cleanup();
   });
 

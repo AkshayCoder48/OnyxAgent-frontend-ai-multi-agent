@@ -7,8 +7,6 @@ import {
   ToolTimeline,
   type TimelineStep,
 } from "@/components/assistant-ui/elements/tool-timeline";
-import { CollapsePanel } from "@/components/assistant-ui/elements/surfaces";
-import { useVirtualList } from "./list-virtualizer";
 import { ToolIcon } from "./tool-icons";
 import { ToolCallCard } from "./tool-call-card";
 import { stackSummaryLabel } from "@/lib/tool-stack-summaries";
@@ -83,56 +81,6 @@ export function premiumStepIcon(
   );
   Icon.displayName = `ToolStepIcon(${name}${running ? ",running" : ""})`;
   return Icon as unknown as LucideIcon;
-}
-
-// ── the virtualized detail layer ────────────────────────────────────────────
-
-/** The chronological detail rows — every individual execution as the
- *  existing ToolCallCard (full inspection). Viewport-virtualized so a
- *  50-execution group stays smooth (PRD1 §25 / MASTER PRD Part 12). */
-function GroupExecutionList({
-  records,
-  turnId,
-}: {
-  records: readonly { toolCallId: string; toolCall: ToolCall }[];
-  turnId: string | null;
-}) {
-  const listRef = React.useRef<HTMLDivElement>(null);
-  const { start, end, topPad, bottomPad, getRowRef } = useVirtualList({
-    count: records.length,
-    getKey: (i) => records[i]?.toolCallId ?? `exec-${i}`,
-    containerRef: listRef,
-    estimatedItemHeight: 32,
-    overscan: 3,
-    minVirtualizeCount: 8,
-    ownScrollContainer: false,
-  });
-
-  const rows: React.ReactNode[] = [];
-  if (end >= start && records.length > 0) {
-    for (let i = start; i <= end; i++) {
-      const r = records[i];
-      if (!r) continue;
-      rows.push(
-        <div
-          key={r.toolCallId}
-          ref={getRowRef(i)}
-          style={{ contain: "layout style" }}
-          data-tool-run-execution={r.toolCallId}
-        >
-          <ToolCallCard toolCall={r.toolCall} turnId={turnId} />
-        </div>,
-      );
-    }
-  }
-
-  return (
-    <div ref={listRef} className="space-y-0 pt-1">
-      {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
-      {rows}
-      {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
-    </div>
-  );
 }
 
 // ── the component ───────────────────────────────────────────────────────────
@@ -219,6 +167,27 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
     (failedCount > 0 ? ` · ${failedCount} failed` : "");
   const activeLabel = restingLabel;
 
+  // The group glyph = the most-used tool's own SVG (2026-12-19): a run of
+  // fetches shows the globe, a file batch the file glyph — the bar reads
+  // as what the run was actually about.
+  const groupIcon = useMemo(() => {
+    const counts = new Map<string, { n: number; call: ToolCall }>();
+    for (const r of records) {
+      const cur = counts.get(r.toolCall.name);
+      if (cur) cur.n += 1;
+      else counts.set(r.toolCall.name, { n: 1, call: r.toolCall });
+    }
+    let best: { n: number; call: ToolCall } | null = null;
+    for (const v of counts.values()) if (!best || v.n > best.n) best = v;
+    return best
+      ? premiumStepIcon(
+          best.call.name,
+          (best.call.args ?? undefined) as Record<string, unknown> | undefined,
+          false,
+        )
+      : undefined;
+  }, [records]);
+
   // Approval pin: an interactive approval card must never hide behind a
   // collapsed timeline.
   const approvalGated = records.some(
@@ -249,6 +218,37 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
     );
   }
 
+  // APPROVAL PIN (interactive gate): a run paused at the approval gate
+  // must show its interactive ApprovalCard — cards render for THIS case
+  // only (the settled detail layer is the step trace, 2026-12-19).
+  if (approvalGated) {
+    return (
+      <div
+        className="w-full"
+        data-tool-run-timeline={groupKey}
+        data-tool-run-count={records.length}
+      >
+        <ToolTimeline
+          steps={steps}
+          visibleSteps={0}
+          streaming={streaming}
+          open={panelOpen}
+          onOpenChange={setOpen}
+          restingLabel={restingLabel}
+          activeLabel={activeLabel}
+          stats={[]}
+          className="max-w-none"
+          icon={groupIcon}
+        />
+        {records.map((r) => (
+          <div key={r.toolCallId} data-tool-run-execution={r.toolCallId}>
+            <ToolCallCard toolCall={r.toolCall} turnId={turnId} />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   return (
     <div
       className="w-full"
@@ -259,7 +259,7 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
           stats disabled — no file-statistics UI ever renders). */}
       <ToolTimeline
         steps={steps}
-        visibleSteps={0}
+        visibleSteps={steps.length}
         streaming={streaming}
         open={panelOpen}
         onOpenChange={setOpen}
@@ -267,14 +267,7 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
         activeLabel={activeLabel}
         stats={[]}
         className="max-w-none"
-      />
-      {/* The chronological detail layer — every execution, individually
-          inspectable, behind the same fold. */}
-      <CollapsePanel
-        open={panelOpen}
-        unmountWhenClosed
-        instant
-        renderContent={() => <GroupExecutionList records={records} turnId={turnId} />}
+        icon={groupIcon}
       />
     </div>
   );
