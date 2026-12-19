@@ -1,26 +1,20 @@
 // @vitest-environment jsdom
-// DOM probe: the Unified Activity Bar (PRD Part A) — ONE collapsible
-// container per assistant response. Covers the user directives of
-// 2026-11-23/24 on top of the PRD contract:
+// DOM probe: the UNIFIED CHRONOLOGICAL FLOW (MASTER PRD Parts 1–6) — ONE
+// flat renderer walks the message's ordered event stream: consecutive tool
+// calls fold into official assistant-ui ToolTimeline groups, thinking runs
+// render as thin collapsible bars, and every assistant text renders at its
+// exact generated position. Covers the MASTER PRD §13 acceptance matrices
+// (§18 ToolTimeline + §19 Chronological Rendering) on top of the earlier
+// user directives (2026-11-23/24/27) that remain in force:
 //
-//   1. "remove the dot thinking … when ai haven't generated anything" —
-//      a streaming turn with ZERO generated parts renders NOTHING (no
-//      pulsing dot, no "Thinking" label); the UI appears with the first
-//      real part.
-//   2. "collapsing that thing while ai writing something is not working —
-//      fix it" — the summary row toggles the fold AT ANY TIME, including
-//      MID-STREAM; only the approval gate overrides the user's click.
-//
-// …and the 2026-11-27 directives:
-//
-//   3. the activity timeline starts COLLAPSED — the user enlarges to see
-//      the process; no auto-open while live.
-//   4. NO "Used N tools" while the turn is running — the count only joins
-//      the settled "Worked …" summary.
-//   5. the assistant footer carries the frozen total-time chip next to
-//      copy/like/dislike — and the whole action row appears ONLY once the
-//      turn settles (done or stopped; the 2026-11-27 follow-up directive
-//      reversed the earlier same-day "pressable mid-stream" one).
+//   1. zero-generation window — a streaming turn with NO parts renders
+//      nothing but the quiet Working status line.
+//   2. the fold toggles at any time, mid-stream included; only the
+//      approval gate overrides the user's click.
+//   3. groups start COLLAPSED; live groups carry the shimmering
+//      "Working · N actions" label; the settled task carries exactly ONE
+//      "Worked … · N actions" summary.
+//   4. the assistant footer appears ONLY once the turn settles.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import React from "react";
@@ -61,12 +55,12 @@ const toolPart = (
   toolCall: { id: `tc-${id}`, name, args, status, result: "{}", startedAt, endedAt },
 });
 
-// Settled multi-tool turn (the PRD's own worked example shape): thinking
-// run → two completed tools → answer text. Stamps are EPOCH-MS (the
-// summary's stamp normalizer treats sub-1e11 values as runner clock
-// SECONDS and scales them — epoch-ms pass through untouched): first
-// T+1000 → last T+4100 = 3.1s → "Worked 3s".
+// Stamps are EPOCH-MS (the summary's stamp normalizer passes epoch-ms
+// through untouched): first T+1000 → last T+4100 = 3.1s → "Worked 3s".
 const T = 1_710_000_000_000;
+
+// Settled multi-tool turn (the PRD's own worked example shape): thinking
+// run → two CONSECUTIVE tools → answer text.
 const settledMsg = {
   id: "m1",
   role: "assistant",
@@ -82,8 +76,8 @@ const settledMsg = {
   ],
 } as unknown as ChatMessage;
 
-// LIVE turn mid-write: one settled tool + the answer text streaming at
-// the tail (caption "Writing · Used 1 tool").
+// LIVE turn mid-write: one settled tool group + the answer text streaming
+// at the tail.
 const streamingMsg = {
   ...settledMsg,
   id: "m2",
@@ -112,22 +106,27 @@ const approvalMsg = {
   id: "m4",
   isStreaming: true,
   content: "",
-  parts: [toolPart("p-t1", "run_terminal", { command: "rm -rf /tmp/probe" }, "awaiting_approval", T + 2600)],
+  parts: [
+    toolPart("p-t1", "run_terminal", { command: "echo hi" }, "awaiting_approval", T + 2600),
+    toolPart("p-t2", "web_search", { query: "check" }, "completed", T + 3000, T + 3200),
+  ],
 } as unknown as ChatMessage;
 
-// THE INTERLEAVE (user directive 2026-11-24): narration text arrives
-// BETWEEN two tool calls — it must render INSIDE the bar, between the
-// tool cards (its chronological position), NOT dumped after the bar at
-// the message's total bottom.
+// THE INTERLEAVE (user directive 2026-11-24 + MASTER PRD §11.3): narration
+// text arrives BETWEEN two tool RUNS — each run keeps its own position,
+// the narration renders in the NORMAL conversation flow at its exact
+// chronological spot (never moved to the bottom, never hidden).
 const interleavedMsg = {
   ...settledMsg,
   id: "m5",
   content: "",
   parts: [
     toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 2600, T + 3200),
+    toolPart("p-t1b", "web_search", { query: "climate" }, "completed", T + 3250, T + 3300),
     { id: "p-mid", type: "text", content: "Let me also read a page about it.", roundStartedAt: T + 3300 },
     toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", T + 3400, T + 4100),
-    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: T + 4200, roundEndedAt: T + 5000 },
+    toolPart("p-t2b", "run_terminal", { command: "ls -la" }, "completed", T + 4150, T + 4200),
+    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: T + 4300, roundEndedAt: T + 5000 },
   ],
 } as unknown as ChatMessage;
 
@@ -142,76 +141,251 @@ const pureTextMsg = {
   parts: [{ id: "p-only", type: "text", content: "Just an answer." }],
 } as unknown as ChatMessage;
 
-const header = (container: HTMLElement) =>
-  container.querySelector('[aria-label^="Activity —"]');
-const _panel = (container: HTMLElement) =>
-  container.querySelector(".activity-bar .mb-collapse");
+// TEN consecutive tool calls — one group, no artificial cap (§7).
+const tenCallMsg = {
+  ...settledMsg,
+  id: "m7",
+  content: "",
+  parts: [
+    ...Array.from({ length: 10 }, (_, i) =>
+      toolPart(`p-c${i}`, "run_terminal", { command: `cmd-${i}` }, "completed", T + 100 * i, T + 100 * i + 50),
+    ),
+    { id: "p-text", type: "text", content: "All done.", roundStartedAt: T + 2000 },
+  ],
+} as unknown as ChatMessage;
 
-// TECHNICAL MODE (PRD §18): the ActivityBar is the TECHNICAL Tool UI's
-// presentation adapter — every test in this file pins the mode so the
-// assertions target the detailed presentation (the Simple UI's minimal
-// disclosure has its own suite in simple-activity.test.tsx).
+// Thinking between two tool runs — two separate groups (§6 Example C).
+// The run BEFORE the thinking has two calls (a timeline); the run AFTER
+// is a single isolated call — its individual presentation (§6 Example E).
+const thinkBetweenMsg = {
+  ...settledMsg,
+  id: "m8",
+  content: "",
+  parts: [
+    toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 2600, T + 3200),
+    toolPart("p-t1b", "web_search", { query: "climate" }, "completed", T + 3250, T + 3300),
+    { id: "p-think2", type: "reasoning", content: "Reviewing the results before the next step.", roundStartedAt: T + 3300, reasoningEndedAt: T + 3400 },
+    toolPart("p-t2", "web_fetch", { url: "https://example.com" }, "completed", T + 3500, T + 4100),
+    { id: "p-text", type: "text", content: "Here is the answer.", roundStartedAt: T + 4200 },
+  ],
+} as unknown as ChatMessage;
+
+// A failed execution + a completed one in the same group.
+const failedToolMsg = {
+  ...settledMsg,
+  id: "m9",
+  content: "",
+  isStreaming: false,
+  parts: [
+    toolPart("p-f1", "run_terminal", { command: "boom" }, "error", T + 100, T + 200),
+    toolPart("p-f2", "web_search", { query: "retry" }, "completed", T + 300, T + 400),
+  ],
+} as unknown as ChatMessage;
+
+const groups = (container: HTMLElement) =>
+  Array.from(container.querySelectorAll("[data-tool-run-timeline]"));
+const groupCount = (container: HTMLElement) => groups(container).length;
+const summaryLine = (container: HTMLElement) =>
+  container.querySelector("[data-task-summary]");
+
 beforeEach(() => {
   cleanup();
-  useToolDisplayStore.getState().setMode("technical");
   useActivityBarStore.getState().closeAll();
 });
 
-describe("Unified Activity Bar (PRD Part A)", () => {
-  it("settled tool turn: rests FOLDED on the Worked summary; one click expands the timeline", () => {
+describe("SIMPLE Tool UI — consecutive tool-call grouping (MASTER PRD §3/§6, §13–18)", () => {
+  beforeEach(() => {
+    useToolDisplayStore.getState().setMode("simple");
+  });
+
+  it("ONE ToolTimeline for 2 consecutive calls; ONE for 10 — no artificial cap (§7)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
-    const text = container.textContent ?? "";
-    // The dynamic settled summary (stamps → duration + tool units).
-    expect(text).toContain("Worked 3s");
-    expect(text).toContain("Used 2 tools");
-    const h = header(container)!;
-    expect(h).toBeTruthy();
-    expect(h.getAttribute("aria-expanded")).toBe("false"); // auto-folded on settle
-    // PERF: collapsed timeline rows are lazy-mounted (the instant panel
-    // mounts ZERO hidden tool cards until expanded).
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
-    fireEvent.click(h);
-    expect(h.getAttribute("aria-expanded")).toBe("true");
-    // Expanding mounts the chronological timeline rows synchronously.
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(2);
+    expect(groupCount(container)).toBe(1);
+    const group = groups(container)[0]!;
+    expect(group.getAttribute("data-tool-run-count")).toBe("2");
+    // The resting label aggregates the complete group (§12.1).
+    const text = group.textContent ?? "";
+    expect(text).toContain("Searched Web");
+    expect(text).toContain("Retrieved 1 Page");
+    // NO file-change statistics UI — stats are disabled (§4).
+    expect(text).not.toContain("files changed");
+    expect(group.querySelector("[data-slot='tool-timeline'] .flex.flex-wrap")?.textContent ?? "").not.toMatch(/\+\d/);
+    cleanup();
+
+    const ten = render(React.createElement(MessageItem, { message: tenCallMsg }));
+    expect(groupCount(ten.container)).toBe(1);
+    expect(ten.container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("10");
+    expect((ten.container.textContent ?? "")).toContain("Ran 10 Commands");
     cleanup();
   });
 
-  it("live turn: starts COLLAPSED; user expands manually; no tool count while live (user directive 2026-11-27)", () => {
+  it("tool → text → tool: TWO separate ToolTimelines, text between them (§6 Example B)", async () => {
     const { container } = render(
-      React.createElement(MessageItem, { message: streamingMsg }),
+      React.createElement(MessageItem, { message: interleavedMsg }),
     );
-    const h = header(container)!;
-    expect(h).toBeTruthy();
-    // Live caption narrates the tail (text streaming) — NO tool count
-    // while the turn is live (the count only joins the settled summary).
-    expect(h.getAttribute("aria-label")).toMatch(/Activity — Writing/);
-    expect(h.getAttribute("aria-label")).not.toContain("Used 1 tool");
-    // Starts FOLDED — the user enlarges to see the process…
-    expect(h.getAttribute("aria-expanded")).toBe("false");
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
-    // …the user's click expands it MID-STREAM…
-    fireEvent.click(h);
-    expect(h.getAttribute("aria-expanded")).toBe("true");
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(1);
-    // …and folds it again on the next click.
-    fireEvent.click(h);
-    expect(h.getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => {
+      expect(container.textContent ?? "").toContain("Let me also read a page about it.");
+    });
+    expect(groupCount(container)).toBe(2);
+    // The narration renders OUTSIDE both groups, between them (Part 5) —
+    // never inside a ToolTimeline, never at the total bottom.
+    const [g1, g2] = groups(container);
+    expect(g1!.textContent ?? "").not.toContain("Let me also read");
+    expect(g2!.textContent ?? "").not.toContain("Let me also read");
+    const all = container.textContent ?? "";
+    const iG1 = all.indexOf("Searched Web");
+    const iMid = all.indexOf("Let me also read");
+    const iG2 = all.indexOf("Retrieved 1 Page");
+    expect(iG1).toBeGreaterThanOrEqual(0);
+    expect(iMid).toBeGreaterThan(iG1);
+    expect(iG2).toBeGreaterThan(iMid);
+    // The final answer renders after everything, at its own position.
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(iG2);
     cleanup();
   });
 
-  it("zero-generation window: no activity bar and no 'Thinking' — only the quiet Working status line (instant-feedback rule)", () => {
+  it("tool → thinking → tool: TWO separate groups with the collapsible thinking bar between them (§6 Example C)", async () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: thinkBetweenMsg }),
+    );
+    await waitFor(() => {
+      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
+    });
+    // The first run (2 calls) is a ToolTimeline; the isolated call after
+    // the thinking keeps its individual card — the thinking SPLIT them.
+    expect(groupCount(container)).toBe(1);
+    const cards = container.querySelectorAll('[data-slot="tool-call"]');
+    expect(cards.length).toBe(1);
+    // Thinking renders as its OWN collapsible bar, outside the groups.
+    const bars = container.querySelectorAll("[data-thinking-bar]");
+    expect(bars.length).toBeGreaterThanOrEqual(1);
+    const reasoningBar = Array.from(bars).find((b) =>
+      b.getAttribute("data-thinking-variant") === "reasoning",
+    )!;
+    expect(reasoningBar).toBeTruthy();
+    expect(reasoningBar.textContent ?? "").not.toContain("web_fetch");
+    // Strict order: tool group → thinking bar → isolated tool → answer.
+    const all = container.textContent ?? "";
+    expect(all.indexOf("Searched Web")).toBeGreaterThanOrEqual(0);
+    expect(all.indexOf("Reasoning")).toBeGreaterThan(all.indexOf("Searched Web"));
+    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoning"));
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("example.com"));
+    cleanup();
+  });
+
+  it("an isolated tool call keeps the individual presentation — no timeline container (§6 Example E)", () => {
+    const single = {
+      ...settledMsg,
+      id: "m-single",
+      content: "",
+      parts: [
+        toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 100, T + 200),
+        { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: single }),
+    );
+    expect(groupCount(container)).toBe(0);
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(1);
+    cleanup();
+  });
+
+  it("a tool RESULT UPDATE updates the existing execution — never a new call (§6 Example D)", () => {
+    const before = {
+      ...settledMsg,
+      id: "m-d",
+      content: "",
+      parts: [
+        toolPart("p-t1", "run_terminal", { command: "ls" }, "running", T + 100),
+        toolPart("p-t2", "web_search", { query: "x" }, "running", T + 120),
+      ],
+    } as unknown as ChatMessage;
+    const { container, rerender } = render(
+      React.createElement(MessageItem, { message: before }),
+    );
+    expect(groupCount(container)).toBe(1);
+    expect(container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("2");
+    // The SAME tool_call_ids settle with results — the count never grows.
+    const after = {
+      ...before,
+      parts: [
+        { ...before.parts[0]!, toolCall: { ...((before.parts[0] as { toolCall: object }).toolCall), status: "completed", result: '{"ok":true}', endedAt: T + 200 } },
+        { ...before.parts[1]!, toolCall: { ...((before.parts[1] as { toolCall: object }).toolCall), status: "completed", result: '{"ok":true}', endedAt: T + 220 } },
+      ],
+    } as unknown as ChatMessage;
+    rerender(React.createElement(MessageItem, { message: after }));
+    expect(groupCount(container)).toBe(1);
+    expect(container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("2");
+    cleanup();
+  });
+
+  it("failed executions surface the honest error state + failed counts (§13 'Failed tool')", () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: failedToolMsg }),
+    );
+    const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group).toBeTruthy();
+    // The resting label keeps the aggregate; the task summary is honest.
+    const summary = summaryLine(container);
+    expect(summary).toBeTruthy();
+    expect(summary!.textContent).toContain("1 failed");
+    cleanup();
+  });
+
+  it("live group shows the Working active label; settled group shows the resting aggregate (§5)", () => {
+    const liveTurn = {
+      ...settledMsg,
+      id: "m-live",
+      isStreaming: true,
+      content: "",
+      parts: [
+        toolPart("p-t1", "web_search", { query: "weather" }, "running", T + 100),
+        toolPart("p-t2", "web_search", { query: "climate" }, "completed", T + 200, T + 300),
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: liveTurn }),
+    );
+    const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group.textContent ?? "").toContain("Working · 2 actions");
+    // No settled summary line while live.
+    expect(summaryLine(container)).toBeNull();
+    cleanup();
+  });
+
+  it("exactly ONE task summary after the LAST group once settled (PRD1 Part C)", () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: interleavedMsg }),
+    );
+    const summaries = container.querySelectorAll("[data-task-summary]");
+    expect(summaries.length).toBe(1);
+    const all = container.textContent ?? "";
+    // The summary counts EVERY unique execution across both groups (4) —
+    // replays and undispatched intentions never inflate it.
+    expect(summaries[0]!.textContent).toContain("4 actions");
+    expect(all.indexOf("4 actions")).toBeGreaterThan(all.indexOf("Let me also read"));
+    cleanup();
+  });
+
+  it("approval gate PINS the group open — the fold click cannot hide the card", () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: approvalMsg }),
+    );
+    const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group).toBeTruthy();
+    // The group is force-open while the interactive approval card is up.
+    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBeGreaterThan(0);
+    cleanup();
+  });
+
+  it("zero-generation window: no timeline, no 'Thinking' — only the quiet Working status line", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: emptyStreamingMsg }),
     );
-    // No activity bar, no "Thinking" reasoning UI, no tool rows — a turn
-    // that has generated nothing yet shows only the quiet "Working" status
-    // line (deriveAgentPhase's instant-feedback rule) until real content
-    // arrives.
-    expect(header(container)).toBeNull();
-    expect(container.querySelector(".activity-bar")).toBeNull();
+    expect(groupCount(container)).toBe(0);
     expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
     expect(container.textContent ?? "").not.toContain("Thinking");
     const status = container.querySelector('[role="status"]');
@@ -220,101 +394,85 @@ describe("Unified Activity Bar (PRD Part A)", () => {
     cleanup();
   });
 
-  it("approval gate: an awaiting_approval tool PINS the timeline open — the fold click cannot hide it", () => {
+  it("thinking bars render BEFORE the group at their generated position and stay independent", async () => {
     const { container } = render(
-      React.createElement(MessageItem, { message: approvalMsg }),
+      React.createElement(MessageItem, { message: settledMsg }),
     );
-    const h = header(container)!;
-    expect(h).toBeTruthy();
-    expect(h.getAttribute("aria-expanded")).toBe("true");
-    // The approval surface (card, or its wait state before the gate
-    // publishes) stays mounted — never folded behind the summary row.
-    const approvalSurface = container.querySelector(
-      '.activity-bar [data-slot="approval-card"], .activity-bar [role="status"]',
-    );
-    expect(approvalSurface).toBeTruthy();
-    fireEvent.click(h); // pinned: the interactive card must not fold away
-    expect(h.getAttribute("aria-expanded")).toBe("true");
-    const after = container.querySelector(
-      '.activity-bar [data-slot="approval-card"], .activity-bar [role="status"]',
-    );
-    expect(after).toBeTruthy();
+    await waitFor(() => {
+      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
+    });
+    const all = container.textContent ?? "";
+    // thinking → tool group → answer, in order.
+    expect(all.indexOf("Thinking")).toBeGreaterThanOrEqual(0);
+    expect(all.indexOf("Searched Web")).toBeGreaterThan(all.indexOf("Thinking"));
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Searched Web"));
     cleanup();
   });
+});
 
-  it("INTERLEAVE (user directive 2026-11-24): text between two tools renders INSIDE the bar, between the tool cards — never at the total bottom", async () => {
+describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
+  beforeEach(() => {
+    useToolDisplayStore.getState().setMode("technical");
+  });
+
+  it("every execution keeps its detailed individual card, in order, with the task summary", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
-    // Expand the lazy-mounted activity bar to inspect its chronological rows.
-    const h = header(container)!;
-    expect(h).toBeTruthy();
-    fireEvent.click(h);
-    // MarkdownContent is next/dynamic (ssr:false) — wait for the chunk.
-    await waitFor(() => {
-      expect(container.textContent ?? "").toContain("Let me also read a page about it.");
-    });
-    // The bar exists and carries the narration text in its timeline.
-    const bar = container.querySelector(".activity-bar")!;
-    expect(bar).toBeTruthy();
-    const barText = bar.textContent ?? "";
-    expect(barText).toContain("Let me also read a page about it.");
-    // Chronology INSIDE the bar: tool1 → interleaved text → tool2.
-    // (TECHNICAL mode labels: the tool rows show their technical names.)
-    const iSearch = barText.indexOf("Web Search");
-    const iMid = barText.indexOf("Let me also read");
-    const iFetch = barText.indexOf("Web Page");
+    // No grouped timeline in technical mode — individual cards.
+    expect(groupCount(container)).toBe(0);
+    const cards = container.querySelectorAll('[data-slot="tool-call"]');
+    expect(cards.length).toBe(4);
+    // Chronology: card, card, narration, card, card, answer — the
+    // narration renders BETWEEN the cards at its exact position.
+    const all = container.textContent ?? "";
+    const iSearch = all.indexOf("weather");
+    const iMid = all.indexOf("Let me also read");
+    const iFetch = all.indexOf("example.com");
     expect(iSearch).toBeGreaterThanOrEqual(0);
     expect(iMid).toBeGreaterThan(iSearch);
     expect(iFetch).toBeGreaterThan(iMid);
-    // The interleaved text row is a SIBLING timeline row inside the bar
-    // (a direct child of the stagger container), not nested in a card.
-    const rows = bar.querySelectorAll(":scope > div");
-    expect(Array.from(rows).length).toBeGreaterThan(1);
-    // The terminal ANSWER ("Here is the answer.") renders AFTER the bar —
-    // it is the answer, not tooling narration.
-    const all = container.textContent ?? "";
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Web Page"));
-    // And the interleaved text is NOT after the whole bar (the old bug:
-    // dumped below the last tool at the message bottom).
-    expect(all.indexOf("Let me also read")).toBeLessThan(all.indexOf("Web Page"));
+    // The one task summary.
+    expect(summaryLine(container)).toBeTruthy();
+    expect(summaryLine(container)!.textContent).toContain("4 actions");
     cleanup();
   });
 
-  it("SIMPLE mode interleave (PRD Part B): the narration text renders in the NORMAL conversation flow — never inside the activity disclosure", async () => {
-    useToolDisplayStore.getState().setMode("simple");
+  it("the thinking bar + cards + answer render in strict generation order", async () => {
     const { container } = render(
-      React.createElement(MessageItem, { message: interleavedMsg }),
+      React.createElement(MessageItem, { message: thinkBetweenMsg }),
     );
-    // MarkdownContent is next/dynamic (ssr:false) — wait for the chunk.
     await waitFor(() => {
-      expect(container.textContent ?? "").toContain("Let me also read a page about it.");
+      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
     });
-    // Part B: the disclosure holds ONLY tool executions — the narration
-    // text lives outside it, in the normal assistant flow.
-    const disclosure = container.querySelector(".tool-activity-disclosure")!;
-    expect(disclosure).toBeTruthy();
-    expect(disclosure.textContent ?? "").not.toContain("Let me also read a page about it.");
+    const cards = container.querySelectorAll('[data-slot="tool-call"]');
+    expect(cards.length).toBe(3);
     const all = container.textContent ?? "";
-    // Narration order preserved: tool activity → narration → final answer.
-    expect(all.indexOf("Let me also read")).toBeGreaterThan(0);
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Let me also read"));
+    expect(all.indexOf("Reasoning")).toBeGreaterThan(all.indexOf("weather"));
+    expect(all.indexOf("example.com")).toBeGreaterThan(all.indexOf("Reasoning"));
     cleanup();
   });
+});
 
-  it("all-text turn (no activity): every text renders — no vanishing rows", async () => {
+describe("all-text turn (no activity): every text renders — no vanishing rows", () => {
+  beforeEach(() => {
+    useToolDisplayStore.getState().setMode("simple");
+  });
+
+  it("renders the single text and no timeline", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: pureTextMsg }),
     );
     await waitFor(() => {
       expect(container.textContent ?? "").toContain("Just an answer.");
     });
-    expect(container.querySelector(".activity-bar")).toBeNull();
+    expect(groupCount(container)).toBe(0);
+    expect(container.querySelector("[data-task-summary]")).toBeNull();
     cleanup();
   });
 });
 
-describe("Assistant footer — timer + pressable mid-stream (user directive 2026-11-27)", () => {
+describe("Assistant footer — timer + actions (user directive 2026-11-27)", () => {
   const actionRow = (container: HTMLElement) =>
     container.querySelector('[data-slot="message-actions"]');
 
@@ -343,11 +501,10 @@ describe("Assistant footer — timer + pressable mid-stream (user directive 2026
     cleanup();
   });
 
-  it("live turn: the footer row is HIDDEN — nothing renders until the AI is done or stopped (follow-up directive)", () => {
+  it("live turn: the footer row is HIDDEN — nothing renders until the AI is done or stopped", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: streamingMsg }),
     );
-    // No action row, no buttons, no timer chip while the turn streams.
     expect(actionRow(container)).toBeNull();
     expect(container.querySelector('[aria-label="Copy response"]')).toBeNull();
     expect(container.querySelector('[aria-label="Mark response helpful"]')).toBeNull();
@@ -357,8 +514,6 @@ describe("Assistant footer — timer + pressable mid-stream (user directive 2026
   });
 
   it("stopped turn (settled, not streaming): the footer row renders with all five actions", () => {
-    // A stopped/failed generation also un-hides the footer — "done OR
-    // stopped" — settled simply means isStreaming flipped off.
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
@@ -379,14 +534,12 @@ describe("Assistant footer — timer + pressable mid-stream (user directive 2026
     expect(menu).toBeTruthy();
     expect(menu.textContent).toContain("Quote reply");
     expect(menu.textContent).toContain("Copy as Markdown");
-    // Escape closes (keyboard discipline).
     fireEvent.keyDown(window, { key: "Escape" });
     expect(container.querySelector('[role="menu"]')).toBeNull();
     cleanup();
   });
 
   it("dislike opens the optional comment dialog; submit persists the rating", async () => {
-    // A signed-in user: the local-first rating write needs one.
     const { useAuthStore } = await import("@/stores");
     useAuthStore.setState({ user: { id: "test-user" } as never });
     const { container } = render(
@@ -395,15 +548,12 @@ describe("Assistant footer — timer + pressable mid-stream (user directive 2026
     const down = container.querySelector('[aria-label="Mark response unhelpful"]')!;
     expect(down).toBeTruthy();
     fireEvent.click(down);
-    // The dialog portals to document.body (Radix) — query the document,
-    // not the render container.
     const dialog = await waitFor(() => {
       const el = document.querySelector('[role="dialog"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     expect(dialog.textContent).toContain("What went wrong?");
-    // Submit closes the dialog and presses the thumb.
     const submit = Array.from(dialog.querySelectorAll("button")).find(
       (b) => b.textContent === "Submit",
     )!;

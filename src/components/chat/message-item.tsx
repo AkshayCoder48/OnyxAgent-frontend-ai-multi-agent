@@ -5,9 +5,15 @@ import { cn } from "@/lib/utils";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
-import { ActivityBar, buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
-import { ToolActivityDisclosure } from "./tool-activity-disclosure";
-import { deriveTaskActivity } from "@/lib/chat/task-activity";
+import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
+import { ToolRunTimeline } from "./tool-run-timeline";
+import { ThinkingBar } from "./thinking-bar";
+import { buildFlowSegments } from "@/lib/chat/tool-run-utils";
+import {
+  deriveTaskActivity,
+  taskActivitySummary,
+  type TaskActivity,
+} from "@/lib/chat/task-activity";
 import { sanitizeFinalResponse } from "@/lib/agent/response-quality";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
 import { deriveAgentPhase } from "@/lib/agent/timeline";
@@ -16,7 +22,7 @@ import { RESEARCH_TOOL_NAMES } from "./research-panel";
 import { MarkdownContent } from "./markdown-content";
 import { useFilePreviewStore } from "@/stores";
 import { useSourcesPanelStore } from "@/stores/sources-panel-store";
-import { Copy, Check, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react";
+import { Copy, Check, CircleAlert, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react";
 import { getFileUrl, loadFileUrls } from "@/lib/file-api";
 import { extractSources } from "@/lib/chat-sources";
 import type { SourceItem } from "@/lib/chat-sources";
@@ -30,7 +36,6 @@ import {
   iconSwapInClass,
   MessageActions,
   ThinkingIndicator,
-  ThinkingReasoning,
   type Reaction,
 } from "@/components/assistant-ui/elements";
 import { ResearchPanel } from "./research-panel";
@@ -77,113 +82,6 @@ function extractGenUIFromMessage(message: ChatMessage): GenUINode[] | null {
 }
 
 /**
- * ThinkingBlock / ReasoningBlock — the LEGACY (tool-less, pre-parts)
- * reasoning display: the full ThinkingReasoning element with its own
- * header. THE CIRCLE STAYS when real thinking starts streaming (user
- * directive: the pulsing dot that shows "just before thinking" must NOT
- * be removed after the AI really starts thinking) — the live header is
- * the SAME dot+label indicator, and it only swaps its label at settle.
- * NO AUTO-COLLAPSE for tool-less turns (user directive): the block rests
- * expanded with its "Thought for Ns" summary; the user folds manually.
- */
-function ReasoningPanel({
-  text,
-  isStreaming,
-  variant,
-  ranTools = false,
-}: {
-  text: string;
-  isStreaming: boolean;
-  variant: "thinking" | "reasoning";
-  /** Turns that ran tool calls keep the classic auto-fold; tool-less
-   *  turns rest expanded. */
-  ranTools?: boolean;
-}) {
-  const isThinking = variant === "thinking";
-
-  // Split the (possibly still-streaming) reasoning text into sentences —
-  // the element reveals them row by row. PRD §5 (reasoning formatting):
-  // normalize ONLY unintended repeated whitespace — never a blanket trim
-  // on the raw stream, which would damage legitimate formatting.
-  const sentences = React.useMemo(() => splitReasoningSentences(text), [text]);
-
-  // Measure how long the block has been / was streaming so the settled
-  // summary can say "Thought for Ns".
-  const startedAtRef = React.useRef<number | null>(null);
-  const [elapsedSeconds, setElapsedSeconds] = React.useState(0);
-  React.useEffect(() => {
-    if (isStreaming) {
-      if (startedAtRef.current === null) startedAtRef.current = Date.now();
-      const id = window.setInterval(() => {
-        if (startedAtRef.current !== null) {
-          setElapsedSeconds((Date.now() - startedAtRef.current) / 1000);
-        }
-      }, 500);
-      return () => window.clearInterval(id);
-    }
-    if (startedAtRef.current !== null) {
-      setElapsedSeconds((Date.now() - startedAtRef.current) / 1000);
-      startedAtRef.current = null;
-    }
-  }, [isStreaming]);
-
-  // While streaming with no text yet, show the bare thinking indicator
-  // line instead of an empty collapsible.
-  if (sentences.length === 0) {
-    if (!isStreaming) return null;
-    return (
-      <ThinkingIndicator
-        label={isThinking ? "Thinking" : "Reasoning"}
-        showOrb={false}
-        className="mb-2"
-      />
-    );
-  }
-
-  return (
-    <div className="mb-2 min-w-0 max-w-full">
-      <ThinkingReasoning
-        sentences={sentences}
-        phase={isStreaming ? "thinking" : "done"}
-        elapsedSeconds={elapsedSeconds}
-        verb={isThinking ? "Thought" : "Reasoned"}
-        activeLabel={isThinking ? "Thinking…" : "Reasoning…"}
-        keepOpenOnDone={false}
-        // CIRCLE CONTINUITY: the live header is the SAME dot+label indicator
-        // shown before the first sentence arrived — the pulsing dot stays
-        // beside the caption for the whole thinking stream (never removed
-        // when real thinking starts).
-        headerNode={
-          isStreaming ? (
-            <ThinkingIndicator
-              label={isThinking ? "Thinking" : "Reasoning"}
-              showOrb={false}
-              className="min-w-0"
-            />
-          ) : undefined
-        }
-      />
-    </div>
-  );
-}
-
-function ThinkingBlock(props: {
-  text: string;
-  isStreaming: boolean;
-  ranTools?: boolean;
-}) {
-  return <ReasoningPanel {...props} variant="thinking" />;
-}
-
-function ReasoningBlock(props: {
-  text: string;
-  isStreaming: boolean;
-  ranTools?: boolean;
-}) {
-  return <ReasoningPanel {...props} variant="reasoning" />;
-}
-
-/**
  * AgentStatusLine — THE one in-place execution status for a STREAMING
  * assistant message WITHOUT a host panel (pure-text classic flow and the
  * legacy fallback). Exactly one instance per message, rendered at the END
@@ -218,6 +116,52 @@ function AgentStatusLine({ message }: { message: ChatMessage }) {
       aria-live="polite"
     >
       <ThinkingIndicator label={caption} showOrb={false} className="min-w-0" />
+    </div>
+  );
+}
+
+/**
+ * TaskSummaryLine — the concise completion summary (PRD1 Part C / MASTER
+ * PRD Part 3): "Worked 5m 5s · 14 actions", with honest "· N failed" /
+ * "· N cancelled" suffixes and "Stopped after …" / "Failed after …" for
+ * interrupted turns. A thin, quiet row in the conversation's own
+ * typography — exactly ONE per assistant task, rendered right after the
+ * last tool run. Counts come from unique execution records only
+ * (task-activity deduplicates by tool_call_id: replays, duplicates and
+ * undispatched intentions never inflate them).
+ */
+function TaskSummaryLine({
+  activity,
+  message,
+}: {
+  activity: TaskActivity;
+  message: ChatMessage;
+}) {
+  const summary = taskActivitySummary(activity, message);
+  const failedGen =
+    message.generation?.failed || message.generation?.stopped || false;
+  return (
+    <div
+      className="task-summary-line flex min-h-7 w-full items-center gap-2 px-1 py-1"
+      data-task-summary={message.id}
+      data-task-actions={activity.total}
+    >
+      {failedGen ? (
+        <CircleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden />
+      ) : (
+        <Check
+          className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400"
+          aria-hidden
+        />
+      )}
+      <span
+        className={cn(
+          "min-w-0 truncate text-sm font-medium",
+          failedGen ? "text-destructive/90" : "text-muted-foreground",
+        )}
+      >
+        {summary}
+      </span>
     </div>
   );
 }
@@ -1000,57 +944,6 @@ function UserMessageEditor({
  *  ./activity-bar.tsx (buildFlowItems). Kept as a re-export so existing
  *  imports stay stable. */
 
-/** Split reasoning text into sentences for the ThinkingReasoning element
- *  (timeline PRD §5: normalize ONLY unintended whitespace — 3+ blank lines
- *  → one paragraph break, long space runs → one space — never a blanket
- *  trim on the raw stream, which would damage legitimate formatting). */
-function splitReasoningSentences(text: string): string[] {
-  const normalized = (text ?? "")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/[^\S\n]{2,}/g, " ")
-    .trim();
-  if (!normalized) return [];
-  return normalized
-    .split(/(?<=[.!?;])\s+/)
-    .map((s) => s.replace(/\s+/g, " ").trim())
-    .filter((s) => s.length > 0);
-}
-
-/**
- * A settled reasoning run — folds into its "Thought for Ns" summary row
- * (collapsed, expandable to re-read) the moment the stream ends.
- */
-function PanelThinkingRun({
-  item,
-}: {
-  item: Extract<FlowItem, { kind: "thinking" }>;
-}) {
-  const sentences = React.useMemo(
-    () => splitReasoningSentences(item.text),
-    [item.text],
-  );
-  if (sentences.length === 0) return null;
-  const elapsed =
-    item.startedAt !== undefined && item.endedAt !== undefined
-      ? Math.max(0, (item.endedAt - item.startedAt) / 1000)
-      : 0;
-  return (
-    <ThinkingReasoning
-      sentences={sentences}
-      phase="done"
-      elapsedSeconds={elapsed}
-      verb={item.variant === "thinking" ? "Thought" : "Reasoned"}
-      activeLabel={item.variant === "thinking" ? "Thinking…" : "Reasoning…"}
-    />
-  );
-}
-
-// REMOVED (PRD §3.1): the "Worked Ns" resting summary + its separator
-// rail are gone — tool calls appear naturally in the conversation. Timing
-// stays visible per tool row (ToolDurationBadge) and per thinking row
-// ("Thought for Ns").
-
-
 export const MessageItem = React.memo(function MessageItem({
   message,
   groupPosition,
@@ -1302,27 +1195,36 @@ export const MessageItem = React.memo(function MessageItem({
         {(() => {
           // `parts` is memoized at the top of the component (above).
           //
-          // MODE ADAPTERS (PRD Part H): "simple" and "technical" render
-          // from the SAME normalized parts / event store. Technical keeps
-          // the Unified Activity Bar (the detailed presentation, unchanged);
-          // Simple folds tool executions into ONE minimal activity
-          // disclosure while every assistant text — including interleaved
-          // progress narration — stays in the normal conversation flow
-          // (Part B: progress text is never hidden, delayed, merged or
-          // mistaken for tool records).
+          // UNIFIED CHRONOLOGICAL FLOW (MASTER PRD Parts 1–6): ONE renderer
+          // walks the message's ordered event stream (the parts store —
+          // the authoritative chronological timeline). Runs of CONSECUTIVE
+          // tool calls fold into ONE official assistant-ui ToolTimeline per
+          // run; thinking/reasoning runs render as thin collapsible bars;
+          // every assistant text — including interleaved progress
+          // narration — renders at its EXACT generated position as a
+          // normal bubble. The old two-region "activity bucket vs answer"
+          // split is eliminated: no separate category buckets, no text
+          // moved to the bottom, no hidden intermediate messages (Part 5).
+          //
+          // MODE ADAPTERS (PRD1 Part H) share this same flat flow: SIMPLE
+          // groups consecutive tools into a ToolTimeline; TECHNICAL keeps
+          // every call as its detailed individual card — both read the
+          // SAME normalized history (switching modes never re-executes,
+          // resets or re-identifies anything).
 
           const streaming = isTurnLive;
-          // (Derivation memoized above in `flow` — see PERF note there.)
           const items = flow.items;
 
-          // The text part currently streaming (the active tail), if any.
           const lastItem = items[items.length - 1];
           const streamingTextTailId =
-            Boolean(message.isStreaming) && !message.isHydrating && lastItem && lastItem.kind === "text"
+            Boolean(message.isStreaming) &&
+            !message.isHydrating &&
+            lastItem &&
+            lastItem.kind === "text"
               ? lastItem.partId
               : null;
 
-          // RESPONSE QUALITY (PRD Part G, §14–§17): SETTLED assistant text
+          // RESPONSE QUALITY (PRD1 Part G, §14–§17): SETTLED assistant text
           // passes through the deterministic sanitizer before display —
           // ungrounded bare citations stripped, unclosed fences closed,
           // wall-of-text paragraphs split. Zero LLM calls, meaning never
@@ -1332,61 +1234,53 @@ export const MessageItem = React.memo(function MessageItem({
           const displayText = (text: string): string =>
             !isUser && !streaming ? sanitizeFinalResponse(text, sources) : text;
 
-          // ── Shared row renderer (both paths). ─────────────────────────
-          // Live reasoning streams with its own header; settled thinking
-          // rows keep their "Thought for Ns" summary; tools keep their
-          // ToolCallCard; texts are full-ink assistant bubbles.
-          const renderItem = (
-            it: FlowItem,
-            index: number,
-          ) => {
-            if (it.kind === "thinking") {
-              const openNow =
-                Boolean(message.isStreaming) &&
-                !message.isHydrating &&
-                it.open &&
-                index === items.length - 1;
-              return openNow ? (
-                <ThinkingBlock key={it.partId} text={it.text} isStreaming />
-              ) : (
-                <PanelThinkingRun key={it.partId} item={it} />
-              );
-            }
-            if (it.kind === "tool") {
-              return (
-                <div key={it.partId} className="w-full">
-                  <ToolCallCard toolCall={it.toolCall} turnId={message.conversationId} />
-                </div>
-              );
-            }
+          // ── Text row — a full-ink assistant bubble at its own exact
+          //    position (never moved, never merged across a tool call). ──
+          const renderTextItem = (it: Extract<FlowItem, { kind: "text" }>) => {
             const isTail = it.partId === streamingTextTailId;
             return (
-              <React.Fragment key={it.partId}>
-                <TextBubble
-                  text={displayText(it.text)}
-                  showCursor={isTail}
-                  isUser={false}
-                  onCiteClick={onCiteClick}
-                  sources={sources}
-                  genuiNodes={!streaming && it.partId === genuiHostPartId ? message.genui : undefined}
-                  isStreaming={isTail}
-                  message={message}
-                  // HYDRATION IDENTITY: while the message's state is being
-                  // reconstructed from replayed history (isHydrating), the
-                  // part streams under a SUFFIXED identity — the reveal
-                  // cache's pre-refresh entry for this part id must not
-                  // force the "finishing" drain (a word-fade recap of the
-                  // away-time content). The suffix drops at the live edge,
-                  // after which new words stream normally.
-                  identityKey={message.isHydrating ? `${it.partId}#hydrate` : it.partId}
-                />
-              </React.Fragment>
+              <TextBubble
+                key={it.partId}
+                text={displayText(it.text)}
+                showCursor={isTail}
+                isUser={false}
+                onCiteClick={onCiteClick}
+                sources={sources}
+                genuiNodes={
+                  !streaming && it.partId === genuiHostPartId ? message.genui : undefined
+                }
+                isStreaming={isTail}
+                message={message}
+                // HYDRATION IDENTITY: while the message's state is being
+                // reconstructed from replayed history (isHydrating), the
+                // part streams under a SUFFIXED identity — the reveal
+                // cache's pre-refresh entry for this part id must not
+                // force the "finishing" drain. The suffix drops at the
+                // live edge, after which new words stream normally.
+                identityKey={message.isHydrating ? `${it.partId}#hydrate` : it.partId}
+              />
             );
           };
 
-          /** Tool UNITS (browser continuations fold into their run) for
-           *  the bar's "Used N tools" count. */
-          const countToolUnits = (calls: readonly { id: string }[]) => calls.length;
+          // ── Thinking row — the thin collapsible bar (Part 4). It is LIVE
+          //    only at the chronological tail while this message streams;
+          //    earlier runs and settled runs render their static summary. ──
+          const renderThinkingItem = (it: Extract<FlowItem, { kind: "thinking" }>) => (
+            <ThinkingBar
+              key={it.partId}
+              partId={it.partId}
+              text={it.text}
+              variant={it.variant}
+              isStreaming={
+                Boolean(message.isStreaming) &&
+                !message.isHydrating &&
+                it.open &&
+                it.partId === lastItem?.partId
+              }
+              startedAt={it.startedAt}
+              endedAt={it.endedAt}
+            />
+          );
 
           const renderTodoPanel = (key: string) => (
             <div key={key} className="w-full">
@@ -1394,7 +1288,62 @@ export const MessageItem = React.memo(function MessageItem({
             </div>
           );
 
+          // ── THE flat chronological walk (MASTER PRD §11.2). ───────────
+          // One pass over the ordered segments; consecutive tool calls
+          // accumulate into the current group, any other event flushes it
+          // (§6 Examples A–D). A tool RESULT UPDATE never creates a segment
+          // — the parts store re-identifies the existing part in place, so
+          // an update can never be misread as a new call.
+          const renderToolRows = (
+            seg: { groupKey: string; items: Extract<FlowItem, { kind: "tool" }>[] },
+            activity: TaskActivity,
+            isLastGroup: boolean,
+          ) => {
+            const calls = seg.items.map((it) => it.toolCall);
+            const rows: React.ReactNode[] = [];
+            // §6 Example E — an ISOLATED tool call keeps the existing
+            // individual presentation (no timeline container for one call).
+            // TECHNICAL mode keeps the detailed individual cards for every
+            // call (PRD1 Part H) — with full inputs, outputs, technical
+            // metadata and inspection, unchanged.
+            if (displayMode === "simple" && calls.length >= 2) {
+              rows.push(
+                <ToolRunTimeline
+                  key={seg.groupKey}
+                  groupKey={seg.groupKey}
+                  calls={calls}
+                  turnLive={isTurnLive}
+                  isLastGroup={isLastGroup}
+                  turnId={message.conversationId}
+                />,
+              );
+            } else {
+              for (const it of seg.items) {
+                rows.push(
+                  <div key={it.partId} className="w-full">
+                    <ToolCallCard toolCall={it.toolCall} turnId={message.conversationId} />
+                  </div>,
+                );
+              }
+            }
+            // PRD1 Part C — the concise completion summary renders right
+            // after the LAST tool run, once the task settles.
+            if (isLastGroup && !isUser && !streaming && activity.total > 0) {
+              rows.push(
+                <TaskSummaryLine
+                  key={`summary-${message.id}`}
+                  activity={activity}
+                  message={message}
+                />,
+              );
+            }
+            return rows;
+          };
+
           // ── Legacy fallback: user / pre-parts messages. ────────────────
+          // Pre-parts rows carry no interleave data (tools-first
+          // reconstruction) — the whole run renders as ONE group so the
+          // visual presentation still matches the parts flow.
           if (!useParts) {
             const legacyToolCalls = !isUser ? (message.toolCalls ?? []) : [];
             const legacyStillThinking =
@@ -1402,159 +1351,52 @@ export const MessageItem = React.memo(function MessageItem({
               !message.isHydrating &&
               !message.content &&
               legacyToolCalls.length === 0;
-
-            // SIMPLE adapter (legacy): thinking rows + the ONE minimal
-            // activity disclosure + the answer text — the same information
-            // hierarchy the parts path renders.
-            if (displayMode === "simple") {
-              const legacyActivity = deriveTaskActivity(message);
-              const simpleLegacyRows: React.ReactNode[] = [];
-              if (!isUser && message.thinking) {
-                simpleLegacyRows.push(
-                  legacyStillThinking && !message.reasoning ? (
-                    <ThinkingBlock key="legacy-thinking" text={message.thinking} isStreaming />
-                  ) : (
-                    <PanelThinkingRun
-                      key="legacy-thinking"
-                      item={{
-                        kind: "thinking",
-                        partId: "legacy-thinking",
-                        text: message.thinking,
-                        variant: "thinking",
-                        open: false,
-                      }}
-                    />
-                  ),
-                );
-              }
-              if (!isUser && message.reasoning) {
-                simpleLegacyRows.push(
-                  <PanelThinkingRun
-                    key="legacy-reasoning"
-                    item={{
-                      kind: "thinking",
-                      partId: "legacy-reasoning",
-                      text: message.reasoning,
-                      variant: "reasoning",
-                      open: false,
-                    }}
-                  />,
-                );
-              }
-              if (legacyActivity.total > 0) {
-                simpleLegacyRows.push(
-                  <ToolActivityDisclosure
-                    key="legacy-activity"
-                    message={message}
-                    activity={legacyActivity}
-                  />,
-                );
-              }
-              const showLegacyContent =
-                !isUser &&
-                Boolean(message.content) &&
-                (legacyActivity.total === 0 || !isTurnLive);
-              return (
-                <>
-                  {isUser && editingUser ? (
-                    <UserMessageEditor
-                      initial={stripUploadTags(message.content || "")}
-                      onCancel={() => setEditingUser(false)}
-                      onSave={(text) => {
-                        setEditingUser(false);
-                        onEditUserMessage?.(message.id, text);
-                      }}
-                    />
-                  ) : showLegacyContent ? (
-                    <TextBubble
-                      text={displayText(message.content)}
-                      showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
-                      isUser={isUser}
-                      onCiteClick={onCiteClick}
-                      sources={sources}
-                      genuiNodes={!isTurnLive ? message.genui : undefined}
-                      isStreaming={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
-                      identityKey={message.isHydrating ? `${message.id}#hydrate` : message.id}
-                      message={message}
-                    />
-                  ) : null}
-                  {simpleLegacyRows}
-                  {/* No executions and no thinking (a pure-text turn) — the
-                      status circle narrates. */}
-                  {!isUser &&
-                    legacyActivity.total === 0 &&
-                    !message.thinking &&
-                    !message.reasoning && <AgentStatusLine message={message} />}
-                </>
+            const legacyActivity = deriveTaskActivity(message);
+            const legacyRows: React.ReactNode[] = [];
+            if (!isUser && message.thinking) {
+              legacyRows.push(
+                <ThinkingBar
+                  key="legacy-thinking"
+                  partId="legacy-thinking"
+                  text={message.thinking}
+                  variant="thinking"
+                  isStreaming={legacyStillThinking && !message.reasoning}
+                />,
               );
             }
-
-            // TECHNICAL adapter (legacy): the detailed ActivityBar
-            // presentation — preserved unchanged (PRD §18).
-            const legacyActivityItems: FlowItem[] = [];
-            if (!isUser && message.thinking) {
-              legacyActivityItems.push({
-                kind: "thinking",
-                partId: "legacy-thinking",
-                text: message.thinking,
-                variant: "thinking",
-                open: legacyStillThinking && !message.reasoning,
-                startedAt: undefined,
-                endedAt: undefined,
-              });
-            }
             if (!isUser && message.reasoning) {
-              legacyActivityItems.push({
-                kind: "thinking",
-                partId: "legacy-reasoning",
-                text: message.reasoning,
-                variant: "reasoning",
-                open: legacyStillThinking,
-                startedAt: undefined,
-                endedAt: undefined,
-              });
+              legacyRows.push(
+                <ThinkingBar
+                  key="legacy-reasoning"
+                  partId="legacy-reasoning"
+                  text={message.reasoning}
+                  variant="reasoning"
+                  isStreaming={legacyStillThinking}
+                />,
+              );
             }
-            for (const tc of legacyToolCalls) {
-              legacyActivityItems.push({ kind: "tool", partId: `legacy-tool-${tc.id}`, toolCall: tc });
+            if (!isUser && legacyToolCalls.length > 0) {
+              legacyRows.push(
+                ...renderToolRows(
+                  {
+                    groupKey: "legacy-tools",
+                    items: legacyToolCalls.map((tc) => ({
+                      kind: "tool" as const,
+                      partId: `legacy-tool-${tc.id}`,
+                      toolCall: tc,
+                    })),
+                  },
+                  legacyActivity,
+                  true,
+                ),
+              );
             }
-            const showLegacyBar = legacyActivityItems.length > 0;
+            const showLegacyContent =
+              !isUser &&
+              Boolean(message.content) &&
+              (legacyActivity.total === 0 || !isTurnLive);
             return (
               <>
-                {showLegacyBar ? (
-                  <ActivityBar
-                    message={message}
-                    toolCalls={legacyToolCalls}
-                    toolUnitCount={countToolUnits(legacyToolCalls)}
-                    itemCount={legacyActivityItems.length}
-                    getItemKey={(idx) => legacyActivityItems[idx]?.partId ?? `legacy-${idx}`}
-                    renderItemAt={(idx) => {
-                      const it = legacyActivityItems[idx];
-                      if (!it) return null;
-                      if (it.kind === "thinking") {
-                        return it.open ? (
-                          <ThinkingBlock key={it.partId} text={it.text} isStreaming />
-                        ) : (
-                          <PanelThinkingRun key={it.partId} item={it} />
-                        );
-                      }
-                      return renderItem(it, idx);
-                    }}
-                  />
-                ) : (
-                  legacyActivityItems.map((it, idx) => (
-                    <React.Fragment key={it.partId}>
-                      {it.kind === "thinking" ? (
-                        it.open ? (
-                          <ThinkingBlock text={it.text} isStreaming />
-                        ) : (
-                          <PanelThinkingRun item={it} />
-                        )
-                      ) : (
-                        renderItem(it, idx)
-                      )}
-                    </React.Fragment>
-                  ))
-                )}
                 {isUser && editingUser ? (
                   <UserMessageEditor
                     initial={stripUploadTags(message.content || "")}
@@ -1564,8 +1406,9 @@ export const MessageItem = React.memo(function MessageItem({
                       onEditUserMessage?.(message.id, text);
                     }}
                   />
-                ) : message.content && (!showLegacyBar || legacyToolCalls.length === 0 || !isTurnLive) ? (
+                ) : showLegacyContent ? (
                   <TextBubble
+                    key="legacy-content"
                     text={displayText(message.content)}
                     showCursor={!isUser && Boolean(message.isStreaming) && !message.isHydrating}
                     isUser={isUser}
@@ -1577,151 +1420,59 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                   />
                 ) : null}
-                {/* No bar (a pure-text turn) — the status circle narrates. */}
-                {!isUser && !showLegacyBar && <AgentStatusLine message={message} />}
+                {legacyRows}
+                {/* No executions and no thinking (a pure-text turn) — the
+                    status circle narrates. */}
+                {!isUser &&
+                  legacyActivity.total === 0 &&
+                  !message.thinking &&
+                  !message.reasoning && <AgentStatusLine message={message} />}
               </>
             );
           }
 
-          // ── Parts flow → the mode adapter. ──────────────────────────────
-
-          // SIMPLE TOOL UI (PRD Parts A/B/C/E): every assistant text —
-          // including interleaved progress narration between tool calls —
-          // renders as a normal assistant bubble at its exact
-          // chronological position, and ALL of the task's tool executions
-          // fold into ONE minimal collapsible ToolActivityDisclosure
-          // anchored at the position of the FIRST tool run. The expanded
-          // disclosure lists the executions in execution order (never
-          // grouped by tool type — §4); its collapsed summary carries the
-          // live counts while running and the honest completion summary
-          // once settled ("Worked 5m 5s · 14 actions · 2 failed").
-          if (displayMode === "simple") {
-            const activity = deriveTaskActivity(message);
-            const simpleRows: React.ReactNode[] = [];
-            let emittedControl = false;
-            for (let i = 0; i < items.length; i++) {
-              const it = items[i]!;
-              if (it.kind === "tool") {
-                if (!emittedControl) {
-                  simpleRows.push(
-                    <ToolActivityDisclosure
-                      key={`activity-${message.id}`}
-                      message={message}
-                      activity={activity}
-                    />,
-                  );
-                  emittedControl = true;
-                }
-                // The execution renders INSIDE the one control.
-                continue;
-              }
-              simpleRows.push(renderItem(it, i));
+          // ── Parts flow → the flat chronological timeline. ──────────────
+          const segments = buildFlowSegments(items);
+          const lastToolGroupKey = (() => {
+            for (let i = segments.length - 1; i >= 0; i--) {
+              const s = segments[i]!;
+              if (s.kind === "tool-group") return s.groupKey;
             }
-            // Pure narration turns (no tools, no thinking) keep the live
-            // status line; turns with activity narrate through the
-            // disclosure / thinking rows themselves.
-            const hasAnyActivity = items.some((it) => it.kind !== "text");
-            return (
-              <>
-                {/* The inline todo plan renders ABOVE everything (plan →
-                    work → answer). */}
-                {showTodoPanel && lastResearchPartId !== null
-                  ? renderTodoPanel("todo-plan")
-                  : null}
-                {simpleRows}
-                {!isUser && !hasAnyActivity && <AgentStatusLine message={message} />}
-              </>
-            );
-          }
-
-          // TECHNICAL TOOL UI (PRD §18): the existing detailed
-          // presentation — ONE ActivityBar with every execution card,
-          // thinking row and inspection surface, unchanged. Activity =
-          // everything except the answer texts; the bar hosts it all, the
-          // texts render after it in strict order.
-          //
-          // INTERLEAVED TEXTS (user directive 2026-11-24: "the caption
-          // text it generate in tooling process is getting downward as ai
-          // tool calls, not in the place where it actually generated"):
-          // a text part that arrived BETWEEN tool calls is part of the
-          // tooling narration — it renders INSIDE the bar, at its exact
-          // chronological position (between the tool cards it came
-          // between), NOT dumped after the bar at the total bottom. Only
-          // the FINAL run of texts after the last activity renders after
-          // the bar as the answer.
-          const activityItems = items.filter((it) => it.kind !== "text");
-          const toolCallsForBar = activityItems
-            .filter((it): it is Extract<FlowItem, { kind: "tool" }> => it.kind === "tool")
-            .map((it) => it.toolCall);
-
-          // Show the single collapsible/enlargeable ActivityBar whenever ANY
-          // working/thinking/tooling activity exists — consolidates thinking
-          // runs and tool calls into one clean collapsible container instead of
-          // loose Thinking blocks scattered across the chat.
-          const showBar = activityItems.length > 0;
-
-          // The bar's own children:
-          // - While a tool turn is still live (streaming / hydrating / running
-          //   tools), keep ALL items (including intermediate narration emitted
-          //   after a tool before the next tool starts) INSIDE the bar so
-          //   narration text NEVER leaks into chat while the bar is collapsed.
-          // - When no tools ran yet (`toolCallsForBar.length === 0`) and
-          //   answer text is already streaming after thinking, let the trailing
-          //   text stream outside below the bar.
-          // - Once the turn settles (!isTurnLive), everything up to the last
-          //   non-text activity item lives in the bar, and only the genuine
-          //   final answer after the last activity renders below the bar.
-          const activityEndIdx = (() => {
-            let last = -1;
-            for (let i = items.length - 1; i >= 0; i--) {
-              if (items[i]!.kind !== "text") { last = i; break; }
-            }
-            return last;
+            return null;
           })();
-          const keepLiveTailInBar = isTurnLive && toolCallsForBar.length > 0;
-          const barChildrenItems = !showBar
-            ? []
-            : keepLiveTailInBar
-              ? items
-              : items.slice(0, activityEndIdx + 1);
-          const answerItems = !showBar
-            ? items
-            : keepLiveTailInBar
-              ? []
-              : activityEndIdx < 0
-                ? items
-                : items.slice(activityEndIdx + 1);
+          const taskActivity = deriveTaskActivity(message);
+
+          const rows: React.ReactNode[] = [];
+          for (const seg of segments) {
+            if (seg.kind === "tool-group") {
+              rows.push(
+                ...renderToolRows(seg, taskActivity, seg.groupKey === lastToolGroupKey),
+              );
+            } else if (seg.item.kind === "thinking") {
+              rows.push(renderThinkingItem(seg.item));
+            } else {
+              rows.push(renderTextItem(seg.item));
+            }
+          }
 
           return (
             <>
-              {/* The inline todo plan renders ABOVE the bar (plan → work →
-                  answer). */}
+              {/* The inline todo plan renders ABOVE everything (plan →
+                  work → answer). */}
               {showTodoPanel && lastResearchPartId !== null
                 ? renderTodoPanel("todo-plan")
                 : null}
-              {showBar && (
-                <ActivityBar
-                  message={message}
-                  toolCalls={toolCallsForBar}
-                  toolUnitCount={countToolUnits(toolCallsForBar)}
-                  itemCount={barChildrenItems.length}
-                  getItemKey={(idx) => barChildrenItems[idx]?.partId ?? `item-${idx}`}
-                  renderItemAt={(idx) => {
-                    const it = barChildrenItems[idx];
-                    return it ? renderItem(it, idx) : null;
-                  }}
-                />
-              )}
-              {/* The answer texts, in order, after the bar. */}
-              {answerItems.map((it, idx) => (
-                <React.Fragment key={it.partId}>
-                  {renderItem(it, showBar ? barChildrenItems.length + idx : idx)}
-                </React.Fragment>
-              ))}
-              {/* No bar (a pure-text turn) — the status circle narrates. */}
-              {!isUser && !showBar && <AgentStatusLine message={message} />}
+              {rows}
+              {/* Live narration: technical turns (individual cards carry no
+                  aggregate label) and tool-less turns — settled messages
+                  render nothing (the summary line owns the settle state). */}
+              {!isUser &&
+                (displayMode === "technical" || lastToolGroupKey === null) && (
+                  <AgentStatusLine message={message} />
+                )}
             </>
           );
+
         })()}
 
         {/* Beta V1.2 — compact source footer (AICSS "Inline Citations"): a

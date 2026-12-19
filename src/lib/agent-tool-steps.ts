@@ -21,6 +21,7 @@ import type { TimelineStat, TimelineStep } from "@/components/assistant-ui/eleme
 import type { FileTreeNode } from "@/components/assistant-ui/elements/file-tree";
 import type { DiffLine } from "@/components/assistant-ui/elements/code-diff";
 import { toolDisplayName } from "@/lib/tool-display-names";
+import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
 
 /**
  * Shared derivation for the assistant-ui "tool use" elements —
@@ -240,8 +241,10 @@ export function deriveTimeline(toolCalls: readonly ToolCall[]): TimelineDerivati
   const stats = new Map<string, TimelineStat>();
   for (const tc of toolCalls) {
     if (!tc || !tc.name || tc.name.startsWith("pending-")) continue;
-    const rule = VERB_RULES[tc.name] ?? { verb: humanize(tc.name), icon: Wrench };
-    steps.push({ verb: rule.verb, chip: toolChip(tc), icon: rule.icon });
+    // STABLE IDENTITY (MASTER PRD §5): every step carries its tool_call_id —
+    // never an array index — so streaming updates and reloads reconcile
+    // into the same row.
+    steps.push(timelineStepFor(tc));
     const stat = fileStat(tc);
     if (stat) {
       const prev = stats.get(stat.file);
@@ -442,4 +445,203 @@ export function formatClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const m = Math.floor(s / 60);
   return `${m}:${String(s % 60).padStart(2, "0")}`;
+}
+
+// ---------------------------------------------------------------------------
+// Consecutive-group presentation registry (MASTER PRD Parts 3, 7 + PRD2 §3).
+//
+// One ToolTimeline renders each run of CONSECUTIVE tool calls; these pure
+// helpers derive that group's presentation from the SAME registry vocabulary
+// as the individual steps — never a raw registry identifier on screen.
+// ---------------------------------------------------------------------------
+
+/** Presentation family: how a tool aggregates inside a group's resting
+ *  label ("Read 2 Files", "Ran 3 Commands", "2 Workspace Push"). */
+interface ToolFamily {
+  /** Past-tense verb ("Read", "Ran"). */
+  verb: string;
+  /** The noun the verb acts on ("File", "Command", "Web"). */
+  noun: string;
+  /** Countable nouns pluralize ("2 Files"); mass nouns use "×N" ("Web ×3"). */
+  countable: boolean;
+  /** Workspace ops use the PRD2 summary format ("2 Workspace Push"). */
+  workspace?: "push" | "retrieve";
+}
+
+/** Effective tool name → aggregation family. Effective (umbrella-resolved)
+ *  names only — classifyGroupCall resolves first. Keep aligned with
+ *  VERB_RULES above (the verb shown aggregated matches the step's verb). */
+const TOOL_FAMILIES: Record<string, ToolFamily> = {
+  read_file: { verb: "Read", noun: "File", countable: true },
+  read_file_section: { verb: "Read", noun: "File", countable: true },
+  read_uploaded_file: { verb: "Read", noun: "File", countable: true },
+  list_uploaded_files: { verb: "Read", noun: "File", countable: true },
+  verify_path: { verb: "Read", noun: "File", countable: true },
+
+  web_search: { verb: "Searched", noun: "Web", countable: false },
+  image_search: { verb: "Searched", noun: "Web", countable: false },
+  video_search: { verb: "Searched", noun: "Web", countable: false },
+  search_documents: { verb: "Searched", noun: "Web", countable: false },
+  search_workspace: { verb: "Searched", noun: "Web", countable: false },
+
+  run_terminal: { verb: "Ran", noun: "Command", countable: true },
+  run_python: { verb: "Ran", noun: "Python", countable: false },
+  run_build: { verb: "Ran", noun: "Command", countable: true },
+  run_tests: { verb: "Ran", noun: "Command", countable: true },
+  run_lint: { verb: "Ran", noun: "Command", countable: true },
+  run_typecheck: { verb: "Ran", noun: "Command", countable: true },
+  run_diagnostics: { verb: "Ran", noun: "Command", countable: true },
+  code_diagnostics: { verb: "Ran", noun: "Command", countable: true },
+  webcmd: { verb: "Ran", noun: "Command", countable: true },
+
+  edit_file: { verb: "Edited", noun: "File", countable: true },
+  write_file: { verb: "Updated", noun: "File", countable: true },
+  create_file: { verb: "Created", noun: "File", countable: true },
+  create_file_chunk: { verb: "Updated", noun: "File", countable: true },
+  delete_file: { verb: "Removed", noun: "File", countable: true },
+  delete_folder: { verb: "Removed", noun: "File", countable: true },
+  move_file: { verb: "Moved", noun: "File", countable: true },
+  rename_file: { verb: "Moved", noun: "File", countable: true },
+  list_folder: { verb: "Inspected", noun: "Directory", countable: true },
+  list_files: { verb: "Inspected", noun: "Directory", countable: true },
+  list_workspace_files: { verb: "Inspected", noun: "Directory", countable: true },
+  create_folder: { verb: "Created", noun: "Directory", countable: true },
+
+  // PRD2 §3 — the workspace summary vocabulary, exactly: "2 Workspace Push",
+  // "3 Workspace Retrieve".
+  push_workspace: { verb: "Pushed", noun: "Workspace", countable: false, workspace: "push" },
+  retrieve_workspace: { verb: "Retrieved", noun: "Workspace", countable: false, workspace: "retrieve" },
+  analyze_workspace: { verb: "Analyzed", noun: "Workspace", countable: false },
+  analyse_workspace: { verb: "Analyzed", noun: "Workspace", countable: false },
+  capture_checkpoint: { verb: "Checkpointed", noun: "Workspace", countable: false },
+  restore_checkpoint: { verb: "Restored", noun: "Workspace", countable: false },
+
+  web_fetch: { verb: "Retrieved", noun: "Page", countable: true },
+  fetch_url: { verb: "Retrieved", noun: "Page", countable: true },
+  use_browser: { verb: "Browsed", noun: "Web", countable: false },
+  browser_navigate: { verb: "Browsed", noun: "Web", countable: false },
+  screenshot: { verb: "Captured", noun: "Screenshot", countable: true },
+  capture_screenshot: { verb: "Captured", noun: "Screenshot", countable: true },
+
+  ocr_document: { verb: "Extracted", noun: "Text", countable: false },
+  analyze_image: { verb: "Analyzed", noun: "Image", countable: true },
+  generate_image: { verb: "Generated", noun: "Image", countable: true },
+  image_generation: { verb: "Generated", noun: "Image", countable: true },
+  video_generation: { verb: "Generated", noun: "Video", countable: true },
+  process_video: { verb: "Processed", noun: "Video", countable: true },
+
+  upload_file: { verb: "Uploaded", noun: "File", countable: true },
+  download_file: { verb: "Downloaded", noun: "File", countable: true },
+  api_request: { verb: "Called", noun: "API", countable: true },
+};
+
+/** Fallback families for calls outside TOOL_FAMILIES but inside VERB_RULES
+ *  (the managed multi-function umbrellas) — aggregate under their verb. */
+function familyFor(effName: string): ToolFamily | null {
+  const direct = TOOL_FAMILIES[effName];
+  if (direct) return direct;
+  const rule = VERB_RULES[effName];
+  if (!rule) return null;
+  return { verb: rule.verb, noun: "Action", countable: true };
+}
+
+/** The presentation call — umbrella-resolved so `files {action:"read_file"}`
+ *  aggregates like a granular `read_file`. */
+export function presentationToolCall(toolCall: ToolCall): ToolCall {
+  return resolveEffectiveToolCall(toolCall);
+}
+
+/** One label segment for a family run. */
+function familyLabel(family: ToolFamily, count: number): string {
+  // PRD2 §3 — the exact workspace summary vocabulary, never pluralized:
+  // "2 Workspace Push", "3 Workspace Retrieve".
+  if (family.workspace === "push") return `${count} Workspace Push`;
+  if (family.workspace === "retrieve") return `${count} Workspace Retrieve`;
+  if (family.countable) {
+    return count === 1
+      ? `${family.verb} 1 ${family.noun}`
+      : `${family.verb} ${count} ${family.noun}s`;
+  }
+  return count === 1
+    ? `${family.verb} ${family.noun}`
+    : `${family.verb} ${family.noun} ×${count}`;
+}
+
+/** Max segments in an aggregated resting label before "+N more". */
+const GROUP_LABEL_SEGMENTS = 3;
+
+/**
+ * The group's resting label — the aggregated summary of one run of
+ * consecutive tool calls (MASTER PRD §12.1 + PRD2 §3):
+ *
+ *   "Read 2 Files · Ran 3 Commands"
+ *   "Searched Web · Read 2 Files"
+ *   "2 Workspace Push · 3 Workspace Retrieve"
+ *
+ * Summarizes the COMPLETE group without discarding execution history — the
+ * expanded timeline always shows every call. Deduplicates by tool_call_id
+ * (replays never inflate the label).
+ */
+export function toolGroupRestingLabel(calls: readonly ToolCall[]): string {
+  const counts = new Map<string, { family: ToolFamily; count: number }>();
+  const seen = new Set<string>();
+  let uncategorized = 0;
+  let total = 0;
+  for (const raw of calls) {
+    if (!raw || !raw.name || raw.name.startsWith("pending-")) continue;
+    const id = raw.id;
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    total += 1;
+    const eff = presentationToolCall(raw);
+    const family = familyFor(eff.name ?? "");
+    if (!family) {
+      uncategorized += 1;
+      continue;
+    }
+    const key = `${family.verb}|${family.noun}|${family.workspace ?? ""}`;
+    const entry = counts.get(key);
+    if (entry) entry.count += 1;
+    else counts.set(key, { family, count: 1 });
+  }
+  const segments = [...counts.values()].map((e) => familyLabel(e.family, e.count));
+  if (uncategorized > 0) segments.push(`${uncategorized} Action${uncategorized > 1 ? "s" : ""}`);
+  if (segments.length === 0) return total > 0 ? `${total} steps` : "";
+  const shown = segments.slice(0, GROUP_LABEL_SEGMENTS);
+  const rest = segments.length - shown.length;
+  const label = shown.join(" · ");
+  return rest > 0 ? `${label} · +${rest} more` : label;
+}
+
+/**
+ * The group's active label while it is still executing (PRD1 §3 vocabulary):
+ * "Working · 8 actions". Counts only real executions (pending placeholders
+ * excluded, replays deduplicated).
+ */
+export function toolGroupActiveLabel(calls: readonly ToolCall[]): string {
+  const seen = new Set<string>();
+  let n = 0;
+  for (const c of calls) {
+    if (!c || !c.name || c.name.startsWith("pending-")) continue;
+    if (c.id && seen.has(c.id)) continue;
+    if (c.id) seen.add(c.id);
+    n += 1;
+  }
+  return n > 0 ? `Working · ${n} action${n === 1 ? "" : "s"}` : "Working";
+}
+
+/**
+ * One TimelineStep for a tool call, with its STABLE IDENTITY — the
+ * tool_call_id (never an array index; MASTER PRD §5) — plus the verb/chip
+ * pair from this registry.
+ */
+export function timelineStepFor(toolCall: ToolCall): TimelineStep & { id: string } {
+  const eff = presentationToolCall(toolCall);
+  const rule = VERB_RULES[eff.name ?? ""] ?? { verb: humanize(eff.name ?? ""), icon: Wrench };
+  return {
+    id: toolCall.id ?? eff.id ?? `step-${toolCall.name}`,
+    verb: rule.verb,
+    chip: toolChip(eff),
+    icon: rule.icon,
+  };
 }

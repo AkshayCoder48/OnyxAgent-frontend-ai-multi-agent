@@ -1,6 +1,8 @@
+// @vitest-environment jsdom
 import { describe, it, expect, afterEach } from "vitest";
 import { render, fireEvent, cleanup } from "@testing-library/react";
-import { ActivityBar } from "./activity-bar";
+import React from "react";
+import { ToolRunTimeline } from "./tool-run-timeline";
 import { estimateMessageHeight } from "./message-virtualizer";
 import { buildItemOffsets, computeVirtualWindow } from "./list-virtualizer";
 import type { ChatMessage, ToolCall } from "@/types";
@@ -41,50 +43,49 @@ function makeHeavyMessage(toolCount: number): { message: ChatMessage; toolCalls:
 }
 
 describe("Heavy-chat performance & seamless zero-limit virtualization", () => {
-  it("mounts zero hidden tool rows when ActivityBar is collapsed (120 tools)", () => {
-    const { message, toolCalls } = makeHeavyMessage(120);
-    let renderedCount = 0;
+  it("mounts zero hidden tool rows when the ToolTimeline group is collapsed (120 tools)", () => {
+    const { toolCalls } = makeHeavyMessage(120);
 
-    const { container, queryByTestId } = render(
-      <ActivityBar
-        message={message}
-        toolCalls={toolCalls}
-        toolUnitCount={toolCalls.length}
-        itemCount={toolCalls.length}
-        getItemKey={(i) => toolCalls[i]!.id}
-        renderItemAt={(i) => {
-          renderedCount++;
-          return <div data-testid={`tool-row-${i}`}>tool {i}</div>;
-        }}
-      />,
+    const { container, queryAllByTestId } = render(
+      React.createElement(ToolRunTimeline, {
+        groupKey: "part-tool-0",
+        calls: toolCalls,
+        turnLive: false,
+        isLastGroup: true,
+        turnId: "conv-heavy",
+      }),
     );
 
-    expect(renderedCount).toBe(0);
-    expect(queryByTestId("tool-row-0")).toBeNull();
-    expect(container.querySelectorAll("*").length).toBeLessThan(80);
+    // Collapsed: the trace renders (cheap rows) but the DETAIL cards are
+    // lazy — zero heavy tool cards mount until the user expands.
+    expect(queryAllByTestId("tool-call").length).toBe(0);
+    expect(container.querySelectorAll("[data-tool-run-execution]").length).toBe(0);
+    // ONE group container, not one per tool.
+    expect(container.querySelectorAll("[data-tool-run-timeline]").length).toBe(1);
+    expect(container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count")).toBe("120");
   });
 
   it("exposes ALL 120 items on expand without artificial Show-more limits", () => {
-    const { message, toolCalls } = makeHeavyMessage(120);
-    const { getByRole, getByTestId, queryByText } = render(
-      <ActivityBar
-        message={message}
-        toolCalls={toolCalls}
-        toolUnitCount={toolCalls.length}
-        itemCount={toolCalls.length}
-        getItemKey={(i) => toolCalls[i]!.id}
-        renderItemAt={(i) => <div data-testid={`tool-row-${i}`}>tool {i}</div>}
-      />,
+    const { toolCalls } = makeHeavyMessage(120);
+    const { container, getByText } = render(
+      React.createElement(ToolRunTimeline, {
+        groupKey: "part-tool-0",
+        calls: toolCalls,
+        turnLive: false,
+        isLastGroup: true,
+        turnId: "conv-heavy",
+      }),
     );
 
-    fireEvent.click(getByRole("button"));
+    fireEvent.click(getByText(/Ran \d+ Commands/));
 
     // No pagination caps / "Show more" buttons ever.
-    expect(queryByText(/Show .* more/i)).toBeNull();
-    expect(queryByText(/Show all/i)).toBeNull();
-    // In jsdom (viewportHeight === 0 fallback) all 120 items are reachable seamlessly.
-    expect(getByTestId("tool-row-0")).toBeTruthy();
-    expect(getByTestId("tool-row-119")).toBeTruthy();
+    expect((container.textContent ?? "")).not.toMatch(/Show .* more/i);
+    expect((container.textContent ?? "")).not.toMatch(/Show all/i);
+    // In jsdom (viewportHeight === 0 fallback) all 120 executions are
+    // reachable seamlessly through the virtualized detail list.
+    const rows = container.querySelectorAll("[data-tool-run-execution]");
+    expect(rows.length).toBe(120);
   });
 
   it("virtualizes 1,100 items to a tiny mounted slice on a real viewport and unmounts off-screen bars", () => {

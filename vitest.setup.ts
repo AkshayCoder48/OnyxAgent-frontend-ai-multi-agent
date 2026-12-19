@@ -45,3 +45,21 @@ if (
   // resolves through the global scope, not `window.` — define it there too.
   (globalThis as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver = stub;
 }
+
+// jsdom doesn't implement ResizeObserver either — the official assistant-ui
+// ToolTimeline's SwapLabel (label cross-fade width measurement) and the
+// virtualized lists rely on it. The stub never fires, so SwapLabel simply
+// keeps an unmeasured auto width in tests.
+if (
+  typeof window !== "undefined" &&
+  typeof window.ResizeObserver === "undefined"
+) {
+  class ResizeObserverStub {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  const stub = ResizeObserverStub as unknown as typeof ResizeObserver;
+  window.ResizeObserver = stub;
+  (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver = stub;
+}
