@@ -23,6 +23,31 @@ export interface TimelineStat {
   removed?: number;
 }
 
+/** One chronological step row — icon · verb · chip, the shared anatomy of
+ *  the ToolTimeline's own steps AND the message-level process trace
+ * ("Worked Xm Xs, N actions" expands to these rows). `active` drives the
+ * native shimmer (only the live edge animates). */
+export function TimelineStepRow({
+  step,
+  active = false,
+}: {
+  step: TimelineStep;
+  active?: boolean;
+}) {
+  const Icon = step.icon;
+  return (
+    <div className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-[13.5px] duration-300 motion-reduce:animate-none">
+      <Icon className="text-muted-foreground size-3.5 shrink-0" />
+      <ShimmerLabel active={active} className="relative inline-block leading-none">
+        {step.verb}
+      </ShimmerLabel>
+      <span className="bg-foreground/[0.06] text-foreground/70 rounded-md px-1.5 py-0.5 font-mono text-[11px]">
+        {step.chip}
+      </span>
+    </div>
+  );
+}
+
 export interface ToolTimelineProps {
   steps: readonly TimelineStep[];
   visibleSteps: number;
@@ -70,28 +95,13 @@ export function ToolTimeline({
       </CollapsibleTrigger>
       <CollapsibleContent className={cn(collapsePanel, "outline-none")}>
         <div className="flex flex-col gap-2.5 ps-4 pt-2.5">
-          {take(steps, visibleSteps).map((step, index, shown) => {
-            const Icon = step.icon;
-            const active = streaming && index === shown.length - 1;
-
-            return (
-              <div
-                key={step.id ? `id:${step.id}` : index}
-                className="fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-muted-foreground flex items-center gap-2 text-[13.5px] duration-300 motion-reduce:animate-none"
-              >
-                <Icon className="text-muted-foreground size-3.5 shrink-0" />
-                <ShimmerLabel
-                  active={active}
-                  className="relative inline-block leading-none"
-                >
-                  {step.verb}
-                </ShimmerLabel>
-                <span className="bg-foreground/[0.06] text-foreground/70 rounded-md px-1.5 py-0.5 font-mono text-[11px]">
-                  {step.chip}
-                </span>
-              </div>
-            );
-          })}
+          {take(steps, visibleSteps).map((step, index, shown) => (
+            <TimelineStepRow
+              key={step.id ? `id:${step.id}` : index}
+              step={step}
+              active={streaming && index === shown.length - 1}
+            />
+          ))}
           {stats.length > 0 && (
             <div className="flex flex-wrap gap-1.5 pt-1">
               {stats.map((stat) => (

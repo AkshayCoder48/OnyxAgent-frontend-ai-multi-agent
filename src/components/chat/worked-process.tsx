@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { Check, ChevronRight, CircleAlert } from "lucide-react";
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
@@ -10,46 +10,34 @@ import { formatWorkDuration } from "./activity-bar";
 import type { FlowItem } from "./activity-bar";
 
 /**
- * WorkedProcess — ONE collapsible container per run of PROCESS items
- * (thinking bars + tool timelines), user directive 2026-12-19: "full
- * process not collapsible into worked" — the whole process now folds
- * into a single honest summary row and expands back on click.
+ * WorkedProcess — the ONE message-level process summary bar (user directive
+ * 2026-12-19: "'worked' should be a single bar only per message").
  *
- *   ◉ Working…                                   ← live: caption narrates
- *   ✓ Worked 5m 5s · 14 actions            ⌄     ← settled: folds to ONE row
- *   (expanded → the chronological process: thinking bars + tool timelines)
+ *   ◉ Working · 2 actions                          ← live: caption narrates
+ *   ✓ Worked 5m 5s, 14 actions                ⌄    ← settled: ONE row
+ *   (expanded → the full chronological process trace: every thinking row
+ *    and every tool step — icon · verb · chip — across the WHOLE message)
  *
- * Vocabulary (PRD1 Part C / task-activity): "Worked 5m 5s · 14 actions",
+ * The tool groups themselves stay inline at their exact chronological
+ * positions with "Ran …"-limited labels (never "Working"/"Worked" per
+ * group); THIS bar is the only place the aggregate vocabulary lives.
+ * Because the inline flow always carries the live process (thinking bars +
+ * shimmering group labels), the trace starts COLLAPSED and only the user's
+ * click opens it — no auto-open/auto-fold churn.
+ *
+ * Vocabulary (PRD1 Part C / task-activity): "Worked Xm Xs, N actions",
  * "+ N failed/cancelled" honesty suffixes, "Stopped after …" / "Failed
- * after …" for interrupted turns. Per-run counts and duration — when a
- * turn interleaves narration text between tool runs, each run keeps its
- * own summary (the text stays at its exact position between them).
- *
- * Fold semantics:
- *   - LIVE runs open (the user watches the process happen).
- *   - The live→settled transition folds the run into its summary ONCE.
- *   - The user's click is always sticky — a manual open stays open while
- *     the group grows (PRD1 §10); new events update labels in place.
- *   - An interactive approval card never hides behind the fold (pins open).
- *
- * The trigger is a plain row (role=button + keyboard activation, the
- * same proven anatomy ToolCallCard uses) — the disclosure ALWAYS opens.
+ * after …" for interrupted turns.
  */
 export interface WorkedProcessProps {
   message: ChatMessage;
-  /** This run's flow items (thinking/tool) — drives counts + duration. */
+  /** The message's process items (thinking + tool) — drives counts + duration. */
   items: readonly FlowItem[];
   /** True while the whole assistant turn is still streaming. */
   turnLive: boolean;
-  /** True when this run is the message's LAST process run. */
-  isLastRun: boolean;
-  /** Stable key (first item's part id). */
+  /** Stable key (message-scoped). */
   runKey: string;
-  /** The settled default: SIMPLE mode folds into the summary row; the
-   *  TECHNICAL presentation keeps the detailed process open (PRD1 Part H
-   *  — the fold stays available either way). */
-  defaultOpen?: boolean;
-  /** The process rows — thinking bars + tool timelines. */
+  /** The flat process trace — thinking rows + TimelineStepRow rows. */
   children: React.ReactNode;
 }
 
@@ -59,17 +47,7 @@ function normMs(t: number | undefined): number | undefined {
   return t < 1e11 ? Math.round(t * 1000) : Math.round(t);
 }
 
-/** True while a tool status is in flight. */
-function toolLive(tc: ToolCall): boolean {
-  return (
-    tc.status === "pending" ||
-    tc.status === "running" ||
-    tc.status === "awaiting_approval"
-  );
-}
-
-/** The run's honest span: first event start → last settle, from its own
- *  items' stamps (thinking round stamps + tool execution stamps). */
+/** The message's honest span: first process event start → last settle. */
 function runDurationMs(items: readonly FlowItem[]): number | null {
   let first: number | undefined;
   let last: number | undefined;
@@ -92,7 +70,7 @@ function runDurationMs(items: readonly FlowItem[]): number | null {
   return last - first;
 }
 
-/** Deduplicated real executions in this run (placeholder intentions and
+/** Deduplicated real executions in this message (placeholder intentions and
  *  replayed duplicates never count — same rules as task-activity). */
 function realCalls(items: readonly FlowItem[]): ToolCall[] {
   const seen = new Set<string>();
@@ -108,8 +86,7 @@ function realCalls(items: readonly FlowItem[]): ToolCall[] {
   return out;
 }
 
-/** The run's settled summary — the same vocabulary the whole-task summary
- *  uses, scoped to THIS run's executions. */
+/** The message's settled summary — the whole turn's executions + duration. */
 function runSummary(
   message: ChatMessage,
   items: readonly FlowItem[],
@@ -129,7 +106,7 @@ function runSummary(
     return `${durationLabel ? `Failed after ${durationLabel}` : "Failed"} · ${n} action${n === 1 ? "" : "s"}`;
   }
   let label = durationLabel
-    ? `Worked ${durationLabel} · ${n} action${n === 1 ? "" : "s"}`
+    ? `Worked ${durationLabel}, ${n} action${n === 1 ? "" : "s"}`
     : `${n} action${n === 1 ? "" : "s"}`;
   const failed = calls.filter((c) => c.status === "error").length;
   const cancelled = calls.filter((c) => c.status === "cancelled").length;
@@ -142,42 +119,19 @@ export const WorkedProcess = React.memo(function WorkedProcess({
   message,
   items,
   turnLive,
-  isLastRun,
   runKey,
-  defaultOpen = false,
   children,
 }: WorkedProcessProps) {
   const calls = useMemo(() => realCalls(items), [items]);
 
-  // LIVE: any in-flight tool in this run, or a run that ENDS with an open
-  // thinking bar at the live edge (the tail of the turn while it streams).
-  const lastItem = items[items.length - 1];
-  const live =
-    turnLive &&
-    isLastRun &&
-    (calls.some(toolLive) ||
-      (lastItem?.kind === "thinking" && lastItem.open) ||
-      lastItem === undefined);
+  // Message-level liveness: while the turn streams, the bar narrates. The
+  // inline flow (thinking bars + shimmering "Ran …" groups) carries the
+  // live process itself, so this bar never auto-opens.
+  const live = turnLive;
 
-  // Approval pin — an interactive approval card must never hide behind
-  // the summary row.
-  const approvalGated = calls.some((c) => c.status === "awaiting_approval");
-
-  // AUTO-OPEN while live, AUTO-FOLD exactly once on settle; the user's
-  // click is sticky in between (manualToggled blocks the auto transition).
-  const [open, setOpen] = useState(live || approvalGated || defaultOpen);
-  const manualToggled = useRef(false);
-  const wasLive = useRef(live);
-  React.useEffect(() => {
-    if (wasLive.current && !live && !manualToggled.current) {
-      setOpen(defaultOpen); // the ONE auto-fold on settle (technical stays open)
-    }
-    wasLive.current = live;
-    if (live && !manualToggled.current) setOpen(true); // stay open while live
-  }, [live, defaultOpen]);
-
+  // The user's click is the ONLY thing that changes the fold (sticky).
+  const [open, setOpen] = useState(false);
   const toggle = useCallback(() => {
-    manualToggled.current = true;
     setOpen((v) => !v);
   }, []);
 
@@ -187,8 +141,6 @@ export const WorkedProcess = React.memo(function WorkedProcess({
   const summary = live
     ? statusCaptionFor(message) ?? `Working · ${calls.length} action${calls.length === 1 ? "" : "s"}`
     : runSummary(message, items);
-
-  const panelOpen = approvalGated || open;
 
   return (
     <div
@@ -200,7 +152,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
       <div
         role="button"
         tabIndex={0}
-        aria-expanded={panelOpen}
+        aria-expanded={open}
         aria-label={`Work process — ${summary}`}
         onClick={toggle}
         onKeyDown={(e) => {
@@ -235,13 +187,13 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         <ChevronRight
           className={cn(
             "text-muted-foreground/80 ml-auto h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-out",
-            panelOpen && "rotate-90",
+            open && "rotate-90",
           )}
           aria-hidden
         />
       </div>
       <CollapsePanel
-        open={panelOpen}
+        open={open}
         unmountWhenClosed
         instant
         renderContent={() => <div className="space-y-0.5 pt-0.5">{children}</div>}

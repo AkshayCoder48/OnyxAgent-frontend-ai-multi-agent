@@ -14,7 +14,7 @@ export {
   monoLabelClass,
 } from "./surfaces";
 export { ToolCall, ApprovalCard } from "./tool-call";
-export { ToolTimeline, type TimelineStep, type TimelineStat } from "./tool-timeline";
+export { ToolTimeline, TimelineStepRow, type TimelineStep, type TimelineStat } from "./tool-timeline";
 export {
   SimpleToolTimeline,
   type SimpleToolTimelineProps,

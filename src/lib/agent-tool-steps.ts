@@ -50,6 +50,8 @@ interface VerbRule {
 export const VERB_RULES: Record<string, VerbRule> = {
   read_file: { verb: "Read", icon: FileSearch },
   read_file_section: { verb: "Read", icon: FileSearch },
+  read_uploaded_file: { verb: "Read", icon: FileSearch },
+  list_uploaded_files: { verb: "Read", icon: FileSearch },
   verify_path: { verb: "Read", icon: FileSearch },
   web_search: { verb: "Searched", icon: Search },
   image_search: { verb: "Searched", icon: Search },
@@ -113,8 +115,12 @@ export function toolChip(toolCall: ToolCall): string {
     "path",
     "file_path",
     "command",
+    "code",
     "query",
     "url",
+    "filename",
+    "file_name",
+    "name",
     "todo_id",
     "content",
     "prompt",
@@ -448,15 +454,16 @@ export function formatClock(seconds: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// Consecutive-group presentation registry (MASTER PRD Parts 3, 7 + PRD2 §3).
+// Consecutive-group presentation registry (MASTER PRD Parts 3, 7 + user
+// directive 2026-12-19: "Ran"-limited group vocabulary).
 //
 // One ToolTimeline renders each run of CONSECUTIVE tool calls; these pure
-// helpers derive that group's presentation from the SAME registry vocabulary
-// as the individual steps — never a raw registry identifier on screen.
+// helpers derive that group's presentation — never a raw registry
+// identifier on screen.
 // ---------------------------------------------------------------------------
 
-/** Presentation family: how a tool aggregates inside a group's resting
- *  label ("Read 2 Files", "Ran 3 Commands", "2 Workspace Push"). */
+/** Presentation family: classifies a tool for the "Ran N commands · N
+ *  tools" group labels (commands vs everything else). */
 interface ToolFamily {
   /** Past-tense verb ("Read", "Ran"). */
   verb: string;
@@ -535,127 +542,145 @@ const TOOL_FAMILIES: Record<string, ToolFamily> = {
   api_request: { verb: "Called", noun: "API", countable: true },
 };
 
-/** Fallback families for calls outside TOOL_FAMILIES but inside VERB_RULES
- *  (the managed multi-function umbrellas) — aggregate under their verb. */
-function familyFor(effName: string): ToolFamily | null {
-  const direct = TOOL_FAMILIES[effName];
-  if (direct) return direct;
-  const rule = VERB_RULES[effName];
-  if (!rule) return null;
-  return { verb: rule.verb, noun: "Action", countable: true };
-}
-
 /** The presentation call — umbrella-resolved so `files {action:"read_file"}`
  *  aggregates like a granular `read_file`. */
 export function presentationToolCall(toolCall: ToolCall): ToolCall {
   return resolveEffectiveToolCall(toolCall);
 }
 
-/** One label segment for a family run. */
-function familyLabel(family: ToolFamily, count: number): string {
-  // PRD2 §3 — the exact workspace summary vocabulary, never pluralized:
-  // "2 Workspace Push", "3 Workspace Retrieve".
-  if (family.workspace === "push") return `${count} Workspace Push`;
-  if (family.workspace === "retrieve") return `${count} Workspace Retrieve`;
-  if (family.countable) {
-    return count === 1
-      ? `${family.verb} 1 ${family.noun}`
-      : `${family.verb} ${count} ${family.noun}s`;
-  }
-  return count === 1
-    ? `${family.verb} ${family.noun}`
-    : `${family.verb} ${family.noun} ×${count}`;
+/** True when the (umbrella-resolved) tool is a terminal-style command
+ * execution — commands carry their preview / their count inside the
+ * "Ran …" labels; every other tool is a plain "tool". */
+function isCommandTool(effName: string): boolean {
+  if (effName === "run_python") return true;
+  const family = TOOL_FAMILIES[effName];
+  if (family?.noun === "Command") return true;
+  // Umbrella families with a "Ran" verb (managed command-ish umbrellas)
+  // count as commands too.
+  const rule = VERB_RULES[effName];
+  return rule?.verb === "Ran";
 }
 
-/** Max segments in an aggregated resting label before "+N more". */
-const GROUP_LABEL_SEGMENTS = 3;
+/** A single command's PREVIEW for the lone-call label ("Ran cd /tmp && …")
+ * — the raw command/code text, truncated like a chip. null when the call
+ * carries no readable command (the label falls back to a count). */
+function commandPreview(eff: ToolCall): string | null {
+  const args = eff.args ?? {};
+  const v = args.command ?? args.code;
+  if (typeof v !== "string" || !v.trim()) return null;
+  const t = v.trim();
+  return t.length > 42 ? `${t.slice(0, 39)}…` : t;
+}
 
 /**
- * The group's resting label — the aggregated summary of one run of
- * consecutive tool calls (MASTER PRD §12.1 + PRD2 §3):
+ * The group's resting label (user directive 2026-12-19: tool groups are
+ * LIMITED to "Ran …" vocabulary — never "Working"/"Worked", never the old
+ * multi-verb aggregation):
  *
- *   "Read 2 Files · Ran 3 Commands"
- *   "Searched Web · Read 2 Files"
- *   "2 Workspace Push · 3 Workspace Retrieve"
+ *   "Ran 2 commands"  ·  "Ran 3 tools"  ·  "Ran 2 commands · 1 tool"
  *
  * Summarizes the COMPLETE group without discarding execution history — the
  * expanded timeline always shows every call. Deduplicates by tool_call_id
  * (replays never inflate the label).
  */
 export function toolGroupRestingLabel(calls: readonly ToolCall[]): string {
-  const counts = new Map<string, { family: ToolFamily; count: number }>();
   const seen = new Set<string>();
-  let uncategorized = 0;
-  let total = 0;
+  let commands = 0;
+  let tools = 0;
   for (const raw of calls) {
     if (!raw || !raw.name || raw.name.startsWith("pending-")) continue;
     const id = raw.id;
     if (id && seen.has(id)) continue;
     if (id) seen.add(id);
-    total += 1;
     const eff = presentationToolCall(raw);
-    const family = familyFor(eff.name ?? "");
-    if (!family) {
-      uncategorized += 1;
-      continue;
-    }
-    const key = `${family.verb}|${family.noun}|${family.workspace ?? ""}`;
-    const entry = counts.get(key);
-    if (entry) entry.count += 1;
-    else counts.set(key, { family, count: 1 });
+    if (isCommandTool(eff.name ?? "")) commands += 1;
+    else tools += 1;
   }
-  const segments = [...counts.values()].map((e) => familyLabel(e.family, e.count));
-  if (uncategorized > 0) segments.push(`${uncategorized} Action${uncategorized > 1 ? "s" : ""}`);
-  if (segments.length === 0) return total > 0 ? `${total} steps` : "";
-  const shown = segments.slice(0, GROUP_LABEL_SEGMENTS);
-  const rest = segments.length - shown.length;
-  const label = shown.join(" · ");
-  return rest > 0 ? `${label} · +${rest} more` : label;
-}
-
-/**
- * The group's active label while it is still executing (PRD1 §3 vocabulary):
- * "Working · 8 actions". Counts only real executions (pending placeholders
- * excluded, replays deduplicated).
- */
-export function toolGroupActiveLabel(calls: readonly ToolCall[]): string {
-  const seen = new Set<string>();
-  let n = 0;
-  for (const c of calls) {
-    if (!c || !c.name || c.name.startsWith("pending-")) continue;
-    if (c.id && seen.has(c.id)) continue;
-    if (c.id) seen.add(c.id);
-    n += 1;
+  const parts: string[] = [];
+  if (commands > 0) {
+    parts.push(`${commands} command${commands === 1 ? "" : "s"}`);
   }
-  return n > 0 ? `Working · ${n} action${n === 1 ? "" : "s"}` : "Working";
+  if (tools > 0) parts.push(`${tools} tool${tools === 1 ? "" : "s"}`);
+  // "Ran" is stated ONCE for the whole label — "Ran 2 commands · 1 tool"
+  // (never "Ran … · Ran …").
+  if (parts.length === 0) return "";
+  return `Ran ${parts.join(" · ")}`;
 }
 
 /**
  * The resting label for a SINGLE-call run (user directive 2026-12-19: a
  * lone tool call must look exactly like the grouped ToolTimelines — same
- * vocabulary, same icons — never a different presentation). One call reads
- * as the step itself: verb + primary target.
+ * disclosure, same "Ran" vocabulary — never a different presentation):
  *
- *   "Read report.md"  ·  "Ran ls -la"  ·  "Searched AI agents 2026"
+ *   "Ran cd /tmp && timeout 60 python3 -c …"   ← a command shows its preview
+ *   "Ran Read Uploaded File tool"             ← any other tool names itself
  */
 export function toolSingleCallLabel(call: ToolCall): string {
   const eff = presentationToolCall(call);
-  const rule = VERB_RULES[eff.name ?? ""] ?? { verb: humanize(eff.name ?? ""), icon: Wrench };
-  const chip = toolChip(eff);
-  return `${rule.verb} ${chip}`;
+  const name = eff.name ?? "";
+  if (isCommandTool(name)) {
+    const preview = commandPreview(eff);
+    if (preview) return `Ran ${preview}`;
+    return `Ran 1 command`;
+  }
+  return `Ran ${toolDisplayName(name)} tool`;
 }
 
 /**
- * The resting label for any run — one call reads as the action itself,
- * several calls aggregate into family segments ("Read 2 Files · Ran 3
- * Commands"). One vocabulary across EVERY tool row (single or grouped).
+ * The resting label for any run — one call reads as "Ran …", several calls
+ * aggregate into counts ("Ran 2 commands"). One vocabulary across EVERY
+ * tool row (single or grouped).
  */
 export function toolRunRestingLabel(calls: readonly ToolCall[]): string {
   const real = calls.filter(
     (c) => c && c.name && !c.name.startsWith("pending-") && c.id,
   );
   if (real.length === 1) return toolSingleCallLabel(real[0]!);
-  return toolGroupRestingLabel(calls);
+  const group = toolGroupRestingLabel(calls);
+  if (group) return group;
+  return real.length > 0
+    ? `Ran ${real.length} action${real.length === 1 ? "" : "s"}`
+    : "";
+}
+
+/** Tools whose LONE execution still renders the ToolCallCard inside the
+ * timeline fold (user directive 2026-12-19: remove the duplicated bottom
+ * card for single tool calls). Content-bearing payloads — the todo plan,
+ * remembered-memory chips, charts, images, downloads, Q&A transcripts,
+ * python answers — plus the interactive approval card and honest failure
+ * states must NEVER disappear behind the "Ran …" bar. */
+const SINGLE_CALL_CARD_TOOLS = new Set([
+  "show_todo",
+  "manage_todo",
+  "manage_todos",
+  "memory_save",
+  "memory_list",
+  "memory_search",
+  "manage_memory",
+  "create_chart",
+  "preview_image",
+  "inspect_image",
+  "send_file",
+  "send_folder",
+  "ask_user",
+  "media_generation",
+  "run_python",
+]);
+
+/** True when a single-call run keeps its detail ToolCallCard (payload
+ * content, the approval gate, or an honest failure state). Multi-call
+ * groups ALWAYS keep their cards — the cards are the inspection layer. */
+export function toolCallNeedsCard(call: ToolCall): boolean {
+  if (
+    call.status === "awaiting_approval" ||
+    call.status === "error" ||
+    call.status === "timed_out" ||
+    call.status === "cancelled"
+  ) {
+    return true;
+  }
+  const eff = presentationToolCall(call);
+  return SINGLE_CALL_CARD_TOOLS.has(eff.name ?? "");
 }
 
 /**

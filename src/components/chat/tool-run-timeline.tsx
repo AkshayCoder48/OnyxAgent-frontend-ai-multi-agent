@@ -13,8 +13,8 @@ import { ToolIcon } from "./tool-icons";
 import { ToolCallCard } from "./tool-call-card";
 import {
   timelineStepFor,
-  toolGroupActiveLabel,
   toolRunRestingLabel,
+  toolCallNeedsCard,
 } from "@/lib/agent-tool-steps";
 import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
 
@@ -22,15 +22,20 @@ import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
  * ToolRunTimeline — ONE official assistant-ui ToolTimeline per run of
  * CONSECUTIVE tool calls (MASTER PRD Parts 2–3), including a SINGLE-call
  * run (user directive 2026-12-19: one tool must look exactly like the
- * grouped ones — same verbs, same premium icons, same disclosure).
+ * grouped ones — same disclosure, same "Ran …" vocabulary).
  *
- *   [ Read report.md ⌄ ]                       ← single call, same anatomy
- *   [ Read 2 Files · Ran 3 Commands ⌄ ]         ← several calls
+ *   [ Ran cd /tmp && timeout 60 … ⌄ ]          ← a lone command shows its preview
+ *   [ Ran Read Uploaded File tool ⌄ ]           ← a lone tool names itself
+ *   [ Ran 2 commands ⌄ ]                       ← several aggregate to counts
  *   (expanded) → the official step trace (icon · verb · chip, stable ids),
  *                then every individual execution in CHRONOLOGICAL order as
  *                the SAME ToolCallCard rows the chat always used — full
  *                inspection (inputs, outputs, errors, duration, previews)
  *                is preserved per execution (MASTER PRD Part 8, PRD1 §5).
+ *                EXCEPTION (user directive 2026-12-19): a LONE call never
+ *                duplicates itself as a card below its own step row — the
+ *                card renders only when it carries content (payloads,
+ *                approvals, honest failure states).
  *
  * Rules implemented here:
  *   - The OFFICIAL registry component renders the disclosure — never a
@@ -41,8 +46,9 @@ import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
  *   - PREMIUM ICONS resolve by the EFFECTIVE TOOL NAME + args (never the
  *     verb) — every step shows its real category SVG, animated only while
  *     that execution actually runs.
- *   - streaming: native shimmer on the active label + the latest step —
- *     no additional artificial animation system.
+ *   - streaming: native shimmer on the label + the latest step — no
+ *     "Working/Worked" vocabulary on tool groups (user directive
+ *     2026-12-19); the message-level "Worked …" bar owns that summary.
  *   - The user's fold preference persists while the group grows (new
  *     events update counts in place, never reopen the fold — PRD1 §10);
  *     an interactive approval card pins the group open.
@@ -59,8 +65,11 @@ import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
  * `steps` useMemo (same records → same array → same adapters), so no
  * module-level cache is needed (a cache keyed only by name would leak one
  * call's `args` into every other call of the same tool).
+ *
+ * EXPORTED for the message-level process trace (the "Worked Xm Xs, N
+ * actions" disclosure) — the trace rows reuse the exact same premium icons.
  */
-function premiumStepIcon(
+export function premiumStepIcon(
   name: string,
   args: Record<string, unknown> | null | undefined,
   running: boolean,
@@ -199,10 +208,13 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   // and this is the last group (it may still grow).
   const streaming = groupLive || (turnLive && isLastGroup);
 
-  // ONE vocabulary for every run: a single call reads as the action itself
-  // ("Read report.md"), several aggregate ("Read 2 Files · Ran 3 Commands").
+  // ONE vocabulary for every run (user directive 2026-12-19): groups are
+  // LIMITED to "Ran …" labels — a single command shows its preview, a
+  // single tool names itself, several aggregate to counts. The live state
+  // rides the native shimmer, never a "Working/Worked" caption here (the
+  // message-level "Worked …" bar owns that summary).
   const restingLabel = toolRunRestingLabel(records.map((r) => r.toolCall));
-  const activeLabel = toolGroupActiveLabel(records.map((r) => r.toolCall));
+  const activeLabel = restingLabel;
 
   // Approval pin: an interactive approval card must never hide behind a
   // collapsed timeline.
@@ -214,6 +226,15 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   // Hooks stay above this line — a group with no real executions renders
   // nothing (placeholder-only runs never counted).
   if (records.length === 0) return null;
+
+  // SINGLE-CALL DEDUPLICATION (user directive 2026-12-19): a lone call
+  // never renders a SECOND copy of itself as a ToolCallCard below its own
+  // step row — "Read Uploaded File … Used Read Uploaded File" was a
+  // double card. The card survives ONLY when it carries content: an
+  // interactive approval, an honest failure state, or a payload tool
+  // (charts, todos, Q&A, python answers, images, downloads, memory).
+  const single = records.length === 1 ? records[0]! : null;
+  const singleNeedsCard = single ? toolCallNeedsCard(single.toolCall) : false;
 
   return (
     <div
@@ -235,15 +256,27 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
         className="max-w-none"
       />
       {/* The chronological detail layer — every execution, individually
-          inspectable, behind the same fold. */}
-      <CollapsePanel
-        open={panelOpen}
-        unmountWhenClosed
-        instant
-        renderContent={() => (
-          <GroupExecutionList records={records} turnId={turnId} />
-        )}
-      />
+          inspectable, behind the same fold. A content-less single call
+          skips it: its step row above already IS the presentation. */}
+      {(single === null || singleNeedsCard) && (
+        <CollapsePanel
+          open={panelOpen}
+          unmountWhenClosed
+          instant
+          renderContent={() =>
+            single !== null ? (
+              <div
+                data-tool-run-execution={single.toolCallId}
+                className="pt-1"
+              >
+                <ToolCallCard toolCall={single.toolCall} turnId={turnId} />
+              </div>
+            ) : (
+              <GroupExecutionList records={records} turnId={turnId} />
+            )
+          }
+        />
+      )}
     </div>
   );
 });

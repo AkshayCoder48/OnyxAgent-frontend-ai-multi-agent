@@ -67,7 +67,7 @@ describe("Heavy-chat performance & seamless zero-limit virtualization", () => {
 
   it("exposes ALL 120 items on expand without artificial Show-more limits", () => {
     const { toolCalls } = makeHeavyMessage(120);
-    const { container, getByText } = render(
+    const { container } = render(
       React.createElement(ToolRunTimeline, {
         groupKey: "part-tool-0",
         calls: toolCalls,
@@ -77,7 +77,9 @@ describe("Heavy-chat performance & seamless zero-limit virtualization", () => {
       }),
     );
 
-    fireEvent.click(getByText(/Ran \d+ Commands/));
+    // The trigger renders BOTH swap layers (active + resting labels are the
+    // same "Ran …" text now) — click the trigger element itself.
+    fireEvent.click(container.querySelector("[data-slot='collapsible-trigger']")!);
 
     // No pagination caps / "Show more" buttons ever.
     expect((container.textContent ?? "")).not.toMatch(/Show .* more/i);
