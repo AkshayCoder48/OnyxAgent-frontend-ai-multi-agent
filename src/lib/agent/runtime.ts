@@ -221,7 +221,11 @@ const RATE_LIMIT_MAX_ATTEMPTS = 8;
  *  forward-looking promises ("I'll now…", "next step…") look unfinished;
  *  substantive text without forward promises reads as finished. Used to
  *  decide whether to CHALLENGE the round before allowing the turn to end. */
-import { auditExecutionClaims } from "./claim-audit";
+import {
+  auditExecutionClaims,
+  collectIdentifiers,
+  type ClaimAuditCorpus,
+} from "./claim-audit";
 
 function looksLikeFinalAnswer(content: string): boolean {
   const t = String(content || "").trim();
@@ -1992,6 +1996,51 @@ function wrapEmitWithGenerationId(
   };
 }
 
+/**
+ * EVIDENCE-GROUNDED CLAIM AUDIT v2 — the REAL-execution corpus: every
+ * identifier and tool name that appeared in genuine execution output
+ * across the conversation. Cited IDs outside this corpus are invented
+ * (PRD §2.1 "Inventing hashes, download links, results").
+ *
+ * PROVENANCE RULES (anti-compounding, PRD §2.4): identifiers are harvested
+ * ONLY from real execution output — tool-result messages, this turn's
+ * tool results, and the user's own message. ASSISTANT NARRATION TEXT IS
+ * DELIBERATELY EXCLUDED: an identifier a previous model response invented
+ * must never become "known" evidence for the next one.
+ */
+function buildClaimCorpus(
+  messages: ChatCompletionMessage[],
+  toolCalls: ReadonlyArray<{ name: string; result?: unknown }>,
+  userText: string,
+): ClaimAuditCorpus {
+  const knownIds = new Set<string>();
+  const knownTools = new Set<string>();
+  for (const m of messages) {
+    // Real execution output + user text only — never assistant narration.
+    if ((m.role === "tool" || m.role === "user") && m.content) {
+      for (const id of collectIdentifiers(m.content)) knownIds.add(id);
+    }
+    if (m.tool_calls) for (const tc of m.tool_calls) knownTools.add(tc.function.name);
+    if (m.name) knownTools.add(m.name);
+  }
+  for (const id of collectIdentifiers(userText)) knownIds.add(id);
+  for (const tc of toolCalls) {
+    knownTools.add(tc.name);
+    if (tc.result !== undefined) {
+      try {
+        for (const id of collectIdentifiers(
+          typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result),
+        )) {
+          knownIds.add(id);
+        }
+      } catch {
+        /* unserializable result — skip identifier extraction */
+      }
+    }
+  }
+  return { knownIds, knownTools };
+}
+
 export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnResult> {
   const { signal } = opts;
 
@@ -3435,14 +3484,20 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // If the content is empty (e.g. aborted before any text arrived),
       // use a minimal placeholder so the DB row isn't empty.
       const rawFinalContent = roundResult.content || (roundResult.aborted ? "" : "");
-      // EVIDENCE-GROUNDED FINAL RESPONSE (user PRD 2026-12-19 §7 — Fix
-      // Fabricated Execution): audit the model's completion claims against
-      // the turn's REAL tool executions. Narration is never execution — an
-      // unsupported claim gets an honest appended note, never a silent
-      // success. The claim list is conservative (first-person past tense,
-      // passive "was uploaded successfully", "the upload succeeded");
-      // future promises and code blocks never flag.
-      const claimAudit = auditExecutionClaims(rawFinalContent, allToolCalls);
+      // EVIDENCE-GROUNDED FINAL RESPONSE v2 (user PRD 2026-12-19 §7 +
+      // round-8 fake push report): audit the model's claims against the
+      // turn's REAL tool executions AND the conversation's real execution
+      // corpus. v2 also catches present-tense state claims ("Files on
+      // disk: all correct", "All JS files pass node --check"), history/
+      // failure claims ("the push failed again", "g1–g4 all failed"), and
+      // invented identifiers (snapshot/blob IDs cited nowhere in real
+      // execution output). Narration is never execution — an unsupported
+      // claim gets an honest appended note, never a silent success.
+      const claimAudit = auditExecutionClaims(
+        rawFinalContent,
+        allToolCalls,
+        buildClaimCorpus(messages, allToolCalls, opts.userMessage),
+      );
       if (claimAudit.notice) {
         logWarn(
           "agent",
@@ -3567,7 +3622,28 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           p.roundEndedAt = nextRoundStart ?? turnEndTime;
         }
       }
-      const finalContent = `${(roundResult.content || lastAssistantContent || "").trim()}\n\n${LOOP_STOP_NOTICE}`.trim();
+      const loopRawContent = (roundResult.content || lastAssistantContent || "").trim();
+      // Same evidence audit on the loop-stop exit — a stopped turn's
+      // narration gets the same claim check as a final answer.
+      const loopClaimAudit = auditExecutionClaims(
+        loopRawContent,
+        allToolCalls,
+        buildClaimCorpus(messages, allToolCalls, opts.userMessage),
+      );
+      if (loopClaimAudit.notice) {
+        logWarn(
+          "agent",
+          `Loop-stop response contained ${loopClaimAudit.unsupported.length} unsupported execution claim(s): ${loopClaimAudit.unsupported.map((c) => c.category).join(", ")} — appended the honest execution note`,
+          {
+            context: {
+              round,
+              model: lastServedModel,
+              categories: loopClaimAudit.unsupported.map((c) => c.category).join(", "),
+            },
+          },
+        );
+      }
+      const finalContent = `${loopRawContent}${loopClaimAudit.notice ? `\n\n${loopClaimAudit.notice}` : ""}\n\n${LOOP_STOP_NOTICE}`.trim();
       logWarn(
         "agent",
         `Repetition loop detected on round ${round} — ${roundRepeats} identical rounds / ${narrationRepeats} identical narrations; ending the turn with a notice (duplicate calls not re-executed)`,
