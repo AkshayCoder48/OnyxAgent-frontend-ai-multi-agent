@@ -214,7 +214,9 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
       snapshot_id: { type: "string", description: "Target snapshot id (from list). Defaults to the active snapshot." },
       path: { type: "string", description: "Path for browse (directory) or read_file (file), workspace-relative." },
     },
-    additionalProperties: false,
+    // Deliberately LENIENT: unknown/legacy args are ignored by the handler
+    // instead of rejecting the whole call (the narration-loop fix).
+    additionalProperties: true,
   },
   async (args: RetrieveArgs, ctx) => {
     const creds = await resolveHfForCtx(ctx);
@@ -227,7 +229,15 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
       };
     }
     const hf = creds.hf.hf;
-    const action = args.action ?? "list";
+    // Tolerant coercion (loop-proofing): casing variants, camelCase ids and
+    // unknown actions all resolve — an unknown action falls back to "list"
+    // so the AI always gets a decisive, inspectable answer.
+    const raw = args as Record<string, unknown>;
+    const action = String(raw.action ?? "list").toLowerCase();
+    const snapshotIdArg =
+      (typeof args.snapshot_id === "string" && args.snapshot_id) ||
+      (typeof raw.snapshotId === "string" && raw.snapshotId) ||
+      undefined;
 
     // ── LIST: decide first — nothing is restored without a decision. ──
     if (action === "list") {
@@ -263,11 +273,19 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
     if (action === "browse") {
       const { readManifest } = await import("@/lib/hf/workspace-snapshots");
       try {
-        const snapId = args.snapshot_id ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
+        const snapId = snapshotIdArg ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
         if (!snapId) throw new Error("No snapshot exists yet — push first, or pass snapshot_id from a list call.");
         const manifest = await readManifest(hf, snapId);
         if (!manifest) throw new Error(`Snapshot ${snapId} has no manifest.`);
-        const base = (args.path ?? "").replace(/^\/+/, "").replace(/\/+$/, "");
+        // Path normalization: "", ".", "/" and "./" are ALL the root;
+        // "./x" and "/x" shed their prefixes. A bare "." used to become
+        // the prefix "./" and match NOTHING — the empty-result dead end
+        // the AI re-queried forever (2026-12-19).
+        const rawPath = String(args.path ?? "").trim();
+        const base =
+          rawPath === "" || rawPath === "." || rawPath === "/" || rawPath === "./"
+            ? ""
+            : rawPath.replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
         const prefix = base ? base + "/" : "";
         const dirs = new Set<string>();
         const files: Array<{ path: string; size: number }> = [];
@@ -278,9 +296,21 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
           if (slash >= 0) dirs.add(rest.slice(0, slash));
           else files.push({ path: f.path, size: f.size });
         }
+        // EMPTY-RESULT FALLBACK: a path that matches nothing returns the
+        // ROOT listing plus an explicit note — the AI always has somewhere
+        // to go next instead of a dead end it re-queries forever.
+        const missed = base !== "" && dirs.size === 0 && files.length === 0;
+        if (missed) {
+          for (const f of manifest.files) {
+            const slash = f.path.indexOf("/");
+            if (slash >= 0) dirs.add(f.path.slice(0, slash));
+            else files.push({ path: f.path, size: f.size });
+          }
+        }
         return {
           ok: true, status: "success", tool: "retrieve_workspace", action: "browse",
           snapshot_id: snapId, path: base || ".",
+          ...(missed ? { note: `Path "${rawPath}" not found in this snapshot — showing the root listing instead. Use one of the dirs below, or read_file on a file.` } : {}),
           dirs: [...dirs].sort(),
           files: files.sort((a, b) => a.path.localeCompare(b.path)).slice(0, 400),
           fileCount: files.length,
@@ -309,9 +339,13 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
         };
       }
       try {
-        const snapId = args.snapshot_id ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
+        const snapId = snapshotIdArg ?? (await (async () => (await (await import("@/lib/hf/workspace-snapshots")).readPointer(hf))?.snapshotId)()) ?? null;
         if (!snapId) throw new Error("No snapshot exists yet — push first, or pass snapshot_id.");
-        const bytes = await readSnapshotFile(hf, snapId, args.path);
+        const cleanPath = String(args.path ?? "")
+          .trim()
+          .replace(/^\.\//, "")
+          .replace(/^\/+/, "");
+        const bytes = await readSnapshotFile(hf, snapId, cleanPath);
         const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 24_576));
         const looksBinary = /\u0000/.test(text);
         return {
@@ -337,7 +371,7 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
     if (action === "blobs") {
       const { listSnapshotBlobs } = await import("@/lib/hf/workspace-snapshots");
       try {
-        const inv = await listSnapshotBlobs(hf, args.snapshot_id);
+        const inv = await listSnapshotBlobs(hf, snapshotIdArg);
         return {
           ok: true, status: "success", tool: "retrieve_workspace", action: "blobs",
           ...inv,
@@ -367,7 +401,7 @@ Use restore when the workspace is unexpectedly empty or stale, files are missing
       result = await retrieveWorkspaceSnapshot({
         e2b: sbx.client,
         hf,
-        snapshotId: args.snapshot_id,
+        snapshotId: snapshotIdArg,
         onStage: stageToOutput(ctx),
         signal: ctx.signal,
       });

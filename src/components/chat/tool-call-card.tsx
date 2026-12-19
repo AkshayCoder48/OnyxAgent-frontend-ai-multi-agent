@@ -524,7 +524,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardProps
               {step.detail && !isError && (
                 <>
                   {" "}
-                  <span className="font-normal text-foreground/55">{step.detail}</span>
+                  <span className="rounded-md bg-foreground/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-foreground/70">{step.detail}</span>
                 </>
               )}
             </span>

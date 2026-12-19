@@ -1506,16 +1506,37 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   //        Inherited refs were verified when their own snapshot was pushed.
   stage("verifying", `Verifying ${plannedTotal} blob(s)…`);
   const tVerify = Date.now();
-  const treeEntries = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
-  const treeByPath = new Map(treeEntries.filter((e) => e.type === "file").map((e) => [e.path, e] as const));
-  let verified = 0;
-  let verifyFailed = 0;
+  // EVENTUAL CONSISTENCY (user bug 2026-12-19: "push consistently fails on
+  // blob verification — one blob can't be read back — and reverts"): the
+  // Hub's tree listing can lag a just-finished commit (LFS pointers
+  // especially). Before declaring a blob unverified, RE-LIST with backoff
+  // and let the stragglers appear; only a blob still unreadable after
+  // every attempt fails the push. Healthy pushes add zero extra wait.
+  let treeEntries = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
+  let treeByPath = new Map(treeEntries.filter((e) => e.type === "file").map((e) => [e.path, e] as const));
+  const unverifiedPaths = new Set<string>();
   for (const [path, expectedSize] of plannedSizes) {
     const treeEntry = treeByPath.get(path);
     // Real content size: LFS entries report the pointer size in `size`
     // and the content size in `lfs.size`; plain git files in `size`.
     const realSize = treeEntry?.lfs?.size ?? treeEntry?.size;
-    if (treeEntry && realSize === expectedSize) {
+    if (treeEntry && realSize === expectedSize) continue;
+    unverifiedPaths.add(path);
+  }
+  for (let attempt = 1; unverifiedPaths.size > 0 && attempt <= 3; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, attempt * 2500));
+    treeEntries = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
+    treeByPath = new Map(treeEntries.filter((e) => e.type === "file").map((e) => [e.path, e] as const));
+    for (const path of [...unverifiedPaths]) {
+      const treeEntry = treeByPath.get(path);
+      const realSize = treeEntry?.lfs?.size ?? treeEntry?.size;
+      if (treeEntry && realSize === plannedSizes.get(path)) unverifiedPaths.delete(path);
+    }
+  }
+  let verified = 0;
+  let verifyFailed = 0;
+  for (const [path] of plannedSizes) {
+    if (!unverifiedPaths.has(path)) {
       verified++;
     } else {
       verifyFailed++;
