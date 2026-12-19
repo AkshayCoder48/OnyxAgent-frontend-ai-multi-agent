@@ -1,29 +1,37 @@
 "use client";
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, CircleAlert } from "lucide-react";
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
 import { CollapsePanel } from "@/components/assistant-ui/elements/surfaces";
 import { statusCaptionFor } from "@/hooks/use-status-caption";
-import { formatWorkDuration } from "./activity-bar";
-import type { FlowItem } from "./activity-bar";
+import { formatWorkDuration, type FlowItem } from "./activity-bar";
 
 /**
- * WorkedProcess — the ONE message-level process summary bar (user directive
- * 2026-12-19: "'worked' should be a single bar only per message").
+ * WorkedProcess — the ONE message-level process disclosure.
  *
  *   ◉ Working · 2 actions                          ← live: caption narrates
- *   ✓ Worked 5m 5s, 14 actions                ⌄    ← settled: ONE row
- *   (expanded → the full chronological process trace: every thinking row
- *    and every tool step — icon · verb · chip — across the WHOLE message)
+ *   ✓ Worked 5m 5s, 14 actions                ⌄    ← settled: ONE summary row
  *
- * The tool groups themselves stay inline at their exact chronological
- * positions with "Ran …"-limited labels (never "Working"/"Worked" per
- * group); THIS bar is the only place the aggregate vocabulary lives.
- * Because the inline flow always carries the live process (thinking bars +
- * shimmering group labels), the trace starts COLLAPSED and only the user's
- * click opens it — no auto-open/auto-fold churn.
+ * COLLAPSED (the settled default) the whole message reads as exactly the
+ * summary bar + the trailing ANSWER text below it (user directive
+ * 2026-12-19, round 3: "the full worked tab should collapse ALL the
+ * normal text, thinking text and tool calls — only the summary and the
+ * final answer stay visible"). The disclosure carries the ENTIRE
+ * chronological process — narration text bubbles, thinking bars, tool
+ * groups — at each item's exact generated position, so expanding it
+ * replays the full work trace.
+ *
+ * Fold semantics:
+ *   - LIVE turns auto-OPEN the disclosure (the process stays visible
+ *     while the agent works — the live narration contract); SETTLING
+ *     auto-collapses it back to the summary row.
+ *   - The user's click is always honored between those transitions (a
+ *     manual collapse mid-stream is never re-opened by the stream, and
+ *     a manual open on a settled message stays open).
+ *   - An interactive approval gate PINS the disclosure open — the
+ *     approval card must never hide behind the fold.
  *
  * Vocabulary (PRD1 Part C / task-activity): "Worked Xm Xs, N actions",
  * "+ N failed/cancelled" honesty suffixes, "Stopped after …" / "Failed
@@ -31,13 +39,16 @@ import type { FlowItem } from "./activity-bar";
  */
 export interface WorkedProcessProps {
   message: ChatMessage;
-  /** The message's process items (thinking + tool) — drives counts + duration. */
+  /** The message's PROCESS items (thinking + tool + narration text) —
+   *  drives the counts, the duration and the approval pin. The trailing
+   *  answer text is NOT part of this set (it renders outside the bar). */
   items: readonly FlowItem[];
   /** True while the whole assistant turn is still streaming. */
   turnLive: boolean;
   /** Stable key (message-scoped). */
   runKey: string;
-  /** The flat process trace — thinking rows + TimelineStepRow rows. */
+  /** The full chronological process — text bubbles, thinking bars and
+   *  tool groups, rendered inside the disclosure. */
   children: React.ReactNode;
 }
 
@@ -124,17 +135,35 @@ export const WorkedProcess = React.memo(function WorkedProcess({
 }: WorkedProcessProps) {
   const calls = useMemo(() => realCalls(items), [items]);
 
-  // Message-level liveness: while the turn streams, the bar narrates. The
-  // inline flow (thinking bars + shimmering "Ran …" groups) carries the
-  // live process itself, so this bar never auto-opens.
-  const live = turnLive;
-
-  // The user's click is the ONLY thing that changes the fold (sticky).
-  const [open, setOpen] = useState(false);
+  // ── LIVE AUTO-OPEN / SETTLE AUTO-COLLAPSE ───────────────────────────
+  // While the turn is live the process stays VISIBLE (the agent's work
+  // narrates itself in real time — the live contract); the moment the
+  // turn settles, everything folds back into the ONE summary row. The
+  // user's click is sticky in between transitions: a manual collapse
+  // mid-stream is never re-opened by the stream, and a manual open on a
+  // settled message is never re-closed.
+  const [open, setOpen] = useState(turnLive);
+  const wasLiveRef = useRef(turnLive);
+  useEffect(() => {
+    if (turnLive === wasLiveRef.current) return;
+    wasLiveRef.current = turnLive;
+    setOpen(turnLive);
+  }, [turnLive]);
   const toggle = useCallback(() => {
     setOpen((v) => !v);
   }, []);
 
+  // An interactive approval card must never hide behind the fold.
+  const approvalGated = useMemo(
+    () =>
+      items.some(
+        (it) => it.kind === "tool" && it.toolCall?.status === "awaiting_approval",
+      ),
+    [items],
+  );
+  const panelOpen = approvalGated || open;
+
+  const live = turnLive;
   const failedGen =
     !live && (message.generation?.failed || message.generation?.stopped || false);
 
@@ -152,7 +181,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
       <div
         role="button"
         tabIndex={0}
-        aria-expanded={open}
+        aria-expanded={panelOpen}
         aria-label={`Work process — ${summary}`}
         onClick={toggle}
         onKeyDown={(e) => {
@@ -187,16 +216,16 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         <ChevronRight
           className={cn(
             "text-muted-foreground/80 ml-auto h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-out",
-            open && "rotate-90",
+            panelOpen && "rotate-90",
           )}
           aria-hidden
         />
       </div>
       <CollapsePanel
-        open={open}
+        open={panelOpen}
         unmountWhenClosed
         instant
-        renderContent={() => <div className="space-y-0.5 pt-0.5">{children}</div>}
+        renderContent={() => <div className="space-y-2 pt-1">{children}</div>}
       />
     </div>
   );

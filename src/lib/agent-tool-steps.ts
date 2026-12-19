@@ -643,46 +643,6 @@ export function toolRunRestingLabel(calls: readonly ToolCall[]): string {
     : "";
 }
 
-/** Tools whose LONE execution still renders the ToolCallCard inside the
- * timeline fold (user directive 2026-12-19: remove the duplicated bottom
- * card for single tool calls). Content-bearing payloads — the todo plan,
- * remembered-memory chips, charts, images, downloads, Q&A transcripts,
- * python answers — plus the interactive approval card and honest failure
- * states must NEVER disappear behind the "Ran …" bar. */
-const SINGLE_CALL_CARD_TOOLS = new Set([
-  "show_todo",
-  "manage_todo",
-  "manage_todos",
-  "memory_save",
-  "memory_list",
-  "memory_search",
-  "manage_memory",
-  "create_chart",
-  "preview_image",
-  "inspect_image",
-  "send_file",
-  "send_folder",
-  "ask_user",
-  "media_generation",
-  "run_python",
-]);
-
-/** True when a single-call run keeps its detail ToolCallCard (payload
- * content, the approval gate, or an honest failure state). Multi-call
- * groups ALWAYS keep their cards — the cards are the inspection layer. */
-export function toolCallNeedsCard(call: ToolCall): boolean {
-  if (
-    call.status === "awaiting_approval" ||
-    call.status === "error" ||
-    call.status === "timed_out" ||
-    call.status === "cancelled"
-  ) {
-    return true;
-  }
-  const eff = presentationToolCall(call);
-  return SINGLE_CALL_CARD_TOOLS.has(eff.name ?? "");
-}
-
 /**
  * One TimelineStep for a tool call, with its STABLE IDENTITY — the
  * tool_call_id (never an array index; MASTER PRD §5) — plus the verb/chip

@@ -1,22 +1,19 @@
 // @vitest-environment jsdom
-// DOM probe: the UNIFIED CHRONOLOGICAL FLOW (MASTER PRD Parts 1–6) — ONE
-// flat renderer walks the message's ordered event stream: consecutive tool
-// calls fold into official assistant-ui ToolTimeline groups, thinking runs
-// render as thin collapsible bars, and every assistant text renders at its
-// exact generated position.
+// DOM probe: the MESSAGE-LEVEL PROCESS DISCLOSURE — the round-3 contract
+// (user directive 2026-12-19):
 //
-// USER DIRECTIVE 2026-12-19 (this suite's current contract):
-//   1. ONE message-level "Worked Xm Xs, N actions" bar per message — at
-//      the TOP, expanding to the flat process trace (thinking rows + tool
-//      steps). NEVER one per process run.
-//   2. Tool groups stay INLINE at their exact chronological positions with
-//      "Ran …"-limited labels ("Ran 2 commands", "Ran cd /tmp && …",
-//      "Ran Read File tool") — never "Working"/"Worked" per group.
-//   3. A LONE tool call renders as the SAME collapsible "Ran …" timeline
-//      (never a second duplicate card below its own step row).
-//   4. Zero-generation window — a streaming turn with NO parts renders
-//      nothing but the quiet Working status line.
-//   5. The assistant footer appears ONLY once the turn settles.
+//   1. ONE "Worked Xm Xs, N actions" bar per message. COLLAPSED (the
+//      settled default) ONLY the bar + the trailing ANSWER text render —
+//      narration texts, thinking bars and tool groups ALL live inside
+//      the fold ("not showing all the normal text thinking tool calls").
+//   2. LIVE turns auto-open the fold (the process narrates itself while
+//      the agent works); settling auto-collapses back to the summary.
+//   3. A LONE tool call renders as ITSELF — the self-collapsible
+//      ToolCallCard row (its own disclosure shows the ARGUMENTS), never
+//      a "Ran …" group bar, never a duplicate second card.
+//   4. Runs of ≥ 2 consecutive calls keep "Ran N …" ToolTimeline groups.
+//   5. User rows always render their text (regression: the legacy content
+//      gate once excluded user messages entirely — blank user bubbles).
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import React from "react";
@@ -102,7 +99,7 @@ const emptyStreamingMsg = {
 } as unknown as ChatMessage;
 
 // A turn paused at the approval gate: the interactive card must stay
-// visible — the fold click cannot hide it.
+// visible — no fold may hide it.
 const approvalMsg = {
   ...settledMsg,
   id: "m4",
@@ -115,9 +112,8 @@ const approvalMsg = {
 } as unknown as ChatMessage;
 
 // THE INTERLEAVE (user directive 2026-11-24 + MASTER PRD §11.3): narration
-// text arrives BETWEEN two tool RUNS — each run keeps its own position,
-// the narration renders in the NORMAL conversation flow at its exact
-// chronological spot (never moved to the bottom, never hidden).
+// text arrives BETWEEN two tool RUNS. The narration is PROCESS (inside the
+// fold); only the final answer renders outside.
 const interleavedMsg = {
   ...settledMsg,
   id: "m5",
@@ -157,8 +153,6 @@ const tenCallMsg = {
 } as unknown as ChatMessage;
 
 // Thinking between two tool runs — two separate groups (§6 Example C).
-// The run BEFORE the thinking has two calls (a timeline); the run AFTER
-// is a single isolated call — also a "Ran …" timeline (unified).
 const thinkBetweenMsg = {
   ...settledMsg,
   id: "m8",
@@ -184,24 +178,57 @@ const failedToolMsg = {
   ],
 } as unknown as ChatMessage;
 
+// A settled message with a LONE tool call + answer (the single-call shape).
+const singleToolMsg = {
+  ...settledMsg,
+  id: "m-single",
+  content: "",
+  parts: [
+    toolPart("p-t1", "read_file", { path: "report.md" }, "completed", T + 100, T + 200),
+    { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
+  ],
+} as unknown as ChatMessage;
+
+// A plain USER row (no parts) — must render its text.
+const userMsg = {
+  id: "u1",
+  role: "user",
+  content: "Hello there",
+  isStreaming: false,
+  createdAt: new Date().toISOString(),
+  conversationId: "c1",
+} as unknown as ChatMessage;
+
 const groups = (container: HTMLElement) =>
   Array.from(container.querySelectorAll("[data-tool-run-timeline]"));
 const groupCount = (container: HTMLElement) => groups(container).length;
+const toolCards = (container: HTMLElement) =>
+  Array.from(container.querySelectorAll('[data-slot="tool-call"]'));
 
 /** The ONE message-level "Worked Xm Xs, N actions" bar (user directive
  *  2026-12-19: a single Worked bar per message — never per process run). */
 const workedHeaders = (container: HTMLElement) =>
   Array.from(container.querySelectorAll("[data-worked-process]"));
 
-/** Expand the message-level WorkedProcess disclosure (the flat trace). */
+/** The bar's toggle row (role=button). */
+const workedRow = (container: HTMLElement): HTMLElement | null =>
+  workedHeaders(container)[0]?.querySelector<HTMLElement>("[role='button']") ?? null;
+
+/** Expand the message-level WorkedProcess disclosure (the whole process). */
 async function openWorked(container: HTMLElement): Promise<void> {
-  const h = workedHeaders(container)[0];
-  const row = h?.querySelector<HTMLElement>("[role='button']");
+  const row = workedRow(container);
   if (row && row.getAttribute("aria-expanded") !== "true") fireEvent.click(row);
   await waitFor(() => {
-    expect(
-      workedHeaders(container)[0]?.querySelector("[role='button']")!.getAttribute("aria-expanded"),
-    ).toBe("true");
+    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("true");
+  });
+}
+
+/** Collapse the message-level disclosure again. */
+async function closeWorked(container: HTMLElement): Promise<void> {
+  const row = workedRow(container);
+  if (row && row.getAttribute("aria-expanded") === "true") fireEvent.click(row);
+  await waitFor(() => {
+    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("false");
   });
 }
 
@@ -224,35 +251,54 @@ beforeEach(() => {
   useActivityBarStore.getState().closeAll();
 });
 
-describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' groups (2026-12-19)", () => {
+describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 round 3)", () => {
   beforeEach(() => {
     useToolDisplayStore.getState().setMode("simple");
   });
 
-  it("settled turn: ONE 'Worked Xm Xs, N actions' bar at the TOP; groups stay inline", async () => {
+  it("settled turn, COLLAPSED: only the Worked bar + the answer render — no narration, thinking or tools", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
-    // ONE message-level summary bar — not one per process run.
-    const headers = workedHeaders(container);
-    expect(headers.length).toBe(1);
-    expect(headers[0]!.textContent ?? "").toContain("Worked");
-    expect(headers[0]!.textContent ?? "").toContain("2 actions");
-    // The tool group renders INLINE — always visible, never hidden behind
-    // the Worked bar's fold.
-    expect(groupCount(container)).toBe(1);
-    // Expanding the Worked bar reveals the flat process trace (thinking
-    // rows + tool steps), then collapses back.
-    await openWorked(container);
-    expect((container.textContent ?? "")).toContain("weather");
-    fireEvent.click(headers[0]!.querySelector("[role='button']")!);
+    // ONE message-level summary bar.
+    expect(workedHeaders(container).length).toBe(1);
+    const header = workedHeaders(container)[0]!;
+    expect(header.textContent ?? "").toContain("Worked");
+    expect(header.textContent ?? "").toContain("2 actions");
+    // The final ANSWER is visible below the bar.
     await waitFor(() => {
-      expect(
-        headers[0]!.querySelector("[role='button']")!.getAttribute("aria-expanded"),
-      ).toBe("false");
+      expect(container.textContent ?? "").toContain("Here is the answer.");
     });
-    // The inline group survives the collapse — the process never hides.
+    // THE FOLD: everything else is hidden until expanded — thinking text,
+    // tool arguments, group labels, none of it renders.
+    expect(container.textContent ?? "").not.toContain("Let me search.");
+    expect(container.textContent ?? "").not.toContain("weather");
+    expect(container.textContent ?? "").not.toContain("Ran");
+    expect(groupCount(container)).toBe(0);
+    expect(toolCards(container).length).toBe(0);
+    // Expanding reveals the full chronological process (thinking bar +
+    // tool group); collapsing hides it again.
+    await openWorked(container);
+    expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
     expect(groupCount(container)).toBe(1);
+    await closeWorked(container);
+    expect(groupCount(container)).toBe(0);
+    expect(container.textContent ?? "").not.toContain("weather");
+    // The answer stays visible either way.
+    expect(container.textContent ?? "").toContain("Here is the answer.");
+    cleanup();
+  });
+
+  it("expanded: the process renders in strict order — thinking bar → group → answer", async () => {
+    const { container } = render(
+      React.createElement(MessageItem, { message: settledMsg }),
+    );
+    await openWorked(container);
+    const all = container.textContent ?? "";
+    expect(all.indexOf("Worked")).toBeGreaterThanOrEqual(0);
+    expect(all.indexOf("Thought for")).toBeGreaterThan(all.indexOf("Worked"));
+    expect(all.indexOf("Ran 2 tools")).toBeGreaterThan(all.indexOf("Thought for"));
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Ran 2 tools"));
     cleanup();
   });
 
@@ -260,6 +306,7 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     const { container } = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
+    await openWorked(container);
     expect(groupCount(container)).toBe(1);
     const group = groups(container)[0]!;
     expect(group.getAttribute("data-tool-run-count")).toBe("2");
@@ -277,6 +324,7 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     cleanup();
 
     const ten = render(React.createElement(MessageItem, { message: tenCallMsg }));
+    await openWorked(ten.container);
     expect(groupCount(ten.container)).toBe(1);
     expect(
       ten.container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count"),
@@ -292,104 +340,84 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     cleanup();
   });
 
-  it("a SINGLE tool call: ONE collapsible 'Ran …' bar — NO duplicated bottom card", async () => {
-    const single = {
-      ...settledMsg,
-      id: "m-single",
-      content: "",
-      parts: [
-        toolPart("p-t1", "read_file", { path: "report.md" }, "completed", T + 100, T + 200),
-        { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
-      ],
-    } as unknown as ChatMessage;
+  it("a SINGLE tool call renders as ITSELF — one self-collapsible card, NO group bar, NO duplicate", async () => {
     const { container } = render(
-      React.createElement(MessageItem, { message: single }),
+      React.createElement(MessageItem, { message: singleToolMsg }),
     );
-    // The SAME official ToolTimeline presentation — one collapsible bar.
+    // Collapsed: only the bar + the answer.
+    expect(workedHeaders(container).length).toBe(1);
+    expect(toolCards(container).length).toBe(0);
+    expect(container.textContent ?? "").toContain("Done.");
+    // Expand the process: the lone call renders as the ToolCallCard row
+    // itself — marked single, WITHOUT any "Ran …" group bar.
+    await openWorked(container);
     expect(groupCount(container)).toBe(1);
     const group = groups(container)[0]!;
     expect(group.getAttribute("data-tool-run-count")).toBe("1");
-    // The lone-call label names the tool (user directive: "Ran __ tool").
-    expect(group.textContent ?? "").toContain("Ran Read File tool");
-    // THE DOUBLE-CARD FIX: a plain lone call never renders a second copy
-    // of itself as a ToolCallCard below its own step row.
-    expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
-    // Expanding shows the step row (verb + chip) — collapsible works.
-    await openGroup(container);
-    expect(group.textContent ?? "").toContain("Read");
+    expect(group.getAttribute("data-tool-run-single")).toBe("true");
+    // THE DOUBLE-CARD FIX: exactly ONE presentation of the lone call.
+    expect(toolCards(container).length).toBe(1);
+    expect(group.textContent ?? "").not.toContain("Ran ");
+    // The card itself is collapsible — expanding reveals the ARGUMENTS
+    // (the user's directive: "make the tool call itself collapsible so we
+    // can see the arguments").
+    const cardRow = group.querySelector<HTMLElement>('[data-slot="tool-call"] [role="button"]');
+    expect(cardRow).toBeTruthy();
+    expect(group.textContent ?? "").not.toContain("Arguments");
+    fireEvent.click(cardRow!);
+    await waitFor(() => {
+      expect(group.textContent ?? "").toContain("Arguments");
+    });
     expect(group.textContent ?? "").toContain("report.md");
     cleanup();
   });
 
-  it("a lone COMMAND call shows its command preview in the label", () => {
-    const single = {
-      ...settledMsg,
-      id: "m-single-cmd",
-      content: "",
-      parts: [
-        toolPart("p-t1", "run_terminal", { command: "cd /tmp && timeout 60 python3 -c 'import os'" }, "completed", T + 100, T + 200),
-        { id: "p-text", type: "text", content: "Done.", roundStartedAt: T + 300 },
-      ],
-    } as unknown as ChatMessage;
-    const { container } = render(
-      React.createElement(MessageItem, { message: single }),
-    );
-    const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group.textContent ?? "").toContain("Ran cd /tmp && timeout 60");
-    cleanup();
-  });
-
-  it("tool → text → tool: ONE Worked bar + TWO inline groups, text between them (§6 Example B)", async () => {
+  it("tool → text → tool: ONE bar; the narration text lives INSIDE the fold (§6 Example B)", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
     await waitFor(() => {
-      expect(container.textContent ?? "").toContain("Let me also read a page about it.");
+      expect(container.textContent ?? "").toContain("Here is the answer.");
     });
     // ONE message-level bar summarizing ALL FOUR actions (not 2×2).
     expect(workedHeaders(container).length).toBe(1);
     expect(workedHeaders(container)[0]!.textContent ?? "").toContain("4 actions");
+    // Collapsed: the narration is hidden with the rest of the process.
+    expect(container.textContent ?? "").not.toContain("Let me also read");
+    // Expanded: two groups with the narration BETWEEN them, then the
+    // answer after everything (outside the fold).
+    await openWorked(container);
     expect(groupCount(container)).toBe(2);
-    // The narration renders OUTSIDE the groups, between them (Part 5).
-    const [g1, g2] = groups(container);
-    expect(g1!.textContent ?? "").not.toContain("Let me also read");
-    expect(g2!.textContent ?? "").not.toContain("Let me also read");
-    // Strict order: Worked bar → group 1 → narration → group 2 → answer.
     const all = container.textContent ?? "";
-    const iHeader = all.indexOf("4 actions");
     const iG1 = all.indexOf("Ran 2 tools");
     const iMid = all.indexOf("Let me also read");
     const iG2 = all.indexOf("Ran 1 command · 1 tool");
-    expect(iHeader).toBeGreaterThanOrEqual(0);
-    expect(iHeader).toBeLessThan(iG1);
+    expect(iG1).toBeGreaterThanOrEqual(0);
     expect(iMid).toBeGreaterThan(iG1);
     expect(iG2).toBeGreaterThan(iMid);
-    // The final answer renders after everything, at its own position.
     expect(all.indexOf("Here is the answer.")).toBeGreaterThan(iG2);
     cleanup();
   });
 
-  it("tool → thinking → tool: inline groups with the collapsible thinking bar between them (§6 Example C)", async () => {
+  it("tool → thinking → tool: two inline groups with the collapsible thinking bar between them (§6 Example C)", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: thinkBetweenMsg }),
     );
-    await waitFor(() => {
-      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
-    });
-    // Thinking between tool runs SPLITS the groups — both stay inline.
-    expect(groupCount(container)).toBe(2);
+    await openWorked(container);
     expect(container.querySelectorAll("[data-thinking-bar]").length).toBe(1);
     const reasoningBar = container.querySelector(
       "[data-thinking-variant='reasoning']",
     )!;
     expect(reasoningBar).toBeTruthy();
-    // Strict order: Worked bar → group → thinking bar → group → answer.
+    // Thinking between tool runs SPLITS the groups — both inside the fold.
+    expect(groupCount(container)).toBe(2);
     const all = container.textContent ?? "";
-    expect(all.indexOf("3 actions")).toBeGreaterThanOrEqual(0);
     expect(all.indexOf("Ran 2 tools")).toBeGreaterThan(all.indexOf("3 actions"));
     expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("Ran 2 tools"));
-    expect(all.indexOf("Ran Web Fetch tool")).toBeGreaterThan(all.indexOf("Reasoned"));
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Ran Web Fetch tool"));
+    // The lone call AFTER the thinking is a self-collapsible single card.
+    const second = groups(container)[1]!;
+    expect(second.getAttribute("data-tool-run-single")).toBe("true");
+    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Reasoned"));
     cleanup();
   });
 
@@ -416,6 +444,7 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     const settled = render(
       React.createElement(MessageItem, { message: settledMsg }),
     );
+    await openWorked(settled.container);
     const bars = settled.container.querySelectorAll("[data-thinking-bar]");
     expect(bars.length).toBe(1);
     const label = bars[0]!.textContent ?? "";
@@ -439,7 +468,7 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     const { container, rerender } = render(
       React.createElement(MessageItem, { message: before }),
     );
-    // LIVE: the inline group shows both calls.
+    // LIVE: the disclosure auto-opens — the group shows both calls.
     expect(groupCount(container)).toBe(1);
     expect(
       container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count"),
@@ -453,10 +482,72 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
       ],
     } as unknown as ChatMessage;
     rerender(React.createElement(MessageItem, { message: after }));
+    // Settling auto-collapses the fold (round-3 contract)…
+    await waitFor(() => {
+      expect(groupCount(container)).toBe(0);
+    });
+    // …and expanding again shows the SAME two executions — never four.
+    await openWorked(container);
     expect(groupCount(container)).toBe(1);
     expect(
       container.querySelector("[data-tool-run-timeline]")!.getAttribute("data-tool-run-count"),
     ).toBe("2");
+    cleanup();
+  });
+
+  it("LIVE turns auto-open the fold; the group keeps its 'Ran …' label and the bar narrates", () => {
+    const liveTurn = {
+      ...settledMsg,
+      id: "m-live",
+      isStreaming: true,
+      content: "",
+      parts: [
+        toolPart("p-t1", "web_search", { query: "weather" }, "running", T + 100),
+        toolPart("p-t2", "web_search", { query: "climate" }, "completed", T + 200, T + 300),
+      ],
+    } as unknown as ChatMessage;
+    const { container } = render(
+      React.createElement(MessageItem, { message: liveTurn }),
+    );
+    // Auto-open: the process is visible WITHOUT any click.
+    expect(groupCount(container)).toBe(1);
+    // The group NEVER says Working/Worked — its label stays "Ran …".
+    const group = container.querySelector("[data-tool-run-timeline]")!;
+    expect(group.textContent ?? "").toContain("Ran 2 tools");
+    expect(group.textContent ?? "").not.toContain("Worked");
+    // The message-level bar carries the live narration instead.
+    const header = container.querySelector("[data-worked-process]")!;
+    expect(header.getAttribute("data-worked-live")).toBe("true");
+    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("true");
+    cleanup();
+  });
+
+  it("settling auto-collapses the fold back to the summary row", async () => {
+    const live = {
+      ...settledMsg,
+      id: "m-settle",
+      isStreaming: true,
+      content: "",
+      parts: [
+        toolPart("p-t1", "web_search", { query: "weather" }, "completed", T + 100, T + 200),
+        { id: "p-text", type: "text", content: "Answering now", roundStartedAt: T + 300 },
+      ],
+    } as unknown as ChatMessage;
+    const { container, rerender } = render(
+      React.createElement(MessageItem, { message: live }),
+    );
+    // Live: process + streaming answer visible.
+    expect(groupCount(container)).toBe(1);
+    expect(container.textContent ?? "").toContain("Answering now");
+    // The turn settles: the fold collapses to the summary row, the answer
+    // stays.
+    const settled = { ...live, isStreaming: false } as unknown as ChatMessage;
+    rerender(React.createElement(MessageItem, { message: settled }));
+    await waitFor(() => {
+      expect(groupCount(container)).toBe(0);
+    });
+    expect(container.textContent ?? "").toContain("Answering now");
+    expect(workedHeaders(container)[0]!.textContent ?? "").toContain("Worked");
     cleanup();
   });
 
@@ -471,43 +562,19 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     expect(header.textContent ?? "").toContain("1 failed");
     // The failed execution ALSO keeps its card behind the group's own fold
     // (honest failure inspection on expand).
+    await openWorked(container);
     await openGroup(container);
     expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBeGreaterThan(0);
     cleanup();
   });
 
-  it("live groups keep 'Ran …' labels — the Working caption lives on the ONE top bar (2026-12-19)", () => {
-    const liveTurn = {
-      ...settledMsg,
-      id: "m-live",
-      isStreaming: true,
-      content: "",
-      parts: [
-        toolPart("p-t1", "web_search", { query: "weather" }, "running", T + 100),
-        toolPart("p-t2", "web_search", { query: "climate" }, "completed", T + 200, T + 300),
-      ],
-    } as unknown as ChatMessage;
-    const { container } = render(
-      React.createElement(MessageItem, { message: liveTurn }),
-    );
-    // The group NEVER says Working/Worked — its label stays "Ran …".
-    const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group).toBeTruthy();
-    expect(group.textContent ?? "").toContain("Ran 2 tools");
-    expect(group.textContent ?? "").not.toContain("Working");
-    // The message-level bar carries the live narration instead.
-    const header = container.querySelector("[data-worked-process]")!;
-    expect(header.getAttribute("data-worked-live")).toBe("true");
-    cleanup();
-  });
-
-  it("approval gate PINS the group open — the fold click cannot hide the card", () => {
+  it("approval gate PINS the fold open — the card is visible with no clicks", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: approvalMsg }),
     );
-    const group = container.querySelector("[data-tool-run-timeline]")!;
-    expect(group).toBeTruthy();
-    // The group is force-open while the interactive approval card is up.
+    // The disclosure is force-open while the interactive approval card
+    // is up — the card must never hide behind the fold.
+    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBeGreaterThan(0);
     cleanup();
   });
@@ -525,40 +592,44 @@ describe("SIMPLE Tool UI — ONE Worked bar per message + inline 'Ran …' group
     expect(status!.textContent).toContain("Working");
     cleanup();
   });
+});
 
-  it("thinking bar renders BEFORE the group at its generated position and stays independent", async () => {
+describe("USER rows — the flat-content regression (2026-12-19 round 3)", () => {
+  it("a plain user message renders its text (never a blank bubble)", () => {
     const { container } = render(
-      React.createElement(MessageItem, { message: settledMsg }),
+      React.createElement(MessageItem, { message: userMsg }),
     );
-    await waitFor(() => {
-      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
-    });
-    const all = container.textContent ?? "";
-    // Worked bar → thinking bar → inline group → answer, in order (the
-    // settled bar reads in past tense — "Thought for Ns").
-    expect(all.indexOf("Worked")).toBeGreaterThanOrEqual(0);
-    expect(all.indexOf("Thought for")).toBeGreaterThan(all.indexOf("Worked"));
-    expect(all.indexOf("Ran 2 tools")).toBeGreaterThan(all.indexOf("Thought for"));
-    expect(all.indexOf("Here is the answer.")).toBeGreaterThan(all.indexOf("Ran 2 tools"));
+    expect(container.textContent ?? "").toContain("Hello there");
+    // No assistant chrome on a user row.
+    expect(workedHeaders(container).length).toBe(0);
+    expect(groupCount(container)).toBe(0);
     cleanup();
   });
 });
 
-describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
+describe("TECHNICAL Tool UI — cards inside the ONE fold (PRD1 Part H)", () => {
   beforeEach(() => {
     useToolDisplayStore.getState().setMode("technical");
   });
 
-  it("every execution keeps its detailed individual card inline, in order — ONE Worked bar", () => {
+  it("collapsed: nothing but the bar + answer; expanded: individual cards inline, in order", async () => {
     const { container } = render(
       React.createElement(MessageItem, { message: interleavedMsg }),
     );
-    // No grouped timeline in technical mode — individual cards, INLINE.
+    await waitFor(() => {
+      expect(container.textContent ?? "").toContain("Here is the answer.");
+    });
+    // Collapsed: zero cards render — everything is inside the fold.
+    expect(toolCards(container).length).toBe(0);
+    expect(container.textContent ?? "").not.toContain("Let me also read");
+    // No grouped timeline in technical mode — individual cards.
     expect(groupCount(container)).toBe(0);
-    const cards = container.querySelectorAll('[data-slot="tool-call"]');
+    // Expand the process: every execution keeps its detailed individual
+    // card, in order, with the narration BETWEEN the cards at its exact
+    // position.
+    await openWorked(container);
+    const cards = toolCards(container);
     expect(cards.length).toBe(4);
-    // Chronology: card, card, narration, card, card, answer — the
-    // narration renders BETWEEN the cards at its exact position.
     const all = container.textContent ?? "";
     const iSearch = all.indexOf("weather");
     const iMid = all.indexOf("Let me also read");
@@ -576,10 +647,8 @@ describe("TECHNICAL Tool UI — flat chronological cards (PRD1 Part H)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: thinkBetweenMsg }),
     );
-    await waitFor(() => {
-      expect(container.querySelector("[data-thinking-bar]")).toBeTruthy();
-    });
-    const cards = container.querySelectorAll('[data-slot="tool-call"]');
+    await openWorked(container);
+    const cards = toolCards(container);
     expect(cards.length).toBe(3);
     const all = container.textContent ?? "";
     expect(all.indexOf("Reasoned")).toBeGreaterThan(all.indexOf("weather"));

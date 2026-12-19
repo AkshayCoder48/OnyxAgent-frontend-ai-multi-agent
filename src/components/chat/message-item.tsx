@@ -6,12 +6,10 @@ import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile, type ToolCall } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
 import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
-import { ToolRunTimeline, premiumStepIcon } from "./tool-run-timeline";
+import { ToolRunTimeline } from "./tool-run-timeline";
 import { ThinkingBar } from "./thinking-bar";
 import { WorkedProcess } from "./worked-process";
-import { buildFlowSegments, isLiveToolStatus } from "@/lib/chat/tool-run-utils";
-import { TimelineStepRow } from "@/components/assistant-ui/elements/tool-timeline";
-import { timelineStepFor } from "@/lib/agent-tool-steps";
+import { buildFlowSegments } from "@/lib/chat/tool-run-utils";
 import {
   deriveTaskActivity,
   type TaskActivity,
@@ -1228,7 +1226,10 @@ export const MessageItem = React.memo(function MessageItem({
           // ── Thinking row — the thin collapsible bar (Part 4). It is LIVE
           //    only at the chronological tail while this message streams;
           //    earlier runs and settled runs render their static summary. ──
-          const renderThinkingItem = (it: Extract<FlowItem, { kind: "thinking" }>) => (
+          const renderThinkingItem = (
+            it: Extract<FlowItem, { kind: "thinking" }>,
+            flowLastItem: FlowItem | undefined,
+          ) => (
             <ThinkingBar
               key={it.partId}
               partId={it.partId}
@@ -1238,7 +1239,7 @@ export const MessageItem = React.memo(function MessageItem({
                 Boolean(message.isStreaming) &&
                 !message.isHydrating &&
                 it.open &&
-                it.partId === lastItem?.partId
+                it.partId === flowLastItem?.partId
               }
               startedAt={it.startedAt}
               endedAt={it.endedAt}
@@ -1251,35 +1252,23 @@ export const MessageItem = React.memo(function MessageItem({
             </div>
           );
 
-          // ── THE MESSAGE-LEVEL PROCESS BAR (user directive 2026-12-19:
-          //    "'worked' should be a single bar only per message") — ONE
-          //    "Worked Xm Xs, N actions" disclosure at the TOP of the
-          //    message. It expands to the compact full-process trace:
-          //    every thinking row + every tool step (icon · verb · chip)
-          //    across the WHOLE turn, in chronological order. The
-          //    interactive tool groups stay INLINE below at their exact
-          //    positions with "Ran …" labels — never wrapped in per-run
-          //    "Working/Worked" chrome. ──────────────────────────────────
-          const traceStepRow = (tc: ToolCall): React.ReactNode => {
-            if (!tc || !tc.name || tc.name.startsWith("pending-") || !tc.id) return null;
-            const step = timelineStepFor(tc);
-            return (
-              <TimelineStepRow
-                key={`trace:${tc.id}`}
-                step={{
-                  ...step,
-                  icon: premiumStepIcon(
-                    tc.name,
-                    (tc.args ?? undefined) as Record<string, unknown> | undefined,
-                    isLiveToolStatus(tc.status),
-                  ),
-                }}
-                active={streaming && isLiveToolStatus(tc.status)}
-              />
-            );
-          };
-
-          const processItems = items.filter((it) => it.kind !== "text");
+          // ── THE MESSAGE-LEVEL PROCESS DISCLOSURE (user directive
+          //    2026-12-19, round 3: "the full worked tab should collapse
+          //    ALL the normal text, thinking and tool calls — only the
+          //    summary and the final answer stay visible"). The flow
+          //    splits at its TRAILING text run: that run is the ANSWER
+          //    and renders BELOW the bar; everything before it —
+          //    narration texts, thinking runs, tool groups — lives
+          //    INSIDE the ONE "Worked Xm Xs, N actions" disclosure.
+          //    Collapsed (the settled default) a message reads as
+          //    exactly the summary bar + the final answer; expanded it
+          //    is the full chronological process.
+          let trailingCut = items.length;
+          while (trailingCut > 0 && items[trailingCut - 1]!.kind === "text") {
+            trailingCut--;
+          }
+          const answerItems = items.slice(trailingCut);
+          const processItems = items.slice(0, trailingCut);
           const hasRealTool = processItems.some(
             (it) =>
               it.kind === "tool" &&
@@ -1287,26 +1276,6 @@ export const MessageItem = React.memo(function MessageItem({
               !it.toolCall.name.startsWith("pending-") &&
               it.toolCall.id,
           );
-          const traceChildren: React.ReactNode[] = [];
-          for (const it of processItems) {
-            if (it.kind === "thinking") {
-              traceChildren.push(renderThinkingItem(it));
-            } else if (it.kind === "tool") {
-              const row = traceStepRow(it.toolCall);
-              if (row) traceChildren.push(row);
-            }
-          }
-          const workedBar = hasRealTool ? (
-            <WorkedProcess
-              key={`worked-${message.id}`}
-              message={message}
-              items={processItems}
-              turnLive={isTurnLive}
-              runKey={`worked-${message.id}`}
-            >
-              {traceChildren}
-            </WorkedProcess>
-          ) : null;
 
           // ── THE flat chronological walk (MASTER PRD §11.2). ───────────
           // One pass over the ordered segments; consecutive tool calls
@@ -1317,7 +1286,20 @@ export const MessageItem = React.memo(function MessageItem({
           const renderToolRows = (
             seg: { groupKey: string; items: Extract<FlowItem, { kind: "tool" }>[] },
           ) => {
-            const calls = seg.items.map((it) => it.toolCall);
+            // DEDUPLICATE by tool_call_id — a replayed or mirrored duplicate
+            // must never render a second copy of the same call (the
+            // double-card bug: "Read Uploaded File" twice).
+            const seen = new Set<string>();
+            const calls: ToolCall[] = [];
+            for (const it of seg.items) {
+              const tc = it.toolCall;
+              if (!tc) continue;
+              if (tc.id) {
+                if (seen.has(tc.id)) continue;
+                seen.add(tc.id);
+              }
+              calls.push(tc);
+            }
             // The message's LAST tool part — the last group stays "active"
             // (shimmer) while the turn is live because it may still grow.
             let lastToolPartId: string | undefined;
@@ -1331,44 +1313,73 @@ export const MessageItem = React.memo(function MessageItem({
               lastToolPartId !== undefined &&
               seg.items[seg.items.length - 1]?.partId === lastToolPartId;
             const rows: React.ReactNode[] = [];
-            // UNIFIED PRESENTATION (user directive 2026-12-19): EVERY run
-            // renders as the official ToolTimeline — a single call reads as
-            // the action itself ("Read report.md"), several aggregate
-            // ("Read 2 Files · Ran 3 Commands"), same verbs + same premium
-            // icons either way. TECHNICAL mode keeps the detailed individual
-            // cards for every call (PRD1 Part H) — full inputs, outputs,
-            // technical metadata and inspection, unchanged.
+            // UNIFIED PRESENTATION: SIMPLE mode groups consecutive calls
+            // into the official ToolTimeline (a run of ONE renders as the
+            // self-collapsible ToolCallCard itself — see ToolRunTimeline);
+            // TECHNICAL mode keeps the detailed individual cards for every
+            // call (PRD1 Part H) — full inputs, outputs, technical metadata
+            // and inspection, unchanged.
             if (displayMode === "simple") {
-              rows.push(
-                <ToolRunTimeline
-                  key={seg.groupKey}
-                  groupKey={seg.groupKey}
-                  calls={calls}
-                  turnLive={isTurnLive}
-                  isLastGroup={isLastGroup}
-                  turnId={message.conversationId}
-                />,
-              );
-            } else {
-              for (const it of seg.items) {
+              if (calls.length > 0) {
                 rows.push(
-                  <div key={it.partId} className="w-full">
-                    <ToolCallCard toolCall={it.toolCall} turnId={message.conversationId} />
+                  <ToolRunTimeline
+                    key={seg.groupKey}
+                    groupKey={seg.groupKey}
+                    calls={calls}
+                    turnLive={isTurnLive}
+                    isLastGroup={isLastGroup}
+                    turnId={message.conversationId}
+                  />,
+                );
+              }
+            } else {
+              for (const tc of calls) {
+                rows.push(
+                  <div key={tc.id ?? seg.groupKey} className="w-full">
+                    <ToolCallCard toolCall={tc} turnId={message.conversationId} />
                   </div>,
                 );
               }
             }
-            // PRD1 Part C / user directive 2026-12-19: the concise
-            // completion summary is now the WorkedProcess header (ONE
-            // "Worked Xm Xs · N actions" disclosure per process run) —
-            // rendered by the caller, not as a separate trailing row.
+            return rows;
+          };
+
+          // ── The shared chronological renderer — the SAME walk for the
+          // parts flow and the legacy reconstruction: consecutive tools →
+          // groups (ToolRunTimeline / individual cards), thinking runs →
+          // collapsible bars, texts → bubbles at their exact position.
+          // `lastItem` carries the WHOLE message's tail so the live
+          // thinking bar still streams at the chronological edge.
+          const renderFlow = (
+            flowItems: readonly FlowItem[],
+            lastItem: FlowItem | undefined,
+          ): React.ReactNode[] => {
+            const rows: React.ReactNode[] = [];
+            for (const seg of buildFlowSegments(flowItems)) {
+              if (seg.kind === "tool-group") {
+                rows.push(
+                  ...renderToolRows({
+                    groupKey: seg.groupKey,
+                    items: seg.items,
+                  }),
+                );
+              } else if (seg.item.kind === "thinking") {
+                rows.push(renderThinkingItem(seg.item, lastItem));
+              } else {
+                rows.push(renderTextItem(seg.item));
+              }
+            }
             return rows;
           };
 
           // ── Legacy fallback: user / pre-parts messages. ────────────────
           // Pre-parts rows carry no interleave data (tools-first
           // reconstruction) — the whole run renders as ONE group so the
-          // visual presentation still matches the parts flow.
+          // visual presentation still matches the parts flow. The SAME
+          // split applies: the process (thinking + tools) lives inside the
+          // ONE WorkedProcess disclosure, the flat content renders as the
+          // answer below it. USER rows render the plain bubble (they have
+          // no process at all).
           if (!useParts) {
             const legacyToolCalls = !isUser ? (message.toolCalls ?? []) : [];
             const legacyStillThinking =
@@ -1377,46 +1388,46 @@ export const MessageItem = React.memo(function MessageItem({
               !message.content &&
               legacyToolCalls.length === 0;
             const legacyActivity = deriveTaskActivity(message);
-            const legacyThinkingRows: React.ReactNode[] = [];
-            const legacyToolRows: React.ReactNode[] = [];
+            const legacyProcess: FlowItem[] = [];
             if (!isUser && message.thinking) {
-              legacyThinkingRows.push(
-                <ThinkingBar
-                  key="legacy-thinking"
-                  partId="legacy-thinking"
-                  text={message.thinking}
-                  variant="thinking"
-                  isStreaming={legacyStillThinking && !message.reasoning}
-                />,
-              );
+              legacyProcess.push({
+                kind: "thinking",
+                partId: "legacy-thinking",
+                text: message.thinking,
+                variant: "thinking",
+                open: legacyStillThinking && !message.reasoning,
+              });
             }
             if (!isUser && message.reasoning) {
-              legacyThinkingRows.push(
-                <ThinkingBar
-                  key="legacy-reasoning"
-                  partId="legacy-reasoning"
-                  text={message.reasoning}
-                  variant="reasoning"
-                  isStreaming={legacyStillThinking}
-                />,
-              );
+              legacyProcess.push({
+                kind: "thinking",
+                partId: "legacy-reasoning",
+                text: message.reasoning,
+                variant: "reasoning",
+                open: legacyStillThinking,
+              });
             }
-            if (!isUser && legacyToolCalls.length > 0) {
-              legacyToolRows.push(
-                ...renderToolRows({
-                  groupKey: "legacy-tools",
-                  items: legacyToolCalls.map((tc) => ({
-                    kind: "tool" as const,
-                    partId: `legacy-tool-${tc.id}`,
-                    toolCall: tc,
-                  })),
-                }),
-              );
+            for (const tc of legacyToolCalls) {
+              legacyProcess.push({
+                kind: "tool",
+                partId: `legacy-tool-${tc.id}`,
+                toolCall: tc,
+              });
             }
+            const legacyHasTool = legacyProcess.some(
+              (it) =>
+                it.kind === "tool" &&
+                it.toolCall?.name &&
+                !it.toolCall.name.startsWith("pending-") &&
+                it.toolCall.id,
+            );
+            const legacyLast = legacyProcess[legacyProcess.length - 1];
+            // USER rows always show their text; ASSISTANT rows show the
+            // flat content only once the turn settles (or when there is
+            // no activity at all) — same gate as before.
             const showLegacyContent =
-              !isUser &&
               Boolean(message.content) &&
-              (legacyActivity.total === 0 || !isTurnLive);
+              (isUser || legacyActivity.total === 0 || !isTurnLive);
             return (
               <>
                 {isUser && editingUser ? (
@@ -1428,7 +1439,24 @@ export const MessageItem = React.memo(function MessageItem({
                       onEditUserMessage?.(message.id, text);
                     }}
                   />
-                ) : showLegacyContent ? (
+                ) : null}
+                {/* The assistant process — inside the ONE disclosure when
+                    tools ran, inline (thinking only) otherwise. */}
+                {!isUser && legacyHasTool ? (
+                  <WorkedProcess
+                    message={message}
+                    items={legacyProcess}
+                    turnLive={isTurnLive}
+                    runKey={`legacy-worked-${message.id}`}
+                  >
+                    {renderFlow(legacyProcess, legacyLast)}
+                  </WorkedProcess>
+                ) : null}
+                {!isUser && !legacyHasTool ? (
+                  <>{renderFlow(legacyProcess, legacyLast)}</>
+                ) : null}
+                {/* The flat content — the legacy answer, below the bar. */}
+                {showLegacyContent && !(isUser && editingUser) ? (
                   <TextBubble
                     key="legacy-content"
                     text={displayText(message.content)}
@@ -1442,25 +1470,6 @@ export const MessageItem = React.memo(function MessageItem({
                     message={message}
                   />
                 ) : null}
-                {/* ONE message-level "Worked …" bar (user directive
-                    2026-12-19) — the process itself stays inline. */}
-                {legacyToolRows.length > 0 && !isUser ? (
-                  <WorkedProcess
-                    message={message}
-                    items={legacyToolCalls.map((tc) => ({
-                      kind: "tool" as const,
-                      partId: `legacy-tool-${tc.id}`,
-                      toolCall: tc,
-                    }))}
-                    turnLive={isTurnLive}
-                    runKey={`legacy-worked-${message.id}`}
-                  >
-                    {legacyThinkingRows}
-                    {legacyToolCalls.map((tc) => traceStepRow(tc))}
-                  </WorkedProcess>
-                ) : null}
-                {legacyThinkingRows}
-                {legacyToolRows}
                 {/* No executions and no thinking (a pure-text turn) — the
                     status circle narrates. */}
                 {!isUser &&
@@ -1471,33 +1480,36 @@ export const MessageItem = React.memo(function MessageItem({
             );
           }
 
-          // ── Parts flow → the flat chronological timeline. ──────────────
-          // (MASTER PRD §11.2 + user directive 2026-12-19) ONE message-
-          // level "Worked Xm Xs, N actions" bar renders at the TOP; below
-          // it every segment renders INLINE at its exact chronological
-          // position — text bubbles, thin thinking bars and collapsible
-          // "Ran …" tool groups. NO per-run container chrome: the process
-          // is always visible at its position, the single top bar owns the
-          // aggregate summary.
-          const segments = buildFlowSegments(items);
-
+          // ── Parts flow → the split render. ──────────────────────────────
+          // (MASTER PRD §11.2 + user directive 2026-12-19, round 3) ONE
+          // message-level "Worked Xm Xs, N actions" disclosure owns the
+          // WHOLE process: collapsed (the settled default) only the bar
+          // and the trailing ANSWER text are visible; the process — every
+          // narration bubble, thinking bar and tool group — lives inside
+          // the fold at its exact chronological position. A turn with NO
+          // real tools keeps rendering inline (no bar, nothing to fold).
           const rows: React.ReactNode[] = [];
-          if (workedBar) rows.push(workedBar);
-          for (const seg of segments) {
-            if (seg.kind === "tool-group") {
-              rows.push(
-                ...renderToolRows({
-                  groupKey: seg.groupKey,
-                  items: seg.items,
-                }),
-              );
-            } else if (seg.item.kind === "thinking") {
-              rows.push(renderThinkingItem(seg.item));
-            } else {
-              // TEXT — renders at its exact position between the process
-              // segments (never moved, never hidden).
-              rows.push(renderTextItem(seg.item));
-            }
+          rows.push(
+            hasRealTool ? (
+              <WorkedProcess
+                key={`worked-${message.id}`}
+                message={message}
+                items={processItems}
+                turnLive={isTurnLive}
+                runKey={`worked-${message.id}`}
+              >
+                {renderFlow(processItems, lastItem)}
+              </WorkedProcess>
+            ) : (
+              <React.Fragment key={`flow-${message.id}`}>
+                {renderFlow(processItems, lastItem)}
+              </React.Fragment>
+            ),
+          );
+          // The trailing ANSWER run — always visible, below the bar.
+          for (const it of answerItems) {
+            if (it.kind !== "text") continue;
+            rows.push(renderTextItem(it));
           }
 
           return (

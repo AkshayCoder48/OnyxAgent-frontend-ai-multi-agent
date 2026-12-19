@@ -11,31 +11,27 @@ import { CollapsePanel } from "@/components/assistant-ui/elements/surfaces";
 import { useVirtualList } from "./list-virtualizer";
 import { ToolIcon } from "./tool-icons";
 import { ToolCallCard } from "./tool-call-card";
-import {
-  timelineStepFor,
-  toolRunRestingLabel,
-  toolCallNeedsCard,
-} from "@/lib/agent-tool-steps";
+import { timelineStepFor, toolRunRestingLabel } from "@/lib/agent-tool-steps";
 import { isLiveToolStatus } from "@/lib/chat/tool-run-utils";
 
 /**
  * ToolRunTimeline — ONE official assistant-ui ToolTimeline per run of
- * CONSECUTIVE tool calls (MASTER PRD Parts 2–3), including a SINGLE-call
- * run (user directive 2026-12-19: one tool must look exactly like the
- * grouped ones — same disclosure, same "Ran …" vocabulary).
+ * CONSECUTIVE tool calls (MASTER PRD Parts 2–3).
  *
- *   [ Ran cd /tmp && timeout 60 … ⌄ ]          ← a lone command shows its preview
- *   [ Ran Read Uploaded File tool ⌄ ]           ← a lone tool names itself
+ *   A LONE call (user directive 2026-12-19, round 3: "remove the group
+ *   bar for single tool calls and make the tool call itself collapsible
+ *   so we can see the arguments") renders as ITSELF — the ToolCallCard
+ *   row, whose own disclosure expands to the tool's arguments, output,
+ *   duration and honest failure state. No "Ran …" group bar, and never
+ *   a second duplicate card — exactly ONE presentation per lone call
+ *   (the double-card fix).
+ *
  *   [ Ran 2 commands ⌄ ]                       ← several aggregate to counts
  *   (expanded) → the official step trace (icon · verb · chip, stable ids),
  *                then every individual execution in CHRONOLOGICAL order as
  *                the SAME ToolCallCard rows the chat always used — full
  *                inspection (inputs, outputs, errors, duration, previews)
  *                is preserved per execution (MASTER PRD Part 8, PRD1 §5).
- *                EXCEPTION (user directive 2026-12-19): a LONE call never
- *                duplicates itself as a card below its own step row — the
- *                card renders only when it carries content (payloads,
- *                approvals, honest failure states).
  *
  * Rules implemented here:
  *   - The OFFICIAL registry component renders the disclosure — never a
@@ -141,9 +137,9 @@ function GroupExecutionList({
 // ── the component ───────────────────────────────────────────────────────────
 
 export interface ToolRunTimelineProps {
-  /** The run's tool calls, in execution order (already deduplicated by the
-   *  parts store — replays never reach here twice). ONE call is valid: it
-   *  renders as a single-step ToolTimeline (unified presentation). */
+  /** The run's tool calls, in execution order. A run of ONE real call
+   *  renders as the self-collapsible ToolCallCard (no group bar); a run
+   *  of ≥ 2 renders as the official ToolTimeline disclosure. */
   calls: readonly ToolCall[];
   /** True while the whole assistant turn is still streaming. */
   turnLive: boolean;
@@ -227,14 +223,24 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   // nothing (placeholder-only runs never counted).
   if (records.length === 0) return null;
 
-  // SINGLE-CALL DEDUPLICATION (user directive 2026-12-19): a lone call
-  // never renders a SECOND copy of itself as a ToolCallCard below its own
-  // step row — "Read Uploaded File … Used Read Uploaded File" was a
-  // double card. The card survives ONLY when it carries content: an
-  // interactive approval, an honest failure state, or a payload tool
-  // (charts, todos, Q&A, python answers, images, downloads, memory).
-  const single = records.length === 1 ? records[0]! : null;
-  const singleNeedsCard = single ? toolCallNeedsCard(single.toolCall) : false;
+  // ── THE LONE CALL (user directive 2026-12-19, round 3) ────────────────
+  // No "Ran …" group bar and never a second copy: the call renders ONCE,
+  // as the ToolCallCard row that is itself collapsible — its own
+  // disclosure carries the tool's arguments, output, duration and honest
+  // failure state (the double-card fix: one call, one presentation).
+  if (records.length === 1) {
+    const single = records[0]!;
+    return (
+      <div
+        className="w-full"
+        data-tool-run-timeline={groupKey}
+        data-tool-run-count={records.length}
+        data-tool-run-single="true"
+      >
+        <ToolCallCard toolCall={single.toolCall} turnId={turnId} />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -256,27 +262,13 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
         className="max-w-none"
       />
       {/* The chronological detail layer — every execution, individually
-          inspectable, behind the same fold. A content-less single call
-          skips it: its step row above already IS the presentation. */}
-      {(single === null || singleNeedsCard) && (
-        <CollapsePanel
-          open={panelOpen}
-          unmountWhenClosed
-          instant
-          renderContent={() =>
-            single !== null ? (
-              <div
-                data-tool-run-execution={single.toolCallId}
-                className="pt-1"
-              >
-                <ToolCallCard toolCall={single.toolCall} turnId={turnId} />
-              </div>
-            ) : (
-              <GroupExecutionList records={records} turnId={turnId} />
-            )
-          }
-        />
-      )}
+          inspectable, behind the same fold. */}
+      <CollapsePanel
+        open={panelOpen}
+        unmountWhenClosed
+        instant
+        renderContent={() => <GroupExecutionList records={records} turnId={turnId} />}
+      />
     </div>
   );
 });

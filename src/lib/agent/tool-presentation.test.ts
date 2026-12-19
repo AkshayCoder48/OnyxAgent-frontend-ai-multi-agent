@@ -1,7 +1,7 @@
 /**
  * Consecutive-group presentation registry (MASTER PRD §12 + user directive
- * 2026-12-19: "Ran"-limited group vocabulary) — the group/single labels,
- * the stable step identities, and the single-call card rule.
+ * 2026-12-19: "Ran"-limited group vocabulary) — the group/single labels
+ * and the stable step identities.
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -9,7 +9,6 @@ import {
   toolGroupRestingLabel,
   toolRunRestingLabel,
   toolSingleCallLabel,
-  toolCallNeedsCard,
 } from "@/lib/agent-tool-steps";
 import type { ToolCall } from "@/types";
 
@@ -119,27 +118,6 @@ describe("toolSingleCallLabel / toolRunRestingLabel — lone-call labels (2026-1
         tc("2", "run_terminal", { command: "pwd" }),
       ]),
     ).toBe("Ran 2 commands");
-  });
-});
-
-describe("toolCallNeedsCard — the single-call card rule (2026-12-19)", () => {
-  it("a plain completed call does NOT get a card (no double card)", () => {
-    expect(toolCallNeedsCard(tc("1", "read_uploaded_file", { name: "A" }))).toBe(false);
-    expect(toolCallNeedsCard(tc("1", "read_file", { path: "a.ts" }))).toBe(false);
-    expect(toolCallNeedsCard(tc("1", "web_search", { query: "x" }))).toBe(false);
-  });
-
-  it("payload tools keep their card (charts, todos, Q&A, python answers)", () => {
-    expect(toolCallNeedsCard(tc("1", "create_chart", {}))).toBe(true);
-    expect(toolCallNeedsCard(tc("1", "show_todo", {}))).toBe(true);
-    expect(toolCallNeedsCard(tc("1", "ask_user", {}))).toBe(true);
-    expect(toolCallNeedsCard(tc("1", "run_python", { code: "print(1)" }))).toBe(true);
-  });
-
-  it("the approval gate and honest failure states keep the card", () => {
-    expect(toolCallNeedsCard({ ...tc("1", "run_terminal", { command: "x" }), status: "awaiting_approval" })).toBe(true);
-    expect(toolCallNeedsCard({ ...tc("1", "run_terminal", { command: "x" }), status: "error" })).toBe(true);
-    expect(toolCallNeedsCard({ ...tc("1", "run_terminal", { command: "x" }), status: "timed_out" })).toBe(true);
   });
 });
 
