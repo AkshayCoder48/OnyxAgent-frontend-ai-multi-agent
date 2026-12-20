@@ -75,6 +75,8 @@ import { searchDDGWeb } from "@/lib/search/ddg-web";
 import { searchDDGVideos } from "@/lib/search/ddg-videos";
 import { searchMikliumImages, searchMikliumVideos } from "@/lib/search/miklium-media";
 import { extractClientIp, isDDGRelayConfigured } from "@/lib/search/ddg-egress";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -310,6 +312,13 @@ function sandboxOrigin(req: NextRequest): string {
 // ---- Main handler ----
 
 export async function GET(req: NextRequest) {
+  // RATE LIMIT (2026-12-21 hacker-audit): the route drives upstream search
+  // engines (and, when a key qualifies, sandbox execs) — anonymous abuse
+  // must stay bounded. 30 searches/min per IP.
+  {
+    const rl = checkRateLimit(`ddg-search:${clientIpFrom(req)}`, 30, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
   const searchParams = req.nextUrl.searchParams;
   const query = searchParams.get("q") || "";
   const type = searchParams.get("type") || "web";
@@ -317,10 +326,10 @@ export async function GET(req: NextRequest) {
   const limit = Math.min(Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 10, 50);
   // HEADER-BORNE KEYS (credential fix): decrypted BYOK keys used to ride
   // the URL as ?langsearch_key= / ?e2b_api_key= — query strings land in
-  // server logs, reverse proxies and browser history. Headers first; the
-  // legacy query params stay as a short-lived fallback for older callers.
-  const langsearchKey =
-    req.headers.get("x-langsearch-key") ?? searchParams.get("langsearch_key") ?? "";
+  // server logs, reverse proxies and browser history. Headers ONLY now
+  // (2026-12-21 hacker-audit): the legacy query-param lanes are removed —
+  // the app's tool layer and the sandbox runner both send headers.
+  const langsearchKey = req.headers.get("x-langsearch-key") ?? "";
 
   // SAFE SEARCH (per-call override, 2026-11-01): the web/image/video search
   // tools expose a `safeSearch` parameter the model sets per query. It rides
@@ -340,14 +349,17 @@ export async function GET(req: NextRequest) {
   // E2B sandbox egress (user directive 2026-11-01: "make ddg use current
   // acquired e2b sandbox's ip; if e2b not configured then miklium works").
   // The caller's BYOK key (decrypted from their settings, forwarded
-  // per-request exactly like langsearch_key) wins; the server's E2B_API_KEY
-  // is the fallback. Absent both → the DDG legs are skipped entirely and
-  // Miklium serves image/video search.
+  // per-request as the x-e2b-key header) wins; the server's E2B_API_KEY is
+  // the fallback — GATED by the server-key gate (2026-12-21 hacker-audit):
+  // before, ANY anonymous caller could burn the operator's E2B quota (each
+  // image search booted a sandbox exec on the operator's account). Absent
+  // a qualifying key → the DDG legs are skipped entirely and Miklium
+  // serves image/video search.
   const e2bApiKey =
-    (req.headers.get("x-e2b-key") ?? searchParams.get("e2b_api_key") ?? "")
-      .trim()
-      .slice(0, 200) ||
-    process.env.E2B_API_KEY?.trim() ||
+    (req.headers.get("x-e2b-key") ?? "").trim().slice(0, 200) ||
+    (process.env.E2B_API_KEY?.trim() && gateServerEnvKey(req).allowed
+      ? (process.env.E2B_API_KEY as string).trim()
+      : "") ||
     "";
 
   if (!query.trim()) {

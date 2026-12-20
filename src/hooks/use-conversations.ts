@@ -580,8 +580,14 @@ export function useConversations() {
       } catch (err) {
         const message = getErrorMessage(err, "Failed to delete conversation");
         setError(message);
-        if (snapshot) writeCache(() => snapshot!);
-        if (hiddenSnapshot) writeHiddenCache(() => hiddenSnapshot!);
+        // (2026-12-21 hacker-audit) Re-add ONLY the deleted row instead of
+        // swapping in the whole pre-delete snapshot — the snapshot could be
+        // STALE by now (a rename/hide/create that landed during the delete
+        // await would be silently reverted by the full-list restore).
+        const deleted = snapshot?.find((c) => c.id === id);
+        if (deleted) writeCache((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, deleted]));
+        const deletedHidden = hiddenSnapshot?.find((c) => c.id === id);
+        if (deletedHidden) writeHiddenCache((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, deletedHidden]));
         toast.error(message);
       }
     },

@@ -450,6 +450,7 @@ function AssistantMessageActions({
   const [ratingReady, setRatingReady] = React.useState(false);
   const [regenerating, setRegenerating] = React.useState(false);
   const [moreOpen, setMoreOpen] = React.useState(false);
+  const regenerateResetTimer = React.useRef<number | null>(null);
   const setQuote = useQuoteStore((s) => s.setQuote);
   const text = React.useMemo(() => assistantCopyText(message), [message]);
 
@@ -489,7 +490,25 @@ function AssistantMessageActions({
   // apply visual state ONLY after a write actually succeeded (the same
   // "never confirm an action that didn't happen" discipline RatingButtons
   // uses).
+  // (2026-12-21 hacker-audit) N+1 FIX: hydrateMessageRows ALREADY carries
+  // `user_rating` on every message (services/index.ts:778) — this effect
+  // re-read it from Dexie per settled message, so a 300-message
+  // conversation fired ~150 sequential IndexedDB queries on every visit.
+  // The hydrated field is now the seed; the Dexie read is only a fallback
+  // for legacy rows that predate rating hydration.
   React.useEffect(() => {
+    const hydrated = message.user_rating;
+    if (hydrated !== undefined) {
+      setReaction(
+        hydrated === RatingValue.LIKE
+          ? "up"
+          : hydrated === RatingValue.DISLIKE
+            ? "down"
+            : null,
+      );
+      setRatingReady(true);
+      return;
+    }
     let alive = true;
     void (async () => {
       try {
@@ -516,7 +535,7 @@ function AssistantMessageActions({
     return () => {
       alive = false;
     };
-  }, [message.id]);
+  }, [message.id, message.user_rating]);
 
   // DISLIKE PARITY (user directive 2026-11-27: "fix … like, dislike and all
   // the buttons"): pressing 👎 opens the same optional "what went wrong"
@@ -569,8 +588,22 @@ function AssistantMessageActions({
     // The re-run replaces this message almost immediately; the reset only
     // matters when the regenerate was silently blocked (a live execution)
     // so the spinner can never stick.
-    window.setTimeout(() => setRegenerating(false), 1500);
+    // (2026-12-21 hacker-audit) Tracked + cleared on unmount — the bare
+    // setTimeout fired on an unmounted component if the row left the tree
+    // inside the 1.5s window.
+    regenerateResetTimer.current = window.setTimeout(() => {
+      regenerateResetTimer.current = null;
+      setRegenerating(false);
+    }, 1500);
   };
+  React.useEffect(() => {
+    return () => {
+      if (regenerateResetTimer.current !== null) {
+        window.clearTimeout(regenerateResetTimer.current);
+        regenerateResetTimer.current = null;
+      }
+    };
+  }, []);
 
   const menuItemClass =
     "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-foreground/85 transition-colors hover:bg-accent hover:text-foreground";
@@ -1609,6 +1642,11 @@ export const MessageItem = React.memo(function MessageItem({
     prev.message.parts === next.message.parts &&
     prev.message.toolCalls === next.message.toolCalls &&
     prev.message.genui === next.message.genui &&
+    // (2026-12-21 hacker-audit) GenUI edits ("View Code" block edits) write
+    // `genui_edits` and drive the "edited" badge at line ~364 — the
+    // comparator never compared it, so a persisted edit produced a new
+    // message object that the memo refused to re-render.
+    prev.message.genui_edits === next.message.genui_edits &&
     // Legacy (pre-parts) streaming fields + attachments — same-store
     // reference churn rules apply: new refs only when actually changed.
     prev.message.thinking === next.message.thinking &&

@@ -1676,7 +1676,14 @@ def _get_json(url, timeout=45):
     # GET is the route's ONLY method (a POST gets HTTP 405 Method Not
     # Allowed — the exact failure the runner shipped with). Params ride
     # the querystring exactly like the in-app tool's fetch.
-    req = urllib.request.Request(url, headers={"User-Agent": "onyx-runner/10"})
+    # Origin: the runner IS the app's own agent — identifying itself as
+    # the deployment's origin keeps the app's server-key gate (see
+    # server-key-gate.ts) serving these sandbox-originated calls.
+    origin = "/".join(str(url).split("/")[:3])
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "onyx-runner/10", "Origin": origin},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace") or "{}")
 

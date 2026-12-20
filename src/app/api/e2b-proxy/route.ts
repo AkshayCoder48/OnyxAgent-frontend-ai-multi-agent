@@ -22,6 +22,23 @@
 
 import { NextRequest, NextResponse } from "next/server";
 
+
+/** PINNED CORS (2026-12-21 hacker-audit): the proxy forwards Authorization /
+ * X-API-Key credentials to *.e2b.dev, so `access-control-allow-origin: *`
+ * let ANY website drive it from a visitor's browser. Only the app's own
+ * origin (configured deployment URL, or the request's same-origin Origin)
+ * may read responses. */
+function corsOriginFor(req: Request): string | null {
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+  const origin = req.headers.get("origin");
+  if (appUrl && origin === appUrl) return appUrl;
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";
+  if (host && origin && (origin === `https://${host}` || origin === `http://${host}`)) {
+    return origin;
+  }
+  return appUrl ?? null;
+}
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -147,7 +164,7 @@ export async function POST(req: NextRequest) {
     const contentType = upstreamRes.headers.get("content-type") ?? "application/json";
     const responseHeaders = new Headers({
       "content-type": contentType,
-      "access-control-allow-origin": "*",
+      "access-control-allow-origin": corsOriginFor(req) ?? "",
     });
 
     if (!upstreamRes.ok) {
@@ -194,7 +211,7 @@ export async function GET(req: NextRequest) {
     const contentType = upstreamRes.headers.get("content-type") ?? "application/json";
     const responseHeaders = new Headers({
       "content-type": contentType,
-      "access-control-allow-origin": "*",
+      "access-control-allow-origin": corsOriginFor(req) ?? "",
     });
 
     if (!upstreamRes.ok) {
@@ -240,7 +257,7 @@ export async function DELETE(req: NextRequest) {
 
     const responseHeaders = new Headers({
       "content-type": "application/json",
-      "access-control-allow-origin": "*",
+      "access-control-allow-origin": corsOriginFor(req) ?? "",
     });
 
     if (!upstreamRes.ok) {
@@ -257,12 +274,18 @@ export async function DELETE(req: NextRequest) {
   }
 }
 
-export async function OPTIONS() {
+export async function OPTIONS(req: Request) {
+  const origin = corsOriginFor(req);
+  if (!origin) {
+    // Foreign origin: no CORS grant.
+    return new NextResponse(null, { status: 204 });
+  }
   return new NextResponse(null, {
     status: 204,
     headers: {
-      "access-control-allow-origin": "*",
-      "access-control-allow-headers": "*",
+      "access-control-allow-origin": origin,
+      "access-control-allow-headers":
+        "Content-Type, Authorization, X-API-Key, x-sandbox-jwt, x-hopx-jwt, x-sandbox-target-url, x-hopx-target-url",
       "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
       "access-control-max-age": "86400",
     },

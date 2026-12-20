@@ -27,6 +27,7 @@ export const ROUTES = {
   SETTINGS_PROFILE: "/settings/profile",
   SETTINGS_ACCOUNT: "/settings/account",
   SETTINGS_APPEARANCE: "/settings/appearance",
+  SETTINGS_SECURITY: "/settings/security",
   SETTINGS_CONFIG: "/settings/config",
   SETTINGS_POLLINATIONS: "/settings/pollinations",
   SETTINGS_SKILLS: "/settings/skills",

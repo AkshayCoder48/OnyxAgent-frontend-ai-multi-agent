@@ -9,6 +9,7 @@ import {
   Palette,
   Plug,
   Settings,
+  Shield,
   Slash,
   Wrench,
 } from "lucide-react";
@@ -61,6 +62,9 @@ const SETTINGS_GROUPS: { id: string; label: string; tabs: PageTab[] }[] = [
       { label: "API Keys", href: ROUTES.SETTINGS_API_KEYS, icon: KeyRound },
       { label: "Integrations", href: ROUTES.SETTINGS_INTEGRATIONS, icon: Plug },
       { label: "Appearance", href: ROUTES.SETTINGS_APPEARANCE, icon: Palette },
+      // Security & Privacy Center (2026-12-21): protection posture,
+      // privacy lock screen, data controls.
+      { label: "Security & privacy", href: ROUTES.SETTINGS_SECURITY, icon: Shield },
     ],
   },
 ];

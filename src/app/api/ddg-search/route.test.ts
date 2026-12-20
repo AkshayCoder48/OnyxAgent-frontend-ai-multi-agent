@@ -211,6 +211,10 @@ beforeEach(() => {
   delete process.env.E2B_API_KEY;
   delete process.env.DDG_PROXY_BASE;
   delete process.env.APP_URL;
+  // (2026-12-21) The route now rate-limits per IP (hacker-audit hardening)
+  // — 30 calls/min would 429 the ~31st test in this suite, since they all
+  // share the "unknown" client IP. Reset the shared limiter window.
+  (globalThis as { onyxRateLimit?: Map<string, unknown> }).onyxRateLimit?.clear();
 });
 
 // ---------------------------------------------------------------------------
@@ -343,7 +347,7 @@ describe("web search — LangSearch (BYOK) stays in front when the user's key is
     ]);
 
     const res = await GET(
-      mkReq({ q: "apollo 11", type: "web", limit: "10", langsearch_key: "user-key" }),
+      mkReq({ q: "apollo 11", type: "web", limit: "10" }, { "x-langsearch-key": "user-key" }),
     );
     const data = await res.json();
 
@@ -363,7 +367,7 @@ describe("web search — LangSearch (BYOK) stays in front when the user's key is
     ]);
 
     const res = await GET(
-      mkReq({ q: "apollo 11", type: "web", limit: "10", langsearch_key: "bad-key" }),
+      mkReq({ q: "apollo 11", type: "web", limit: "10" }, { "x-langsearch-key": "bad-key" }),
     );
     const data = await res.json();
 
@@ -381,7 +385,7 @@ describe("web search — LangSearch (BYOK) stays in front when the user's key is
     ]);
 
     const res = await GET(
-      mkReq({ q: "apollo 11", type: "web", limit: "10", langsearch_key: "user-key" }),
+      mkReq({ q: "apollo 11", type: "web", limit: "10" }, { "x-langsearch-key": "user-key" }),
     );
     const data = await res.json();
 
@@ -399,7 +403,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
-    const res = await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "e2b-key-1" }));
+    const res = await GET(mkReq({ q: "cat", type: "image", limit: "10" }, { "x-e2b-key": "e2b-key-1" }));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -443,7 +447,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     vi.mocked(searchDDGImagesViaSandbox).mockResolvedValue([ddgImageRow]);
 
     // Explicit true → the filtered leg.
-    await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "k", safe_search: "true" }));
+    await GET(mkReq({ q: "cat", type: "image", limit: "10", safe_search: "true" }, { "x-e2b-key": "k" }));
     expect(searchDDGImagesViaSandbox).toHaveBeenLastCalledWith("cat", 10, {
       origin: "http://localhost",
       apiKey: "k",
@@ -451,7 +455,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     });
 
     // Explicit false → the unfiltered leg.
-    await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "k", safe_search: "false" }));
+    await GET(mkReq({ q: "cat", type: "image", limit: "10", safe_search: "false" }, {"x-e2b-key": "k"}));
     expect(searchDDGImagesViaSandbox).toHaveBeenLastCalledWith("cat", 10, {
       origin: "http://localhost",
       apiKey: "k",
@@ -459,7 +463,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     });
 
     // Spelling "1"/"0" normalize the same way.
-    await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "k", safe_search: "1" }));
+    await GET(mkReq({ q: "cat", type: "image", limit: "10", safe_search: "1" }, {"x-e2b-key": "k"}));
     expect(searchDDGImagesViaSandbox).toHaveBeenLastCalledWith("cat", 10, {
       origin: "http://localhost",
       apiKey: "k",
@@ -467,13 +471,13 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     });
 
     // Omitted / unrecognized → undefined (deployment default decides).
-    await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "k" }));
+    await GET(mkReq({ q: "cat", type: "image", limit: "10" }, {"x-e2b-key": "k"}));
     expect(searchDDGImagesViaSandbox).toHaveBeenLastCalledWith("cat", 10, {
       origin: "http://localhost",
       apiKey: "k",
       safeSearch: undefined,
     });
-    await GET(mkReq({ q: "cat", type: "image", limit: "10", e2b_api_key: "k", safe_search: "banana" }));
+    await GET(mkReq({ q: "cat", type: "image", limit: "10", safe_search: "banana" }, {"x-e2b-key": "k"}));
     expect(searchDDGImagesViaSandbox).toHaveBeenLastCalledWith("cat", 10, {
       origin: "http://localhost",
       apiKey: "k",
@@ -522,7 +526,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
-    const res = await GET(mkReq({ q: "sunset", type: "image", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "sunset", type: "image", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -545,7 +549,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     vi.mocked(searchDDGImagesViaSandbox).mockResolvedValue([]);
     vi.mocked(searchMikliumImages).mockResolvedValue([mikliumImageRow]);
 
-    const res = await GET(mkReq({ q: "sunset", type: "image", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "sunset", type: "image", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -558,7 +562,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     vi.mocked(searchDDGImagesViaSandbox).mockRejectedValue(new Error("DDG-in-sandbox failed: token"));
     vi.mocked(searchMikliumImages).mockResolvedValue([]);
 
-    const res = await GET(mkReq({ q: "zzzz no match", type: "image", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "zzzz no match", type: "image", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -576,7 +580,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
     vi.mocked(searchMikliumImages).mockRejectedValue(new Error("Miklium images search HTTP 503"));
     vi.stubGlobal("fetch", vi.fn());
 
-    const res = await GET(mkReq({ q: "cat", type: "image", limit: "5", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "cat", type: "image", limit: "5" }, {"x-e2b-key": "k"}));
     const data = await res.json();
     const bodyText = JSON.stringify(data);
 
@@ -600,7 +604,7 @@ describe("image search — DDG inside the acquired E2B sandbox (primary), Mikliu
       .mockRejectedValueOnce(new Error("E2B sandbox call HTTP 502"))
       .mockResolvedValueOnce([ddgImageRow]);
 
-    const res = await GET(mkReq({ q: "cat", type: "image", limit: "5", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "cat", type: "image", limit: "5" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -622,7 +626,7 @@ describe("video search — DDG inside the acquired E2B sandbox, Miklium videos t
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await GET(
-      mkReq({ q: "apollo landing footage", type: "video", limit: "10", e2b_api_key: "e2b-key-1" }),
+      mkReq({ q: "apollo landing footage", type: "video", limit: "10" }, {"x-e2b-key": "e2b-key-1"}),
     );
     const data = await res.json();
 
@@ -660,7 +664,7 @@ describe("video search — DDG inside the acquired E2B sandbox, Miklium videos t
     vi.mocked(searchDDGVideosViaSandbox).mockResolvedValue([]);
     vi.mocked(searchMikliumVideos).mockResolvedValue([]);
 
-    const res = await GET(mkReq({ q: "zzzz no match", type: "video", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "zzzz no match", type: "video", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -674,7 +678,7 @@ describe("video search — DDG inside the acquired E2B sandbox, Miklium videos t
     vi.mocked(searchDDGVideosViaSandbox).mockRejectedValue(new Error("DDG-in-sandbox failed: token"));
     vi.mocked(searchMikliumVideos).mockResolvedValue([mikliumVideoRow]);
 
-    const res = await GET(mkReq({ q: "cat video", type: "video", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "cat video", type: "video", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
 
     expect(res.status).toBe(200);
@@ -693,7 +697,7 @@ describe("video search — DDG inside the acquired E2B sandbox, Miklium videos t
     vi.mocked(searchDDGVideosViaSandbox).mockRejectedValue(new Error("E2B sandbox call HTTP 502"));
     vi.mocked(searchMikliumVideos).mockRejectedValue(new Error("Miklium videos search HTTP 500"));
 
-    const res = await GET(mkReq({ q: "cat video", type: "video", limit: "10", e2b_api_key: "k" }));
+    const res = await GET(mkReq({ q: "cat video", type: "video", limit: "10" }, {"x-e2b-key": "k"}));
     const data = await res.json();
     const bodyText = JSON.stringify(data);
 
@@ -718,8 +722,8 @@ describe("hard guarantees", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
-    await GET(mkReq({ q: "anything", type: "image", limit: "5", e2b_api_key: "k" }));
-    await GET(mkReq({ q: "anything", type: "video", limit: "5", e2b_api_key: "k" }));
+    await GET(mkReq({ q: "anything", type: "image", limit: "5" }, {"x-e2b-key": "k"}));
+    await GET(mkReq({ q: "anything", type: "video", limit: "5" }, {"x-e2b-key": "k"}));
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(searchDDGImages).not.toHaveBeenCalled();

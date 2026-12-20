@@ -33,6 +33,8 @@ import { NextResponse } from "next/server";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,8 +56,43 @@ const XVFB_BIN = "/usr/bin/Xvfb";
 const X11_SOCKET = "/tmp/.X11-unix/X99";
 const DISPLAY = ":99";
 
-/** Repair actions taken for a request (surfaced to the tool → model). */
-let repaired: string[] = [];
+/** Repair actions taken for a request (surfaced to the tool → model).
+ *  Per-REQUEST state (2026-12-21 hacker-audit): the old module-level array
+ *  let two concurrent requests interleave and return each other's repair
+ *  notes — it is now threaded through the supervision chain explicitly. */
+interface RepairLog {
+  notes: string[];
+}
+
+/** Minimal child environment (2026-12-21 hacker-audit): children used to
+ *  inherit the ENTIRE server env — E2B_API_KEY, WORKSPACE_BACKUP_*
+ *  credentials, everything — so any webcmd child (or a browser program it
+ *  executes) could read the operator's secrets from /proc/self/environ.
+ *  Only the variables the CLI actually needs are passed now. */
+const CHILD_ENV_ALLOW = new Set([
+  "PATH",
+  "HOME",
+  "DISPLAY",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  "XDG_RUNTIME_DIR",
+  "NODE_ENV",
+]);
+
+function minimalChildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    DISPLAY,
+    HOME,
+    NODE_ENV: process.env.NODE_ENV,
+    WEBCMD_NO_UPDATE_CHECK: "1",
+  };
+  for (const key of CHILD_ENV_ALLOW) {
+    const v = process.env[key];
+    if (v !== undefined) env[key] = v;
+  }
+  return env;
+}
 
 // ---------------------------------------------------------------------------
 // Supervision chain.
@@ -83,14 +120,14 @@ function spawnDetached(command: string, args: string[]) {
   const child = spawn(command, args, {
     detached: true,
     stdio: "ignore",
-    env: { ...process.env, DISPLAY, HOME },
+    env: minimalChildEnv(),
   });
   child.unref();
   return child;
 }
 
 /** Ensure the Xvfb virtual display is up (headed browsers need it). */
-async function ensureXvfb(): Promise<void> {
+async function ensureXvfb(repair: RepairLog): Promise<void> {
   if (await x11Alive()) return;
   try {
     fs.rmSync(X11_SOCKET, { force: true });
@@ -102,7 +139,7 @@ async function ensureXvfb(): Promise<void> {
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 150));
     if (await x11Alive()) {
-      repaired.push("xvfb-started");
+      repair.notes.push("xvfb-started");
       return;
     }
   }
@@ -116,7 +153,7 @@ function run(
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; timedOut?: boolean }> {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
-      env: opts.env ?? process.env,
+      env: opts.env ?? minimalChildEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -143,12 +180,7 @@ function run(
   });
 }
 
-const webcmdEnv = (): NodeJS.ProcessEnv => ({
-  ...process.env,
-  DISPLAY,
-  HOME,
-  WEBCMD_NO_UPDATE_CHECK: "1",
-});
+const webcmdEnv = (): NodeJS.ProcessEnv => minimalChildEnv();
 
 /** Daemon PID via `webcmd daemon status` text ("Daemon: running (PID 1847)"). */
 async function daemonPid(): Promise<number | null> {
@@ -169,11 +201,11 @@ function daemonHasDisplay(pid: number): boolean {
 }
 
 /** Ensure the webcmd daemon is running AND display-aware. */
-async function ensureDaemon(): Promise<void> {
+async function ensureDaemon(repair: RepairLog): Promise<void> {
   const pid = await daemonPid();
   if (pid && daemonHasDisplay(pid)) return;
   await run(WEBCMD_BIN, ["daemon", "restart"], { timeoutMs: 30_000, env: webcmdEnv() });
-  repaired.push("daemon-restarted");
+  repair.notes.push("daemon-restarted");
   await new Promise((r) => setTimeout(r, 1500));
 }
 
@@ -247,7 +279,21 @@ function validateArgs(args: unknown): { ok: true; args: string[] } | { ok: false
 // ---------------------------------------------------------------------------
 
 export async function POST(req: Request) {
-  repaired = [];
+  // ORIGIN GATE + RATE LIMIT (2026-12-21 hacker-audit): this route spawns
+  // host processes and a headed Chromium — it was fully anonymous before,
+  // giving any internet caller a free stealth browser on the operator's
+  // machine/network. It serves the app's own browser tool (same-origin),
+  // so: same-origin / app-token / local callers only, 20 req/min per IP.
+  if (!gateServerEnvKey(req).allowed) {
+    return NextResponse.json(
+      { error: "This endpoint is only available to the app itself." },
+      { status: 403 },
+    );
+  }
+  const rl = checkRateLimit(`webcmd:${clientIpFrom(req)}`, 20, 60_000);
+  if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+
+  const repair: RepairLog = { notes: [] };
   let body: { args?: unknown; stdin?: unknown; timeoutMs?: unknown };
   try {
     body = await req.json();
@@ -264,8 +310,8 @@ export async function POST(req: Request) {
 
   // Repair the supervision chain BEFORE shelling out.
   try {
-    await ensureXvfb();
-    await ensureDaemon();
+    await ensureXvfb(repair);
+    await ensureDaemon(repair);
   } catch (e) {
     return NextResponse.json(
       {
@@ -297,6 +343,6 @@ export async function POST(req: Request) {
     exitCode: result.exitCode,
     timedOut: result.timedOut ?? false,
     parsed,
-    ...(repaired.length ? { repaired } : {}),
+    ...(repair.notes.length ? { repaired: repair.notes } : {}),
   });
 }

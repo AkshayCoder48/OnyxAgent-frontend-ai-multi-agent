@@ -5,6 +5,8 @@ import {
   startPreviewSession,
   stopPreviewSession,
 } from "@/lib/agent/code-tools";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,7 +15,23 @@ export const dynamic = "force-dynamic";
  * Preview tab backing — lists/starts/stops/checks live preview sessions.
  * The live serving happens in the preview mini-service (port 3212); this
  * route keeps the DB records in sync and bridges to the service.
+ *
+ * GATE (2026-12-21 hacker-audit): any anonymous caller could start/stop
+ * preview sessions for ANY workspace. Same-origin browser panels are the
+ * only real users, so the server-key gate applies.
  */
+
+function gate(request: NextRequest): Response | null {
+  if (!gateServerEnvKey(request).allowed) {
+    return NextResponse.json(
+      { error: "This endpoint is only available to the app itself." },
+      { status: 403 },
+    );
+  }
+  const rl = checkRateLimit(`code-preview:${clientIpFrom(request)}`, 60, 60_000);
+  if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  return null;
+}
 
 function workspaceParam(request: NextRequest): string | null {
   const workspace = request.nextUrl.searchParams.get("workspace");
@@ -21,6 +39,8 @@ function workspaceParam(request: NextRequest): string | null {
 }
 
 export async function GET(request: NextRequest) {
+  const blocked = gate(request);
+  if (blocked) return blocked;
   const workspaceId = workspaceParam(request);
   if (!workspaceId) {
     return NextResponse.json({ error: "A workspace id is required." }, { status: 400 });
@@ -34,6 +54,8 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const blocked = gate(request);
+  if (blocked) return blocked;
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;

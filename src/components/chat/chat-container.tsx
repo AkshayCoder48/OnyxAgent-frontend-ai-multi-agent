@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { toast } from "sonner";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useChat } from "@/hooks";
@@ -393,6 +394,7 @@ export const ChatContainer = memo(function ChatContainer(
   const hasOlderMessages = useConversationStore((s) => s.hasOlderMessages);
   const isLoadingEarlier = useConversationStore((s) => s.isLoadingEarlier);
   const router = useRouter();
+  const locale = useAppLocale();
   const prevConversationIdRef = useRef<string | null | undefined>(undefined);
 
   const isHiddenChat = useMemo(
@@ -889,6 +891,20 @@ export const ChatContainer = memo(function ChatContainer(
     // `clearMessages` which only clears memory (used when switching chats).
     clearChat: async () => {
       const convId = currentConversationId;
+      // (2026-12-21 hacker-audit) STOP any live turn FIRST — while the
+      // execution store drives the view, the old code deleted only the DB
+      // rows and the global store: the on-screen messages stayed (the
+      // execution store was never touched), and when the run finished its
+      // checkpointer/landing saw "row gone → hands off" and SILENTLY
+      // dropped the final answer.
+      if (convId) {
+        const live =
+          executionHub.getFor(convId)?.status === "running" ||
+          useDetachedRunStore.getState().runs[convId]?.status === "running";
+        if (live) {
+          stopGeneration();
+        }
+      }
       if (convId) {
         try {
           const { conversationService } = await import("@/lib/services");
@@ -922,7 +938,7 @@ export const ChatContainer = memo(function ChatContainer(
         // works on every mount site, survives refresh, deep-links, and is
         // where the browser/license surfaces live. ConversationSidebar's
         // gear uses the same destination.
-        router.push("/en/settings/config");
+        router.push(`/${locale}/settings/config`);
       }
     },
     // `/image <prompt>` — DIRECT image generation (user request 2026-10-21:
@@ -944,7 +960,7 @@ export const ChatContainer = memo(function ChatContainer(
         const { conversationService } = await import("@/lib/services");
         await conversationService.hide(convId, true);
         window.dispatchEvent(new Event("onyx:conversations-changed"));
-        router.push(`/en/hiddens/${convId}`);
+        router.push(`/${locale}/hiddens/${convId}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to hide the chat");
       }
@@ -958,12 +974,12 @@ export const ChatContainer = memo(function ChatContainer(
         const { conversationService } = await import("@/lib/services");
         await conversationService.hide(convId, false);
         window.dispatchEvent(new Event("onyx:conversations-changed"));
-        router.push("/en/chat");
+        router.push(`/${locale}/chat`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to unhide the chat");
       }
     },
-  }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router]);
+  }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router, stopGeneration]);
 
   // BACKGROUND EXECUTION PHASE (the pause PRD): with a live detached run the
   // composer's primary button becomes Pause; when paused, Resume. The Stop
@@ -1001,10 +1017,20 @@ export const ChatContainer = memo(function ChatContainer(
   }, [stopGeneration, discardTemporaryConversation, currentConversationId]);
 
   const handleUnhideCurrent = useCallback(() => {
-    if (currentConversationId) {
-      void unhideConversation(currentConversationId);
-    }
-  }, [currentConversationId, unhideConversation]);
+    if (!currentConversationId) return;
+    void (async () => {
+      try {
+        await unhideConversation(currentConversationId);
+        // (2026-12-21 hacker-audit) The privacy strip's Unhide button left
+        // the user parked on the /hiddens/<chatId> URL for a now-VISIBLE
+        // chat — the strip kept presenting it as hidden until manual
+        // navigation. /unhide already returned to /chat; this does too.
+        router.push(`/${locale}/chat`);
+      } catch {
+        // The conversations hook surfaces its own error toast.
+      }
+    })();
+  }, [currentConversationId, unhideConversation, router, locale]);
 
   return (
     <>
@@ -1547,7 +1573,7 @@ function ChatUI({
             <BorderBeam />
             <div className="px-2.5 py-2.5 sm:px-4 sm:py-3.5">
               <ChatInput
-                key={`${conversationId ?? "new-chat"}:${privacyMode}`}
+                key={conversationId ?? "new-chat"}
                 onSend={sendMessage}
                 disabled={
                   !isConnected ||

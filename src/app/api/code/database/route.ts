@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { prisma as db } from "@/lib/prisma/client";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,7 +9,24 @@ export const dynamic = "force-dynamic";
 /**
  * Database tab + manage_database tool backing — workspace-scoped JSON
  * documents (OnyxBase-style KV for this app's sandbox).
+ *
+ * GATE (2026-12-21 hacker-audit): this data plane had NO auth — any
+ * caller could read/overwrite/delete ANY workspace's records by guessing
+ * its id. It serves the app's own panels (same-origin browser), so the
+ * server-key gate applies: same-origin / app-token / local only.
  */
+
+function gate(request: NextRequest): Response | null {
+  if (!gateServerEnvKey(request).allowed) {
+    return NextResponse.json(
+      { error: "This endpoint is only available to the app itself." },
+      { status: 403 },
+    );
+  }
+  const rl = checkRateLimit(`code-db:${clientIpFrom(request)}`, 120, 60_000);
+  if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  return null;
+}
 
 interface RecordView {
   id: string;
@@ -24,6 +43,8 @@ function workspaceParam(request: NextRequest): string | null {
 }
 
 export async function GET(request: NextRequest) {
+  const blocked = gate(request);
+  if (blocked) return blocked;
   const workspaceId = workspaceParam(request);
   if (!workspaceId) {
     return NextResponse.json({ error: "A workspace id is required." }, { status: 400 });
@@ -48,6 +69,8 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const blocked = gate(request);
+  if (blocked) return blocked;
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;

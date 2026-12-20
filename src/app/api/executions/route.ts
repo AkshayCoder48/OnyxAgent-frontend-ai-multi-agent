@@ -20,7 +20,9 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
-  const apiKey = resolveApiKey(body.apiKey);
+  // Gated (server-key-gate): BYOK passes through; the operator env key only
+  // serves same-origin / app-token / local callers.
+  const apiKey = resolveApiKey(body.apiKey, req);
   if (!apiKey) return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
   const sandboxId = typeof body.sandboxId === "string" ? body.sandboxId : null;
   const config = body.config;

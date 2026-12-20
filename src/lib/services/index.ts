@@ -89,6 +89,29 @@ function nowISO(): string {
 }
 
 /**
+ * MONOTONIC nowISO (2026-12-21 hacker-audit — the regenerate/refresh
+ * stacking root cause): `created_at` (ms-resolution ISO) is the ONLY
+ * ordering/cursor key for messages, but two rows written back-to-back (the
+ * user bubble + the assistant placeholder of a turn, or a regenerated
+ * answer replacing an old one) can land in the SAME millisecond — and
+ * IndexedDB breaks index ties by the random primary key, not insertion
+ * order. The intermittently "answer renders above the prompt after
+ * refresh" bug and the windowed-backfill boundary skip both stem from
+ * this. Guarantees strictly increasing timestamps within this process:
+ * if the clock returns the same ms as the previous call, nudge by +1ms
+ * (sub-ms ordering precision is not worth a schema migration; a tie can
+ * now only happen across separate processes, where insertion order is
+ * moot anyway).
+ */
+let lastIssuedTs = 0;
+function monotonicNowISO(): string {
+  let now = Date.now();
+  if (now <= lastIssuedTs) now = lastIssuedTs + 1;
+  lastIssuedTs = now;
+  return new Date(now).toISOString();
+}
+
+/**
  * Sidebar-preview text for a message: strips the internal upload tags
  * (`<user_uploaded_file …/>` + the legacy `<@… is uploaded …>` form) so the
  * conversation list shows the user's actual words, never protocol markup.
@@ -613,6 +636,20 @@ export const conversationService = {
     }
     await db.messages.where("conversation_id").equals(id).delete();
     await db.conversation_shares.where("conversation_id").equals(id).delete();
+    // (2026-12-21 hacker-audit) The delete dialog promises "messages and
+    // attachments will be permanently removed" — but attachment registry
+    // rows and agent todo lists were never touched: they survived the
+    // delete and kept consuming OPFS quota / reappeared via the todos tool.
+    try {
+      await db.chat_files.where("conversation_id").equals(id).delete();
+    } catch {
+      // Best-effort attachment record cleanup (same as discardTemporary).
+    }
+    try {
+      await db.todo_lists.where("conversation_id").equals(id).delete();
+    } catch {
+      // Best-effort: orphan todo lists are inert.
+    }
     await db.conversations.delete(id);
   },
 
@@ -851,7 +888,9 @@ export const conversationService = {
     // conversation does not exist (see assertConversationExists).
     await assertConversationExists(conversationId);
     const id = nanoid();
-    const ts = nowISO();
+    // MONOTONIC (see monotonicNowISO): consecutive addMessage calls (user
+    // bubble + assistant placeholder) must never share a millisecond.
+    const ts = monotonicNowISO();
     // Persist message row. (Clamped fields are cast to the row's declared
     // types — the clamp returns the same shape for in-bound values.)
     const messageRow = {
@@ -1004,7 +1043,7 @@ export const conversationService = {
     ) {
       return existing as unknown as ConversationMessage;
     }
-    const ts = nowISO();
+    const ts = monotonicNowISO();
     const row = {
       id: messageId,
       conversation_id: conversationId,
@@ -1050,9 +1089,14 @@ export const conversationService = {
         result: clampString(
           typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result ?? null),
         ) as string,
-        status: (tc.status ?? "completed") === "error" ? "failed" : "completed",
+        // (2026-12-21 hacker-audit) Checkpoints used to coerce EVERY live
+        // status to completed/failed — a refresh mid-run showed still-
+        // running tools as completed with 0ms duration, contradicting the
+        // live parts timeline. Pass live statuses through; only default
+        // MISSING statuses to completed.
+        status: (tc.status ?? "completed") as ConversationToolCallStatus,
         started_at: ts,
-        completed_at: ts,
+        completed_at: tc.status === "running" || tc.status === "pending" ? undefined : ts,
         duration_ms: 0,
       }));
       await db.tool_calls.bulkAdd(toolRows);
@@ -1232,6 +1276,14 @@ export const conversationService = {
 
     // Delete message_ratings for all messages
     await db.message_ratings
+      .where("message_id")
+      .anyOf(messageIds)
+      .delete();
+
+    // (2026-12-21 hacker-audit) /clear was leaving chart_specs rows
+    // behind (deleteMessagesFrom deletes them — this sibling didn't).
+    // Orphaned charts accumulated after every /clear.
+    await db.chart_specs
       .where("message_id")
       .anyOf(messageIds)
       .delete();

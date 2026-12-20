@@ -129,15 +129,16 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   }
 
   try {
-    // SSRF GUARD (pre-launch audit 5.4): resolve the host and refuse any
-    // private/loopback/link-local address BEFORE connecting — this route
-    // returns the fetched page's text to the caller, so it must never be
-    // pointed at internal services or the cloud metadata endpoint.
-    const { resolvePublicHost } = await import("@/lib/net-guard");
-    await resolvePublicHost(target.hostname.toLowerCase().replace(/^\[|\]$/g, ""));
-    const res = await fetch(target.toString(), {
-      redirect: "follow",
-      signal: AbortSignal.timeout(12_000),
+    // SSRF GUARD (pre-launch audit 5.4 + 2026-12-21 hacker-audit): this
+    // route returns the fetched page's text to the caller, so it must
+    // never be pointed at internal services or the cloud metadata
+    // endpoint. fetchGuardedFollow DNS-pins the host AND re-validates EVERY
+    // redirect hop (the old `redirect: "follow"` fetch silently followed
+    // 30x hops into private space — a public host redirecting to
+    // 169.254.169.254 leaked straight back to the caller).
+    const { fetchGuardedFollow } = await import("@/lib/net-guard");
+    const res = await fetchGuardedFollow(target.toString(), {
+      timeoutMs: 12_000,
       headers: {
         "user-agent": USER_AGENT,
         "accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",

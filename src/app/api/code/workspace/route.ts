@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getWorkspace } from "@/lib/agent/code-workspace";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,8 +9,20 @@ export const dynamic = "force-dynamic";
 /**
  * Workspace files listing for the Code Mode creation prompt (@file tagging)
  * and the header. Read-only — writes happen through the agent's tools.
+ *
+ * GATE (2026-12-21 hacker-audit): any anonymous caller could enumerate any
+ * workspace's file names/sizes. The listing serves the app's own Code-mode
+ * UI (same-origin browser), so the server-key gate applies.
  */
 export async function GET(request: NextRequest) {
+  if (!gateServerEnvKey(request).allowed) {
+    return NextResponse.json(
+      { error: "This endpoint is only available to the app itself." },
+      { status: 403 },
+    );
+  }
+  const rl = checkRateLimit(`code-ws:${clientIpFrom(request)}`, 120, 60_000);
+  if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
   const workspace = request.nextUrl.searchParams.get("workspace");
   const workspaceId = workspace && workspace.trim().length > 0 ? workspace.trim() : null;
   if (!workspaceId) {

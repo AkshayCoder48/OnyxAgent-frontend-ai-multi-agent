@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { prisma as db } from "@/lib/prisma/client";
 import type { CloudConversation } from "@prisma/client";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -96,6 +97,12 @@ function toUpdate(row: CachedRow): SyncUpdate {
  * Returns every conversation whose server version is newer than the client's.
  */
 export async function GET(request: NextRequest) {
+  // RATE LIMIT (2026-12-21 hacker-audit): 60/min per IP — the token
+  // namespace hash was already solid, this just bounds scripted sweeps.
+  {
+    const rl = checkRateLimit(`sync:${clientIpFrom(request)}`, 60, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
   try {
     await ensureCacheLoaded();
     // SYNC TOKEN GATE (pre-launch audit 6.4 — cross-user data): the caller
@@ -172,6 +179,12 @@ interface PushBody {
  * record what the cloud now holds.
  */
 export async function POST(request: NextRequest) {
+  // RATE LIMIT (2026-12-21 hacker-audit): 60/min per IP — bounded scripted
+  // pushes (each already capped at 100 rows / 1.5 MB).
+  {
+    const rl = checkRateLimit(`sync-push:${clientIpFrom(request)}`, 60, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
   let body: PushBody;
   try {
     body = (await request.json()) as PushBody;

@@ -26,6 +26,7 @@
 import { after, NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { Sandbox } from "@e2b/code-interpreter";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
 // FULL Onyx.md (Onyx identity + compressed tool compendium + complete GenUI
 // reference) bundled as a module so it ships with the serverless bundle —
 // the system prompt tells the AI to read the "Generative UI (GenUI)"
@@ -1729,33 +1730,19 @@ function resolveApiKey(clientKey: unknown, req?: Request): string {
   const k = typeof clientKey === "string" ? clientKey.trim() : "";
   // Real client-held key (vault/localStorage) wins.
   if (k && k !== ENV_KEY_SENTINEL) return k;
-  // SERVER-KEY GATE (pre-launch audit 2.1): the env key is the operator's
-  // credential — before ANY caller can spend it, the request must prove it
-  // comes from THIS app. A browser call carries a same-origin Origin
-  // header; a non-browser caller passes the operator's APP_ACCESS_TOKEN.
-  // Anonymous cross-site or curl use of the shared key is refused — this
-  // was the reported pre-launch hole (arbitrary shell exec on the server's
-  // E2B account).
+  // SERVER-KEY GATE (pre-launch audit 2.1 + 2026-12-21 hacker-audit): the
+  // env key is the operator's credential — before ANY caller can spend it,
+  // the request must prove it comes from THIS deployment. The shared
+  // server-key-gate module accepts: a matching APP_ACCESS_TOKEN, a
+  // same-origin browser Origin, or a no-Origin LOCAL (private/loopback)
+  // connection (dev / self-hosted LAN). The old inline version handed the
+  // key to ANY remote curl when APP_ACCESS_TOKEN was unset — that lane is
+  // closed. Anonymous cross-site or remote non-browser use of the shared
+  // key is refused.
   const envKey = process.env.E2B_API_KEY?.trim();
-  if (envKey) {
-    const appToken = process.env.APP_ACCESS_TOKEN?.trim();
-    if (appToken && req?.headers.get("x-app-token") === appToken) return envKey;
-    const origin = req?.headers.get("origin") ?? null;
-    if (!origin) {
-      // Non-browser caller with no token configured — self-hosted
-      // single-user default (documented). Production operators set
-      // APP_ACCESS_TOKEN to close this.
-      if (!appToken) return envKey;
-      return k;
-    }
-    const host = req?.headers.get("x-forwarded-host") ?? req?.headers.get("host") ?? "";
-    const self = new Set([`https://${host}`, `http://${host}`]);
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
-    if (appUrl) self.add(appUrl);
-    if (self.has(origin.replace(/\/+$/, ""))) return envKey;
-    return k; // a foreign Origin is trying to spend the server key
-  }
-  // Neither — return whatever we got so the SDK surfaces a proper error.
+  if (envKey && req && gateServerEnvKey(req).allowed) return envKey;
+  // No request to gate against (or the gate refused) — never spend the env
+  // key blindly; the caller must BYOK.
   return k;
 }
 
@@ -1854,7 +1841,7 @@ export async function GET(req: NextRequest): Promise<Response> {
   // archiver itself.
   if (url.searchParams.get("download") === "1") {
     const apiKeyDl = resolveApiKey(
-      url.searchParams.get("key") ?? req.headers.get("x-e2b-key"),
+      req.headers.get("x-e2b-key") ?? url.searchParams.get("key"),
       req,
     );
     if (!apiKeyDl) {
@@ -2002,7 +1989,7 @@ export async function GET(req: NextRequest): Promise<Response> {
   // param (old cached bundles). The header keeps the E2B key out of server
   // access logs entirely.
   const apiKey = resolveApiKey(
-    url.searchParams.get("key") ?? req.headers.get("x-e2b-key"),
+    req.headers.get("x-e2b-key") ?? url.searchParams.get("key"),
     req,
   );
   if (!apiKey) {

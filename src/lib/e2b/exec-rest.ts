@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { Sandbox } from "@e2b/code-interpreter";
+import { resolveGatedApiKey } from "../server-key-gate";
 
 /** The exec-REST facade's shared plumbing (see /api/executions/*).
  *  Deliberately THIN: the /api/sandbox action route stays the primary
@@ -10,12 +11,16 @@ import { Sandbox } from "@e2b/code-interpreter";
 
 export const ENV_KEY_SENTINEL = "env";
 
-export function resolveApiKey(clientKey: unknown): string {
-  const k = typeof clientKey === "string" ? clientKey.trim() : "";
-  if (k && k !== ENV_KEY_SENTINEL) return k;
-  const envKey = process.env.E2B_API_KEY?.trim();
-  if (envKey) return envKey;
-  return k;
+export function resolveApiKey(clientKey: unknown, req?: Request): string {
+  // SERVER-KEY GATE (2026-12-21 hacker-audit): this used to return the
+  // operator's E2B_API_KEY with ZERO checks — an anonymous POST to
+  // /api/executions could connect/deploy into the operator-keyed sandbox
+  // with an attacker-controlled runner config. The shared gate now hands
+  // the env key only to same-origin / app-token / local callers; everyone
+  // else must BYOK.
+  return resolveGatedApiKey(clientKey, req ?? (null as unknown as Request), {
+    envKey: process.env.E2B_API_KEY,
+  });
 }
 
 export interface ExecRouteParams {
@@ -35,7 +40,9 @@ export function execRouteParams(req: NextRequest, body?: Record<string, unknown>
     return null;
   };
   return {
-    apiKey: resolveApiKey(pick("apiKey", "api_key")),
+    apiKey: resolveGatedApiKey(pick("apiKey", "api_key"), req, {
+      envKey: process.env.E2B_API_KEY,
+    }),
     sandboxId: pick("sandboxId", "sandbox_id"),
   };
 }

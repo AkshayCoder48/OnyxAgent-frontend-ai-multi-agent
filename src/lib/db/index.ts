@@ -738,6 +738,14 @@ export async function wipeAllData(): Promise<void> {
     d.project_memories.clear(),
     d.approval_requests.clear(),
     d.message_search_index.clear(),
+    // (2026-12-21 hacker-audit) The v13 tables were missing from the
+    // factory reset — stale sandbox-run metadata, scheduled tasks and
+    // interrupted-turn bookkeeping SURVIVED a "reset" and could be
+    // re-adopted on the next login.
+    d.detached_runs.clear(),
+    d.executions.clear(),
+    d.scheduled_tasks.clear(),
+    d.interrupted_turns.clear(),
   ]);
 }
 
@@ -753,12 +761,16 @@ export async function wipeUserData(userId: string): Promise<void> {
     .equals(userId)
     .primaryKeys()) as string[];
   if (conversationIds.length > 0) {
-    await d.messages.where("conversation_id").anyOf(conversationIds).delete();
-    // Tool-call rows reference message_id; fetch then bulk delete.
+    // (2026-12-21 hacker-audit) Collect message ids BEFORE deleting the
+    // messages — the old order deleted first and the primaryKeys() query
+    // then always returned [], so tool_calls, message_ratings and
+    // chart_specs (fetched page contents, terminal output, ratings — real
+    // user data) survived an account deletion forever.
     const messageIds = (await d.messages
       .where("conversation_id")
       .anyOf(conversationIds)
       .primaryKeys()) as string[];
+    await d.messages.where("conversation_id").anyOf(conversationIds).delete();
     if (messageIds.length > 0) {
       await d.tool_calls.where("message_id").anyOf(messageIds).delete();
       await d.message_ratings.where("message_id").anyOf(messageIds).delete();

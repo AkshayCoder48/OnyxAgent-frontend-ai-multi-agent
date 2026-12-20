@@ -33,11 +33,11 @@ function buildModelsUrl(baseUrl: string): string {
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const baseUrl = searchParams.get("baseUrl");
-  // HEADER-BORNE KEY (credential fix): the key used to ride the ?apiKey=
-  // query param — URLs are recorded in server logs, proxies and browser
-  // history. Accept the header first; the legacy query param stays as a
-  // fallback for any older caller, but the UI now sends the header.
-  const apiKey = req.headers.get("x-api-key") ?? searchParams.get("apiKey");
+  // HEADER-BORNE KEY ONLY (2026-12-21 hacker-audit): the key used to ride
+  // the ?apiKey= query param — URLs are recorded in server logs, proxies
+  // and browser history. The legacy query lane is REMOVED; the UI sends the
+  // x-api-key header.
+  const apiKey = req.headers.get("x-api-key");
   const noPrefix = searchParams.get("noPrefix") === "1";
 
   if (!baseUrl) {
@@ -47,10 +47,12 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // SSRF GUARD (pre-launch audit 5.4): the caller-supplied base URL must
-  // be a public http(s) host — never loopback, link-local (cloud metadata)
-  // or RFC1918 space. Validate once on the base host; every candidate URL
-  // below is derived from it.
+  // SSRF GUARD (pre-launch audit 5.4 + 2026-12-21 hacker-audit): the
+  // caller-supplied base URL must be a public http(s) host — never
+  // loopback, link-local (cloud metadata) or RFC1918 space. Each candidate
+  // URL is fetched with fetchGuardedFollow: DNS-pinned AND every redirect
+  // hop re-validated (the old plain fetch silently followed 30x hops into
+  // private space).
   try {
     const { assertSafeOutboundUrl } = await import("@/lib/net-guard");
     assertSafeOutboundUrl(baseUrl);
@@ -94,10 +96,11 @@ export async function GET(req: NextRequest) {
 
   for (const url of urls) {
     try {
-      const res = await fetch(url, {
+      const { fetchGuardedFollow } = await import("@/lib/net-guard");
+      const res = await fetchGuardedFollow(url, {
         method: "GET",
         headers,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15_000,
       });
 
       if (!res.ok) {

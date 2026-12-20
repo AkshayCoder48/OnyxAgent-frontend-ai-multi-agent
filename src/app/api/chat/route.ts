@@ -8,6 +8,7 @@ import {
   type TurnJob,
 } from "@/lib/agent/turn-jobs";
 import type { RouterMessage } from "@/lib/agent/router";
+import { checkRateLimit, clientIpFrom } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,7 +20,6 @@ export const maxDuration = 300;
 const MAX_MESSAGES = 16;
 const MAX_CHARS = 8000;
 const RATE_WINDOW_MS = 60_000;
-const RATE_LIMIT = 30;
 
 /**
  * Heartbeat on the client leg: keeps browsers/proxies from idling out while
@@ -29,7 +29,13 @@ const RATE_LIMIT = 30;
  */
 const HEARTBEAT_MS = 10_000;
 
-const requestTimestamps: number[] = [];
+// PER-IP creation rate limiting (2026-12-21 hacker-audit): the old
+// module-global timestamp array was a 30/min limit for the ENTIRE
+// deployment — one visitor (or one script) exhausted everyone else's
+// quota, and on multi-instance deployments it wasn't even that. The
+// shared fixed-window limiter (rate-limit.ts) is per-IP per instance.
+const CHAT_CREATE_RATE_LIMIT = 30;
+const CHAT_CREATE_RATE_WINDOW_MS = RATE_WINDOW_MS;
 
 interface IncomingMessage {
   role: string;
@@ -136,20 +142,17 @@ export async function POST(request: NextRequest) {
   if (!job) {
     // Create a new background job. Rate limit creations only — attaches
     // are free (they must be, reconnects need them).
-    const now = Date.now();
-    // `[0] !== undefined` doubles as the length check under
-    // noUncheckedIndexedAccess (a plain number[] head is never undefined
-    // while the array is non-empty).
-    while (requestTimestamps[0] !== undefined && now - requestTimestamps[0] > RATE_WINDOW_MS) {
-      requestTimestamps.shift();
-    }
-    if (requestTimestamps.length >= RATE_LIMIT) {
+    const rl = checkRateLimit(
+      `chat-create:${clientIpFrom(request)}`,
+      CHAT_CREATE_RATE_LIMIT,
+      CHAT_CREATE_RATE_WINDOW_MS,
+    );
+    if (!rl.ok) {
       return NextResponse.json(
         { error: "Too many requests — take a breath and try again in a minute." },
         { status: 429 },
       );
     }
-    requestTimestamps.push(now);
 
     const parsed = sanitizeMessages(body.messages);
     if ("error" in parsed) {

@@ -1178,6 +1178,10 @@ export function useChat(options: UseChatOptions = {}) {
         // notify the host (sidebar refresh) alongside the hub's re-key.
         onConversationCreated,
       });
+      // (2026-12-21 hacker-audit) Wire the global isStreaming flag ON turn
+      // start — it was only ever set false, so its guards (mount-refresh
+      // repaint protection, URL auto-hydration gate) were dead code.
+      useChatStore.getState().setStreaming(true);
       activeExecIdRef.current = execution.id;
       setActiveExecId(execution.id);
 
@@ -1699,6 +1703,22 @@ export function useChat(options: UseChatOptions = {}) {
           );
           return;
         }
+        // (2026-12-21 hacker-audit) COLD-RELOAD STOP: auth hasn't hydrated
+        // yet (a refresh + immediate Stop press) — the old code fell
+        // through to stopping only the local execution, and the E2B runner
+        // kept working, later landing its answer into a chat the user
+        // believed was stopped. Wait for auth, then kill the run.
+        void (async () => {
+          const uid = await waitForAuthUser(10_000);
+          if (uid) {
+            const m = await import("@/lib/agent/detached-run");
+            const stillLive = useDetachedRunStore.getState().runs[convId!];
+            if (stillLive && (stillLive.status === "running" || stillLive.status === "starting")) {
+              await m.stopDetachedRun(uid, convId!);
+            }
+          }
+        })();
+        return;
       }
     }
     // 1. The execution this hook started (new-chat turns may not be keyed
@@ -1844,6 +1864,9 @@ export function useChat(options: UseChatOptions = {}) {
             mode: "background",
             trigger: "resume",
           });
+          // Resume adopts a LIVE turn — the isStreaming flag must reflect
+          // that (see the foreground mirror above).
+          useChatStore.getState().setStreaming(true);
           executionHub.setLifecycleState(execution.id, "RECONNECTING", "reconnecting");
           try {
             execution.store.getState().replaceAllMessages(

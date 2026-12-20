@@ -10,6 +10,7 @@
 
 import { useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { EyeOff, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ChatWorkspace } from "@/components/chat/chat-workspace";
@@ -21,6 +22,7 @@ import type { Conversation } from "@/types";
 export default function HiddenChatPage() {
   const params = useParams<{ chatId?: string }>();
   const router = useRouter();
+  const locale = useAppLocale();
   const chatId = params?.chatId ?? null;
 
   // THE GUARDED LOADER (hidden-chat navigation fix, MASTER PRD Part 9):
@@ -52,7 +54,7 @@ export default function HiddenChatPage() {
       }
       if (!alive) return;
       if (!row) {
-        router.replace("/en/hiddens");
+        router.replace(`/${locale}/hiddens`);
         return;
       }
       await selectConversation(chatId, { skipUrlParam: true });
@@ -83,7 +85,7 @@ export default function HiddenChatPage() {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => router.push("/en/hiddens")}
+          onClick={() => router.push(`/${locale}/hiddens`)}
           className="ml-auto h-6 shrink-0 gap-1 px-2 text-[11px]"
           aria-label="Back to hidden chats list"
         >

@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { useTranslations } from "next-intl";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -772,9 +773,20 @@ interface ConversationSidebarProps {
 export const ConversationSidebar = memo(function ConversationSidebar({ className }: ConversationSidebarProps) {
   const t = useTranslations("chat");
   const router = useRouter();
+  const locale = useAppLocale();
   // Viewport gate: never mount a hidden duplicate desktop <ConversationList />
   // while on mobile (<768px), and never mount the mobile <Sheet /> on desktop.
-  const [isDesktop, setIsDesktop] = useState<boolean | null>(null);
+  // (2026-12-21 hacker-audit) LAZY-FIRST-PAINT: before the effect runs,
+  // isDesktop is null and BOTH gates rendered (desktop list AND mobile
+  // sheet mounted together on the very first paint). The mobile gate is
+  // now strict (`=== false`) so the pre-hydration/null state mounts the
+  // desktop rail only — matching SSR — and mobile mounts the sheet right
+  // after the media query reports.
+  const [isDesktop, setIsDesktop] = useState<boolean | null>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : null,
+  );
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(min-width: 768px)");
@@ -1065,7 +1077,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
               variant="ghost"
               size="sm"
               className="text-muted-foreground hover:text-foreground h-8 w-8 shrink-0 p-0"
-              onClick={() => router.push("/en/settings")}
+              onClick={() => router.push(`/${locale}/settings`)}
               title="Settings"
               aria-label="Settings"
             >
@@ -1136,7 +1148,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
           opened on mobile it stays mounted (hidden) after every close, so
           re-opens are instant instead of remounting the whole conversation
           list + framer-motion rows on every tap. */}
-      {isDesktop !== true && (
+      {isDesktop === false && (
       <Sheet open={isOpen} onOpenChange={close} keepMountedOnceOpen>
         <SheetContent side="left" className="w-80 p-0 flex flex-col bg-secondary">
           <SheetHeader className="h-12 shrink-0 px-4">
@@ -1164,7 +1176,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
               variant="ghost"
               size="sm"
               className="text-muted-foreground hover:text-foreground h-8 w-8 shrink-0 p-0"
-              onClick={() => { router.push("/en/settings"); close(); }}
+              onClick={() => { router.push(`/${locale}/settings`); close(); }}
               title="Settings"
               aria-label="Settings"
             >

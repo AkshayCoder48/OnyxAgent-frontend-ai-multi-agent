@@ -14,6 +14,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { ArrowLeft, Eye, EyeOff, MessageSquare, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +44,7 @@ import { filterHiddenConversations, formatHiddenActivity, getPrivateKeyboardProp
 
 export default function HiddenChatsPage() {
   const router = useRouter();
+  const locale = useAppLocale();
   const {
     conversations,
     hiddenConversations,
@@ -104,7 +106,7 @@ export default function HiddenChatsPage() {
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => router.push("/en/chat")}
+            onClick={() => router.push(`/${locale}/chat`)}
             className="h-8 w-8 shrink-0 p-0"
             aria-label="Back to chats"
           >
@@ -214,7 +216,7 @@ export default function HiddenChatsPage() {
                 >
                   <button
                     type="button"
-                    onClick={() => router.push(`/en/hiddens/${conversation.id}`)}
+                    onClick={() => router.push(`/${locale}/hiddens/${conversation.id}`)}
                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     aria-label={`Open hidden chat ${title}`}
                   >

@@ -1,6 +1,7 @@
 import { Header } from "@/components/layout";
 import { AuthGuard } from "@/components/layout/auth-guard";
 import { PageTransition } from "@/components/layout/page-transition";
+import { PrivacyLock } from "@/components/layout/privacy-lock-screen";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -30,6 +31,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           <PageTransition>{children}</PageTransition>
         </main>
       </div>
+      {/* PRIVACY LOCK (2026-12-21 Security & Privacy Center): the idle
+          timer + cover overlay mount once here; neither runs while the
+          feature is disabled. */}
+      <PrivacyLock />
     </AuthGuard>
   );
 }

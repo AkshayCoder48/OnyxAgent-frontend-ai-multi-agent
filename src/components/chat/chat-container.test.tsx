@@ -97,7 +97,7 @@ describe("/settings slash command fallback (Task 53)", () => {
     );
     expect(src).not.toContain("data-chat-settings-trigger");
     // …replaced by a real navigation to the route-based settings.
-    expect(src).toMatch(/router\.push\("\/en\/settings\/config"\)/);
+    expect(src).toMatch(/router\.push\(`\/\$\{locale}\/settings\/config`\)/);
   });
 
   it("openSettings WITHOUT the prop navigates to the settings route (the /chat mount)", async () => {
@@ -109,7 +109,7 @@ describe("/settings slash command fallback (Task 53)", () => {
     fireEvent.change(textarea, { target: { value: "/settings" } });
     fireEvent.submit(textarea.form ?? textarea);
     // The fallback pushed the route-based settings page.
-    expect(push).toHaveBeenCalledWith("/en/settings/config");
+    expect(push).toHaveBeenCalledWith("/en/settings/config"); // locale defaults to "en" in the test renderer
   });
 
   it("openSettings WITH the prop still prefers the overlay (the AppShell mount)", async () => {

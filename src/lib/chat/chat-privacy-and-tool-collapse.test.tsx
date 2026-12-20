@@ -137,7 +137,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     // unhide + permanent delete.
     expect(hiddensPageSrc).toContain("getPrivateKeyboardProps");
     expect(hiddensPageSrc).toContain("Search hidden conversations");
-    expect(hiddensPageSrc).toContain("`/en/hiddens/${conversation.id}`");
+    expect(hiddensPageSrc).toContain("`/${locale}/hiddens/${conversation.id}`");
     expect(hiddensPageSrc).toContain("Unhide");
     expect(hiddensPageSrc).toContain("Permanently delete");
 
@@ -145,7 +145,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     // renders the normal workspace.
     expect(hiddenChatPageSrc).toContain("selectConversation");
     expect(hiddenChatPageSrc).toContain("<ChatWorkspace />");
-    expect(hiddenChatPageSrc).toContain("router.replace(\"/en/hiddens\")");
+    expect(hiddenChatPageSrc).toContain("router.replace(`/${locale}/hiddens`)");
 
     // The commands: /hide + /unhide are the ONLY hide entry points.
     expect(slashSrc).toContain('name: "hide"');

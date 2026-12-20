@@ -20,6 +20,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import ZAI from "z-ai-web-dev-sdk";
 import type { CreateChatCompletionVisionBody } from "z-ai-web-dev-sdk";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -42,7 +44,21 @@ function badRequest(error: string): NextResponse {
   return NextResponse.json({ error }, { status: 400 });
 }
 
-export async function POST(req: NextRequest): Promise<NextResponse> {
+export async function POST(req: NextRequest): Promise<NextResponse | Response> {
+  // GATE + RATE LIMIT (2026-12-21 hacker-audit): this route spends the
+  // PLATFORM's vision credits server-side and had NO auth and NO rate
+  // limit — any internet caller could farm the operator's quota. It serves
+  // the app's own browser tool (`inspect_image`), so: same-origin /
+  // app-token / local callers only, 20 calls/min per IP.
+  if (!gateServerEnvKey(req).allowed) {
+    return NextResponse.json(
+      { error: "This endpoint is only available to the app itself." },
+      { status: 403 },
+    );
+  }
+  const rl = checkRateLimit(`vision:${clientIpFrom(req)}`, 20, 60_000);
+  if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+
   // ── Parse + validate (never log the body) ─────────────────────────────
   let body: unknown;
   try {

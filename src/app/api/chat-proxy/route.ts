@@ -18,6 +18,8 @@ import {
   fetch as undiciFetch,
   type Response as UndiciResponse,
 } from "undici";
+import { lookup as dnsLookup } from "node:dns";
+import { isPrivateAddress } from "@/lib/net-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +30,74 @@ export const dynamic = "force-dynamic";
 // while still keeping the streaming guard stack (zero-timeout dispatcher
 // below) comfortable for max-thinking models.
 export const maxDuration = 300;
+
+/**
+ * SSRF CONNECT GUARD (2026-12-21 hacker-audit) — dns.lookup wrapper that
+ * refuses ANY private/loopback/link-local resolution, pinned into both
+ * undici Agents below so EVERY connection the proxy makes (the initial
+ * request AND every redirect hop, at CONNECT time — no DNS-rebinding
+ * TOCTOU window) is validated.
+ *
+ * Closes the three holes the old literal-IP-only check missed:
+ *   1. hostname bypass — "localhost", "metadata.google.internal",
+ *      "127.0.0.1.nip.io" and any DNS name resolving into RFC1918 space
+ *      sailed straight through (the code comment even claimed net-guard
+ *      covered them — it was never imported);
+ *   2. redirect bypass — undici's default redirect:"follow" happily
+ *      followed a public host's 30x into 169.254.169.254;
+ *   3. DNS rebinding — resolve-then-connect races.
+ *
+ * The app's own configured origin stays exempt (self-hosted LAN installs
+ * legitimately relay to themselves — same rule as net-guard's
+ * resolvePublicHost).
+ */
+const SELF_HOST = (process.env.NEXT_PUBLIC_APP_URL ?? "")
+  .toLowerCase()
+  .replace(/^https?:\/\//, "")
+  .replace(/:\d+$/, "")
+  .replace(/\/.*$/, "");
+
+type GuardedLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address?: unknown,
+  family?: number,
+) => void;
+
+function guardedLookup(
+  hostname: string,
+  options: { all?: boolean } & Record<string, unknown>,
+  callback: GuardedLookupCallback,
+): void {
+  const wantAll = options?.all === true;
+  dnsLookup(
+    hostname,
+    { ...options, all: true },
+    (err, addresses) => {
+      if (err) {
+        callback(err as NodeJS.ErrnoException);
+        return;
+      }
+      const list = (addresses ?? []) as Array<{ address: string; family: number }>;
+      const exempt = !!(SELF_HOST && hostname.toLowerCase() === SELF_HOST);
+      if (!exempt) {
+        for (const a of list) {
+          if (isPrivateAddress(a.address)) {
+            const e = new Error(
+              `Blocked: ${hostname} resolves to a private network address`,
+            ) as NodeJS.ErrnoException;
+            e.code = "EACCES";
+            callback(e);
+            return;
+          }
+        }
+      }
+      if (wantAll) callback(null, list);
+      else callback(null, list[0]?.address ?? "", list[0]?.family ?? 4);
+    },
+  );
+}
+
+const CONNECT_GUARD = { timeout: 30_000, lookup: guardedLookup } as const;
 
 /**
  * ZERO-TIMEOUT STREAM DISPATCHER — the fix for "Stream read failed on any
@@ -55,7 +125,7 @@ export const maxDuration = 300;
 const STREAM_AGENT = new Agent({
   headersTimeout: 0,
   bodyTimeout: 0,
-  connect: { timeout: 30_000 },
+  connect: CONNECT_GUARD,
 });
 
 /**
@@ -74,7 +144,7 @@ const STREAM_AGENT = new Agent({
 const BOUNDED_GET_AGENT = new Agent({
   headersTimeout: 60_000,
   bodyTimeout: 60_000,
-  connect: { timeout: 30_000 },
+  connect: CONNECT_GUARD,
 });
 
 /**
@@ -151,12 +221,12 @@ function safeParseTargetUrl(raw: string | null): URL | null {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     return null;
   }
-  // SSRF GUARD (pre-launch audit 5.4): this route must never relay to
-  // loopback (127.0.0.1), the cloud metadata endpoint (169.254.169.254),
-  // RFC1918/CGNAT ranges, or multicast/reserved space — an anonymous
-  // caller used to read internal services straight back through the
-  // proxy. Literal IPs are blocked here; hostnames resolving to private
-  // ranges are blocked by resolvePublicHost at fetch time (net-guard).
+  // SSRF GUARD (pre-launch audit 5.4 + 2026-12-21 hacker-audit): literal
+  // private IPs are blocked here; hostnames and every redirect hop are
+  // guarded at CONNECT time by the guardedLookup pinned into both undici
+  // Agents (see CONNECT_GUARD above) — "localhost",
+  // "metadata.google.internal", 30x-into-169.254.169.254 and
+  // DNS-rebinding-into-RFC1918 are all refused.
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (m) {

@@ -23,6 +23,7 @@ import {
   safeSegment,
   userBearerKey,
 } from "@/lib/pollinations-server";
+import { fetchGuardedFollow, readBodyCapped } from "@/lib/net-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,22 +65,37 @@ export async function POST(req: Request) {
     }
     let audioRes: Response;
     try {
-      audioRes = await pfetch(audioUrl, { cache: "no-store", signal: req.signal });
+      // SSRF GUARD (2026-12-21 hacker-audit): the URL was fetched with a
+      // bare undici fetch — `http://localhost…`, RFC1918 hostnames and
+      // redirect-into-internal hops all passed, turning the route into an
+      // internal port scanner / content exfiltration oracle (HTTP status
+      // + error text come straight back). fetchGuardedFollow pins DNS to
+      // public addresses and re-validates EVERY redirect hop.
+      audioRes = await fetchGuardedFollow(audioUrl, {
+        cache: "no-store",
+        signal: req.signal,
+        timeoutMs: 45_000,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return jsonError({ status: 400, code: "AUDIO_DOWNLOAD_FAILED", message: `Could not download the audio: ${message}` });
+      // Keep the oracle closed: never echo network-level error detail for
+      // blocked/unreachable hosts.
+      const safe = /private network address|Private network|not allowed|Too many redirects|Invalid URL/i.test(message)
+        ? "the audio URL is not reachable from this service"
+        : message.slice(0, 180);
+      return jsonError({ status: 400, code: "AUDIO_DOWNLOAD_FAILED", message: `Could not download the audio: ${safe}` });
     }
     if (!audioRes.ok) {
       return jsonError({ status: 400, code: "AUDIO_DOWNLOAD_FAILED", message: `The audio URL returned HTTP ${audioRes.status}.` });
     }
-    const bytes = await audioRes.arrayBuffer();
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_AUDIO_BYTES) {
+    const bytes = await readBodyCapped(audioRes, MAX_AUDIO_BYTES).catch(() => null);
+    if (!bytes || bytes.byteLength === 0) {
       return jsonError({ status: 400, code: "AUDIO_TOO_LARGE", message: "The audio file is empty or larger than 25 MiB." });
     }
     const mime = audioRes.headers.get("content-type")?.split(";")[0] || "audio/mpeg";
     const nameFromUrl = (audioUrl.split("?")[0] ?? audioUrl).split("/").pop() || "audio.mp3";
     form = new FormData();
-    form.append("file", new Blob([bytes], { type: mime }), nameFromUrl.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120));
+    form.append("file", new Blob([bytes.slice().buffer], { type: mime }), nameFromUrl.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120));
     const model = safeSegment(payload.model, 160);
     if (model) form.append("model", model);
     if (typeof payload.language === "string" && /^[a-z]{2}(-[A-Z]{2})?$/i.test(payload.language)) form.append("language", payload.language.slice(0, 8));

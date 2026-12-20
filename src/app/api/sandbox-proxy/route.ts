@@ -382,12 +382,26 @@ export async function DELETE(req: NextRequest) {
   return new NextResponse(null, { status: 204 });
 }
 
-export async function OPTIONS() {
+export async function OPTIONS(req: Request) {
+  // PINNED CORS (2026-12-21 hacker-audit): the old wildcard let ANY website
+  // drive this exec proxy from a visitor's browser. Only the app's own
+  // origin may call it.
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+  const origin = req.headers.get("origin");
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";
+  const sameOrigin =
+    !!origin &&
+    ((appUrl && origin === appUrl) ||
+      (host && (origin === `https://${host}` || origin === `http://${host}`)));
+  if (!sameOrigin) {
+    return new NextResponse(null, { status: 204 });
+  }
   return new NextResponse(null, {
     status: 204,
     headers: {
-      "access-control-allow-origin": "*",
-      "access-control-allow-headers": "*",
+      "access-control-allow-origin": origin,
+      "access-control-allow-headers":
+        "Content-Type, Authorization, X-API-Key, x-sandbox-target-url, x-hopx-target-url",
       "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
       "access-control-max-age": "86400",
     },

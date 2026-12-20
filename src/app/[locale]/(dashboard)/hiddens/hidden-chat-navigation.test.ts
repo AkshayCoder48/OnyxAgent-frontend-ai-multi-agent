@@ -52,6 +52,6 @@ describe("hidden chat opens through the guarded loader (Part 9)", () => {
 
   it("unknown hidden ids still fall back to the /hiddens list", () => {
     const src = read(PAGE);
-    expect(src).toMatch(/router\.replace\("\/en\/hiddens"\)/);
+    expect(src).toMatch(/router\.replace\(`\/\$\{locale}\/hiddens`\)/);
   });
 });
