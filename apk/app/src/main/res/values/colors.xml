@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pure black — the web app's own canvas color (globals.css
+         background token: #000000), so the launch flash and the app
+         background are indistinguishable. -->
+    <color name="launch_bg">#000000</color>
+</resources>

@@ -1,0 +1,120 @@
+/* ThinkingReasoning — AICSS "Thinking + Reasoning" module.
+   Frameless, basic-text UI: no card, no border — just the header line and
+   the reasoning stream beneath it. Rows are NATURAL height (line-height
+   20px, gap 4px) — no fixed 40px boxes, no 2-line clamping (PRD §5). */
+
+.tr {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: visible;
+}
+
+.trHeader {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: default;
+  font: inherit;
+  color: var(--color-muted-foreground);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.isClickable {
+  cursor: pointer;
+  transition: color 200ms ease;
+}
+
+.isClickable:hover {
+  color: var(--color-foreground);
+}
+
+.trLabel {
+  display: inline;
+}
+
+.trVerb {
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.trShimmer {
+  background: linear-gradient(
+    110deg,
+    var(--color-muted-foreground) 35%,
+    var(--color-foreground) 50%,
+    var(--color-muted-foreground) 65%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: trShimmer 1.6s linear infinite;
+}
+
+@keyframes trShimmer {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
+.trChevron {
+  color: var(--color-muted-foreground);
+  transition: transform 200ms ease;
+}
+
+.isClickable[aria-expanded="true"] .trChevron {
+  transform: rotate(180deg);
+}
+
+.trCollapsible {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease;
+}
+
+.trCollapsible.isCollapsed {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.trInner {
+  display: block;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.trStreamPad {
+  padding: 0.375rem 0 0.25rem 0.875rem;
+}
+
+/* PRD 2026-11-24 — the vertical sentence stack (.trViewport / .trStream /
+   .trSentence rows) is GONE: the reasoning renders as ONE continuous
+   horizontal line (HorizontalReasoningStream + its own module). This sheet
+   now carries only the shell: header button, collapsible, live-node host. */
+
+@media (prefers-reduced-motion: reduce) {
+  .trCollapsible,
+  .trCollapsible.isCollapsed {
+    transition: none;
+  }
+}
+
+/* LIVE header node (thinking-text continuity): hosts the caller's cycling
+   status indicator. display:contents so the inner flex/typography owns the
+   line — the header's 0.75rem must not shrink the live status text. */
+.trLiveNode {
+  display: contents;
+}

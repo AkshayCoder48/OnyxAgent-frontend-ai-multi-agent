@@ -1,0 +1,149 @@
+/* Orb — AICSS "Orbs" module. A 3×3 lattice of dots on a 28px stage,
+   scaled to `size` via --orb-k. Each cell runs the same gather → settle →
+   release keyframe; its animation-delay (and the swirl vectors --orb-ax/ay
+   and --orb-bx/by, in stage px) turns nine identical animations into the
+   variant's choreography. --orb-d overrides the cycle duration for the
+   fast/slow comet and patrol variants. */
+
+.root {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--color-foreground);
+}
+
+.glyph {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  overflow: visible;
+}
+
+.lattice {
+  position: relative;
+  display: block;
+  width: 28px;
+  height: 28px;
+  transform: scale(var(--orb-k, 1));
+  transform-origin: 0 0;
+}
+
+.cell {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation-name: orbCell;
+  animation-duration: var(--orb-d, 2000ms);
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-fill-mode: both;
+  will-change: transform, opacity;
+}
+
+/* Interior cells sit out the ring choreography (S3/S5 comet runs). */
+.cell[data-still] {
+  animation: none;
+  opacity: 0.28;
+}
+
+/* animate={false} — the static lattice: cells rest at the same frame the
+   reduced-motion query shows (dim dots, bright centre). CSS-only — no JS
+   timers, no play-state juggling. Used by PersonalityOrb's reduced-motion
+   resolution (and safe to combine with the media query below — both set
+   the same resting frame). */
+.lattice[data-static] .cell {
+  animation: none;
+  opacity: 0.35;
+}
+.lattice[data-static] .cell[data-mid] {
+  opacity: 0.85;
+}
+
+/* Centre cell — the static frame under reduced motion. */
+.cell[data-mid] {
+  opacity: 0.85;
+}
+
+/* Gather from the swirled "a" position, settle at the grid slot, release
+   to the mirrored "b" position. Opacity carries the lit/dim two-level paint
+   the reference describes. */
+@keyframes orbCell {
+  0% {
+    transform: translate(var(--orb-ax), var(--orb-ay)) scale(0.5);
+    opacity: 0;
+  }
+  22% {
+    opacity: 1;
+  }
+  50% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.85;
+  }
+  78% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translate(var(--orb-bx), var(--orb-by)) scale(0.5);
+    opacity: 0;
+  }
+}
+
+/* Pill form — orb + status label in a rounded field chip. */
+.root[data-pill] {
+  padding: 0.25rem 0.625rem 0.25rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-muted);
+}
+
+.pillLabel {
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  color: var(--color-foreground);
+  white-space: nowrap;
+}
+
+/* Cursor form — the orb flows INLINE with the streaming text, sitting
+   right after the latest generated letter. The lattice is centred in its
+   box, so the box's centre IS the cluster's centre; vertical-align drops
+   the lattice onto the text's x-height zone and line-height 0 keeps it
+   from stretching the line box. margin-left is trimmed because the
+   centred cluster's leading edge sits ~0.21×size inside the box. */
+.cursorInline {
+  display: inline-block;
+  vertical-align: -0.24em;
+  margin-left: 0.07em;
+  line-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cell {
+    animation: none;
+    opacity: 0.35;
+  }
+  .cell[data-mid] {
+    opacity: 0.85;
+  }
+
+  /* Essential-motion exception (PRD §10.4): liveness while the agent WORKS is
+     essential status information, so a wrapper carrying the GLOBAL
+     .orb-essential class (PersonalityOrb, when resolveOrb keeps its slow
+     working pulse under reduced motion) restores the cell animation the rule
+     above freezes — this file is where both `.cell` and the `orbCell`
+     keyframes name resolve to their shared hashed names. duration and
+     iteration-count need !important because the app-wide reduced-motion
+     kill-switch (globals.css) sets them !important on EVERY element; with
+     both sides important, this rule's higher specificity (class + class vs
+     the universal selector) wins. One slow, subtle pulse (~7s) is the entire
+     exception — everything else stays static under reduced motion. */
+  :global(.orb-essential) .cell {
+    animation-name: orbCell;
+    animation-duration: var(--orb-d, 2000ms) !important;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite !important;
+    animation-fill-mode: both;
+  }
+}

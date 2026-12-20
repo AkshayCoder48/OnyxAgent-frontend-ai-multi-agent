@@ -1,0 +1,66 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The web app this shell loads. Override at build time with
+// -PwebAppUrl=https://your-deployment.vercel.app (the GH Actions workflow
+// exposes this as a run input) — no code change needed to point the APK
+// at your own deployment.
+def WEB_APP_URL = (project.findProperty('webAppUrl') ?: 'https://onyx-agent-frontend-ai-multi-agent-wine.vercel.app').toString()
+
+android {
+    namespace 'com.onyxagent.app'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.onyxagent.app'
+        minSdk 26
+        targetSdk 36
+        // v4 continues the numbering after the retired Expo parity port
+        // (v3 / 1.1.0, same application id).
+        versionCode 4
+        versionName '1.2.0'
+        resValue 'string', 'web_app_url', WEB_APP_URL
+    }
+
+    signingConfigs {
+        // The PREVIEW keystore ships in the repo for convenience (private
+        // preview builds). Regenerated in Task 40 — the original was lost,
+        // so v4 must be installed after uninstalling any older APK.
+        preview {
+            def propsFile = rootProject.file('android-signing/keystore.properties')
+            if (propsFile.exists()) {
+                def props = new Properties()
+                propsFile.withInputStream { props.load(it) }
+                storeFile rootProject.file(props['storeFile'])
+                storePassword props['storePassword']
+                keyAlias props['keyAlias']
+                keyPassword props['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (signingConfigs.preview.storeFile != null) {
+                signingConfig signingConfigs.preview
+            }
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig false
+    }
+}
+
+// No dependencies — the framework WebView + android.app.Activity are all
+// this shell uses. Keep it that way: every dependency is a resolution
+// risk for a build that never changes.
+dependencies { }

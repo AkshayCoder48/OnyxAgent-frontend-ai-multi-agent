@@ -1,0 +1,77 @@
+name: Android APK (web shell)
+
+# Task 40 — build the OnyxAgent web-shell APK. The shell (apk/) loads the
+# deployed web app, so the APK only needs rebuilding when the SHELL
+# changes: manual dispatch by default, plus pushes under apk/.
+on:
+  workflow_dispatch:
+    inputs:
+      web_app_url:
+        description: 'Deployment URL the APK loads (default: the reference deployment)'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'apk/**'
+      - '.github/workflows/build-apk.yml'
+
+jobs:
+  build:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apk
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # No wrapper is committed — the action provisions Gradle 8.11
+      # (AGP 8.7 needs Gradle ≥ 8.9) and caches dependencies.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build release APK
+        env:
+          WEB_APP_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.web_app_url || '' }}
+        run: |
+          ARGS=""
+          if [ -n "$WEB_APP_URL" ]; then
+            ARGS="-PwebAppUrl=$WEB_APP_URL"
+          fi
+          gradle assembleRelease --no-daemon --stacktrace $ARGS
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnyxAgent-1.2.0-android-v4
+          path: apk/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Install notes
+        run: |
+          {
+            echo "## OnyxAgent APK (web shell)"
+            echo
+            echo "Download the artifact \`${{ env.ARTIFACT }}\`, unzip it, and install the APK on your device."
+            echo
+            echo "- Package \`com.onyxagent.app\` · versionCode 4 · versionName 1.2.0"
+            echo "- Loads the deployed web app — always current, no rebuild needed for web changes."
+            echo "- **Uninstall any older APK (≤ v3, the retired Expo port) first** — v4 starts a new signing chain (the original preview keystore was lost)."
+            if [ -n "$WEB_APP_URL" ]; then
+              echo
+              echo "- This build loads: \`$WEB_APP_URL\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ARTIFACT: OnyxAgent-1.2.0-android-v4
+          WEB_APP_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.web_app_url || '' }}

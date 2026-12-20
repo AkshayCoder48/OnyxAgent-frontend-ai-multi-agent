@@ -1,0 +1,53 @@
+name: scheduler-tick
+
+# Task 41 (Unified Execution PRD §5) — the EXTERNAL scheduler heartbeat.
+#
+# Scheduled tasks must fire while nobody has the app open. The engine itself
+# lives inside the E2B sandbox (the sched daemon + its cron watchdog run
+# there for the armed 24h window); this workflow is the belt-and-braces
+# external re-arm: every 15 minutes it pings the deployment's
+# /api/sandbox?tick=1 endpoint, which re-arms the daemon (+ the 24h window +
+# the watchdog) on every server-key sandbox that carries schedules and
+# recovers anything that missed while a sandbox was rebuilding (misfire
+# policy applies).
+#
+# Setup (repo Settings → Secrets and variables → Actions):
+#   SCHED_TICK_URL  — the deployed app's origin, e.g. https://my-onyx.vercel.app
+#   SCHED_TICK_SECRET — optional; must equal the deployment's SCHED_TICK_SECRET
+#                      env var when that is set (otherwise omit the param).
+# The deployment must have E2B_API_KEY set for external ticks to reach its
+# sandboxes (vault-key sandboxes tick on every app open instead — the
+# endpoint reports this honestly, it never pretends).
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduler-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the scheduler heartbeat
+        run: |
+          if [ -z "$SCHED_TICK_URL" ]; then
+            echo "SCHED_TICK_URL secret not set — skipping (see the workflow header for setup)."
+            exit 0
+          fi
+          SECRET_PARAM=""
+          if [ -n "$SCHED_TICK_SECRET" ]; then
+            SECRET_PARAM="&secret=$SCHED_TICK_SECRET"
+          fi
+          curl -fsS --max-time 240 "${SCHED_TICK_URL%/}/api/sandbox?tick=1${SECRET_PARAM}" \
+            || echo "tick failed (the endpoint logs why; the next one retries)"
+        env:
+          SCHED_TICK_URL: ${{ secrets.SCHED_TICK_URL }}
+          SCHED_TICK_SECRET: ${{ secrets.SCHED_TICK_SECRET }}
