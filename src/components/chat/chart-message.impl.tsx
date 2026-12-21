@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useMemo } from "react";
+import React, { memo, useMemo } from "react";
 import {
   Area,
   AreaChart,
@@ -183,6 +183,11 @@ function ChartMessageInner({ spec: rawSpec }: { spec: ChartSpec }) {
     <Legend wrapperStyle={LEGEND_STYLE} iconType="circle" iconSize={9} />
   ) : null;
 
+  // UNIQUE GRADIENT IDS (2026-12-21 bug-hunt): two create_chart area charts
+  // in one conversation used to define the same `area-0…n` ids — the second
+  // chart's fills resolved to the FIRST chart's gradients (wrong colors).
+  const gradientPrefix = React.useId().replace(/:/g, "");
+
   const renderChart = () => {
     switch (spec.chart_type) {
       case "bar":
@@ -211,7 +216,7 @@ function ChartMessageInner({ spec: rawSpec }: { spec: ChartSpec }) {
           <AreaChart data={spec.data} margin={margin}>
             <defs>
               {spec.series.map((s, i) => (
-                <linearGradient key={s.key} id={`area-${i}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient key={s.key} id={`${gradientPrefix}area-${i}`} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor={colorFor(i, s.color)} stopOpacity={0.35} />
                   <stop offset="95%" stopColor={colorFor(i, s.color)} stopOpacity={0.02} />
                 </linearGradient>
@@ -230,7 +235,7 @@ function ChartMessageInner({ spec: rawSpec }: { spec: ChartSpec }) {
                 name={s.label ?? s.key}
                 stroke={colorFor(i, s.color)}
                 strokeWidth={2}
-                fill={`url(#area-${i})`}
+                fill={`url(#${gradientPrefix}area-${i})`}
                 stackId={stacked ? "stack" : undefined}
               />
             ))}

@@ -622,7 +622,10 @@ export class AgentEventProcessor {
       const msgId = this.currentMessageId;
       const msg = this.store.getState().messages.find((m) => m.id === msgId);
       const seen = new Set<string>();
-      const stopped = { status: "completed" as const, result: { stopped: true, message: "Stopped by user" } };
+      // (2026-12-21 bug-hunt) Settled as "cancelled" (matching
+      // settleInterruptedToolExecutions) — "completed" misreported
+      // never-finished tools as done in the history and the work summary.
+      const stopped = { status: "cancelled" as const, result: { stopped: true, message: "Stopped by user" } };
       const markStopped = (tc: ToolCall) => {
         if (seen.has(tc.id)) return;
         seen.add(tc.id);

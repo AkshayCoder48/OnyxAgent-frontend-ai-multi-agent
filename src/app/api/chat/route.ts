@@ -97,8 +97,15 @@ export async function POST(request: NextRequest) {
 
   /* ---------------------------------------------------------------- */
   /* Cancel action — user pressed stop (possibly from another tab).   */
+  /* Rate-limited: turn ids are guessable-in-principle (timestamp +   */
+  /* ~31 bits of base36) — an anonymous caller must not be able to    */
+  /* brute-force OTHER users' running turns into cancellation.     */
   /* ---------------------------------------------------------------- */
   if (body.action === "cancel") {
+    const rl = checkRateLimit(`chat-cancel:${clientIpFrom(request)}`, 30, 60_000);
+    if (!rl.ok) {
+      return NextResponse.json({ error: "Too many requests." }, { status: 429 });
+    }
     if (typeof body.turnId === "string" && body.turnId.length > 0) {
       cancelTurnJob(body.turnId);
     }
@@ -107,9 +114,14 @@ export async function POST(request: NextRequest) {
 
   /* ---------------------------------------------------------------- */
   /* Skip-wait action — "Continue while this runs": unblock the      */
-  /* pipeline; the tool keeps running detached in the job.           */
+  /* pipeline; the tool keeps running detached in the job. Same       */
+  /* rate limit as cancel (same brute-force shape).                    */
   /* ---------------------------------------------------------------- */
   if (body.action === "skip_wait") {
+    const rl = checkRateLimit(`chat-skip:${clientIpFrom(request)}`, 30, 60_000);
+    if (!rl.ok) {
+      return NextResponse.json({ error: "Too many requests." }, { status: 429 });
+    }
     if (typeof body.turnId === "string" && typeof body.toolId === "string") {
       const skipped = skipToolWait(body.turnId, body.toolId);
       return NextResponse.json({ ok: true, skipped });
@@ -248,7 +260,10 @@ export async function POST(request: NextRequest) {
         try {
           controller.enqueue(encoder.encode(sse(payload)));
         } catch {
-          closed = true;
+          // Enqueue failed (viewer gone) — run the FULL cleanup now,
+          // not just flip the flag: leaving the heartbeat interval
+          // running leaks one timer per dead viewer.
+          cleanup();
         }
       };
       const ping = () => {
@@ -256,7 +271,7 @@ export async function POST(request: NextRequest) {
         try {
           controller.enqueue(encoder.encode(`: ping ${Date.now()}\n\n`));
         } catch {
-          closed = true;
+          cleanup();
         }
       };
 

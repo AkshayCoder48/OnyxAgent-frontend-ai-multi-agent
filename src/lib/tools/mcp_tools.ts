@@ -306,7 +306,7 @@ function registerMetaTools(): void {
       required: ["server", "tool", "args"],
       additionalProperties: false,
     },
-    async (args): Promise<ToolResult> => {
+    async (args, ctx): Promise<ToolResult> => {
       const input = args as { server?: unknown; tool?: unknown; args?: unknown };
       const serverName = String(input.server ?? "").trim();
       const toolName = String(input.tool ?? "").trim();
@@ -351,6 +351,9 @@ function registerMetaTools(): void {
           entry.server,
           toolName,
           callArgs as Record<string, unknown>,
+          // Thread the turn's abort signal so user-Stop cancels the in-flight
+          // JSON-RPC POST instead of letting it run to its own deadline.
+          ctx.signal,
         );
         return {
           success: true,

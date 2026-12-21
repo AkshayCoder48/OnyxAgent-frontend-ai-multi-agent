@@ -28,10 +28,13 @@ registerTool(
     }
 
     try {
+      // The target URL travels ONLY in the (already-encoded) query param —
+      // a raw URL in a header throws "invalid header value" for any non
+      // Latin-1 character (IDN domains, unicode paths), and URLs don't
+      // belong in logs anyway.
       const res = await fetch(`/api/chat-proxy?url=${encodeURIComponent(url)}`, {
         method: "GET",
         headers: {
-          "x-target-url": url,
           "Content-Type": "application/json",
         },
         // BOUNDED FETCH (hang fix): the proxy GET lane is bounded server-side

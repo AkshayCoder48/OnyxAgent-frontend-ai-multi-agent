@@ -167,6 +167,7 @@ registerTool(
       let stdout = "";
       let stderr = "";
       let exitCode = 0;
+      const startedAt = Date.now();
 
       for await (const chunk of client.runCommandStream(command, { cwd, timeout: 120, envs })) {
         if (chunk.type === "stdout" && chunk.data) {
@@ -199,9 +200,18 @@ registerTool(
       // sandbox right here (own session + log file, fresh 24h window,
       // survives app close) and return the pointers. The agent stops
       // burning retries and polls the log instead.
+      //
+      // FALSE-POSITIVE GUARD (2026-12-21 bug-hunt): a command whose OWN
+      // output contains "timed out" (a health-check summarizing upstream
+      // failures, a benchmark harness) or that legitimately exits 124 for
+      // its own `timeout`-wrapper semantics used to be re-spawned — a
+      // non-idempotent command re-RUN as a detached job. Escalate ONLY
+      // when the elapsed time actually reached the foreground budget.
+      const elapsedMs = Date.now() - startedAt;
       const timedOut =
-        exitCode === 124 ||
-        /exceeding 'timeoutMs'|TimeoutError|command timed out|timed out/i.test(stderr);
+        elapsedMs >= 110_000 &&
+        (exitCode === 124 ||
+          /exceeding 'timeoutMs'|TimeoutError|command timed out|timed out/i.test(stderr));
       if (timedOut) {
         try {
           const res = await sbx.client.bgExec(command, { cwd });

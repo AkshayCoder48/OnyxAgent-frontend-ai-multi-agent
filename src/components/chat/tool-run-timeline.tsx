@@ -116,11 +116,16 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   const records = useMemo(() => {
     const seen = new Set<string>();
     const out: { toolCallId: string; toolCall: ToolCall }[] = [];
+    let anonIdx = 0;
     for (const c of calls) {
       if (!c || !c.name || c.name.startsWith("pending-")) continue;
-      if (!c.id || seen.has(c.id)) continue;
-      seen.add(c.id);
-      out.push({ toolCallId: c.id, toolCall: c });
+      // id-less calls stay VISIBLE (a per-index fallback key) — dropping
+      // them here hid steps the technical mode rendered, and the ids some
+      // gateways issue are NOT unique anyway (2026-12-21 bug-hunt).
+      const key = c.id ?? `anon-${anonIdx++}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ toolCallId: key, toolCall: c });
     }
     return out;
   }, [calls]);

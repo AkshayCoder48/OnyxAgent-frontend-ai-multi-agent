@@ -72,7 +72,9 @@ function proxyErrorResponse(e: unknown): NextResponse {
 function getTargetUrl(req: NextRequest): string | null {
   return (
     req.headers.get("x-sandbox-target-url") ??
-    req.headers.get("x-sandbox-target-url") ??
+    // Legacy header (doc-promised back-compat — was a copy-paste duplicate
+    // of the new name, so legacy bundles passed preflight then 400'd).
+    req.headers.get("x-hopx-target-url") ??
     null
   );
 }

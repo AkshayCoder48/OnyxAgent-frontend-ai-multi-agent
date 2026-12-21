@@ -19,6 +19,10 @@ import {
 import type { ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
 import { proxiedImageUrl } from "@/lib/media-proxy";
+import { safeHref } from "../tool-results";
+import {
+  useState as useReactState,
+} from "react";
 import {
   chipClass,
   ghostButtonClass,
@@ -296,10 +300,11 @@ function MediaChips({
 /** Download + open-in-new-tab icon buttons (the old image-generation
  *  pattern — ghostButtonClass anchors). */
 function MediaActions({ url, label }: { url: string; label: string }) {
+  const href = safeHref(url);
   return (
     <div className="flex shrink-0 items-center gap-0.5">
       <a
-        href={url}
+        href={href}
         download
         target="_blank"
         rel="noreferrer"
@@ -310,7 +315,7 @@ function MediaActions({ url, label }: { url: string; label: string }) {
         <Download className="h-3.5 w-3.5" />
       </a>
       <a
-        href={url}
+        href={href}
         target="_blank"
         rel="noreferrer"
         aria-label={`Open ${label} in a new tab`}
@@ -320,6 +325,84 @@ function MediaActions({ url, label }: { url: string; label: string }) {
         <ExternalLink className="h-3.5 w-3.5" />
       </a>
     </div>
+  );
+}
+
+/** Generated IMAGE with dead-host fallback (2026-12-21 bug-hunt):
+ *  provider URLs expire and hotlink blocks die — a failed load used to
+ *  show a torn-image icon forever. Same retry ladder as the search cards'
+ *  ProxyImage: proxied first, direct once, then an explicit "unavailable"
+ *  tile (never a fake success). */
+function GeneratedImage({
+  src,
+  alt,
+  className,
+}: {
+  src: string;
+  alt: string;
+  className?: string;
+}) {
+  const [currentSrc, setCurrentSrc] = useReactState(proxiedImageUrl(src) ?? src);
+  const [failed, setFailed] = useReactState(false);
+  if (failed) {
+    return (
+      <div
+        className={cn(
+          className,
+          "flex h-32 w-full items-center justify-center rounded-lg border border-border bg-muted/40 text-xs text-muted-foreground",
+        )}
+        title={src}
+      >
+        Preview unavailable — the provider link expired
+      </div>
+    );
+  }
+  return (
+    // eslint-disable-next-line @next/next/no-img-element -- provider/stored media URL, not a static asset
+    <img
+      src={currentSrc}
+      alt={alt}
+      className={className}
+      loading="lazy"
+      draggable={false}
+      onError={() => {
+        if (currentSrc !== src) setCurrentSrc(src); // retry the direct URL once
+        else setFailed(true);
+      }}
+    />
+  );
+}
+
+/** Generated VIDEO/AUDIO with dead-host fallback — same ladder minus the
+ *  media-proxy (that route is image-only by design; it would 415 video
+ *  bytes), so a dead/expired provider link degrades to an explicit note
+ *  instead of a black box with dead controls. */
+function GeneratedMedia({
+  src,
+  kind,
+  label,
+}: {
+  src: string;
+  kind: "video" | "audio";
+  label: string;
+}) {
+  const [failed, setFailed] = useReactState(false);
+  if (failed) {
+    return (
+      <div
+        className="flex h-24 w-full items-center justify-center rounded-lg border border-border bg-muted/40 px-3 text-xs text-muted-foreground"
+        title={src}
+      >
+        {label} unavailable — the provider link expired
+      </div>
+    );
+  }
+  return kind === "video" ? (
+    // eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated video streams ship no caption tracks; the prompt is exposed as the aria-label
+    <video src={src} controls playsInline preload="metadata" aria-label={label} onError={() => setFailed(true)} className="w-full rounded-xl border border-border bg-black" />
+  ) : (
+    // eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated audio ships no caption tracks
+    <audio src={src} controls preload="metadata" aria-label={label} onError={() => setFailed(true)} className="w-full max-w-sm" />
   );
 }
 
@@ -357,18 +440,15 @@ function ImageResult({ data }: { data: Rec }) {
           {urls.map((u, i) => (
             <a
               key={u.slice(0, 64) + i}
-              href={u}
+              href={safeHref(u)}
               target="_blank"
               rel="noreferrer"
               className="block overflow-hidden rounded-lg border border-border"
             >
-              {/* eslint-disable-next-line @next/next/no-img-element -- provider/stored media URLs, not static assets */}
-              <img
-                src={proxiedImageUrl(u) ?? u}
+              <GeneratedImage
+                src={u}
                 alt={prompt ? `${prompt} (variation ${i + 1})` : `Generated image ${i + 1}`}
                 className="h-auto w-full select-none"
-                loading="lazy"
-                draggable={false}
               />
             </a>
           ))}
@@ -376,14 +456,7 @@ function ImageResult({ data }: { data: Rec }) {
       ) : (
         // SHINE BORDER — generated media preview (Magic UI PRD §7/§11).
         <div className="relative w-full max-w-sm">
-              {/* eslint-disable-next-line @next/next/no-img-element -- provider/stored media URL, not a static asset */}
-          <img
-            src={proxiedImageUrl(urls[0]) ?? urls[0]!}
-            alt={prompt ?? "Generated image"}
-            className="h-auto w-full rounded-xl border border-border select-none"
-            loading="lazy"
-            draggable={false}
-          />
+          <GeneratedImage src={urls[0]!} alt={prompt ?? "Generated image"} className="h-auto w-full rounded-xl border border-border select-none" />
         </div>
       )}
       <figcaption className="flex items-start justify-between gap-2">
@@ -412,15 +485,7 @@ function VideoResult({ data }: { data: Rec }) {
       {urls.map((u, i) => (
         // SHINE BORDER — generated media preview (Magic UI PRD §7/§11).
         <div key={u.slice(0, 64) + i} className="relative w-full">
-              {/* eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated video streams ship no caption tracks; the prompt is exposed as the aria-label */}
-          <video
-            src={u}
-            controls
-            playsInline
-            preload="metadata"
-            className="w-full rounded-xl border border-border bg-black"
-            aria-label={prompt ? `Generated video: ${prompt}` : "Generated video"}
-          />
+          <GeneratedMedia src={u} kind="video" label={prompt ? `Generated video: ${prompt}` : "Generated video"} />
         </div>
       ))}
       <div className="flex items-start justify-between gap-2">
@@ -447,8 +512,7 @@ function AudioResult({ data }: { data: Rec }) {
   return (
     <div className="step-card-in w-full max-w-sm space-y-2 py-1">
       {urls.map((u, i) => (
-        // eslint-disable-next-line jsx-a11y/media-has-caption -- provider-generated audio ships no caption tracks
-        <audio key={u.slice(0, 64) + i} src={u} controls preload="metadata" className="w-full max-w-sm" />
+        <GeneratedMedia key={u.slice(0, 64) + i} src={u} kind="audio" label={prompt ? `Generated audio: ${prompt}` : "Generated audio"} />
       ))}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1 space-y-1">
@@ -919,7 +983,7 @@ function JobRow({ job }: { job: JobInfo }) {
       </div>
       {job.url ? (
         <a
-          href={job.url}
+          href={safeHref(job.url)}
           target="_blank"
           rel="noreferrer"
           aria-label="Open the generated media"

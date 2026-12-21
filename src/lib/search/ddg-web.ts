@@ -150,14 +150,32 @@ export function parseDDGWebHtml(html: string, limit: number): DDGWebResult[] {
     if (results.length >= limit) break;
   }
 
-  // Second pass: attach snippets. DDG renders snippets as their own anchors
-  // (class result__snippet) in the same order as result links; pair them by
-  // the nearest preceding result URL when possible, else by order.
-  const snippets = html.match(/<a[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>[\s\S]*?<\/a>/gi) || [];
-  snippets.slice(0, results.length).forEach((snip, i) => {
-    const text = decodeEntities(snip.replace(/<[^>]+>/g, " "));
-    if (text && results[i]) results[i].description = text;
-  });
+  // Second pass: attach snippets. DDG interleaves ad/omitted rows, so a
+  // snippet is paired with the result whose URL anchor is the nearest
+  // PRECEDING result link — plain ordinal pairing attached the wrong
+  // description to a result whenever DDG inserted a non-result anchor
+  // (2026-12-21 bug-hunt).
+  const snippetMatches =
+    html.match(
+      /<a[^>]*class="[^"]*\b(?:result__a|result__snippet)\b[^"]*"[^>]*>[\s\S]*?<\/a>/gi,
+    ) || [];
+  let cursor = 0;
+  for (const raw of snippetMatches) {
+    const isSnippet = /\bresult__snippet\b/.test(raw);
+    const href = attrOf(raw, "href");
+    if (!isSnippet) {
+      // A result anchor — advance the cursor to its position so the next
+      // snippet attaches to it (or a later one).
+      const url = href ? unwrapDDGUrl(href) : "";
+      const idx = url ? results.findIndex((r) => r.url === url) : -1;
+      if (idx !== -1) cursor = idx;
+      continue;
+    }
+    const text = decodeEntities(raw.replace(/<[^>]+>/g, " "));
+    const target = results[cursor];
+    if (text && target) target.description = text;
+    cursor = Math.min(cursor + 1, results.length - 1);
+  }
 
   return results;
 }
@@ -215,6 +233,10 @@ export async function searchDDGWeb(
   opts?: DDGEgressOptions,
 ): Promise<DDGWebResult[]> {
   const body = new URLSearchParams({ q: query, kl: "wt-wt", kp: ddgSafeSearchParam(opts?.safeSearch) }); // wt-wt = no region bias; kp = safe-search flag (per-call override, else env default — see ddg-egress.ts)
+  // AbortSignal.timeout (mirroring the images/videos engines) so the LOSING
+  // fetch is actually cancelled — the old Promise.race left the timed-out
+  // request running in the background, wasting the connection + egress
+  // (2026-12-21 bug-hunt).
   const res = await Promise.race([
     fetch("https://html.duckduckgo.com/html/", {
       method: "POST",
@@ -224,6 +246,7 @@ export async function searchDDGWeb(
         Accept: "text/html",
       },
       body: body.toString(),
+      signal: AbortSignal.timeout(DDG_TIMEOUT_MS),
     }),
     ddgTimeout(),
   ]);

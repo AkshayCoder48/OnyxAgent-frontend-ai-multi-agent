@@ -257,12 +257,16 @@ if (typeof setInterval === "function") {
 }
 
 export function clientIp(req: Request): string {
+  // LAST x-forwarded-for entry only — the FIRST entry is client-controlled
+  // (a forger rotating `X-Forwarded-For: <random>` would get a fresh rate
+  // bucket per request and bypass every limit). Mirrors rate-limit.ts.
   const h = new Headers(req.headers);
-  return (
-    h.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    h.get("x-real-ip") ||
-    "local"
-  );
+  const xff = h.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1]!;
+  }
+  return h.get("x-real-ip")?.trim() || "local";
 }
 
 // ---------------------------------------------------------------------------

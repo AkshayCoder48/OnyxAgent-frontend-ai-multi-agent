@@ -104,7 +104,15 @@ function textOf(html: string): string {
     .slice(0, TEXT_CAP);
 }
 
-export async function GET(req: NextRequest): Promise<NextResponse> {
+export async function GET(req: NextRequest): Promise<NextResponse | Response> {
+  // Per-IP rate limit (2026-12-21 bug-hunt): this lane performs a guarded
+  // server-side fetch + text extraction per call — unthrottled it is a free
+  // relay for anonymous traffic.
+  {
+    const { checkRateLimit, clientIpFrom, tooManyRequests } = await import("@/lib/rate-limit");
+    const rl = checkRateLimit(`frame-check:${clientIpFrom(req)}`, 20, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
   const raw = req.nextUrl.searchParams.get("url");
   if (!raw) {
     return NextResponse.json(
@@ -148,7 +156,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
     const contentType = res.headers.get("content-type") ?? "";
     const xfo = res.headers.get("x-frame-options");
-    const csp = res.headers.get("content-security-policy") ?? res.headers.get("content-security-policy-report-only");
+    // ENFORCING CSP only (2026-12-21 bug-hunt): report-only headers are
+    // advisory — treating them as enforcing falsely flags sites as
+    // "not frameable" when they actually render fine.
+    const csp = res.headers.get("content-security-policy");
 
     let frameable = true;
     let reason: string | undefined;

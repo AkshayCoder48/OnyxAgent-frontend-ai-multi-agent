@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { ExternalLink, Globe, ShieldAlert } from "lucide-react";
 import type { ToolCall } from "@/types";
+import { safeHref } from "../tool-results";
 
 /**
  * WebPageResult — the web_fetch / fetch_url tool-call result (PRD §6):
@@ -75,7 +76,7 @@ export function WebPageResult({ toolCall }: { toolCall: ToolCall }) {
         </span>
         {url ? (
           <a
-            href={url}
+            href={safeHref(url)}
             target="_blank"
             rel="noopener noreferrer"
             className="text-muted-foreground hover:text-foreground inline-flex min-w-0 items-center gap-1 truncate font-mono text-[10px] transition-colors"

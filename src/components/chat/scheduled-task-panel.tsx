@@ -111,9 +111,17 @@ export function ScheduledTaskPanel() {
   }, [task]);
 
   // ── Load + poll the task for THIS conversation ────────────────────────
+  // (2026-12-21 bug-hunt) REQUEST TICKET: switching from a task chat to a
+  // normal chat reset the state and fired refresh for the NEW conversation,
+  // but the OLDER refresh could resolve LAST and paint the old task's
+  // header + Run/Pause/Delete controls over the wrong chat. Every state
+  // write is now gated on the conversation still being current.
+  const refreshReqIdRef = useRef(0);
   const refresh = useCallback(async () => {
     if (!userId || !conversationId) return;
+    const reqId = ++refreshReqIdRef.current;
     const view = await scheduleService.taskForConversation(userId, conversationId);
+    if (reqId !== refreshReqIdRef.current) return; // superseded — drop
     setTask(view);
     if (!view) return;
     // The running-occurrence strip: the queue's running row for this task
@@ -122,6 +130,7 @@ export function ScheduledTaskPanel() {
       const client = await (await import("@/lib/scheduler/schedule-service")).schedulerClient(userId);
       if (client) {
         const queue = await client.schedQueue();
+        if (reqId !== refreshReqIdRef.current) return; // superseded — drop
         const running = (queue.rows ?? []).find(
           (r) => r.task_id === view.id && r.state === "running",
         ) as { exec_id?: string } | undefined;

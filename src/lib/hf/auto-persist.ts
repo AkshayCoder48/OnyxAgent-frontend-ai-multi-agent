@@ -81,6 +81,24 @@ export interface FinalizeCheckpointOptions {
   reason?: string;
 }
 
+/** SHARED PUSH GATE (2026-12-21 bug-hunt): every workspace snapshot push
+ *  (lifecycle auto-persist AND the AI's explicit push_workspace call) is
+ *  serialized through this queue. Concurrent pushes both read the same
+ *  checkpoints.json / pointer.json, compute snapshots from the
+ *  pre-first-commit state, and the second commit resurrects rows the first
+ *  recorded (or drops the interleaved snapshot) while both flip the active
+ *  pointer — last writer wins and the loser's blobs look unreferenced to
+ *  GC. The workspace *lock* is display-only; THIS is the enforcement. */
+let pushGateTail: Promise<unknown> = Promise.resolve();
+export function withPushGate<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pushGateTail.then(fn, fn);
+  pushGateTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 /**
  * Fire-and-forget safe: always resolves (never rejects). Returns the push
  * result, or null when there was nothing to do (not configured / clean).
@@ -91,7 +109,7 @@ export async function finalizeWorkspaceCheckpoint(
   // Single-flight: concurrent triggers (Stop + finishExecution firing in
   // the same tick) share ONE push instead of racing.
   if (inflight) return inflight;
-  const run = doFinalize(opts).finally(() => {
+  const run = withPushGate(() => doFinalize(opts)).finally(() => {
     inflight = null;
   });
   inflight = run;

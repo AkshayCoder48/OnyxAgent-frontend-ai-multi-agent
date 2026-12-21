@@ -157,7 +157,7 @@ function RAGSourceGroup({
                 </div>
                 <div className="mt-0.5 flex shrink-0 items-center gap-1.5">
                   <span className="text-foreground/55 font-mono text-[10px] tabular-nums">
-                    {parseFloat(chunk.score).toFixed(2)}
+                    {(() => { const sc = parseFloat(chunk.score); return Number.isFinite(sc) ? sc.toFixed(2) : "–"; })()}
                   </span>
                   <ScoreDot score={parseFloat(chunk.score) || 0} />
                   <ChevronDown

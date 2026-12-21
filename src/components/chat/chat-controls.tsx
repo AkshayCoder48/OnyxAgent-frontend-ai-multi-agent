@@ -14,6 +14,7 @@ import { useToolDisplayStore, type ToolDisplayMode } from "@/stores/tool-display
 import { useExperimentalStore } from "@/stores/experimental-store";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useProviders } from "@/hooks/use-data";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import {
   AUTO_ROUTER_LABEL,
   AUTO_ROUTER_MODEL_VALUE,
@@ -488,6 +489,7 @@ function ModelPanel({
   onPickBuiltin: (m: { value: string; label: string }) => void;
   onPickProviderModel: (p: CustomProvider, modelId: string) => void;
 }) {
+  const locale = useAppLocale();
   const [customModelId, setCustomModelId] = useState("");
   const [customProviderId, setCustomProviderId] = useState("");
   const [search, setSearch] = useState("");
@@ -610,7 +612,7 @@ function ModelPanel({
       {models.length === 0 && providers.length === 0 && (
         <p className="text-foreground/55 text-xs">
           No models available. Add an AI provider in{" "}
-          <Link href="/settings/config" className="underline">Settings → Config</Link>.
+          <Link href={`/${locale}/settings/config`} className="underline">Settings → Config</Link>.
         </p>
       )}
 

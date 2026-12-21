@@ -225,6 +225,13 @@ export class E2BClient {
     return sandboxIdStorageKey(this.apiKey, this.conversationId, this.mode);
   }
 
+  /** Read-only view of the CURRENT sandbox id (null before the first
+   *  successful operation). Callers use it to detect rotation/replacement —
+   * e.g. the uploads mirror re-stages files when it changes. */
+  get currentSandboxId(): string | null {
+    return this.sandboxId;
+  }
+
   /** Make a call to the server-side sandbox API. Auto-recovers from dead
    *  sandboxes by restarting (with OPFS backup restore) on "probably not
    *  running" errors. Rate-limited (HTTP 429 / 529) calls back off —
@@ -250,7 +257,27 @@ export class E2BClient {
       try {
         return (await inFlight) as T;
       } catch {
-        // The shared attempt failed — fall through and try again below.
+        // The shared attempt failed. For MUTATING actions a blind re-issue
+        // would re-run the side effect (a lost bg_exec response would spawn
+        // the background job a SECOND time — double installs, double API
+        // calls). The tool-retry ladder owns retry policy; here the failure
+        // is propagated instead (2026-12-21 bug-hunt).
+        const mutating =
+          action === "exec" ||
+          action === "exec_stream" ||
+          action === "run_python" ||
+          action === "run_python_stream" ||
+          action.startsWith("write") ||
+          action.startsWith("batch_write") ||
+          action === "delete_file" ||
+          action === "delete_files" ||
+          action === "move_files" ||
+          action === "mkdir" ||
+          action === "bg_exec" ||
+          action === "push" ||
+          action.startsWith("exec_");
+        if (mutating) throw new Error("A shared sandbox request failed; re-issuing a mutating action would duplicate its side effects.");
+        // Read-only action — fall through and retry below.
       }
     }
 
@@ -835,25 +862,51 @@ export class E2BClient {
     action: string,
     args: Record<string, unknown>,
   ): AsyncIterable<StreamMessage> {
-    const res = await fetch(API_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify({
-        apiKey: this.apiKey,
-        action,
-        args,
-        conversationId: this.conversationId,
-        sandboxMode: this.mode,
-        sandboxId: this.sandboxId,
-        // BYOK workspace persistence — see callUncached.
-        ...(await getBackupCreds()),
-      }),
-    });
+    // HARD BUDGET (2026-12-21 bug-hunt): the "stalled connection hangs the
+    // first tool call forever" fix (2026-11-28) covered callUncached but
+    // NOT this SSE lane — a proxy/function that accepts the POST then
+    // never sends a byte parked run_python / run_terminal (and with them
+    // the whole agent turn — tools run under Promise.all) forever; the
+    // `timeout` argument sent to the sandbox never bounded the TRANSPORT.
+    // Budget = the requested command timeout + 30s transport overhead, so
+    // a legitimately silent long command (sleep 100) is NOT punished — only
+    // a stream outliving its own command window is cut.
+    const requestedTimeout =
+      typeof args.timeout === "number" && Number.isFinite(args.timeout) && args.timeout > 0
+        ? args.timeout
+        : 120;
+    const controller = new AbortController();
+    const budgetTimer = setTimeout(() => controller.abort(), requestedTimeout * 1000 + 30_000);
+    let res: Response;
+    try {
+      res = await fetch(API_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
+          apiKey: this.apiKey,
+          action,
+          args,
+          conversationId: this.conversationId,
+          sandboxMode: this.mode,
+          sandboxId: this.sandboxId,
+          // BYOK workspace persistence — see callUncached.
+          ...(await getBackupCreds()),
+        }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      clearTimeout(budgetTimer);
+      const errMsg = e instanceof Error ? e.message : String(e);
+      yield { type: "stderr", data: `Sandbox stream connection failed: ${errMsg}` };
+      yield { type: "result", exit_code: -1 };
+      return;
+    }
 
     if (!res.ok || !res.body) {
+      clearTimeout(budgetTimer);
       const data = await res.json().catch(() => ({}));
       const errMsg = (data as { error?: string })?.error ?? `HTTP ${res.status}`;
       yield { type: "stderr", data: errMsg };
@@ -935,7 +988,19 @@ export class E2BClient {
           }
         }
       }
+    } catch (streamErr) {
+      // Budget exceeded / transport cut mid-stream: surface it as a normal
+      // tool error instead of an unhandled generator rejection (the tools'
+      // for-await ends cleanly with a result event).
+      const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+      yield { type: "stderr", data: `Sandbox stream ended: ${errMsg}` };
+      yield { type: "result", exit_code: -1 };
+      return;
     } finally {
+      clearTimeout(budgetTimer);
+      // Force-close the socket (the server lane keeps the PTY command
+      // running only to its own clamped timeout; our side is done).
+      controller.abort();
       reader.releaseLock();
     }
     // The stream ended WITHOUT a result event — the serverless function was

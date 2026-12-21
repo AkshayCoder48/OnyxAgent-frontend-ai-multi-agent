@@ -6,6 +6,7 @@ import { ExternalLink, MonitorPlay } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ROUTES } from "@/lib/constants";
 import { useCodePanelStore } from "@/stores/code-panel-store";
+import { safeHref } from "../tool-results";
 import { cn } from "@/lib/utils";
 
 /** OnyxCode preview result payload (see src/lib/tools/code_preview.ts). */
@@ -97,7 +98,7 @@ export function PreviewResult({ data }: { data: PreviewPayload }) {
         </div>
         {s.url && (
           <a
-            href={s.url}
+            href={safeHref(s.url)}
             target="_blank"
             rel="noopener noreferrer"
             className="text-primary hover:bg-primary/5 block truncate rounded-lg px-2 py-1.5 font-mono text-xs underline-offset-2 hover:underline"
@@ -146,7 +147,7 @@ export function PreviewResult({ data }: { data: PreviewPayload }) {
       </div>
       {data.url && (
         <a
-          href={data.url}
+          href={safeHref(data.url)}
           target="_blank"
           rel="noopener noreferrer"
           className="text-primary hover:bg-primary/5 block truncate rounded-lg px-2 py-1.5 font-mono text-xs underline-offset-2 hover:underline"

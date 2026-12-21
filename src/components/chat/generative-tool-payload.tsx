@@ -345,6 +345,7 @@ export function parseImagePreviewSpec(toolCall: ToolCall): ImagePreviewSpec | nu
 /** Image preview — an inline image from a URL or base64 data URI
  *  (`preview_image`). Renders the already-parsed spec. */
 export function ImagePreviewResult({ spec }: { spec: ImagePreviewSpec }) {
+  const [failed, setFailed] = React.useState(false);
   if (spec.error) {
     return <p className="text-destructive text-xs py-2">{spec.error}</p>;
   }
@@ -353,21 +354,21 @@ export function ImagePreviewResult({ spec }: { spec: ImagePreviewSpec }) {
   }
   return (
     <div className="py-2 space-y-2">
-      {/* eslint-disable-next-line @next/next/no-img-element, jsx-a11y/no-noninteractive-element-interactions -- raw <img> for sandbox-generated data URLs; onError is a load-failure handler, not an interaction */}
-      <img
-        src={proxiedImageUrl(spec.url) ?? spec.url}
-        alt={spec.alt ?? "AI-generated image preview"}
-        className="max-w-full rounded-xl border border-border animate-fade-scale"
-        style={{ maxHeight: "500px" }}
-        loading="lazy"
-        onError={(e) => {
-          (e.target as HTMLImageElement).style.display = "none";
-          const parent = (e.target as HTMLImageElement).parentElement;
-          if (parent) {
-            parent.innerHTML = '<p class="text-destructive text-xs py-2">Failed to load image. The URL may be invalid or blocked by CORS.</p>';
-          }
-        }}
-      />
+      {failed ? (
+        <p className="text-destructive text-xs py-2">
+          Failed to load image. The URL may be invalid or blocked by CORS.
+        </p>
+      ) : (
+        /* eslint-disable-next-line @next/next/no-img-element, jsx-a11y/no-noninteractive-element-interactions -- raw <img> for sandbox-generated data URLs; onError is a load-failure handler, not an interaction */
+        <img
+          src={proxiedImageUrl(spec.url) ?? spec.url}
+          alt={spec.alt ?? "AI-generated image preview"}
+          className="max-w-full rounded-xl border border-border animate-fade-scale"
+          style={{ maxHeight: "500px" }}
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
+      )}
       {spec.alt && (
         <p className="text-muted-foreground text-xs text-center">{spec.alt}</p>
       )}

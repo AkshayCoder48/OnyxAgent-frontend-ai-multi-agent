@@ -23,6 +23,7 @@ import {
   KvGrid,
   LinkPreviewCard,
   kvItemsFromListChildren,
+  mapNonFencedSpans,
   parseCardTitle,
   preprocessDisplayMath,
   preprocessStandaloneLinks,
@@ -141,11 +142,26 @@ function HtmlDetailsBlock({ summary, children }: { summary: string; children: Re
  * Citations" recipe) with a hover tooltip naming the source.
  *
  * Only replaces [N] that is NOT followed by `(` (already a link) or `:` (link
- * reference definition). Code spans/blocks are left as-is because the regex
- * doesn't enter them — in practice agent responses never cite inside code.
+ * reference definition).
+ *
+ * FENCE + INLINE-CODE AWARE (2026-12-21 bug-hunt): this used to run as a
+ * plain String.replace over the ENTIRE document — `items[0]` or
+ * `matrix[10]` inside (fenced OR inline) code rendered literally as
+ * `items[[0]](#cite-0)`, silently corrupting code answers and whatever the
+ * Copy button then put on the clipboard. Now it rides the shared
+ * mapNonFencedSpans rail AND skips inline `…` code spans.
  */
 function preprocessCitations(content: string): string {
-  return content.replace(/\[(\d{1,3})\](?![\(:])/g, (_, n) => `[[${n}]](#cite-${n})`);
+  return mapNonFencedSpans(content, (span) => {
+    // Protect inline code spans, transform only the prose between them.
+    const kept: string[] = [];
+    const masked = span.replace(/(`+)([\s\S]*?)\1/g, (m) => {
+      kept.push(m);
+      return `\u0000CITEKEEP${kept.length - 1}\u0000`;
+    });
+    const transformed = masked.replace(/\[(\d{1,3})\](?![\(:])/g, (_, n) => `[[${n}]](#cite-${n})`);
+    return transformed.replace(/\u0000CITEKEEP(\d+)\u0000/g, (_, i) => kept[Number(i)] ?? "");
+  });
 }
 
 // ── STREAMING TEXT — WORD-FADE CASCADE ──────────────────────────────────────

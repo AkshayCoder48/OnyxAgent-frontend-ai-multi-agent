@@ -72,9 +72,12 @@ type DateGroup = (typeof GROUP_ORDER)[number];
 function groupKeyFor(iso: string): DateGroup {
   const d = new Date(iso);
   const now = new Date();
-  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
-  const dayMs = 24 * 60 * 60 * 1000;
-  const diffDays = Math.floor((startOfDay(now).getTime() - startOfDay(d).getTime()) / dayMs);
+  // (2026-12-21 bug-hunt) CALENDAR-DAY comparison, not millisecond division:
+  // a DST transition makes the day 23h/25h long, so Math.floor(23/24)=0
+  // filed yesterday's chats under "Today" (Poland observes DST).
+  const dayNumber = (x: Date) =>
+    Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) / 86_400_000;
+  const diffDays = dayNumber(now) - dayNumber(d);
   if (diffDays <= 0) return "Today";
   if (diffDays === 1) return "Yesterday";
   if (diffDays <= 7) return "This week";

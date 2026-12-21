@@ -151,16 +151,26 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
     const source: PushSource = "ai_tool";
     let result: HfPushResult;
     try {
-      result = await pushWorkspaceSnapshot({
-        e2b: sbx.client,
-        hf: creds.hf.hf,
-        source,
-        sessionId: ctx.conversationId,
-        reason: (args.reason as string | undefined)?.trim().slice(0, 200),
-        onStage: stageToOutput(ctx),
-        signal: ctx.signal,
-        force: args.force === true,
-      });
+      // SHARED PUSH GATE (2026-12-21 bug-hunt): serialized against the
+      // lifecycle auto-persist — the two pushes read the same
+      // checkpoints.json / pointer.json and a concurrent commit resurrects
+      // or drops rows (see withPushGate in auto-persist.ts).
+      const { withPushGate } = await import("@/lib/hf/auto-persist");
+      // Hoisted for closure narrowing (creds.hf was null-checked above; TS
+      // can't carry that into the callback).
+      const hfClient = creds.hf.hf;
+      result = await withPushGate(() =>
+        pushWorkspaceSnapshot({
+          e2b: sbx.client,
+          hf: hfClient,
+          source,
+          sessionId: ctx.conversationId,
+          reason: (args.reason as string | undefined)?.trim().slice(0, 200),
+          onStage: stageToOutput(ctx),
+          signal: ctx.signal,
+          force: args.force === true,
+        }),
+      );
     } catch (e) {
       result = { ...EMPTY_PUSH, errors: [{ code: "KV_WRITE_FAILED", message: e instanceof Error ? e.message : "push failed" }] };
     }

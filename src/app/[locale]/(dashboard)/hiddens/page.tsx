@@ -60,7 +60,6 @@ export default function HiddenChatsPage() {
   const [hidePickerOpen, setHidePickerOpen] = useState(false);
   const [hideQuery, setHideQuery] = useState("");
   const [hidingId, setHidingId] = useState<string | null>(null);
-  const isTemporaryMode = useConversationStore((s) => s.isTemporaryMode);
 
   useEffect(() => {
     fetchConversations();
@@ -83,8 +82,12 @@ export default function HiddenChatsPage() {
    *  search — the candidates that can be moved INTO the hidden list. */
   const hideable = useMemo(() => {
     const q = hideQuery.trim().toLowerCase();
+    // (2026-12-21 bug-hunt) Archived chats and project chats don't belong
+    // here: hiding an archived chat makes it unreachable in both lists,
+    // and hiding a project chat silently removes it from the project
+    // drawer with no indication where it went.
     return conversations
-      .filter((c) => !c.is_hidden && !c.is_temporary)
+      .filter((c) => !c.is_hidden && !c.is_temporary && !c.is_archived && !c.project_id)
       .filter((c) => (q ? (c.title ?? "").toLowerCase().includes(q) : true))
       .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
   }, [conversations, hideQuery]);
@@ -130,7 +133,6 @@ export default function HiddenChatsPage() {
               setHideQuery("");
               setHidePickerOpen(true);
             }}
-            disabled={isTemporaryMode}
             className="h-8 shrink-0 gap-1.5 rounded-lg px-2.5 text-xs"
             title="Hide a chat — move it from your regular list into Hidden Chats"
           >
@@ -236,7 +238,6 @@ export default function HiddenChatsPage() {
                       variant="ghost"
                       size="sm"
                       onClick={() => unhideConversation(conversation.id)}
-                      disabled={isTemporaryMode}
                       className="text-foreground/80 hover:text-foreground h-8 gap-1.5 rounded-lg px-2.5 text-xs"
                       title="Unhide chat"
                       aria-label={`Unhide ${title}`}

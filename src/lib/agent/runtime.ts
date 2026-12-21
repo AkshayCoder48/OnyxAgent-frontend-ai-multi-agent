@@ -3165,7 +3165,22 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           },
           timestamp: nowISO(),
         });
-        await new Promise((r) => setTimeout(r, delayMs));
+        // ABORT-AWARE SLEEP (2026-12-21 bug-hunt): the rate-limit ladder
+        // below wakes on user Stop; the transient ladder used a plain
+        // setTimeout — a Stop during a 60s backoff left a dead-looking
+        // "Thinking" UI for up to a minute.
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) return resolve();
+          const timer = setTimeout(resolve, delayMs);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
         round -= 1; // don't consume a round on retry
         continue; // retry the same round
       }
@@ -3883,10 +3898,18 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         // still receives a result through the normal protocol); a
         // cancelled/timed_out id may revive when its task resumes.
         if (executedToolCallIds.has(tc.id)) {
-          logWarn("agent", `Tool call ${tc.name} (${tc.id}) already executed this turn — skipping duplicate`, {
+          // ID RE-ISSUED within the same turn (id-reusing gateways re-issue
+          // "call_0_0" in later rounds). This used to early-return WITHOUT
+          // a tool result message — the replayed assistant message kept its
+          // tool_calls entry, so the NEXT request violated the OpenAI
+          // protocol (tool_calls without a matching tool message →
+          // provider 400, then the strict-gateway ladder stripped tools).
+          // The registry claim below now decides: a completed record →
+          // replayed result; a running record → wait + surface; a
+          // cancelled record → revive and actually execute.
+          logWarn("agent", `Tool call ${tc.name} (${tc.id}) re-issued this turn — registry decides replay vs re-execute`, {
             context: { tool: tc.name, tool_call_id: tc.id },
           });
-          return;
         }
         executedToolCallIds.add(tc.id);
         // Corrected (de-hallucinated) args, resolved BEFORE the claim so
@@ -4136,6 +4159,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
                   "The user chose to continue while this tool runs in the background. " +
                   "Proceed with other work now — the tool's real result will replace this " +
                   "placeholder in the conversation as soon as it completes.",
+                // Marks this envelope as a UI placeholder — the REGISTRY must
+                // NOT be settled with it (a replayed claim would otherwise
+                // receive the placeholder as the authoritative result; if the
+                // tab closes before the real handler lands, "completed with a
+                // placeholder" would be permanent).
+                __backgroundPlaceholder: true,
               },
               status: "completed",
             };
@@ -4232,11 +4261,20 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         // (dispatch alone never does, §9). The recorded result also serves
         // §12.4: if result delivery to the model fails later, the replay
         // path re-sends it instead of re-executing the tool.
-        executionRegistry.settleExecution(
-          tc.id,
-          status === "error" ? "failed" : "completed",
-          result,
-        );
+        // EXCEPTION: the skip-wait PLACEHOLDER never settles the registry —
+        // the late handler below settles with the REAL result; if the tab
+        // dies before it lands, the end-of-turn cancelInFlight settles the
+        // record honestly as cancelled instead of freezing the placeholder
+        // as the authoritative "completed" result.
+        const isBackgroundPlaceholder =
+          !!(result && typeof result === "object" && (result as Record<string, unknown>).__backgroundPlaceholder === true);
+        if (!isBackgroundPlaceholder) {
+          executionRegistry.settleExecution(
+            tc.id,
+            status === "error" ? "failed" : "completed",
+            result,
+          );
+        }
 
         // APPROVAL OUTCOME (PRD §13.6 — record the outcome): when this call
         // passed the gate via an APPROVAL, mark the approval row

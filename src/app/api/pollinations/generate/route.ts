@@ -339,9 +339,17 @@ function buildTextBody(p: Params): Record<string, unknown> | { error: string } {
     messages = rawMessages.slice(0, 200).map((m) => {
       if (m && typeof m === "object") {
         const r = m as Record<string, unknown>;
-        return { role: r.role === "assistant" ? "assistant" : r.role === "system" ? "system" : "user", content: typeof r.content === "string" ? r.content.slice(0, MAX_PROMPT) : String(r.content ?? "").slice(0, MAX_PROMPT) };
+        // Non-string content (vision arrays etc.) must not be coerced with
+        // String() — that would send "[object Object]" upstream.
+        const content =
+          typeof r.content === "string"
+            ? r.content.slice(0, MAX_PROMPT)
+            : Array.isArray(r.content)
+              ? r.content.filter((part) => typeof part === "string").join("\n").slice(0, MAX_PROMPT)
+              : "";
+        return { role: r.role === "assistant" ? "assistant" : r.role === "system" ? "system" : "user", content };
       }
-      return { role: "user", content: String(m ?? "").slice(0, MAX_PROMPT) };
+      return { role: "user", content: typeof m === "string" ? m.slice(0, MAX_PROMPT) : String(m ?? "").slice(0, 40) };
     });
   } else {
     const prompt = str(p, "prompt", MAX_PROMPT);
@@ -355,7 +363,10 @@ function buildTextBody(p: Params): Record<string, unknown> | { error: string } {
   if (typeof temperature === "number" && Number.isFinite(temperature)) body.temperature = Math.min(2, Math.max(0, temperature));
   const maxTokens = int(p, "max_tokens", 1, 1_000_000);
   if (maxTokens) body.max_tokens = maxTokens;
-  if (p.stream === true) body.stream = true;
+  // Streaming is NOT supported by this JSON-lane proxy (the response would
+  // be SSE, but proxyJson parses res.json() → guaranteed 502). Reject it
+  // with a clear 400 instead of a broken upstream round-trip.
+  if (p.stream === true) return { error: "stream:true is not supported on this endpoint" };
   return body;
 }
 

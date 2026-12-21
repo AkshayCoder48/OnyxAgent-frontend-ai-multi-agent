@@ -143,6 +143,13 @@ export interface UseMessageVirtualizerResult {
 
 export interface UseMessageVirtualizerOptions {
   overscan?: number;
+  /** Stable conversation identity (conversation id). The open-at-bottom
+   *  landing keys on it — keying on the first message id meant every
+   *  UPWARD BACKFILL ("Load earlier messages") re-triggered the landing
+   * and yanked the user from the old rows they asked for down to the
+   * newest message (2026-12-21 bug-hunt). Falls back to the old behavior
+   *  (first-message id) when omitted. */
+  conversationKey?: string;
 }
 
 /**
@@ -156,6 +163,7 @@ export function useMessageVirtualizer(
   opts: UseMessageVirtualizerOptions = {},
 ): UseMessageVirtualizerResult {
   const overscan = opts.overscan ?? 3;
+  const conversationKey = opts.conversationKey;
 
   // ── Inputs to the derived window ─────────────────────────────────────
   // ONE state object, updated ONLY by the scroll listener / observers.
@@ -284,8 +292,11 @@ export function useMessageVirtualizer(
   // window opens on the newest messages (the app's landing behavior).
   const openedForRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    const firstId = messagesRef.current[0]?.id;
-    if (n === 0 || !firstId || openedForRef.current === firstId) return;
+    // CONVERSATION-KEYED landing: backfilling older rows changes
+    // messages[0] — keying on it made "Load earlier messages" force a
+    // jump back to the bottom (2026-12-21 bug-hunt).
+    const landingKey = conversationKey ?? messagesRef.current[0]?.id ?? null;
+    if (n === 0 || !landingKey || openedForRef.current === landingKey) return;
     const parent = scrollParentRef.current ?? (listRef.current ? findScrollParentNow(listRef.current) : null);
     if (!parent) return;
     const total = prefix[prefix.length - 1] ?? 0;
@@ -293,8 +304,8 @@ export function useMessageVirtualizer(
       parent.scrollTop = Math.max(0, total - parent.clientHeight);
     }
     setLayout({ top: parent.scrollTop, viewport: parent.clientHeight });
-    openedForRef.current = firstId;
-  }, [n, prefix, listRef]);
+    openedForRef.current = landingKey;
+  }, [n, prefix, listRef, conversationKey]);
 
   // ── Streaming follow: new rows arrive at the bottom while pinned ────
   // The scroll controller drives the viewport; we only need the DERIVED
@@ -389,8 +400,15 @@ export function useMessageVirtualizer(
   // derive from the END so the newest row is always in the window (the
   // follow controller will land the scroll there next frame anyway).
   const pinToBottom = atBottomRef.current && n > 0 && layout.viewport > 0;
+  const bottomTop = Math.max(0, (prefix[n] ?? 0) - layout.viewport);
   const effectiveTop = pinToBottom
-    ? Math.max(0, (prefix[n] ?? 0) - layout.viewport)
+    ? // CLAMPED to the user's REAL scroll position (2026-12-21 bug-hunt):
+      // the at-bottom band is 480px, so while the user read within it
+      // during a stream the unclamped anchor sat ABOVE their viewport —
+      // the derived window missed the top of what was on screen and a
+      // blank band appeared. Anchor at whichever of the two is higher so
+      // the window always covers the real viewport.
+      Math.min(bottomTop, layout.top)
     : layout.top;
   const win = deriveWindow(prefix, effectiveTop, layout.viewport, overscan);
 

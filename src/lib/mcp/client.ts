@@ -455,6 +455,12 @@ export async function discoverMCPTools(
  * Connect to a single MCP server and call one of its tools. The client is
  * created on-demand and disconnected after the call — keeps the lifecycle
  * simple and avoids leaking SSE connections.
+ *
+ * CONNECT BUDGET (2026-12-21 bug-hunt): the discovery lane races connect()
+ * with a 5s timeout ("a hung MCP endpoint must never stall the turn") but
+ * THIS lane did not — a half-dead SSE server that opens the EventSource and
+ * never emits `endpoint` parked mcp_call_tool (and with it the whole agent
+ * turn) forever. The same race, with a longer budget, is applied here.
  */
 export async function callMCPTool(
   server: MCPServerConfig,
@@ -469,7 +475,15 @@ export async function callMCPTool(
     signal,
   });
   try {
-    await client.connect();
+    await Promise.race([
+      client.connect(),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error(`MCP server ${server.url} did not connect within 30s`)),
+          30_000,
+        ),
+      ),
+    ]);
     return await client.callTool(toolName, args);
   } finally {
     client.disconnect();

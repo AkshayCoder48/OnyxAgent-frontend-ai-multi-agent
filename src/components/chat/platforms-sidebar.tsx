@@ -184,7 +184,24 @@ export function PlatformsSidebar() {
         });
         if (reqId !== catalogReqIdRef.current) return; // superseded — drop
         let items = r.items;
-        if (sort === "za") items = [...items].reverse();
+        // (2026-12-21 bug-hunt) The server pages alphabetically A→Z; the
+        // OLD code reversed only each PAGE, so "Load more" produced a list
+        // like [M…A, Z…N]. On append, sort the ACCUMULATED list.
+        if (sort === "za") {
+          if (opts.append) {
+            setToolkits((prev) => {
+              const merged = [...prev, ...items];
+              if (sort === "za") merged.reverse();
+              return merged;
+            });
+            setNextCursor(r.nextCursor);
+            setTotalItems(r.totalItems);
+            setCatalogError(null);
+            if (r.categories) setCategories(r.categories);
+            return;
+          }
+          items = [...items].reverse();
+        }
         setToolkits((prev) => (opts.append ? [...prev, ...items] : items));
         setNextCursor(r.nextCursor);
         setTotalItems(r.totalItems);

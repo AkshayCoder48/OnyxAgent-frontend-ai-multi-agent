@@ -127,8 +127,13 @@ export function standaloneLinkCard(children: React.ReactNode): React.ReactNode |
  * of the content (fenced code blocks pass through byte-for-byte). This is
  * the safety rail every markdown preprocessor here rides — a link or a
  * `$$…$$` inside a code fence is content, never a component.
+ *
+ * EXPORTED (2026-12-21 bug-hunt): preprocessCitations used to run as a
+ * plain String.replace over the WHOLE document, rewriting `items[0]`-style
+ * array indices inside code blocks into citation links (corrupting code
+ * answers AND the clipboard Copy button). It now rides this rail too.
  */
-function mapNonFencedSpans(content: string, transform: (span: string) => string): string {
+export function mapNonFencedSpans(content: string, transform: (span: string) => string): string {
   const out: string[] = [];
   let pos = 0;
   const fenceRe = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;

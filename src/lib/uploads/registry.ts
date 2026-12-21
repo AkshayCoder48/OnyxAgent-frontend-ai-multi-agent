@@ -319,8 +319,21 @@ async function mirrorSandboxClient(apiKey: string): Promise<E2BClient> {
 /** Session-level mirror-once: re-staging the same file on every send is
  *  wasteful (large files). NOT persisted — after a sandbox replacement the
  *  next send re-stages (the HF snapshot may not have included the file if
- *  the sandbox died before its first checkpoint). */
+ *  the sandbox died before its first checkpoint).
+ *
+ *  ROTATION-AWARE (2026-12-21 bug-hunt): keying by fileId alone meant a
+ *  mid-session sandbox rotation (or dead-sandbox recovery) left the NEW
+ *  sandbox WITHOUT the upload while the skip-set still claimed it mirrored
+ *  — the runner then read_file'd a missing path ("AI not getting uploaded
+ *  files" mid-session). The set is cleared whenever the shared client's
+ *  sandbox id changes. */
 const mirroredThisSession = new Set<string>();
+let lastMirrorSandboxId: string | null = null;
+
+export function resetMirrorSession(): void {
+  mirroredThisSession.clear();
+  lastMirrorSandboxId = null;
+}
 
 /** AI Runner Stability PRD §8.3 — the staged path is COLLISION-SAFE:
  *  uploads/<fileId>/<original-name>. Two uploads with the same filename but
@@ -336,11 +349,24 @@ export async function mirrorUploadToSandbox(
   apiKey: string,
 ): Promise<boolean> {
   if (!apiKey) return false;
-  if (mirroredThisSession.has(record.fileId)) return true;
+  if (mirroredThisSession.has(record.fileId)) {
+    // Fast path — but ONLY while the shared sandbox is still the one the
+    // set was built for (see the rotation note above).
+    const client = await mirrorSandboxClient(apiKey);
+    const sid = client.currentSandboxId;
+    if (!sid || sid === lastMirrorSandboxId) return true;
+    mirroredThisSession.clear();
+    lastMirrorSandboxId = sid;
+  }
   try {
     const blob = await readUploadBytes(record);
     if (!blob) return false;
     const client = await mirrorSandboxClient(apiKey);
+    const sid = client.currentSandboxId;
+    if (sid && sid !== lastMirrorSandboxId) {
+      mirroredThisSession.clear();
+      lastMirrorSandboxId = sid;
+    }
     // base64 encode without stack-overflow on big files (chunked).
     const buf = new Uint8Array(await blob.arrayBuffer());
     let binary = "";

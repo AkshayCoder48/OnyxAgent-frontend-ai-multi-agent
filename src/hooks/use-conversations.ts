@@ -572,6 +572,10 @@ export function useConversations() {
       if (useConversationStore.getState().currentConversationId === id) {
         useConversationStore.getState().setTemporaryMode(false);
         setCurrentConversationId(null);
+        // (2026-12-21 bug-hunt) Also clear the dead ?id= — it used to
+        // survive for the rest of the session: sharing it handed out a dead
+        // link and a refresh momentarily re-hydrated the deleted id.
+        setUrlParam("id", null);
       }
       try {
         await conversationService.delete(id);

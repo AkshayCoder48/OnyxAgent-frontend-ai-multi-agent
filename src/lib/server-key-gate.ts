@@ -29,21 +29,41 @@
 
 import { isPrivateAddress } from "./net-guard";
 
-/** Extract the caller's socket IP the way the platform sees it. The LAST
- * x-forwarded-for entry is the hop added by the platform's own proxy; the
- * FIRST entry is client-controlled and must never be trusted. */
+/** Extract the caller's socket IP the way the platform sees it.
+ *
+ * Trust ladder (strongest first):
+ *  · `x-real-ip` — set by the deployment's own reverse proxy (nginx
+ *    etc.); never client-controlled when a proxy is actually in front.
+ *  · the LAST `x-forwarded-for` entry — the hop appended by the
+ *    platform's proxy (the FIRST entry is client-controlled and must
+ *    never be trusted).
+ *  · bare XFF with no other proxy markers is fully client-controlled (a
+ *    bare `next start` has no proxy to append anything) — a private
+ *    value there must NOT grant "local" trust.
+ *  · no proxy headers at all → direct connection → local by design
+ *    (serverless platforms always inject proxy headers). */
 function requestIp(req: Request): string {
+  const real = req.headers.get("x-real-ip");
+  if (real) {
+    const ip = real.trim();
+    if (ip) return isPrivateAddress(ip) ? "local" : ip;
+  }
   const xff = req.headers.get("x-forwarded-for");
   if (xff) {
     const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
     if (parts.length > 0) {
       const ip = parts[parts.length - 1]!;
+      // A proxy that appends XFF also sets x-forwarded-proto / forwarded.
+      // Without any such marker the entire XFF list was written by the
+      // client — a private last entry proves nothing ("remote-forged"
+      // deliberately fails every local-trust check below).
+      const proxyConfirmed =
+        req.headers.has("x-forwarded-proto") || req.headers.has("forwarded");
+      if (!proxyConfirmed) return isPrivateAddress(ip) ? "remote-forged" : ip;
       if (isPrivateAddress(ip)) return "local"; // trusted proxy on the box
       return ip;
     }
   }
-  const real = req.headers.get("x-real-ip");
-  if (real) return isPrivateAddress(real) ? "local" : real;
   // No proxy headers: same-process / direct connection. On serverless this
   // never happens (every platform injects x-forwarded-for); bare-metal
   // `next start` without a proxy means a LOCAL connection.
@@ -73,15 +93,21 @@ function isSameOrigin(req: Request): boolean {
     const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
     if (appUrl) self.add(appUrl);
     if (self.has(normalized)) return true;
+    return false; // a foreign Origin can never be this app's own page
   }
   // Browser same-origin GET (no Origin header): Sec-Fetch-Site is sent by
   // every modern browser on every request; "same-origin" means the request
-  // was initiated by a page of THIS origin.
+  // was initiated by a page of THIS origin. A non-browser caller can forge
+  // any single header, but browsers ALWAYS send the whole fetch-metadata
+  // set — require the siblings (sec-fetch-mode + user-agent) so a bare
+  // curl with one forged header does not pass.
   const secFetchSite = req.headers.get("sec-fetch-site");
-  if (secFetchSite === "same-origin") {
-    const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
-    if (appUrl || host) return true;
+  if (
+    secFetchSite === "same-origin" &&
+    req.headers.has("sec-fetch-mode") &&
+    (req.headers.get("user-agent") ?? "").length > 0
+  ) {
+    return true;
   }
   return false;
 }
@@ -107,8 +133,11 @@ export function gateServerEnvKey(req: Request): GateResult {
   if (!origin) {
     // Non-browser caller. Local/self-hosted (private/loopback IP) stays
     // open by design; a public remote address is an anonymous probe.
+    // requestIp() grants "local" ONLY for verified-trust paths — anything
+    // else (incl. the "remote-forged" sentinel for bare client-set XFF
+    // lists) is treated as a remote caller.
     const ip = requestIp(req);
-    if (ip === "local" || isPrivateAddress(ip)) {
+    if (ip === "local") {
       return { allowed: true, reason: "local" };
     }
     return { allowed: false, reason: "denied" };

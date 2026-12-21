@@ -192,7 +192,15 @@ async function genChatCompletion(
 
 export async function POST(
   request: Request,
-): Promise<NextResponse> {
+): Promise<NextResponse | Response> {
+  // Per-IP rate limit (2026-12-21 bug-hunt): this lane spends anonymous-tier
+  // LLM completions on the app IP's budget — unthrottled, an anonymous
+  // caller burns the deployment's quota.
+  {
+    const { checkRateLimit, clientIpFrom, tooManyRequests } = await import("@/lib/rate-limit");
+    const rl = checkRateLimit(`status-caption:${clientIpFrom(request)}`, 20, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
   let body: StatusCaptionRequest;
   try {
     body = (await request.json()) as StatusCaptionRequest;

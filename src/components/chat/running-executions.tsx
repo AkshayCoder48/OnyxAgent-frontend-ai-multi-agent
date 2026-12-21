@@ -61,7 +61,10 @@ export function RunningExecutionsSection({
           // Privacy guard: never leak a hidden chat's title into the normal sidebar.
           const title = isHidden
             ? "Hidden chat"
-            : matched?.title?.trim() || "Temporary chat";
+            : // (2026-12-21 bug-hunt) The sidebar list is paged (30) — a
+              // background execution in an older, real chat rendered as
+              // "Temporary chat". Neutral label instead of a wrong one.
+              matched?.title?.trim() || "Chat in progress";
           const active = exec.conversationId === currentConversationId;
           return (
             <button

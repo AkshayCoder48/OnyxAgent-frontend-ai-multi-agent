@@ -27,6 +27,7 @@ import { after, NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { Sandbox } from "@e2b/code-interpreter";
 import { gateServerEnvKey } from "@/lib/server-key-gate";
+import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 // FULL Onyx.md (Onyx identity + compressed tool compendium + complete GenUI
 // reference) bundled as a module so it ships with the serverless bundle —
 // the system prompt tells the AI to read the "Generative UI (GenUI)"
@@ -369,10 +370,34 @@ function dropCacheEntriesForSandbox(sandboxId: string): void {
 
 /** Detect "sandbox is dead" errors from the E2B SDK. The SDK throws
  *  `SandboxNotFoundError` with message "Sandbox is probably not running
- *  anymore" when envd is unreachable. We also catch a few related variants. */
+ *  anymore" when envd is unreachable.
+ *
+ *  Deliberately NARROW (2026-12-21 bug-hunt): the old regex also matched
+ *  "not found" / "no such" from FILE-level errors — a read_file on a
+ *  missing path made evictCacheEntry KILL a perfectly healthy sandbox
+ *  (destroying every unsaved file in it) and mint a fresh one just to
+ *  get "not found" again. Only E2B's own sandbox-state phrasing (always
+ *  mentioning the sandbox) and connect-level failures may trigger the
+ *  recovery path; a CommandExitError is extracted by commandExitInfo()
+ *  BEFORE this runs, so command stderr can't false-positive either. */
 function isDeadSandboxError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: unknown };
+  if (
+    typeof e.name === "string" &&
+    /sandbox/i.test(e.name) &&
+    /notfound|notrunning|terminated|unavailable|closed/i.test(e.name)
+  ) {
+    return true; // SDK error classes (SandboxNotFoundError, …)
+  }
   const msg = err instanceof Error ? err.message : String(err);
-  return /not running|probably not|no such|not found|sandbox.*not|unavailable|connect error/i.test(msg);
+  return (
+    /sandbox[^\n]{0,60}(not running|probably not|not found|no longer|terminated|unavailable|does not exist|closed)/i.test(
+      msg,
+    ) ||
+    /sandbox (was )?(paused|expired)/i.test(msg) ||
+    /connect (ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET)/i.test(msg)
+  );
 }
 
 /**
@@ -1776,12 +1801,31 @@ export async function GET(req: NextRequest): Promise<Response> {
   // The tick arms ONLY sandboxes that actually carry schedules (a registry
   // with tasks) — an idle sandbox is never kept alive by it.
   if (url.searchParams.get("tick") === "1") {
+    // Anonymous-drive guard (2026-12-21 bug-hunt): each tick spends a
+    // Sandbox.list + connect cycle on the operator's E2B quota — an
+    // anonymous internet caller must not be able to fire it at will.
+    //   · SCHED_TICK_SECRET set → it is REQUIRED (vercel.json cron carries
+    //     it as ?secret=…);
+    //   · unset → the lane is restricted to same-origin/local callers and
+    //     rate-limited per IP (self-host schedulers hit it from the box).
+    const tickIp = clientIpFrom(req);
+    const tickLimit = checkRateLimit(`sched-tick:${tickIp}`, 6, 60_000);
+    if (!tickLimit.ok) return tooManyRequests(tickLimit.retryAfterSec);
     const secret = process.env.SCHED_TICK_SECRET?.trim();
     if (secret) {
       const provided = url.searchParams.get("secret") ?? req.headers.get("x-tick-secret");
       if (provided !== secret) {
         return NextResponse.json({ ok: false, error: "invalid tick secret" }, { status: 401 });
       }
+    } else if (!gateServerEnvKey(req).allowed) {
+      return NextResponse.json(
+        {
+          ok: false,
+          reason: "tick_secret_required",
+          note: "Set SCHED_TICK_SECRET on the server (and pass ?secret=… from the cron) to drive scheduler ticks from outside; vault-key sandboxes tick on every app open.",
+        },
+        { status: 401 },
+      );
     }
     const envKey = process.env.E2B_API_KEY?.trim();
     if (!envKey) {
@@ -2256,7 +2300,11 @@ export async function POST(req: NextRequest) {
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         const command = args.command as string;
         const cwd = (args.cwd as string) ?? DEFAULT_CWD;
-        const timeout = (args.timeout as number) ?? 120;
+        // Coerce + clamp: a string "abc" would yield NaN seconds (SDK
+        // behavior undefined) and an unbounded value lets one command
+        // outlive the request window on self-host.
+        const rawTimeout = Number(args.timeout);
+        const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 600) : 120;
         try {
           const result = await sandbox.commands.run(command, {
             cwd,
@@ -2361,13 +2409,25 @@ export async function POST(req: NextRequest) {
             }
             const command = args.command as string;
             const cwd = (args.cwd as string) ?? DEFAULT_CWD;
-            const timeout = (args.timeout as number) ?? 120;
+            const rawTimeoutS = Number(args.timeout);
+            const timeout = Number.isFinite(rawTimeoutS) && rawTimeoutS > 0 ? Math.min(rawTimeoutS, 600) : 120;
             // ENV INJECTION (PRD §14): pass the user's env-var VALUES so
             // `$VAR` references in shell commands resolve to real values
             // instead of the variable NAME being echoed.
             const envs = sanitizeEnvs(args.envs);
+            let closed = false;
             const send = (obj: Record<string, unknown>) => {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+              // Client-abort safe: enqueue() on a cancelled/closed
+              // controller THROWS ("Controller is already closed") — without
+              // the guard a Stop click would turn the SDK's onStdout
+              // callback into an unhandled rejection and the PTY command
+              // would keep running to its full timeout.
+              if (closed) return;
+              try {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+              } catch {
+                closed = true;
+              }
             };
             // UNIVERSAL STREAMING: Use `script` to create a PTY (pseudo-terminal)
             // wrapper. This forces ALL programs to think they're connected to a
@@ -2565,11 +2625,23 @@ export async function POST(req: NextRequest) {
               return;
             }
             const code = args.code as string;
-            const timeout = (args.timeout as number) ?? 60;
+            const rawTimeoutPy = Number(args.timeout);
+            const timeout = Number.isFinite(rawTimeoutPy) && rawTimeoutPy > 0 ? Math.min(rawTimeoutPy, 600) : 60;
             // ENV INJECTION (PRD §14) — same rationale as exec_stream.
             const envs = sanitizeEnvs(args.envs);
+            let closed = false;
             const send = (obj: Record<string, unknown>) => {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+              // Client-abort safe: enqueue() on a cancelled/closed
+              // controller THROWS ("Controller is already closed") — without
+              // the guard a Stop click would turn the SDK's onStdout
+              // callback into an unhandled rejection and the PTY command
+              // would keep running to its full timeout.
+              if (closed) return;
+              try {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+              } catch {
+                closed = true;
+              }
             };
             try {
               // Try the code-interpreter's runCode with streaming callbacks.
@@ -2694,7 +2766,9 @@ export async function POST(req: NextRequest) {
       case "run_python": {
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         const code = args.code as string;
-        const timeout = (args.timeout as number) ?? 60;
+        // Coerce + clamp (NaN/strings/absurd values must not reach the SDK).
+        const rawTimeoutPy2 = Number(args.timeout);
+        const timeout = Number.isFinite(rawTimeoutPy2) && rawTimeoutPy2 > 0 ? Math.min(rawTimeoutPy2, 600) : 60;
         try {
           const exec = await (sandbox as unknown as {
             runCode: (
@@ -3957,15 +4031,19 @@ export async function POST(req: NextRequest) {
         // sandboxes are terminated and fresh ones are created on the next
         // operation in the new mode (durable files: Hugging Face snapshots).
         const killed: string[] = [];
+        // Exact-key or key+":"+conversationId match ONLY — a plain
+        // startsWith(apiKey) would also kill another user whose key merely
+        // starts with this one ("abc" vs "abc123").
+        const ownsCacheKey = (k: string) => k === apiKey || k.startsWith(`${apiKey}:`);
         for (const [k, entry] of sharedCache.entries()) {
-          if (k.startsWith(apiKey)) {
+          if (ownsCacheKey(k)) {
             killed.push(entry.sandbox.sandboxId);
             sharedCache.delete(k);
             void entry.sandbox.kill().catch(() => {});
           }
         }
         for (const [k, entry] of separateCache.entries()) {
-          if (k.startsWith(apiKey)) {
+          if (ownsCacheKey(k)) {
             killed.push(entry.sandbox.sandboxId);
             separateCache.delete(k);
             void entry.sandbox.kill().catch(() => {});
@@ -4390,8 +4468,19 @@ export async function POST(req: NextRequest) {
     });
     return response;
   } catch (e) {
+    // Log the FULL detail server-side; return a GENERIC message — raw
+    // e.message can leak sandbox paths, upstream provider text and config
+    // values, and the old /invalid/i → 401 mapping mis-filed any error
+    // containing the word "invalid" (e.g. "Invalid path") as auth.
     const msg = e instanceof Error ? e.message : String(e);
-    const status = /auth|401|403|invalid/i.test(msg) ? 401 : 500;
-    return NextResponse.json({ error: msg }, { status });
+    console.error(`[sandbox] action=${action} failed:`, msg);
+    const status =
+      /E2B_API_KEY|api key|unauthorized|forbidden/i.test(msg) || (e as { status?: number }).status === 401
+        ? 401
+        : 500;
+    return NextResponse.json(
+      { error: status === 401 ? "Sandbox request rejected (invalid API key)." : "Sandbox request failed." },
+      { status },
+    );
   }
 }

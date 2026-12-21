@@ -174,7 +174,15 @@ function run(
       resolve({ ok: !timedOut && code === 0, stdout, stderr, exitCode: code ?? -1, timedOut });
     });
     if (opts.stdin !== undefined) {
-      child.stdin?.write(opts.stdin);
+      // EPIPE guard: a child that exits before consuming stdin (common when
+      // the command errors immediately) fires an unhandled "error" event
+      // on the stdin stream — crashing a self-hosted long-running server.
+      child.stdin?.on("error", () => undefined);
+      try {
+        child.stdin?.write(opts.stdin);
+      } catch {
+        // stream already gone — the close handler reports the failure
+      }
     }
     child.stdin?.end();
   });
@@ -221,6 +229,14 @@ const DAEMON_ALLOWED = new Set(["status", "restart"]);
 const SITE_ALLOWED = new Set(["memory", "note", "endpoint", "field-map"]);
 const BLOCKED_FLAGS = new Set(["--config", "--profile-dir", "--adapter"]);
 
+/** Flag names must be checked by NAME, not exact string: `--config=/etc/x`
+ * is accepted by yargs-style parsers but would sail past a Set.has(a)
+ * exact-match check (2026-12-21 bug-hunt). */
+function isBlockedFlag(arg: string): boolean {
+  const name = arg.split("=", 1)[0] ?? arg;
+  return BLOCKED_FLAGS.has(name);
+}
+
 function validateArgs(args: unknown): { ok: true; args: string[] } | { ok: false; error: string } {
   if (!Array.isArray(args) || args.length === 0) {
     return { ok: false, error: "args must be a non-empty string array" };
@@ -233,8 +249,8 @@ function validateArgs(args: unknown): { ok: true; args: string[] } | { ok: false
     if (typeof a !== "string" || a.length === 0 || a.length > 8192) {
       return { ok: false, error: "each argument must be a non-empty string (max 8192 chars)" };
     }
-    if (BLOCKED_FLAGS.has(a)) {
-      return { ok: false, error: `blocked flag: ${a}` };
+    if (isBlockedFlag(a)) {
+      return { ok: false, error: `blocked flag: ${a.split("=", 1)[0]}` };
     }
     strings.push(a);
   }

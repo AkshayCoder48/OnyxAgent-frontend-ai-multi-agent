@@ -435,6 +435,17 @@ export const executionHub = {
       useChatStore.setState({ messages: finalMessages, isStreaming: false });
       setPersistedConversationId(r.conversationId);
       persistChatSnapshot(finalMessages);
+    } else {
+      // (2026-12-21 bug-hunt) The turn finished while the user was viewing
+      // ANOTHER conversation: the view-gated sync-back above was the only
+      // writer of isStreaming:false for this turn, so the GLOBAL flag stayed
+      // true while parked elsewhere — it then blocked ChatContainer's
+      // mount-refresh and the URL auto-hydration (stale thread until the
+      // next chat switch). Clear it whenever NO execution is still running
+      // (a sibling execution may legitimately still be streaming).
+      if (useChatStore.getState().isStreaming && this.listRunning().length === 0) {
+        useChatStore.setState({ isStreaming: false });
+      }
     }
     useHubStore.getState().patch(executionId, {
       status: finalStatus,

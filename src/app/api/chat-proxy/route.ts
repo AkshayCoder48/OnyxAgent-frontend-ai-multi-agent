@@ -327,7 +327,21 @@ export async function GET(
     "cache-control": "no-store",
   };
 
-  const text = await upstream.text();
+  // Bounded + error-handled body read (2026-12-21 bug-hunt): a raw
+  // un-caught upstream.text() 500s the route on a mid-read body timeout
+  // and buffers an unbounded body into memory.
+  let text: string;
+  try {
+    const { readBodyCapped } = await import("@/lib/net-guard");
+    const bytes = await readBodyCapped(upstream, 2 * 1024 * 1024);
+    text = new TextDecoder().decode(bytes);
+  } catch (readErr) {
+    const message = readErr instanceof Error ? readErr.message : "body read failed";
+    return NextResponse.json(
+      { error: `Failed to read upstream response: ${message}` },
+      { status: 502, headers: corsHeaders() },
+    );
+  }
   return new NextResponse(text, {
     status: upstream.status,
     headers: responseHeaders,
@@ -337,10 +351,34 @@ export async function GET(
 export async function POST(
   request: Request,
 ): Promise<NextResponse | Response> {
-  // Read the raw body as text — we never inspect or log it.
+  // RATE LIMIT (2026-12-21 bug-hunt): the GET lane is limited (60/min) but
+  // the POST relay — an anonymous fetch to any public http(s) target with
+  // the response streamed back — was not. Same per-IP limit as GET.
+  {
+    const { checkRateLimit, clientIpFrom, tooManyRequests } = await import("@/lib/rate-limit");
+    const rl = checkRateLimit(`chat-proxy-post:${clientIpFrom(request)}`, 60, 60_000);
+    if (!rl.ok) return tooManyRequests(rl.retryAfterSec);
+  }
+
+  // Read the raw body as text — we never inspect or log it. Capped at 4 MB:
+  // a hostile/oversized body must not be buffered whole into memory
+  // (the platform's own body limit is often far larger).
+  const declaredLen = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declaredLen) && declaredLen > 4 * 1024 * 1024) {
+    return NextResponse.json(
+      { error: "Request body too large." },
+      { status: 413, headers: corsHeaders() },
+    );
+  }
   let body: string;
   try {
     body = await request.text();
+    if (body.length > 4 * 1024 * 1024) {
+      return NextResponse.json(
+        { error: "Request body too large." },
+        { status: 413, headers: corsHeaders() },
+      );
+    }
   } catch {
     return NextResponse.json(
       { error: "Failed to read request body." },

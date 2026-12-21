@@ -634,6 +634,13 @@ export const conversationService = {
       await db.message_ratings.where("message_id").anyOf(messageIds).delete();
       await db.chart_specs.where("message_id").anyOf(messageIds).delete();
     }
+    // Unlinked chart rows (message_id "") never matched the sweep above —
+    // they'd otherwise accumulate forever in IndexedDB (2026-12-21 bug-hunt).
+    await db.chart_specs
+      .where("conversation_id")
+      .equals(id)
+      .filter((row) => !row.message_id)
+      .delete();
     await db.messages.where("conversation_id").equals(id).delete();
     await db.conversation_shares.where("conversation_id").equals(id).delete();
     // (2026-12-21 hacker-audit) The delete dialog promises "messages and
@@ -649,6 +656,27 @@ export const conversationService = {
       await db.todo_lists.where("conversation_id").equals(id).delete();
     } catch {
       // Best-effort: orphan todo lists are inert.
+    }
+    // (2026-12-21 bug-hunt) SCHEDULED TASKS: deleting a task's chat left the
+    // Dexie mirror + the sandbox registry entry alive — the daemon kept
+    // firing occurrences forever (burning the captured provider snapshot),
+    // syncTaskChat then threw on the missing conversation and the per-
+    // occurrence catch swallowed it, with NO UI left to stop it (the panel
+    // lived inside the deleted chat). Route every orphaned task through
+    // the full deleteTask (mirror + sandbox registry).
+    try {
+      const rows = (await db.scheduled_tasks.where("conversation_id").equals(id).toArray()) as Array<{
+        id: string;
+        user_id?: string;
+      }>;
+      if (rows.length > 0) {
+        const { scheduleService } = await import("@/lib/scheduler/schedule-service");
+        for (const row of rows) {
+          await scheduleService.deleteTask(row.user_id ?? "", row.id).catch(() => false);
+        }
+      }
+    } catch {
+      // Best-effort: a dead sandbox registry entry is inert on its own.
     }
     await db.conversations.delete(id);
   },
@@ -675,9 +703,17 @@ export const conversationService = {
    *  placeholder legitimately starts empty. Returns the deleted ids. */
   async deleteEmptyAssistantRows(conversationId: string): Promise<string[]> {
     try {
+      // BOUNDED TAIL WINDOW (2026-12-21 bug-hunt): this sweep ran on every
+      // conversation open and materialized EVERY row (5,000-message chat =
+      // 5,000 fat `parts` strings on the main thread — the exact jank the
+      // windowed-hydration PRD eliminated). Stranded empty bubbles can only
+      // be among the NEWEST rows; the newest 40 is far more than any single
+      // failed turn ever leaves behind.
       const rows = (await db.messages
-        .where("conversation_id")
-        .equals(conversationId)
+        .where("[conversation_id+created_at]")
+        .between([conversationId, Dexie.minKey], [conversationId, Dexie.maxKey])
+        .reverse()
+        .limit(40)
         .toArray()) as Array<{
         id: string;
         role: string;
@@ -1143,9 +1179,15 @@ export const conversationService = {
    *  rows are skipped. Returns the ids that were settled. */
   async settleInterruptedMessages(conversationId: string): Promise<string[]> {
     try {
+      // BOUNDED TAIL WINDOW (see deleteEmptyAssistantRows) — a refresh-killed
+      // stream can only be the NEWEST assistant row(s); the newest 40 is
+      // far more than any single interrupted turn ever leaves behind, and
+      // the sweep no longer materializes the whole conversation.
       const rows = (await db.messages
-        .where("conversation_id")
-        .equals(conversationId)
+        .where("[conversation_id+created_at]")
+        .between([conversationId, Dexie.minKey], [conversationId, Dexie.maxKey])
+        .reverse()
+        .limit(40)
         .toArray()) as Array<{
         id: string;
         role: string;
@@ -1283,9 +1325,18 @@ export const conversationService = {
     // (2026-12-21 hacker-audit) /clear was leaving chart_specs rows
     // behind (deleteMessagesFrom deletes them — this sibling didn't).
     // Orphaned charts accumulated after every /clear.
+    // (2026-12-21 bug-hunt) The chart tool also writes rows with
+    // message_id "" (a re-hydration link the runtime never fills in) —
+    // a message_id sweep alone never matches those, so ALSO sweep by
+    // conversation_id: chart rows carry it and no reader exists.
     await db.chart_specs
       .where("message_id")
       .anyOf(messageIds)
+      .delete();
+    await db.chart_specs
+      .where("conversation_id")
+      .equals(conversationId)
+      .filter((row) => !row.message_id)
       .delete();
 
     // Delete the messages themselves

@@ -112,8 +112,11 @@ function formatBytes(n: number | undefined): string {
 
 function formatWhen(toolCall: ToolCall): string {
   const ts = toolCall.endedAt ?? toolCall.startedAt;
-  if (!ts) return "Just now";
+  // NaN guard (2026-12-21 bug-hunt): an unparsable cloud.updatedAt used to
+  // fall through every comparison and print "NaN d ago".
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "Just now";
   const diff = Date.now() - ts;
+  if (!Number.isFinite(diff)) return "Just now";
   if (diff < 60_000) return "Just now";
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} min ago`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} h ago`;
@@ -165,12 +168,12 @@ function friendlyError(code: string | undefined, message: string | undefined): s
       return "The push budget elapsed mid-upload — nothing was committed. Re-run to resume from where it stopped.";
     case "RESTORE_ABORTED":
       return "Some files failed hash verification, so NOTHING was written — the existing workspace is untouched.";
-    case "CHECKSUM_MISMATCH":
-      return "A stored blob didn't match its recorded hash — the restore was aborted before any write.";
     case "EMPTY_PUSH_BLOCKED":
       return "Push refused — the sandbox is empty while the cloud still holds files. Restoring first; nothing was deleted.";
     case "CHECKSUM_MISMATCH":
       // The engine crafts a detailed, honest salvage-aware message — surface it.
+      // (The duplicate case label that used to sit ABOVE this one — the bare
+      // variant — was unreachable dead code; 2026-12-21 bug-hunt.)
       return (
         message ??
         "Parts of the cloud snapshot were lost by OnyxBase. Whatever could be verified was salvaged; nothing was deleted."
@@ -215,7 +218,7 @@ function StatRow({
 // ---------------------------------------------------------------------------
 
 export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
-  const isPush = toolCall.name === "push_workspace";
+  const isPush = toolCall.name === "push_workspace" || toolCall.name === "git_commit"; // git_commit is the push alias (isWorkspaceSyncTool) — it used to render "Restoring…", the inverse of what happened
   const isRunning = toolCall.status === "running" || toolCall.status === "pending";
   const isError = toolCall.status === "error";
   const parsed = useMemo(() => parseWorkspaceSyncResult(toolCall), [toolCall]);

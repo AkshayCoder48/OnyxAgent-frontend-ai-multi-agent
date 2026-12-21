@@ -24,7 +24,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const body = await readJsonBody(req);
   const bodyKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-  const headerKey = resolveComposioKey(req.headers.get("x-composio-key"));
+  const headerKey = resolveComposioKey(req.headers.get("x-composio-key"), req);
   const apiKey = bodyKey || headerKey;
   if (!apiKey) {
     return NextResponse.json(

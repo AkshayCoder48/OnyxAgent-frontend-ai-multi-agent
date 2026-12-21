@@ -270,6 +270,14 @@ export const ChatInput = memo(function ChatInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // IME COMPOSITION GUARD (2026-12-21 bug-hunt): with a Chinese/Japanese/
+    // Korean IME, pressing Enter to CONFIRM THE CANDIDATE fires keydown with
+    // isComposing === true (and keyCode 229). Without this guard the handler
+    // preventDefault()ed the IME confirmation AND submitted the raw
+    // romanization ("ni hao" instead of "你好") — broken message sending for
+    // every CJK user, and ArrowUp/Down/Tab/Escape were hijacked mid-composition
+    // as well. The key belongs to the IME, not the app.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (showPalette && filteredCommands.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();

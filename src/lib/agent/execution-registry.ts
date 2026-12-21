@@ -163,13 +163,30 @@ export class ExecutionRegistry {
         record: ExecutionRecord;
       } {
     const existing = this.byToolCallId.get(input.toolCallId);
-    if (existing) {
+    if (existing && existing.taskId !== input.taskId) {
+      // ID-REUSING GATEWAYS (2026-12-21 bug-hunt): kilo-style gateways
+      // re-issue ids like "call_0_0" across rounds AND turns — the id is
+      // NOT unique per call (documented in browser-tool-bridge.ts). A
+      // record from a DIFFERENT task must never be replayed into this one
+      // (the old turn's result would silently masquerade as this turn's
+      // answer). Supersede it: the old task's history keeps its record
+      // (settled honestly below if still in flight), and this claim
+      // creates a FRESH execution.
+      if (existing.state === "running" || existing.state === "queued") {
+        this.settleExecution(input.toolCallId, "cancelled", {
+          error: {
+            code: "SUPERSEDED",
+            message: "The provider re-issued this tool-call id for a new task.",
+          },
+        });
+      }
+      // fall through: a fresh record is created for THIS task below.
+    } else if (existing) {
       if (input.isRetry) existing.retryCount += 1;
       if (existing.state === "completed" || existing.state === "failed") {
         return { ok: false, reason: "already_completed", record: existing };
       }
-      // queued / running / cancelled / timed_out records are re-claimable
-      // ONLY when not in flight; a running record never re-dispatches.
+      // queued / running records never re-dispatch (§12.2).
       if (existing.state === "running" || existing.state === "queued") {
         return { ok: false, reason: "already_running", record: existing };
       }

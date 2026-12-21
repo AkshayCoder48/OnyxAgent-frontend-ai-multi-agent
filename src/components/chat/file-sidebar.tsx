@@ -39,6 +39,7 @@ import Link from "next/link";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { getE2BClient, E2BClient, type E2BFile } from "@/lib/e2b/client";
 import { settingsService } from "@/lib/services";
 import { uploadFile } from "@/lib/file-api";
@@ -80,7 +81,10 @@ interface WorkspaceListing {
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  // GB tier (2026-12-21 bug-hunt): a 2 GB workspace file used to render
+  // "2048.0 MB".
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function MobileFilesCloseButton() {
@@ -210,9 +214,11 @@ function e2bFilesToListing(path: string, files: E2BFile[]): WorkspaceListing {
 
 export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   const { user } = useAuth();
+  const locale = useAppLocale();
   const [client, setClient] = useState<E2BClient | null>(null);
   const [clientLoaded, setClientLoaded] = useState(false);
   const [listing, setListing] = useState<WorkspaceListing | null>(null);
+  const [listingError, setListingError] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState(".");
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -348,16 +354,23 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
       try {
         if (!client) {
           setListing(null);
+        setListingError(null);
           return;
         }
         // E2B sandbox mode — paths are relative to /home/user.
         const files = await client.listFiles(path);
         if (reqId !== listingReqIdRef.current) return; // superseded — drop
         setListing(e2bFilesToListing(path, files));
+        setListingError(null);
       } catch (e) {
         if (reqId !== listingReqIdRef.current) return; // superseded — drop
         console.warn("[file-sidebar] Failed to load files:", e);
+        // (2026-12-21 bug-hunt) A failed listing (sandbox timeout, paused
+        // sandbox, network) used to render the EMPTY-WORKSPACE copy —
+        // users reasonably concluded their workspace was wiped. Keep the
+        // error visible with a retry instead.
         setListing(null);
+        setListingError(e instanceof Error ? e.message : "Couldn't load the workspace");
       } finally {
         if (reqId === listingReqIdRef.current) setLoading(false);
       }
@@ -1098,12 +1111,26 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               <p className="text-xs font-medium text-foreground">No sandbox workspace</p>
               <p className="text-[11px] text-muted-foreground max-w-[200px] leading-relaxed">
                 Uploads above persist locally and stay available to the AI. Add an E2B Sandbox API key in{" "}
-                <Link href="/settings/config" className="font-medium text-foreground underline underline-offset-2">
+                <Link href={`/${locale}/settings/config`} className="font-medium text-foreground underline underline-offset-2">
                   Settings → Config
                 </Link>{" "}
                 for the full sandbox workspace.
               </p>
             </div>
+          </div>
+        ) : listingError ? (
+          <div className="flex flex-col items-center gap-2 py-8 text-center px-4">
+            <p className="text-sm text-foreground">Couldn't load the workspace</p>
+            <p className="text-[11px] text-muted-foreground max-w-[220px] leading-relaxed">
+              The sandbox didn't answer ({listingError}). Your files are safe — try again.
+            </p>
+            <button
+              type="button"
+              className="mt-1 rounded-md border border-border px-2.5 py-1 text-xs font-medium hover:bg-accent transition-colors"
+              onClick={() => fetchListing(currentPath)}
+            >
+              Retry
+            </button>
           </div>
         ) : !listing ? (
           <div className="text-center py-8 text-sm text-muted-foreground px-4">
@@ -1186,13 +1213,23 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                         toast.error("Rename blocked", { description: WORKSPACE_LOCKED_MESSAGE });
                         return;
                       }
+                      // PATH-TRAVERSAL GUARD (see the file rename above).
+                      if (/[\\/]|^\.\.$|^\.\.$/i.test(newName) || newName.includes("..")) {
+                        toast.error("Rename failed", { description: "The name can't contain slashes or '..'." });
+                        return;
+                      }
                       try {
                         const parentPath = currentPath === "." ? "" : currentPath;
                         const newFullPath = parentPath ? `${parentPath}/${newName}` : newName;
                         // Walk the old folder recursively, read each file as
-                        // bytes, and write to the new path. E2B's deleteFile
-                        // is recursive (rm -rf), so we delete the old folder
-                        // at the end.
+                        // BYTES, and write to the new path via the binary-safe
+                        // batchWriteBytes lane. The old blob.text() → writeFile
+                        // round-trip destroyed every binary file in the folder
+                        // (UTF-8 replacement chars) — renamed zips/PNGs came
+                        // out corrupt (2026-12-21 bug-hunt). E2B's deleteFile
+                        // is recursive (rm -rf), so the old folder is only
+                        // deleted AFTER every write verified.
+                        const moves: Array<{ path: string; base64: string }> = [];
                         const moveFiles = async (dirPath: string, relPrefix: string) => {
                           const entries = await client.listFiles(dirPath);
                           for (const e of entries) {
@@ -1204,11 +1241,16 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                               try {
                                 const blob = await client.readFileBytes(e.path);
                                 if (!blob) continue;
-                                const content = await blob.text();
+                                const buf = new Uint8Array(await blob.arrayBuffer());
+                                let binary = "";
+                                const CHUNK = 0x8000;
+                                for (let i = 0; i < buf.length; i += CHUNK) {
+                                  binary += String.fromCharCode(...buf.subarray(i, i + CHUNK));
+                                }
                                 const dest = relPrefix
                                   ? `${newFullPath}/${relPrefix}/${entryName}`
                                   : `${newFullPath}/${entryName}`;
-                                await client.writeFile(dest, content);
+                                moves.push({ path: dest, base64: btoa(binary) });
                               } catch {
                                 // skip files that can't be read
                               }
@@ -1216,6 +1258,13 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                           }
                         };
                         await moveFiles(fullPath, "");
+                        if (moves.length > 0) {
+                          const res = await client.batchWriteBytes(moves);
+                          if (res.errors.length > 0) {
+                            toast.error(`Rename failed: ${(res.errors[0] as { error?: string } | undefined)?.error ?? "write failed"}`);
+                            return;
+                          }
+                        }
                         await client.deleteFile(fullPath);
                         toast.success(`Renamed to: ${newName}`);
                         fetchListing(currentPath);
@@ -1295,21 +1344,43 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                         toast.error("Rename blocked", { description: WORKSPACE_LOCKED_MESSAGE });
                         return;
                       }
+                      // PATH-TRAVERSAL GUARD (2026-12-21 bug-hunt): a name
+                      // carrying "/" or ".." wrote OUTSIDE the current folder
+                      // inside the sandbox and left a phantom listing entry.
+                      if (/[\\/]|^\.\.$|^\.\.$/i.test(newName) || newName.includes("..")) {
+                        toast.error("Rename failed", { description: "The name can't contain slashes or '..'." });
+                        return;
+                      }
                       try {
                         const fullPath = currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
                         const parentDir = currentPath === "." ? "" : currentPath;
                         const newFullPath = parentDir ? `${parentDir}/${newName}` : newName;
-                        // Read as bytes (Blob) and write back as text.
-                        // Binary data may be corrupted by the text() round-
-                        // trip — but rename of binary files is rare and
-                        // matches the existing client.writeFile behavior.
+                        // BINARY-SAFE RENAME (2026-12-21 bug-hunt): the old
+                        // blob.text() → writeFile round-trip decoded bytes as
+                        // UTF-8 (invalid bytes → U+FFFD) and re-encoded — a
+                        // renamed chart.png / PDF / zip was permanently
+                        // DESTROYED after the old copy was deleted. The bytes
+                        // now travel as base64 through batchWriteBytes (the
+                        // same binary-safe lane the upload mirror uses).
                         const blob = await client.readFileBytes(fullPath);
                         if (!blob) {
                           toast.error("Rename failed: file not found");
                           return;
                         }
-                        const content = await blob.text();
-                        await client.writeFile(newFullPath, content);
+                        const buf = new Uint8Array(await blob.arrayBuffer());
+                        let binary = "";
+                        const CHUNK = 0x8000;
+                        for (let i = 0; i < buf.length; i += CHUNK) {
+                          binary += String.fromCharCode(...buf.subarray(i, i + CHUNK));
+                        }
+                        const b64 = btoa(binary);
+                        const res = await client.batchWriteBytes([{ path: newFullPath, base64: b64 }]);
+                        if (res.errors.length > 0) {
+                          toast.error(`Rename failed: ${(res.errors[0] as { error?: string } | undefined)?.error ?? "write failed"}`);
+                          return;
+                        }
+                        // Only delete the ORIGINAL once the new copy verified —
+                        // a delete-first order could lose the file entirely.
                         await client.deleteFile(fullPath);
                         toast.success(`Renamed to: ${newName}`);
                         fetchListing(currentPath);

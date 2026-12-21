@@ -299,7 +299,10 @@ export class HfHubClient {
       .map(encodeURIComponent)
       .join("/")}${opts?.recursive ? "?recursive=true" : ""}`;
     // Follow cursor pages (Link: <url>; rel="next") — bounded at 50 pages
-    // (50,000 entries) as a runaway guard.
+    // (50,000 entries) as a runaway guard. The bound is logged LOUDLY when
+    // it truncates: a silently-truncated listing makes push verification
+    // see blobs as "missing" and fail the push (2026-12-21 bug-hunt).
+    let truncated = false;
     for (let page = 0; url && page < 50; page++) {
       const res = await this.request("GET", url, null, opts ?? {});
       if (res.status === 404) return out; // prefix absent — empty, not an error
@@ -309,6 +312,12 @@ export class HfHubClient {
       out.push(...entries);
       const link = res.headers.get("link") ?? res.headers.get("Link");
       url = parseNextLink(link);
+      if (url && page === 49) truncated = true;
+    }
+    if (truncated) {
+      console.warn(
+        `[hf] listTree('${prefix}') truncated at the 50-page runaway guard — listings beyond ~50k entries are INCOMPLETE; push verification may see blobs as missing.`,
+      );
     }
     return out;
   }

@@ -1425,6 +1425,7 @@ function ChatUI({
             <div key={conversationId ?? "new-chat"} className="mb-thread-in">
               <MessageList
                 messages={messages}
+                conversationKey={conversationId ?? undefined}
                 onTodoDismiss={onTodoAction ? handleTodoDismiss : undefined}
                 onRegenerate={onRegenerate}
                 onEditUserMessage={onEditUserMessage}

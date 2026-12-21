@@ -22,6 +22,7 @@ import { Button, Input } from "@/components/ui";
 import { SectionCard as SettingsSectionCard } from "@/components/settings/settings-section";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import { skillService } from "@/lib/services";
 import {
   fetchSkillsMPPage,
@@ -47,6 +48,7 @@ type CatalogState =
   | { kind: "error"; message: string; items: SkillsMPSkill[] };
 
 export default function SkillsSettingsPage() {
+  const locale = useAppLocale();
   const { user } = useAuth();
   const [installed, setInstalled] = useState<InstalledSkill[]>([]);
   const [catalog, setCatalog] = useState<CatalogState>({ kind: "loading" });
@@ -355,7 +357,7 @@ export default function SkillsSettingsPage() {
           <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
             <strong>No E2B Sandbox API key configured.</strong> Skills require an E2B sandbox
             for the AI to read and use them. Add an E2B key in{" "}
-            <Link href="/settings/config" className="underline font-medium">Settings → Config</Link>{" "}
+            <Link href={`/${locale}/settings/config`} className="underline font-medium">Settings → Config</Link>{" "}
             to enable skill installation.
           </div>
         )}

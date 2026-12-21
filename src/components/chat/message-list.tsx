@@ -13,6 +13,9 @@ import { useMessageVirtualizer } from "./message-virtualizer";
 
 interface MessageListProps {
   messages: ChatMessage[];
+  /** Stable conversation identity — keys the virtualizer's open-at-bottom
+   *  landing so upward backfill never re-triggers it. */
+  conversationKey?: string;
   /** Wired to the INLINE todo plan panel's "Cut" button. */
   onTodoDismiss?: () => void;
   /** Message-action row (assistant-ui "Message actions"): re-run the turn
@@ -150,14 +153,14 @@ function hasResearchPart(message: ChatMessage): boolean {
 // falls back to rendering ALL rows (the pre-virtualization behavior), so
 // tests and non-DOM environments are unaffected.
 
-export const MessageList = React.memo(function MessageList({ messages, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
+export const MessageList = React.memo(function MessageList({ messages, conversationKey, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
   const groupPositions = useGroupPositions(messages);
   const setQuote = useQuoteStore((s) => s.setQuote);
   // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
   // mounts, between exact pixel spacers (see message-virtualizer.ts).
   const listRef = React.useRef<HTMLDivElement>(null);
   const { start, end, topPad, bottomPad, scrollToMessage, getRowRef } =
-    useMessageVirtualizer(listRef, messages);
+    useMessageVirtualizer(listRef, messages, { conversationKey });
   React.useEffect(() => {
     registerMessageWindowController({ scrollToMessage });
     return () => registerMessageWindowController(null);

@@ -182,20 +182,29 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
   }, [refresh]);
 
   // ── Snapshot detail browsing (virtual tree, read-only) ──────────────
+  // (2026-12-21 bug-hunt) REQUEST TICKET: rapidly opening snapshot A then B
+  // let whichever HF fetch resolved LAST win — B's header could show A's
+  // file tree (and preview/copy then operated on the wrong snapshot's ids).
+  const detailReqIdRef = React.useRef(0);
   const openDetail = async (row: CheckpointRow) => {
     if (row.kind !== "snapshot") return;
+    const reqId = ++detailReqIdRef.current;
     setDetail(row);
     setTreePath("");
     setTree(null);
     setTreeLoading(true);
     try {
       const hf = await ensureHf();
+      if (reqId !== detailReqIdRef.current) return; // superseded — drop
       if (!hf) return;
-      setTree(await getSnapshotFileTree(hf.hf, row.id));
+      const loaded = await getSnapshotFileTree(hf.hf, row.id);
+      if (reqId !== detailReqIdRef.current) return; // superseded — drop
+      setTree(loaded);
     } catch (e) {
+      if (reqId !== detailReqIdRef.current) return;
       toast.error("Could not read the snapshot manifest", { description: e instanceof Error ? e.message : "Unknown error" });
     } finally {
-      setTreeLoading(false);
+      if (reqId === detailReqIdRef.current) setTreeLoading(false);
     }
   };
 

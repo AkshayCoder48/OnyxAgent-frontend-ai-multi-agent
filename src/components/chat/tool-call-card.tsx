@@ -23,7 +23,7 @@ import { parseFileDownloadResult } from "./tool-results/file-download";
 import { MemoryResult } from "./tool-results/memory";
 import { parseWebSessionResult } from "./tool-results/web-session";
 import { mediaOperationLabel } from "./tool-results/media-generation";
-import { GenerativeToolPayload, hasGenerativePayload } from "./generative-tool-payload";
+import { GenerativeToolPayload, hasGenerativePayload, useGenerativeToolPayload } from "./generative-tool-payload";
 import { deriveEditDiff } from "@/lib/agent-tool-steps";
 import { useAuthStore } from "@/stores/auth-store";
 import { isComposioToolName, useComposioBranding } from "@/lib/composio/branding";
@@ -300,11 +300,26 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
       : isTimedOut
         ? "Timed out"
         : null;
+  // GENERATIVE PAYLOAD (resolved ONCE — shape-keyed, memoized by the hook):
+  // the OLD code gated the card on the NAME-keyed hasGenerativePayload()
+  // while the resolver is SHAPE-keyed — whenever the two disagreed (an
+  // object-shaped search result after a refresh, a truncated JSON
+  // envelope, an edit_file with 0 replacements) NEITHER the card NOR the
+  // raw fallback rendered: an empty panel with no way to see the output in
+  // Simple mode. The resolved node is now the single source of truth
+  // (2026-12-21 bug-hunt).
+  const generativeNode = useGenerativeToolPayload(toolCall);
+  const hasCard = generativeNode !== null;
+
   // Composio platform branding (PRD §18–§23, §25): composio_* calls show
   // the REAL app logo + name, resolved dynamically from Composio metadata —
   // never the generic agent glyph when a valid logo exists.
+  // Subscribe reactively (NOT getState-in-render): cards mounted before
+  // login used to keep a stale/null userId until the branding store
+  // bumped its version (2026-12-21 bug-hunt).
+  const authUserId = useAuthStore((s) => s.user?.id);
+  const branding = useComposioBranding(authUserId, toolCall);
   const isComposio = isComposioToolName(toolCall.name);
-  const branding = useComposioBranding(useAuthStore.getState().user?.id, toolCall);
   // The friendly narration for the settled line ("Searched the web for
   // "weather"") — the PREMIUM SVG glyph comes from the shared icon
   // collection (PRD Part D): consistent strokes, theme-aware, animated
@@ -570,9 +585,17 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
         instant
         renderContent={() => (
           <div className="px-1.5 pb-2 sm:px-2">
-            {isCompleted && hasGenerativePayload(toolCall) && (
+            {isCompleted && hasCard && (
               <div className="pb-2">
-                <GenerativeToolPayload toolCall={toolCall} />
+                {/* Same wrapper contract as <GenerativeToolPayload/> — the
+                    data-slot is the tests' + disclosures' selector. */}
+                <div
+                  data-slot="generative-tool-payload"
+                  data-tool={toolCall.name}
+                  className="min-w-0 max-w-full px-1.5 sm:px-2"
+                >
+                  {generativeNode}
+                </div>
               </div>
             )}
             {runPythonAnswer && (
@@ -603,8 +626,11 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
             {/* RAW BLOCK (round 14: "proper formatted cards, not cards that
                 contain those raw output") — the arguments/output dump is
                 shown ONLY for tools WITHOUT a formatted card; a tool with
-                a generative card never repeats the raw blob below it. */}
-            {!hasGenerativePayload(toolCall) && (
+                a generative card never repeats the raw blob below it.
+                The RESOLVED card (not the name gate) decides — see
+                hasCard above — so a payload the resolver can't shape
+                falls back here instead of vanishing. */}
+            {!hasCard && (
               <GenericToolResult
                 toolCall={toolCall}
                 resultText={
@@ -638,7 +664,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // Composio platform branding (PRD §18–§23, §25): composio_* calls show
   // the REAL app logo + name, resolved dynamically from Composio metadata.
   const isComposio = isComposioToolName(toolCall.name);
-  const branding = useComposioBranding(useAuthStore.getState().user?.id, toolCall);
+  const branding = useComposioBranding(useAuthStore((s) => s.user?.id), toolCall);
   // DDG search tools — detect specialized renderer (collapsed by default).
   const isDDGWebSearch = toolCall.name === "web_search" && toolCall.status === "completed";
   const isDDGImageSearch = toolCall.name === "image_search" && toolCall.status === "completed";

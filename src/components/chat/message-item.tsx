@@ -1371,13 +1371,16 @@ export const MessageItem = React.memo(function MessageItem({
                 );
               }
             } else {
-              for (const tc of calls) {
+              calls.forEach((tc, tcIdx) => {
                 rows.push(
-                  <div key={tc.id ?? seg.groupKey} className="w-full">
+                  // Per-index fallback key: two id-less calls in one group
+                  // shared a key → React key warnings + misrecycled rows
+                  // (2026-12-21 bug-hunt).
+                  <div key={tc.id ?? `${seg.groupKey}-${tcIdx}`} className="w-full">
                     <ToolCallCard toolCall={tc} turnId={message.conversationId} />
                   </div>,
                 );
-              }
+              });
             }
             return rows;
           };
@@ -1656,6 +1659,10 @@ export const MessageItem = React.memo(function MessageItem({
     // "Worked {time}" panel summary — stamped on settle; without this the
     // memo blocked the re-render and the panel never appeared.
     prev.message.generation === next.message.generation &&
+    // (2026-12-21 bug-hunt) user_rating — AssistantMessageActions seeds
+    // from it; a store update that only changed the rating never
+    // re-rendered the row (the genui_edits comparator bug class).
+    prev.message.user_rating === next.message.user_rating &&
     prev.groupPosition === next.groupPosition &&
     prev.showTodoPanel === next.showTodoPanel &&
     prev.animateEntrance === next.animateEntrance &&

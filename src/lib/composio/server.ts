@@ -15,15 +15,25 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { ComposioClient, ComposioError } from "./client";
+import { gateServerEnvKey } from "../server-key-gate";
 
 /** Resolve the Composio API key: request header (browser, vault-decrypted)
- *  → server env (forward-compat for server-side triggers). Null when
- *  unconfigured. */
-export function resolveComposioKey(headerKey: string | null | undefined): string | null {
+ *  → server env. The env fallback is GATED by the shared server-key gate
+ *  (same rule as E2B_API_KEY): the operator's COMPOSIO_API_KEY may only be
+ *  spent by same-origin / app-token / local callers — an anonymous
+ *  internet caller must bring its own key (BYOK), which is the app's
+ *  contract anyway. Null when unconfigured. */
+export function resolveComposioKey(
+  headerKey: string | null | undefined,
+  req?: Request | null,
+): string | null {
   const fromHeader = (headerKey ?? "").trim();
   if (fromHeader) return fromHeader;
   const fromEnv = (process.env.COMPOSIO_API_KEY ?? "").trim();
-  return fromEnv || null;
+  if (!fromEnv) return null;
+  // No request to gate against (programmatic caller): fail CLOSED.
+  if (!req) return null;
+  return gateServerEnvKey(req).allowed ? fromEnv : null;
 }
 
 export interface ComposioRouteAuth {
@@ -35,7 +45,7 @@ export interface ComposioRouteAuth {
 /** Standard auth for composio routes. Returns a 503 response when no key is
  *  available. NEVER echoes the key back. */
 export function authComposio(req: NextRequest): ComposioRouteAuth | { error: NextResponse } {
-  const key = resolveComposioKey(req.headers.get("x-composio-key"));
+  const key = resolveComposioKey(req.headers.get("x-composio-key"), req);
   if (!key) {
     return {
       error: NextResponse.json(

@@ -4,6 +4,7 @@
 import * as React from "react";
 import { AlertTriangle, Download, ExternalLink, RefreshCw } from "lucide-react";
 import type { ToolCall } from "@/types";
+import { safeHref } from "../tool-results";
 import { cn } from "@/lib/utils";
 import { proxiedImageUrl } from "@/lib/media-proxy";
 import {
@@ -243,7 +244,7 @@ export function ImageGenerationBlock({ toolCall }: { toolCall: ToolCall }) {
           {displayUrl && (
             <>
               <a
-                href={displayUrl}
+                href={safeHref(displayUrl)}
                 download
                 target="_blank"
                 rel="noreferrer"
@@ -254,7 +255,7 @@ export function ImageGenerationBlock({ toolCall }: { toolCall: ToolCall }) {
                 <Download className="h-3.5 w-3.5" />
               </a>
               <a
-                href={displayUrl}
+                href={safeHref(displayUrl)}
                 target="_blank"
                 rel="noreferrer"
                 aria-label="Open image in a new tab"

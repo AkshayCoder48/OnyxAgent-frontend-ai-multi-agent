@@ -12,6 +12,19 @@ import { cn } from "@/lib/utils";
 import { parseLenientJson } from "@/lib/lenient-json";
 import { proxiedImageUrl } from "@/lib/media-proxy";
 
+/** SAFE HREF (2026-12-21 bug-hunt, XSS): result- and model-derived URLs are
+ *  attacker-controllable through a poisoned backend or prompt injection —
+ *  a `javascript:…` href executes on click. Only http(s) (and same-origin
+ *  blob:/data: downloads the app itself minted) may become an href; the
+ *  fallback "#" keeps the element inert. */
+export function safeHref(raw: unknown): string {
+  if (typeof raw !== "string") return "#";
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(blob:|data:)/i.test(trimmed)) return trimmed; // app-minted artifacts
+  return "#";
+}
+
 // ---- ProxyImage — remote image with the "invisible thumbnail" fixes ----
 // User report 2026-12-20 ("some images of image and video search aren't
 // visible — I think cors issue", e.g. http://ancensored.com/…full.jpg):
@@ -246,7 +259,7 @@ export function FileDownloadResult({ result }: ResultProps) {
 
   return (
     <a
-      href={f.download_url}
+      href={safeHref(f.download_url)}
       download={f.filename}
       className="flex items-center gap-3 rounded-md border border-border bg-card p-3 transition-colors hover:bg-accent"
     >
@@ -531,7 +544,7 @@ export function ImageSearchResults({ result }: ResultProps) {
   const current = results[idx];
   if (!current) return <SearchOutcomeNotice result={result} icon={ImageIcon} kindLabel="images" />;
 
-  const linkUrl = current.url || current.imageUrl || current.thumbnail || "#";
+  const linkUrl = safeHref(current.url || current.imageUrl || current.thumbnail);
 
   const goPrev = () => setCurrentIdx((i) => (i - 1 + total) % total);
   const goNext = () => setCurrentIdx((i) => (i + 1) % total);
@@ -696,7 +709,7 @@ export function VideoSearchResults({ result }: ResultProps) {
       <div className="space-y-1.5">
         {results.map((item, i) => {
           const thumb = item.thumbUrl || item.imageUrl || item.thumbnail;
-          const linkUrl = item.videoUrl || item.url || "#";
+          const linkUrl = safeHref(item.videoUrl || item.url);
           const channel = item.channelTitle || item.source;
           return (
             <a

@@ -371,6 +371,15 @@ export function useChat(options: UseChatOptions = {}) {
   // The execution this hook STARTED (new-chat turns run before the
   // conversation exists — the registry can't key them yet).
   const activeExecIdRef = useRef<string | null>(null);
+  // (2026-12-21 bug-hunt) REGEN/EDIT TRANSITION SENTINEL — closes the TOCTOU
+  // window: regenerate/editUserMessage run a LONG async preamble (network
+  // stopDetachedRun + Dexie deletes) BEFORE their replacement turn's
+  // doSend, while isProcessing stays false. A Send during that window
+  // dispatched a SECOND concurrent turn (two runners in one sandbox slot /
+  // interleaved rows) — the exact double-dispatch the one-run guard exists
+  // to prevent. Set synchronously at the top of the replacement flow,
+  // checked in doSendGuarded, cleared right before the replacement send.
+  const turnTransitionRef = useRef<string | null>(null);
   const [activeExecId, setActiveExecId] = useState<string | null>(null);
 
   // ── EXECUTION SUBSCRIPTION ─────────────────────────────────────────────
@@ -1381,6 +1390,13 @@ export function useChat(options: UseChatOptions = {}) {
       files?: ChatMessageFile[],
       turnOpts?: { reuseUserMessageId?: string },
     ) => {
+      if (turnTransitionRef.current) {
+        const { toast } = await import("sonner");
+        toast.error(
+          "Hold on — the previous response is still being replaced. Try again in a moment.",
+        );
+        return;
+      }
       try {
         await doSend(content, fileIds, files, turnOpts);
       } catch (err) {
@@ -1408,6 +1424,7 @@ export function useChat(options: UseChatOptions = {}) {
     [doSend],
   );
 
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- doSend identity is covered below
   const sendChatMessage = useCallback(
     (content: string, fileIds?: string[], files?: ChatMessageFile[]) => {
       // Queue when the agent is busy. The queue is surfaced above the input
@@ -1468,6 +1485,12 @@ export function useChat(options: UseChatOptions = {}) {
 
       const convId = targetMsg.conversationId ?? conversationId ?? null;
       if (!convId) return;
+
+      // (2026-12-21 bug-hunt) Arm the transition sentinel SYNCHRONOUSLY —
+      // the async preamble below (stopDetachedRun + Dexie deletes) can take
+      // a while and isProcessing stays false throughout; a Send during that
+      // window used to double-dispatch a second turn.
+      turnTransitionRef.current = convId;
 
       // 1. Remove the old reply + its continuation from the LIVE VIEW
       //    (optimistic — the UI replaces immediately).
@@ -1546,10 +1569,17 @@ export function useChat(options: UseChatOptions = {}) {
         } catch (err) {
           console.warn("[useChat] regenerate: failed to delete the old response", err);
         }
+        // Release the sentinel right before the replacement send so the
+        // turn itself is not blocked by its own guard.
+        turnTransitionRef.current = null;
         doSendGuarded(userMsg.content, userMsg.fileIds, userMsg.files, {
           reuseUserMessageId: userMsg.id,
         });
-      })();
+      })().finally(() => {
+        // Failed before the send (stopDetachedRun threw, import broke):
+        // never leave the sentinel armed.
+        if (turnTransitionRef.current === convId) turnTransitionRef.current = null;
+      });
     },
     [isProcessing, getMergedMessages, conversationId, doSendGuarded],
   );
@@ -1576,6 +1606,10 @@ export function useChat(options: UseChatOptions = {}) {
       const convId = userMsg.conversationId ?? conversationId ?? null;
       if (!convId) return;
 
+      // (2026-12-21 bug-hunt) Same transition sentinel as regenerate — the
+      // delete preamble below is async and isProcessing stays false.
+      turnTransitionRef.current = convId;
+
       // 1. Optimistic live view: rewrite the prompt's content + drop the
       //    outdated continuation (the assistant reply and everything after).
       const global = useChatStore.getState();
@@ -1597,10 +1631,13 @@ export function useChat(options: UseChatOptions = {}) {
         } catch (err) {
           console.warn("[useChat] editUserMessage: failed to persist the edit", err);
         }
+        turnTransitionRef.current = null;
         doSendGuarded(trimmed, userMsg.fileIds, userMsg.files, {
           reuseUserMessageId: userMessageId,
         });
-      })();
+      })().finally(() => {
+        if (turnTransitionRef.current === convId) turnTransitionRef.current = null;
+      });
     },
     [isProcessing, getMergedMessages, conversationId, doSendGuarded],
   );
