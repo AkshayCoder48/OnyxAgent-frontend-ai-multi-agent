@@ -61,6 +61,7 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "list_snapshots", "get_snapshot_details", "list_snapshot_files",
     "read_snapshot_file", "read_snapshot_files", "compare_snapshots",
     "restore_snapshot_files", "get_snapshot_manifest", "search_snapshots",
+    "fuse_snapshots",
   ],
   custom_tools: ["create_custom_tool", "manage_custom_tool"],
 };

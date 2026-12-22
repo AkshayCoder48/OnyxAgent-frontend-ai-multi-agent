@@ -63,12 +63,6 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
 
 \`safeSearch\` (all three search actions): true filters adult/explicit content; false returns fully unfiltered results; omit for the deployment default (unfiltered). Set false explicitly for sensitive-topic research where filtering drops legitimate results; set true when the user asks for family-friendly/safe results.`,
   },
-  code_exec: {
-    category: "exec",
-    description: `Run code and commands in the E2B sandbox (workspace files are already there). ONE tool, ONE \`action\` parameter:
-- "run_python" (code) — Python 3: data analysis, calculations, file processing, ML. 60s timeout, live streaming output.
-- "run_terminal" (command, background?) — shell with |, &&, ;, >. 120s timeout, 256KB cap. Pass background:true to run the command DETACHED inside the sandbox (nohup-style, log file, survives app close) when it would exceed the budget.`,
-  },
   subagents: {
     category: "orchestration",
     description: `Delegate work to subagents. ONE tool, ONE \`action\` parameter:

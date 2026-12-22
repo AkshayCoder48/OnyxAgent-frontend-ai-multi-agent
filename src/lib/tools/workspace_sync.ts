@@ -1245,6 +1245,81 @@ registerTool(
   "workspace",
 );
 
+// FUSE SNAPSHOTS (PRD 2026-12-22): merge MULTIPLE snapshots' real contents
+// into one folder in the current sandbox. Deterministic conflict rule,
+// every conflict reported, originals untouched, fused tree VERIFIED before
+// success is claimed.
+registerTool(
+  "fuse_snapshots",
+  `Fuse (merge) two or more snapshots into ONE folder inside the current sandbox workspace. Reads each snapshot's REAL file contents, preserves directory structure, and writes the merged tree to a target folder (default "fused-snapshots/<timestamp>"). CONFLICT RULE (deterministic): snapshots apply as layers in the order given — for a path present in several snapshots, the LAST snapshot in the list wins; every collision is reported (winner + losers + whether the content even differed). The source snapshots are NEVER modified, and the result is INDEPENDENTLY accessible at the target path. The fused tree is verified (walk + size check) before success is claimed; inaccessible source snapshots abort the fuse with the real reason. Use it when the user wants work from several snapshots combined — e.g. "merge the files from snapshot A and B into one folder".`,
+  {
+    type: "object",
+    properties: {
+      snapshot_ids: {
+        type: "array",
+        items: { type: "string" },
+        description: "Two or more snapshot ids to fuse, in layer order (later entries override earlier ones for the same path).",
+      },
+      target_path: {
+        type: "string",
+        description: "Workspace-relative folder for the fused tree (default \"fused-snapshots/<timestamp>\"). Must not collide with the sources' role — it is a plain folder in the sandbox.",
+      },
+    },
+    required: ["snapshot_ids"],
+    additionalProperties: false,
+  },
+  async (args, ctx) => {
+    const creds = await resolveHfForCtx(ctx);
+    if (!creds.ok || !creds.hf || !creds.userId) {
+      return {
+        ok: false, status: "not_configured", tool: "fuse_snapshots",
+        errors: [creds.error ?? { code: "HF_NOT_CONFIGURED", message: "Hugging Face is not configured" }],
+      };
+    }
+    const sbx = await chatSandboxForCtx(ctx);
+    if (!sbx) {
+      return {
+        ok: false, status: "error", tool: "fuse_snapshots",
+        errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }],
+      };
+    }
+    const { fuseSnapshots } = await import("@/lib/hf/workspace-snapshots");
+    const ids = Array.isArray(args.snapshot_ids)
+      ? args.snapshot_ids.map(String).filter(Boolean)
+      : [];
+    let result;
+    try {
+      result = await fuseSnapshots(creds.hf.hf, sbx.client, {
+        snapshotIds: ids,
+        targetPath: typeof args.target_path === "string" && args.target_path.trim() ? args.target_path.trim() : undefined,
+        signal: ctx.signal,
+      });
+    } catch (e) {
+      result = {
+        ok: false, status: "error", tool: "fuse_snapshots" as const,
+        targetPath: "", snapshotIds: ids, filesPlanned: 0, filesWritten: 0,
+        filesVerified: 0, emptyDirsWritten: 0, conflicts: [], totalBytes: 0,
+        verification: { checked: false, matched: 0, missing: [], size_mismatches: [] },
+        originalsUntouched: true, durationMs: 0,
+        errors: [{ code: "FUSE_FAILED", message: e instanceof Error ? e.message : "fuse failed" }],
+      };
+    }
+    if (result.ok) {
+      bumpWorkspaceVersion("files");
+      markPersistedClean();
+    }
+    return {
+      ...result,
+      conflict_rule: "Last snapshot in snapshot_ids wins for the same path (layers apply in order).",
+      guidance: result.ok
+        ? `Fused tree verified at ${result.targetPath} (${result.filesVerified} file(s) match). ${result.conflicts.length} conflict(s) resolved — read the fused files with list_folder / read_file. The SOURCE snapshots are untouched.`
+        : result.errors[0]?.message ?? "The fuse failed — nothing was claimed.",
+    };
+  },
+  false,
+  "workspace",
+);
+
 // Keep the auto-persist module referenced so tree-shaking can never drop
 // the lifecycle hook when only the tools are imported.
 export { finalizeWorkspaceCheckpoint };

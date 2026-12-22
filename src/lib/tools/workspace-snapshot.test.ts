@@ -688,4 +688,18 @@ describe("snapshot subtools are registered + bridged (search)", () => {
     const src = read("src/lib/agent/tool-umbrella.ts");
     expect(src).toContain('"search_snapshots"');
   });
+
+  it("fuse_snapshots is registered with the deterministic conflict rule + verification gate", () => {
+    const src = read("src/lib/tools/workspace_sync.ts");
+    expect(src).toContain('"fuse_snapshots"');
+    expect(src).toContain("fuseSnapshots");
+    // Deterministic rule spelled out in the tool description.
+    expect(src).toContain("the LAST snapshot in the list wins");
+    // Anti-fabrication contracts in the description.
+    expect(src).toContain("verified (walk + size check) before success is claimed");
+    expect(src).toContain("inaccessible source snapshots abort the fuse with the real reason");
+    // The umbrella ships it too.
+    const umbrella = read("src/lib/agent/tool-umbrella.ts");
+    expect(umbrella).toContain('"fuse_snapshots"');
+  });
 });

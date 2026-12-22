@@ -24,19 +24,38 @@
  */
 import { describe, it, expect } from "vitest";
 import "@/lib/tools/index"; // side-effect: registers every built-in tool
-import { listTools } from "@/lib/tools/registry";
+import { listTools, getTool } from "@/lib/tools/registry";
+import { UMBRELLA_TOOLS } from "@/lib/agent/tool-umbrella";
 import { ONYX_MD_DIGEST, ONYX_MD_DIGEST_TOOLS } from "./onyx-md-digest";
 import { TOOL_DIGEST_MARKER, ensureToolDigest, hasToolDigest } from "./tool-digest";
 
 const registryNames = (): string[] => listTools().map((t) => t.name);
 
-  // PRD "Persistent Filesystem" §2/§3: the Knowledge Base tool is GONE and
-  // the shared-engine persistence tools are registered and model-visible.
-  it("knowledge_base is fully removed; push_workspace/retrieve_workspace are registered", () => {
+// Hidden tools are still REGISTERED (umbrella dispatch reaches them) —
+// listTools() excludes them, getTool() does not.
+
+  // PRD "Persistent Filesystem" §2/§3 + Agent-Honesty PRD §2: the Knowledge
+  // Base tool is GONE; the persistence tools are REGISTERED (umbrella-
+  // dispatchable) and the workspace umbrella carries them — plus the direct
+  // execution tools the code_exec umbrella used to hide behind itself.
+  it("knowledge_base is fully removed; persistence + execution tools are reachable", () => {
     const names = registryNames();
     expect(names).not.toContain("knowledge_base");
-    expect(names).toContain("push_workspace");
-    expect(names).toContain("retrieve_workspace");
+    // Direct execution tools (code_exec umbrella removed — Agent-Honesty §8).
+    expect(names).toContain("run_python");
+    expect(names).toContain("run_terminal");
+    expect(names).not.toContain("code_exec");
+    // Persistence tools: registered (hidden behind the workspace umbrella)
+    // and listed among that umbrella's actions — the model reaches them via
+    // workspace(action="push_workspace" / "retrieve_workspace" / …).
+    expect(getTool("push_workspace")).toBeTruthy();
+    expect(getTool("retrieve_workspace")).toBeTruthy();
+    expect(getTool("search_snapshots")).toBeTruthy();
+    expect(getTool("fuse_snapshots")).toBeTruthy();
+    expect(UMBRELLA_TOOLS.workspace).toContain("push_workspace");
+    expect(UMBRELLA_TOOLS.workspace).toContain("retrieve_workspace");
+    expect(UMBRELLA_TOOLS.workspace).toContain("search_snapshots");
+    expect(UMBRELLA_TOOLS.workspace).toContain("fuse_snapshots");
   });
 
 /** Tool names mentioned in digest list lines ("- name — ..."). */

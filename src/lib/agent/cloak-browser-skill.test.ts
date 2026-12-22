@@ -41,10 +41,12 @@ describe("the use_browser tool is GONE (Task 65)", () => {
   it("no registered tool is named use_browser — the browser runs through code execution", () => {
     const names = listTools().map((t) => t.name);
     expect(names).not.toContain("use_browser");
-    // the replacement surface IS present: the code_exec umbrella carries
-    // run_python / run_terminal (what the cloak-browser skill runs through),
-    // and the skill itself is in the library.
-    expect(names).toContain("code_exec");
+    // the replacement surface IS present: run_python / run_terminal ship
+    // DIRECTLY (the code_exec umbrella was removed by the Agent-Honesty
+    // PRD §8) — what the cloak-browser skill runs through — and the skill
+    // itself is in the library.
+    expect(names).toContain("run_python");
+    expect(names).toContain("run_terminal");
     expect(findMasterSkill("cloak-browser")).not.toBeNull();
   });
 });

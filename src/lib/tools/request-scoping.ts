@@ -11,7 +11,7 @@
  * ~10-20 definition sweet spot anyway.
  *
  * UPDATE (umbrella consolidation): the granular tools are now folded into
- * 12 action-based UMBRELLA tools (files / web / code_exec / subagents /
+ * 11 action-based UMBRELLA tools (files / web / subagents /
  * schedule / integrations / chats / memory / todos / media / workspace /
  * custom_tools) + 9 keepers — 21 model-visible built-ins total. The
  * surfaces and intent rules below speak UMBRELLA names; the granular tools
@@ -102,8 +102,10 @@ export const ESSENTIAL_TOOLS: ReadonlySet<string> = new Set([
   "ask_user", "current_datetime",
   // Web / research (umbrella: web_search / image_search / video_search / web_fetch)
   "web",
-  // Code & execution (umbrella: run_python / run_terminal)
-  "code_exec",
+  // Code & execution — DIRECT tools (the code_exec umbrella was removed by
+  // the Agent-Honesty PRD §8: the model kept calling the umbrella and
+  // failing; the two execution tools now ship directly, no umbrella).
+  "run_python", "run_terminal",
   // Files & uploads (umbrella: all file verbs + search_documents + ocr_document)
   "files",
   // Todos & memory (umbrellas)

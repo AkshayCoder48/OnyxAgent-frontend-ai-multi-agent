@@ -14,6 +14,7 @@ import {
   listCheckpoints,
   deriveSnapshotName,
   searchSnapshots,
+  fuseSnapshots,
   deleteSnapshot,
   protectSnapshot,
   getSnapshotFileTree,
@@ -129,7 +130,10 @@ interface FakeE2B {
   createdDirs: string[];
 }
 
-function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
+function makeE2B(
+  fs: Record<string, string>,
+  opts?: { failWriteFor?: string },
+): FakeE2B & WorkspaceFsClient {
   const files = new Map(Object.entries(fs));
   const state: FakeE2B = { failRead: new Set(), files, emptyDirs: [], createdDirs: [] };
   return {
@@ -190,6 +194,14 @@ function makeE2B(fs: Record<string, string>): FakeE2B & WorkspaceFsClient {
       return { stdout: "", stderr: "", exit_code: 0 };
     },
     async batchWriteBytes(list: Array<{ path: string; base64: string }>) {
+      if (opts?.failWriteFor) {
+        // Simulate a persistent write failure for the given path suffix —
+        // every retry fails, exactly like a genuinely broken write.
+        const bad = list.filter((f) => f.path.includes(opts.failWriteFor!));
+        if (bad.length) {
+          return { written: list.length - bad.length, errors: bad.map((b) => ({ path: b.path, error: "write failed (simulated)" })) };
+        }
+      }
       for (const f of list) files.set(f.path, Buffer.from(f.base64, "base64").toString("utf-8"));
       return { written: list.length, errors: [] };
     },
@@ -987,6 +999,137 @@ describe("searchSnapshots — real-data search across every snapshot", () => {
     expect(res.stats.truncated).toBe(true);
     expect(res.not_scanned.length).toBe(1);
     expect(res.stats.snapshots_scanned).toBe(1);
+  });
+});
+
+// ── SNAPSHOT FUSION (PRD 2026-12-22 "Fuse Snapshots tool") ──────────────────
+describe("fuseSnapshots — deterministic merge into the sandbox", () => {
+  async function seedFuse(): Promise<{ hf: FakeHfHub; first: string; second: string; third: string }> {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({
+      "shared/README.md": "readme v1",
+      "a.txt": "alpha",
+      "empty-dir-marker-a": "x",
+    });
+    const first = (await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool", reason: "v1 checkpoint",
+    })).snapshotId as string;
+    e2b = makeE2B({
+      "shared/README.md": "readme v2",
+      "b.txt": "beta",
+    });
+    const second = (await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool", reason: "v2 checkpoint",
+    })).snapshotId as string;
+    e2b = makeE2B({
+      "c.txt": "gamma",
+      "shared/README.md": "readme v2", // IDENTICAL to v2
+    });
+    const third = (await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto",
+    })).snapshotId as string;
+    return { hf, first, second, third };
+  }
+
+  it("merges trees, preserves structure, keeps LAST layer's version of conflicting paths", async () => {
+    const { hf, first, second } = await seedFuse();
+    const target = makeE2B({});
+    const res = await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [first, second],
+      targetPath: "fused-a",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("success");
+    expect(res.filesPlanned).toBe(4); // shared/README.md + a.txt + b.txt + empty-dir-marker-a
+    expect(res.filesVerified).toBe(4);
+    expect(target.files.get("fused-a/shared/README.md")).toBe("readme v2");
+    expect(target.files.get("fused-a/a.txt")).toBe("alpha");
+    expect(target.files.get("fused-a/b.txt")).toBe("beta");
+    // The conflict is REPORTED with the deterministic winner.
+    expect(res.conflicts.length).toBe(1);
+    expect(res.conflicts[0]!.path).toBe("shared/README.md");
+    expect(res.conflicts[0]!.winner.snapshot_id).toBe(second);
+    expect(res.conflicts[0]!.losers[0]!.snapshot_id).toBe(first);
+    expect(res.conflicts[0]!.identical).toBe(false);
+    // Verified before success was claimed.
+    expect(res.verification.checked).toBe(true);
+    expect(res.verification.missing).toEqual([]);
+    expect(res.verification.size_mismatches).toEqual([]);
+    // Originals untouched — nothing was written to HF after the pushes.
+    expect(res.originalsUntouched).toBe(true);
+  });
+
+  it("identical-content collisions are reported as identical (no real conflict)", async () => {
+    const { hf, second, third } = await seedFuse();
+    const target = makeE2B({});
+    const res = await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [second, third],
+      targetPath: "fused-b",
+    });
+    expect(res.ok).toBe(true);
+    const conflict = res.conflicts.find((c) => c.path === "shared/README.md");
+    expect(conflict).toBeDefined();
+    expect(conflict!.identical).toBe(true); // both v2 content
+    expect(target.files.get("fused-b/shared/README.md")).toBe("readme v2");
+  });
+
+  it("the SOURCE snapshots stay untouched (their manifests are unchanged)", async () => {
+    const { hf, first, second } = await seedFuse();
+    const before = [...hf.files.keys()].sort();
+    const target = makeE2B({});
+    await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [first, second],
+    });
+    const after = [...hf.files.keys()].sort();
+    expect(after).toEqual(before); // no HF writes: nothing added or removed
+  });
+
+  it("an inaccessible source snapshot ABORTS with the real reason (never a partial merge)", async () => {
+    const { hf, first, second } = await seedFuse();
+    const target = makeE2B({});
+    const res = await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [first, "snap_g99_missing00", second],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("error");
+    expect(res.errors[0]!.code).toBe("SNAPSHOT_INACCESSIBLE");
+    expect(res.errors[0]!.message).toContain("snap_g99_missing00");
+    expect(res.errors[0]!.message).toContain("NOTHING was written");
+    expect(target.files.size).toBe(0); // truly nothing written
+  });
+
+  it("fewer than two snapshots is refused with the exact requirement", async () => {
+    const { hf, first } = await seedFuse();
+    const res = await fuseSnapshots(asHf(hf), makeE2B({}) as unknown as WorkspaceFsClient, {
+      snapshotIds: [first],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errors[0]!.code).toBe("VALIDATION");
+  });
+
+  it("target paths are sanitized (no traversal, no absolute)", async () => {
+    const { hf, first, second } = await seedFuse();
+    const target = makeE2B({});
+    const res = await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [first, second],
+      targetPath: "/etc/../evil/./",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.targetPath).toBe("etc/evil"); // stripped and re-joined
+    expect(target.files.get("etc/evil/a.txt")).toBe("alpha");
+  });
+
+  it("a write failure downgrades to partial — success is never claimed unverified", async () => {
+    const { hf, first, second } = await seedFuse();
+    const target = makeE2B({}, { failWriteFor: "b.txt" });
+    const res = await fuseSnapshots(asHf(hf), target as unknown as WorkspaceFsClient, {
+      snapshotIds: [first, second],
+      targetPath: "fused-c",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe("partial");
+    expect(res.verification.missing).toContain("b.txt");
+    expect(res.errors.some((e) => e.code === "FUSE_PARTIAL")).toBe(true);
   });
 });
 

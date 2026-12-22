@@ -2641,6 +2641,356 @@ export async function searchSnapshots(
   return base;
 }
 
+// ── SNAPSHOT FUSION (PRD 2026-12-22 "Fuse Snapshots tool") ────────────────
+
+/** Fusion cost bounds — a plan beyond these fails HONESTLY instead of
+ *  producing a silently truncated merge. */
+const FUSE_MAX_FILES = 4000;
+const FUSE_MAX_BYTES = 256 * 1024 * 1024;
+
+export interface FuseConflict {
+  path: string;
+  /** The snapshot whose version was kept (deterministic: LAST in the
+   *  snapshot_ids list wins — snapshots apply as stacked layers). */
+  winner: { snapshot_id: string; name: string; sha256: string };
+  /** The snapshots whose versions of this path were overridden. */
+  losers: Array<{ snapshot_id: string; name: string; sha256: string }>;
+  /** True when every version had the same content hash (no real conflict). */
+  identical: boolean;
+}
+
+export interface FuseVerification {
+  checked: boolean;
+  matched: number;
+  missing: string[];
+  size_mismatches: string[];
+}
+
+export interface FuseResult {
+  ok: boolean;
+  status: "success" | "partial" | "error";
+  tool: "fuse_snapshots";
+  targetPath: string;
+  snapshotIds: string[];
+  filesPlanned: number;
+  filesWritten: number;
+  filesVerified: number;
+  emptyDirsWritten: number;
+  conflicts: FuseConflict[];
+  totalBytes: number;
+  verification: FuseVerification;
+  /** Explicitly: the source snapshots and their storage are NEVER touched. */
+  originalsUntouched: true;
+  durationMs: number;
+  errors: SyncErrorEntry[];
+}
+
+/** Deterministic conflict rule (PRD: explicit, predictable priority):
+ *  snapshots apply as LAYERS in the order given — for a path present in
+ *  several snapshots, the LAST snapshot in the list wins; every collision
+ *  is reported (winner + losers + whether the content even differed). */
+export function fuseConflictRule(): string {
+  return "Layers apply in the order given: for a path present in several snapshots the LAST snapshot in snapshot_ids wins; identical-content collisions are reported but cause no divergence.";
+}
+
+/**
+ * Fuse (merge) MULTIPLE snapshots' real file contents into one folder in
+ * the CURRENT sandbox workspace (PRD 2026-12-22 "Fuse Snapshots tool").
+ *
+ * Contract:
+ *  - reads the snapshots' REAL manifest + blob bytes (no hallucination);
+ *  - directory structure is preserved — files land at <targetPath>/<path>;
+ *  - duplicate paths resolve by the deterministic layer rule (see
+ *    fuseConflictRule) and EVERY conflict is reported;
+ *  - the SOURCE snapshots are never modified (nothing is written to the
+ *    Hugging Face repo — the fused tree lives only in the sandbox);
+ *  - all bytes are hash-verified during download, and the fused tree is
+ *    VERIFIED (walk + size compare) before success is claimed — a missing
+ *    or mismatched file downgrades the result to "partial" with the exact
+ *    lists. Inaccessible source snapshots abort the fuse with the real
+ *    reason for each — a merge built from partial inputs would lie about
+ *    the result.
+ */
+export async function fuseSnapshots(
+  hf: HfHubClient,
+  e2b: WorkspaceFsClient,
+  opts: {
+    snapshotIds: string[];
+    targetPath?: string;
+    signal?: AbortSignal;
+  },
+): Promise<FuseResult> {
+  const t0 = Date.now();
+  const ids = [...new Set(opts.snapshotIds.map((s) => String(s).trim()).filter(Boolean))];
+  const targetPath = sanitizeFuseTarget(opts.targetPath);
+  const base: FuseResult = {
+    ok: false,
+    status: "error",
+    tool: "fuse_snapshots",
+    targetPath,
+    snapshotIds: ids,
+    filesPlanned: 0,
+    filesWritten: 0,
+    filesVerified: 0,
+    emptyDirsWritten: 0,
+    conflicts: [],
+    totalBytes: 0,
+    verification: { checked: false, matched: 0, missing: [], size_mismatches: [] },
+    originalsUntouched: true,
+    durationMs: 0,
+    errors: [],
+  };
+  const fail = (code: string, message: string): FuseResult => {
+    base.errors.push({ code, message });
+    base.durationMs = Date.now() - t0;
+    return base;
+  };
+  if (ids.length < 2) {
+    return fail("VALIDATION", "fuse_snapshots needs at least two distinct snapshot ids to merge.");
+  }
+
+  // ── 1. Resolve EVERY source snapshot (all-or-nothing: a fuse from
+  //        partial inputs would misrepresent the result).
+  const resolvedList: Array<{
+    id: string;
+    name: string;
+    files: SnapshotFileMeta[];
+    layout: SnapshotLayout;
+    workspaceKey?: string;
+    dirs: string[];
+  }> = [];
+  const inaccessible: Array<{ snapshot_id: string; reason: string }> = [];
+  for (const id of ids) {
+    try {
+      const resolved = await resolveSnapshot(hf, id);
+      if (!resolved) throw new Error("manifest not found (snapshot expired or never fully written)");
+      const { rows } = await listCheckpoints(hf);
+      const row = rows.find((r) => r.id === id);
+      resolvedList.push({
+        id,
+        name: resolved.manifest.name ?? row?.name ?? id,
+        files: resolved.manifest.files,
+        layout: resolved.layout,
+        workspaceKey: resolved.workspaceKey,
+        dirs: resolved.manifest.dirs ?? [],
+      });
+    } catch (err) {
+      inaccessible.push({ snapshot_id: id, reason: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (inaccessible.length > 0) {
+    return fail(
+      "SNAPSHOT_INACCESSIBLE",
+      `Refused to fuse partial inputs — ${inaccessible.length} source snapshot(s) could not be read: ` +
+        inaccessible.map((x) => `${x.snapshot_id} (${x.reason})`).join("; ").slice(0, 400) +
+        ". NOTHING was written.",
+    );
+  }
+
+  // ── 2. Plan the merged tree (layers apply in order → LAST wins).
+  const plan = new Map<string, { entry: SnapshotFileMeta; from: number }>();
+  const occurrences = new Map<string, Array<{ from: number; sha256: string }>>();
+  const emptyDirs = new Set<string>();
+  for (let i = 0; i < resolvedList.length; i++) {
+    const src = resolvedList[i]!;
+    for (const f of src.files) {
+      const prev = plan.get(f.path);
+      if (prev) {
+        const occ = occurrences.get(f.path) ?? [];
+        occ.push({ from: i, sha256: f.sha256 });
+        occurrences.set(f.path, occ);
+      } else {
+        occurrences.set(f.path, [{ from: i, sha256: f.sha256 }]);
+      }
+      plan.set(f.path, { entry: f, from: i });
+    }
+    for (const d of src.dirs) emptyDirs.add(d);
+  }
+  // Conflict report: every path present in >1 snapshot.
+  for (const [path, occ] of occurrences) {
+    if (occ.length < 2) continue;
+    const winnerFrom = plan.get(path)!.from;
+    const winner = resolvedList[winnerFrom]!;
+    const shas = new Set(occ.map((o) => o.sha256));
+    base.conflicts.push({
+      path,
+      winner: {
+        snapshot_id: winner.id,
+        name: winner.name,
+        sha256: plan.get(path)!.entry.sha256,
+      },
+      losers: occ
+        .filter((o) => o.from !== winnerFrom)
+        .map((o) => ({
+          snapshot_id: resolvedList[o.from]!.id,
+          name: resolvedList[o.from]!.name,
+          sha256: o.sha256,
+        })),
+      identical: shas.size === 1,
+    });
+  }
+  base.filesPlanned = plan.size;
+  base.totalBytes = [...plan.values()].reduce((s, p) => s + p.entry.size, 0);
+  if (plan.size === 0) {
+    return fail("EMPTY_FUSE", "The selected snapshots contain no files — nothing to fuse.");
+  }
+  if (plan.size > FUSE_MAX_FILES || base.totalBytes > FUSE_MAX_BYTES) {
+    return fail(
+      "FUSE_TOO_LARGE",
+      `The fused tree would be ${plan.size} file(s) / ${base.totalBytes} bytes (caps: ${FUSE_MAX_FILES} files / ${FUSE_MAX_BYTES} bytes). Fuse a narrower selection instead.`,
+    );
+  }
+
+  // ── 3. Download + hash-verify every planned file BEFORE writing
+  //        anything (staging semantics — a partial fuse is never exposed).
+  const verified = new Map<string, Uint8Array>();
+  const downloadErrors: SyncErrorEntry[] = [];
+  await pool([...plan.entries()], DOWNLOAD_CONCURRENCY, async ([path, p]) => {
+    if (opts.signal?.aborted) return;
+    const src = resolvedList[p.from]!;
+    try {
+      const bytes = await withRetry(
+        () => downloadFileBytes(hf, p.entry, src.layout, src.workspaceKey),
+        { attempts: 2, baseMs: 500 },
+      );
+      verified.set(path, bytes);
+    } catch (e) {
+      downloadErrors.push({ path, code: "CHECKSUM_MISMATCH", message: e instanceof Error ? e.message : "download failed" });
+    }
+  });
+  if (verified.size === 0) {
+    base.errors.push(...downloadErrors);
+    return fail("FUSE_ABORTED", "No source file could be downloaded and verified — nothing was written (integrity gate).");
+  }
+
+  // ── 4. Write the fused tree into the sandbox at <targetPath>/<path>.
+  //        batchWriteBytes auto-creates parents; batches are bounded and
+  //        retried exactly like a restore.
+  const writeList = [...verified.entries()].map(([path, bytes]) => ({
+    path: `${targetPath}/${path}`,
+    base64: bytesToBase64(bytes),
+  }));
+  const totalB64 = writeList.reduce((s, w) => s + w.base64.length, 0);
+  const workers = Math.max(
+    1,
+    Math.ceil(writeList.length / WRITE_BATCH_FILES),
+    Math.ceil(totalB64 / WRITE_BATCH_B64_BYTES),
+  );
+  let wIdx = 0;
+  let writeErrors = 0;
+  await pool(
+    Array.from({ length: workers }, (_, i) => i),
+    2,
+    async () => {
+      for (;;) {
+        const batch: typeof writeList = [];
+        let batchBytes = 0;
+        while (wIdx < writeList.length && batch.length < WRITE_BATCH_FILES && batchBytes < WRITE_BATCH_B64_BYTES) {
+          const w = writeList[wIdx]!;
+          batchBytes += w.base64.length;
+          batch.push(w);
+          wIdx++;
+        }
+        if (!batch.length) return;
+        if (opts.signal?.aborted) return;
+        try {
+          await withRetry(
+            async () => {
+              const res = await e2b.batchWriteBytes(batch);
+              if ((res.errors?.length ?? 0) > 0) {
+                throw new Error(res.errors!.map((e) => `${e.path}: ${e.error}`).join("; ").slice(0, 200));
+              }
+            },
+            { attempts: 3, baseMs: 700 },
+          );
+        } catch (e) {
+          writeErrors += batch.length;
+          base.errors.push({ code: "FUSE_WRITE_WARNING", message: e instanceof Error ? e.message : "batch write failed" });
+        }
+      }
+    },
+  );
+  base.filesWritten = verified.size - writeErrors;
+  // Empty dirs (union, under the target path) via the restore helper.
+  let emptyDirsWritten = 0;
+  try {
+    const prefixedDirs = [...emptyDirs].map((d) => `${targetPath}/${d}`);
+    await ensureEmptyDirs(e2b, prefixedDirs);
+    emptyDirsWritten = prefixedDirs.length;
+  } catch {
+    /* empty dirs are best-effort; the verification walk decides */
+  }
+  base.emptyDirsWritten = emptyDirsWritten;
+
+  // ── 5. VERIFY the fused tree before claiming anything (PRD: success is
+  //        claimed only after the filesystem is verified).
+  try {
+    const walked = await e2b.walkFiles();
+    const prefix = targetPath.endsWith("/") ? targetPath : `${targetPath}/`;
+    const sizes = new Map<string, number>();
+    for (const w of walked) {
+      const rel = w.path.replace(/^\/+/, "");
+      if (rel === targetPath || rel.startsWith(prefix)) {
+        sizes.set(rel.slice(prefix.length), w.size);
+      }
+    }
+    const missing: string[] = [];
+    const sizeMismatches: string[] = [];
+    let matched = 0;
+    for (const [path, p] of plan) {
+      const got = sizes.get(path);
+      if (got === undefined) missing.push(path);
+      else if (got !== p.entry.size) sizeMismatches.push(path);
+      else matched++;
+    }
+    base.verification = { checked: true, matched, missing, size_mismatches: sizeMismatches };
+    base.filesVerified = matched;
+    if (missing.length === 0 && sizeMismatches.length === 0 && writeErrors === 0) {
+      base.ok = true;
+      base.status = "success";
+    } else {
+      base.ok = writeErrors === 0 && missing.length === 0;
+      base.status = "partial";
+      base.errors.push({
+        code: "FUSE_PARTIAL",
+        message:
+          `Fused-tree verification: ${matched}/${plan.size} file(s) match` +
+          (missing.length ? `; MISSING: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? "…" : ""}` : "") +
+          (sizeMismatches.length ? `; SIZE MISMATCH: ${sizeMismatches.slice(0, 5).join(", ")}${sizeMismatches.length > 5 ? "…" : ""}` : "") +
+          (writeErrors ? `; ${writeErrors} write(s) reported errors` : "") +
+          ". The fused folder is usable but INCOMPLETE — do not claim a complete merge.",
+      });
+    }
+  } catch (e) {
+    // Verification itself failed — say so; never claim success unverified.
+    base.status = "partial";
+    base.errors.push({
+      code: "VERIFY_FAILED",
+      message: `Could not verify the fused tree (${e instanceof Error ? e.message : "walk failed"}) — treat the result as unverified.`,
+    });
+  }
+  if (downloadErrors.length > 0 && verified.size > 0) {
+    base.errors.push(...downloadErrors);
+    base.status = "partial";
+  }
+  base.durationMs = Date.now() - t0;
+  return base;
+}
+
+/** Sanitize a user/AI-supplied fusion target path: no leading slash, no
+ *  traversal, no empty — default "fused-snapshots/<UTC stamp>". */
+function sanitizeFuseTarget(raw: string | undefined): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const fallback = `fused-snapshots/${stamp}`;
+  if (!raw) return fallback;
+  let p = String(raw).trim().replace(/^\/+/, "").replace(/\/+$/, "");
+  p = p
+    .split("/")
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .join("/");
+  return p || fallback;
+}
+
 /** Protect / unprotect a snapshot (PRD §6.3 — protected rows are exempt
  *  from deletion and automatic cleanup). v1/v3 rows store the flag in
  *  checkpoints.json; v2 rows (deployed-engine snapshots) in v2-flags.json. */

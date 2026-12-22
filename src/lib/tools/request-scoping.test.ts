@@ -81,7 +81,11 @@ describe("filterToolsForRequest — surfaces", () => {
     // …while ESSENTIAL tools stay (granular names stay hidden behind
     // their umbrellas — use_browser's retirement changed none of that).
     expect(got.has("web")).toBe(true); // the umbrella carrying web_search/image_search/video_search/web_fetch
-    expect(got.has("code_exec")).toBe(true); // the umbrella carrying run_python/run_terminal
+    // Execution ships DIRECTLY (the code_exec umbrella was removed — Agent-
+    // Honesty PRD §8 — so the model calls the exact tool and cannot fail).
+    expect(got.has("run_python")).toBe(true);
+    expect(got.has("run_terminal")).toBe(true);
+    expect(got.has("code_exec")).toBe(false);
   });
 });
 
