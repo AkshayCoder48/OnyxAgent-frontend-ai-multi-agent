@@ -26,7 +26,9 @@ import { toast } from "sonner";
 import {
   ArrowLeft,
   Camera,
+  Check,
   ChevronRight,
+  Copy,
   CopyPlus,
   Download,
   Eye,
@@ -127,6 +129,45 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
   // Confirm dialog state.
   const [confirmRestore, setConfirmRestore] = React.useState<CheckpointRow | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState<CheckpointRow | null>(null);
+  // COPY SNAPSHOT ID (PRD 2026-12-22): per-row copied state for the inline
+  // feedback + the copy handler itself (clipboard with a legacy fallback
+  // for non-secure contexts, a small success toast, and stopPropagation
+  // so tapping copy NEVER opens/restores the checkpoint itself).
+  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+  const copySnapshotId = React.useCallback(async (row: CheckpointRow) => {
+    const id = row.id;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(id);
+      ok = true;
+    } catch {
+      // Non-secure context / clipboard API unavailable — legacy fallback.
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = id;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopiedId(id);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1600);
+      toast.success("Snapshot ID copied", { description: id });
+    } else {
+      toast.error("Could not copy", { description: id });
+    }
+  }, []);
+  React.useEffect(() => () => {
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   // ── HF client resolution (BYOK from the vault) ──────────────────────
   // The client is cached only on SUCCESS — a failure is never cached
@@ -394,6 +435,11 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-44">
+        {row.kind === "snapshot" && (
+          <DropdownMenuItem onClick={() => void copySnapshotId(row)}>
+            <Copy className="h-3.5 w-3.5 mr-2" /> Copy snapshot ID
+          </DropdownMenuItem>
+        )}
         {row.kind === "snapshot" && (
           <DropdownMenuItem onClick={() => void openDetail(row)}>
             <Eye className="h-3.5 w-3.5 mr-2" /> View files
@@ -681,6 +727,31 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
                     {formatWhen(row.createdAt)}
                     {row.kind === "snapshot" ? ` · ${row.totalFiles} files · ${formatSize(row.totalBytes)} · ${row.source}` : ` · from snapshot ${row.restoredSnapshotId?.slice(0, 18)}…`}
                   </p>
+                  {row.kind === "snapshot" && (
+                    // COPY SNAPSHOT ID (PRD 2026-12-22): the id rides in a
+                    // compact mono chip with its own copy icon — comfortable
+                    // touch target on mobile, hover feedback on desktop,
+                    // stopPropagation + preventDefault so it NEVER opens the
+                    // checkpoint detail / restore flow by accident.
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        void copySnapshotId(row);
+                      }}
+                      title={`Copy snapshot ID: ${row.id}`}
+                      aria-label={`Copy snapshot ID ${row.id}`}
+                      className="mt-0.5 inline-flex h-6 max-w-full items-center gap-1 rounded-md border border-border/60 px-1.5 font-mono text-[9px] leading-none text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none active:scale-95"
+                    >
+                      <span className="max-w-[130px] truncate">{row.id}</span>
+                      {copiedId === row.id ? (
+                        <Check className="h-3 w-3 shrink-0 text-emerald-600" aria-hidden />
+                      ) : (
+                        <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden />
+                      )}
+                    </button>
+                  )}
                 </div>
                 {row.kind === "snapshot" && rowKebab(row)}
               </li>
