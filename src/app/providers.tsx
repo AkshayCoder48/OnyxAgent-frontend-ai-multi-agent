@@ -190,6 +190,55 @@ function ColorSchemeInitializer() {
   return null;
 }
 
+/**
+ * AUTO WORKSPACE RETRIEVAL ON APP START (Autonomous Cloud Agent PRD §8 —
+ * "the user must not need to manually restore the workspace after every
+ * application restart"). Once auth resolves, the latest valid HF snapshot
+ * is restored into the SHARED sandbox — but ONLY when that sandbox is
+ * empty/default (fresh/expired/reset; the E2B pause-resume lane didn't or
+ * couldn't recover it). Never clobbers a sandbox that already holds work;
+ * single attempt per page session + 5-minute cross-tab cooldown; a
+ * restored workspace is marked clean so the next lifecycle stop doesn't
+ * immediately re-push it. See lib/hf/auto-retrieve.ts for the full
+ * safeguard list.
+ */
+function AutoWorkspaceRetrieve() {
+  useEffect(() => {
+    let stopped = false;
+    const run = async () => {
+      if (stopped || typeof document === "undefined") return;
+      const { user, authResolved } = useAuthStore.getState();
+      if (!authResolved || !user) return;
+      try {
+        const { maybeAutoRetrieveWorkspace } = await import("@/lib/hf/auto-retrieve");
+        const outcome = await maybeAutoRetrieveWorkspace(user.id);
+        if (outcome.status === "restored") {
+          const { toast } = await import("sonner");
+          toast.success("Workspace restored", {
+            description: "The latest snapshot was restored into the sandbox after the restart.",
+          });
+        } else if (outcome.status === "error") {
+          console.warn(`[auto-retrieve] ${outcome.detail ?? "failed"}`);
+        } else {
+          console.info(`[auto-retrieve] ${outcome.status}: ${outcome.detail ?? ""}`);
+        }
+      } catch (e) {
+        // Never break boot — the AI's retrieve_workspace remains available.
+        console.warn("[auto-retrieve] boot restore failed", e);
+      }
+    };
+    const unsubAuth = useAuthStore.subscribe((s, prev) => {
+      if (s.authResolved && s.authResolved !== prev.authResolved) void run();
+    });
+    void run(); // covers auth resolved before mount
+    return () => {
+      stopped = true;
+      unsubAuth();
+    };
+  }, []);
+  return null;
+}
+
 export function Providers({ children }: ProvidersProps) {
   const [queryClient] = useState(
     () =>
@@ -229,6 +278,10 @@ export function Providers({ children }: ProvidersProps) {
             the next open auto-resumes them via Sandbox.connect. Sandboxes
             hosting a live detached runner are skipped (detached-active). */}
         <SandboxLifecycleSync />
+        {/* AUTO WORKSPACE RETRIEVE (PRD §8): when the shared sandbox comes
+            back empty/reset after a restart, the latest valid snapshot is
+            restored automatically before the user has to ask. */}
+        <AutoWorkspaceRetrieve />
         {/* Task 41 — scheduled tasks: the app-side scheduler heartbeat. On
             open (+ every 60s while visible) it ticks the sandbox daemon
             (re-arming the engine + watchdog + the 24h window), refreshes

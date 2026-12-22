@@ -128,6 +128,7 @@ export const CORE_EXTRA_TOOLS: ReadonlySet<string> = new Set([
   "subagents", // full subagent orchestration suite
   "custom_tools", // custom-tool authoring
   "workflow", // multi-step pipelines
+  "cloud_toolbox", // environment check / tool installs / browser engine / tunnels
 ]);
 
 /** The full CORE surface (ESSENTIAL + extras). (Exported for tests +
@@ -169,6 +170,12 @@ const INTENT_RULES: ReadonlyArray<{ re: RegExp; tools: readonly string[] }> = [
     // Security review.
     re: /security|vulnerab|pen[- ]?test|owasp|exploit|malware|encrypt(ion|ed)/i,
     tools: ["workspace"],
+  },
+  {
+    // Cloud environment work (Autonomous Cloud Agent PRD Parts 4–6):
+    // tunnels, browser engine, tool installs, environment checks.
+    re: /tunnel|cloudflare|localtunnel|public (?:url|link)|expose (?:the )?(?:app|port|server)|browser engine|chromium|playwright|puppeteer|install (?:cloudflared|ffmpeg|htop|tmux|jq)|check (?:the )?environment|what.s installed|db client|postgres|redis|mongo|mysql|sqlite/i,
+    tools: ["cloud_toolbox"],
   },
   {
     // Workflows / pipelines.

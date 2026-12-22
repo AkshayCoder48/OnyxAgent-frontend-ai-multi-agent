@@ -1988,6 +1988,12 @@ export interface UserSettings {
    *  after a task — only an explicit push_workspace saves. Stored under
    *  `extra.auto_workspace_persist`. */
   auto_workspace_persist?: boolean;
+  /** Auto workspace RETRIEVAL on app start (default true, Autonomous Cloud
+   *  Agent PRD §8): when enabled, the app restores the latest valid
+   *  snapshot into the shared sandbox after boot (only when the sandbox is
+   *  empty/default — never overwriting newer local work). Stored under
+   *  `extra.auto_workspace_retrieve`. */
+  auto_workspace_retrieve?: boolean;
   /** @deprecated Framework selection was removed — the app ALWAYS uses
    *  Onyx AI (OnyxAgent's native agent framework). Legacy field kept only
    *  so stored values ("onyx_ai", or "pydantic_ai"/"langchain"/… from
@@ -2108,6 +2114,10 @@ export const settingsService = {
       // Default ON (undefined → true): auto Git commits after each task;
       // the user opted out explicitly when false.
       auto_workspace_persist: row.extra?.auto_workspace_persist !== false,
+      // Default ON (undefined → true): restore the latest snapshot into
+      // the shared sandbox on app start (skipped when the sandbox already
+      // holds work — never clobbers newer local changes).
+      auto_workspace_retrieve: row.extra?.auto_workspace_retrieve !== false,
       // Framework selection removed — the app always uses Onyx AI. Legacy
       // stored values ("pydantic_ai", "langchain", …) normalize to "onyx_ai".
       ai_framework: "onyx_ai",
@@ -2185,6 +2195,12 @@ export const settingsService = {
     // auto-snapshot push; manual push_workspace is unaffected.
     if (patch.auto_workspace_persist !== undefined) {
       update.extra = { ...(update.extra ?? row.extra ?? {}), auto_workspace_persist: patch.auto_workspace_persist };
+    }
+    // Auto workspace retrieval on app start (Autonomous Cloud Agent PRD
+    // §8) — restores the latest valid snapshot into the shared sandbox at
+    // boot when enabled.
+    if (patch.auto_workspace_retrieve !== undefined) {
+      update.extra = { ...(update.extra ?? row.extra ?? {}), auto_workspace_retrieve: patch.auto_workspace_retrieve };
     }
     // Composio session id (plain, not a secret — authorizes nothing without
     // the vault-encrypted API key).

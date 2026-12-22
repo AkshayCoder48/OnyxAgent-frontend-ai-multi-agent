@@ -52,6 +52,7 @@ import "./uploaded_files";
 import "./media_generation";
 import "./sandbox_schedule";
 import "./workspace_sync";
+import "./cloud_toolbox";
 import "./consolidated";
 
 export {};

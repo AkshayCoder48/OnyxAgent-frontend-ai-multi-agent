@@ -93,11 +93,9 @@ const UMBRELLAS: ReadonlyArray<{ name: string; actions: readonly string[]; blurb
     actions: ["web_search", "image_search", "video_search", "web_fetch"],
     blurb: "Search and read the web. web_fetch is the DEFAULT reader (try /llms.txt for docs).",
   },
-  {
-    name: "code_exec",
-    actions: ["run_python", "run_terminal"],
-    blurb: "Python + shell in the sandbox; run_terminal background=true runs a command detached (log file, survives app close).",
-  },
+  // "code_exec" umbrella REMOVED (Agent-Honesty PRD §8): run_python /
+  // run_terminal are DIRECT keepers — the model kept calling the umbrella
+  // and failing.
   {
     name: "subagents",
     actions: [
@@ -143,8 +141,15 @@ const UMBRELLAS: ReadonlyArray<{ name: string; actions: readonly string[]; blurb
   },
   {
     name: "workspace",
-    actions: ["analyze_workspace", "security_audit", "manage_env_var"],
-    blurb: "Workspace scan (run FIRST on every task), security scan, sandbox env vars.",
+    actions: [
+      "analyze_workspace", "security_audit", "manage_env_var",
+      "push_workspace", "git_commit", "retrieve_workspace", "git_pull",
+      "list_snapshots", "get_snapshot_details", "list_snapshot_files",
+      "read_snapshot_file", "read_snapshot_files", "compare_snapshots",
+      "restore_snapshot_files", "get_snapshot_manifest", "search_snapshots",
+      "fuse_snapshots",
+    ],
+    blurb: "Workspace scan (run FIRST on every task), security scan, env vars AND the full snapshot suite: push/commit (MANDATORY SAVE RULE — checkpoint after ANY file work), pull/restore, snapshot search and fusing.",
   },
   {
     name: "custom_tools",

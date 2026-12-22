@@ -221,6 +221,35 @@ export function SectionApiKeys() {
     }
   };
 
+  // Auto-RETRIEVE toggle state (Autonomous Cloud Agent PRD §8) — mirrors
+  // settings.auto_workspace_retrieve (undefined → ON): restore the latest
+  // snapshot into the sandbox on app start.
+  const [autoRetrieve, setAutoRetrieve] = React.useState(true);
+  const [savingAutoRetrieve, setSavingAutoRetrieve] = React.useState(false);
+  React.useEffect(() => {
+    const v = (settings as { auto_workspace_retrieve?: boolean } | null | undefined)?.auto_workspace_retrieve;
+    setAutoRetrieve(v !== false);
+  }, [settings]);
+
+  const toggleAutoRetrieve = async (next: boolean) => {
+    if (!userId) return;
+    setSavingAutoRetrieve(true);
+    setAutoRetrieve(next); // optimistic — the query refetch confirms it
+    try {
+      await updateSettings({ auto_workspace_retrieve: next });
+      toast.success(
+        next
+          ? "Auto-retrieve on — the latest snapshot restores into the sandbox when the app restarts"
+          : "Auto-retrieve off — restore manually via retrieve_workspace or the Files panel",
+      );
+    } catch (err) {
+      setAutoRetrieve(!next);
+      toast.error(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setSavingAutoRetrieve(false);
+    }
+  };
+
   const setValue = (k: string, v: string) => setValues((p) => ({ ...p, [k]: v }));
   const toggleReveal = (k: string) => setRevealed((p) => ({ ...p, [k]: !p[k] }));
   const setRowBusy = (k: string, b: boolean) => setBusy((p) => ({ ...p, [k]: b }));
@@ -791,6 +820,25 @@ export function SectionApiKeys() {
                 checked={autoPersist}
                 onCheckedChange={(v) => void toggleAutoPersist(v)}
                 disabled={savingAutoPersist}
+              />
+            </div>
+            {/* AUTO-RETRIEVE ON APP START (Autonomous Cloud Agent PRD §8):
+                when the sandbox comes back empty/reset after a restart,
+                the latest valid snapshot is restored automatically — the
+                user never has to restore manually. Never overwrites a
+                sandbox that already holds work. */}
+            <div className="flex w-full items-center justify-between gap-3 rounded-lg border border-border/70 px-2.5 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium">Auto-retrieve workspace on app start</p>
+                <p className="text-muted-foreground text-[11px] leading-snug">
+                  Restores the latest snapshot into the sandbox after a restart (only when the sandbox is empty/reset — newer local work is never overwritten).
+                </p>
+              </div>
+              <Switch
+                aria-label="Auto-retrieve workspace on app start"
+                checked={autoRetrieve}
+                onCheckedChange={(v) => void toggleAutoRetrieve(v)}
+                disabled={savingAutoRetrieve}
               />
             </div>
           </KeyRow>

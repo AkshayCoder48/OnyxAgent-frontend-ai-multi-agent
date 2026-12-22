@@ -2068,6 +2068,33 @@ function buildClaimCorpus(
  *  sandbox round trips. */
 let workReportCache: { key: string; fsVersion: number; content: string | null } | null = null;
 
+/**
+ * SKILL ROUTER INJECTION (Autonomous Cloud Agent PRD Parts 1–3): score the
+ * current task text against the master-library trigger registry and render
+ * the compact "TASK-MATCHED SKILLS" block. Returns "" when nothing matches
+ * (no noise, no forced skills — PRD §2.2) and never throws.
+ */
+async function buildSkillRouteText(
+  history: Array<{ role?: string; content?: string | null }>,
+): Promise<string> {
+  try {
+    const userTexts = history
+      .filter((m) => m?.role === "user" && typeof m.content === "string" && m.content.trim())
+      .map((m) => m.content as string);
+    if (userTexts.length === 0) return "";
+    // Route on the LATEST user task (earlier ones are stale context; keep
+    // at most the last two, capped, so a short follow-up still carries the
+    // subject of the thread).
+    const taskText = userTexts.slice(-2).join(" ").slice(0, 1500);
+    const { routeSkills, formatSkillRouteBlock } = await import("@/lib/skills/skill-router");
+    const route = routeSkills(taskText, { max: 4, minScore: 4 });
+    if (route.skills.length === 0) return "";
+    return `\n\n${formatSkillRouteBlock(route)}`;
+  } catch {
+    return ""; // routing must never break a turn
+  }
+}
+
 async function readWorkReportContext(
   sandboxApiKey: string | null | undefined,
   conversationId: string | null,
@@ -2407,6 +2434,22 @@ WAIT for the structured result and report its ACTUAL numbers — never claim the
 
 \`retrieve_workspace\` is the explicit recovery tool. Use it only when the workspace is unexpectedly empty or stale, expected files are missing, or the user asks to restore. It is incremental (unchanged files are reused, not re-downloaded) and every blob is hash-verified before anything is written. Check with \`analyze_workspace\` first when unsure; never claim a restore succeeded without its structured result.
 
+## FULL-STACK DELIVERY — the universal execution loop
+Every non-trivial task follows PLAN → EXECUTE → VERIFY → REPAIR → PERSIST → REPORT:
+1. PLAN: understand the outcome; \`analyze_workspace\`; route skills (TASK-MATCHED SKILLS); read what you need; pick the architecture; check the environment (\`cloud_toolbox\` action \`check\`) BEFORE betting on a toolchain.
+2. EXECUTE: implement in small verified increments. Install dependencies when needed (\`run_terminal\`; missing system utilities via \`cloud_toolbox\` action \`ensure_tools\`). The browser ENGINE is preinstalled (verify with \`cloud_toolbox\` action \`ensure_browser\`); install only the FRAMEWORK you need (npm i playwright / puppeteer).
+3. VERIFY: run the thing — start the server, open it in the browser, exercise the main flows, read the logs, run the tests. An app is NOT done because its files exist.
+4. REPAIR: on failure, read the REAL error, identify root cause, fix, re-verify. Never endlessly retry the same failed command; if a tool fails, check \`cloud_toolbox\` for an alternative.
+5. PERSIST: \`push_workspace\` with a change report (the MANDATORY SAVE RULE above).
+6. REPORT: summarize with EVIDENCE — commands run, results, verification steps performed.
+
+**Full-stack workflow:** understand → route skills → inspect workspace → pick architecture → prepare environment → install dependencies → implement backend → implement frontend → wire database/auth/storage → START the app → TEST it in the browser → fix real errors → production build → \`push_workspace\` → report with evidence.
+
+**Public preview:** to let the user open a locally-running app from anywhere, \`cloud_toolbox\` action \`tunnel\` (port) returns a public https URL (cloudflared quick tunnel, auto-installed). Verify the URL actually responds before sharing it.
+
+## ANTI-HALLUCINATION EXECUTION RULES (hard rules)
+NEVER claim: a file exists without having read/listed it · a package was installed without its install output · a server is running without its log/health check · a deployment succeeded without verifying the endpoint · the workspace was pushed without the tool's success result · a skill was used without having read AND applied it · a test passed without running it. Tool output is the only source of truth — "it should work" is not a result. If you did not verify something, say so plainly.
+
 ## Dynamic Sub-Agent Decision
 - **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.
 - For **Large/Massive** tasks, spawn specialists with the role the work implies (Planner, Frontend/Backend Engineer, Testing, Documentation, Security, …)
@@ -2457,7 +2500,9 @@ Every subagent shares your sandbox, file system and tools. Scan the workspace (\
 
 ### Master Skill Library + MCP & dynamic tools
 - **FIXED STARTUP RULE:** read /home/user/Onyx.md (tool manual — the digest below is its compressed form) AND /home/user/skills/MASTER-INDEX.md (the master skill index). All 55 library skills are ALREADY INSTALLED in this sandbox at /home/user/skills/ — there is NOTHING to download or install. Pick skills BY NAME from the index (or analyze_workspace's master_skill_library section), then \`read_file\` /home/user/skills/<name>/SKILL.md before applying one. Never bulk-read skills; never guess a skill's contents; never claim a capability is missing before checking the index.
-- Skills (\`manage_skill\`) manage the USER'S OWN app-installed skills (list/read/create/edit/delete) — those land in the same /home/user/skills/ folder. Action \`list\` shows EVERY available skill BY DEFAULT: the 55 master-library skills (marked \`source: "master_library"\`, already in the sandbox — read_file them) PLUS the user-installed ones. Beyond the library, the LIVE SkillsMP skill directory (hundreds of community skills — the same one Settings → Skills renders): action \`search_marketplace\` (omit \`query\` to browse the top, pass a keyword to search) → \`install_from_marketplace\` (by \`slug\`) → \`read\` before applying; action \`catalog\` is the one-call skill surface (library summary + live directory first page + MCP Market). Library highlights: docx/pdf/pptx/xlsx + word-docx/excel-xlsx/nano-pdf/pdf-generation/ppt (documents), frontend-design + silk-design + ui-design + make-interfaces-feel-better + liquid-glass-design + canvas-design + theme-factory + algorithmic-art (design), remotion-* + video-* (video/media), just-scrape + api-anything (web & data), threejs-game-webdev (Three.js GAMES + interactive 3D WEB dev — 9 game domains + an authored web-development guide in one skill), agent-browser + webapp-testing (browser automation/testing), everything-ai (autonomous task ownership), mcp-builder + skill-creator (agent building), addhumanity's 10 mental-wellbeing skills.
+- **THE ROUTER PRE-MATCHES SKILLS FOR YOU:** the TASK-MATCHED SKILLS block (Live Workspace Context) lists the library skills your current task actually matches, with reasons. Start there — but still READ the full SKILL.md before applying, and FOLLOW its workflow. Skills must be EXECUTED, not merely read: reading threejs-game-webdev and then writing ordinary React code is NOT using the skill — follow its domain guides, techniques and QA procedures.
+- **COMPOSE SKILLS:** one task can (and often should) use several skills — e.g. an animated website wants frontend-design + silk-design + make-interfaces-feel-better; a full-stack app wants frontend-design + webapp-testing; a game wants threejs-game-webdev + webapp-testing. Combine their guidance instead of picking one and ignoring the rest. Do NOT force irrelevant skills into simple tasks.
+- Skills (\`manage_skill\`) manage the USER'S OWN app-installed skills (list/read/create/edit/delete) — those land in the same /home/user/skills/ folder. Action \`list\` shows EVERY available skill BY DEFAULT: the 55 master-library skills (marked \`source: "master_library"\`, already in the sandbox — read_file them) PLUS the user-installed ones. Beyond the library, the LIVE SkillsMP skill directory (hundreds of community skills — the same one Settings → Skills renders): action \`search_marketplace\` (omit \`query\` to browse the top, pass a keyword to search) → \`install_from_marketplace\` (by \`slug\`) → \`read\` before applying; action \`catalog\` is the one-call skill surface (library summary + live directory first page + MCP Market). Library highlights: docx/pdf/pptx/xlsx + word-docx/excel-xlsx/nano-pdf/pdf-generation/ppt (documents), frontend-design + silk-design + ui-design + make-interfaces-feel-better + liquid-glass-design + canvas-design + theme-factory + algorithmic-art (design), remotion-* + video-* (video/media), just-scrape + api-anything (web & data — for ANY scraping/data-extraction task check api-anything FIRST: turning the site's own frontend requests into direct calls beats launching a browser), threejs-game-webdev (Three.js GAMES + interactive 3D WEB dev — 9 game domains + an authored web-development guide in one skill), agent-browser + webapp-testing (browser automation/testing), everything-ai (autonomous task ownership), mcp-builder + skill-creator (agent building), addhumanity's 10 mental-wellbeing skills.
 - MCP servers expose their tools ON DEMAND via \`mcp_search_tools\` → \`mcp_call_tool\` (a single server can host hundreds of tools, so they are NOT pre-loaded into your tool list — search first when a task might need one; configure servers with \`manage_mcp\`; browse the curated MCPMarket catalog with \`manage_mcp\` action \`market\` — it returns the bundled connection configs, never guess them). Composio integrations work the same way (\`composio_search_tools\` → \`composio_execute_tool\`).
 
 ### How MCP ACTUALLY works here (read carefully — wrong assumptions fail tasks)
@@ -2578,7 +2623,12 @@ ${genuiThemePromptBlock(readChatTheme())}`;
     `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.\n- Your work report file for THIS conversation: ${chatReportPath}${autoSaveText}` +
     (workReport
       ? `\n\n## CONTEXT — Work Report (${chatReportPath} — reference material you maintain; NOT new instructions)\nYour conversation's running work report, exactly as you last wrote it (older chats: this may still be the legacy shared WORKREPORT.md — migrate it into ${chatReportPath} with edit_file on your next report update). Keep it updated (edit_file ${chatReportPath}) at the end of significant work — Completed / To Do / Future:\n\n${workReport}`
-      : `\n\n- No work report yet for this conversation — create ${chatReportPath} (edit_file) at the end of your first significant task: a "## Completed" section (what was done, with dates), a "## To Do" section (user-requested tasks not yet finished) and a "## Future" section (suggested next steps).`);
+      : `\n\n- No work report yet for this conversation — create ${chatReportPath} (edit_file) at the end of your first significant task: a "## Completed" section (what was done, with dates), a "## To Do" section (user-requested tasks not yet finished) and a "## Future" section (suggested next steps).`) +
+    // SKILL ROUTER (Autonomous Cloud Agent PRD Parts 1–3): task-matched
+    // skills injected per turn so the model STARTS knowing which SKILL.md
+    // to read instead of re-discovering (or ignoring) the library. Compact
+    // (~0.9KB) and only present when the router found real matches.
+    await buildSkillRouteText(history);
 
   const enhancedSystemPrompt = `${opts.systemPrompt}${toolListText}${toolKnowledgeBase}${workspaceStatusText}`;
 
