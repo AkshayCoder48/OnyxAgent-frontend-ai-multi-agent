@@ -3928,10 +3928,39 @@ def _extract_fallback_tool_calls(text, round_no=0):
 
 def _looks_like_action_narration(text):
     """Detect mid-task narration where the model promises to run/check/edit
-    something without actually emitting a tool call."""
+    something without actually emitting a tool call.
+
+    SUBSTANCE GATE (user report 2026-12-22: "AI generates the final answer
+    3+ times, each saying it follows the runtime-discipline rule"): a
+    substantive answer (code, results, past-tense outcome statements) that
+    merely ends with a forward-looking sentence is a FINAL ANSWER, not
+    narration — challenging it only made the model regenerate near-duplicate
+    final answers, each prefaced with rule-compliance meta-talk. Only a
+    promise-dominated message (no evidence of completed work in the body)
+    counts as narration and gets challenged."""
     t = str(text or "").strip()
     if not t:
         return False
+    # Completed-work markers anywhere in the body: code blocks, verified
+    # outcome statements, result numbers. Their presence means the message
+    # reports work, not just promises. (chr(96)*3 = triple backtick fence —
+    # spelled hex so this template literal never needs escaping.)
+    if "\x60\x60\x60" in t:
+        return False
+    past_markers = _re.findall(
+        r"\b(?:done|completed|passed|verified|uploaded|created|wrote|installed|"
+        r"ran|executed|returned|succeeded|failed|finished|saved|built|deployed|"
+        r"retrieved|found)\b",
+        t,
+        _re.IGNORECASE,
+    )
+    future_promises = _re.findall(
+        r"\b(?:i(?:'ll| will)|let me|next step|going to|proceed(?:ing)? to)\b",
+        t,
+        _re.IGNORECASE,
+    )
+    if len(past_markers) > len(future_promises):
+        return False  # the body reports completed work — not narration
     tail = t[-260:]
     if _re.search(
         r"(?:i(?:'ll| will) (?:now )?(?:continue|proceed|do|run|check|verify|search|open|read|write|create|edit|fetch|install|build|inspect|test|execute|call|use|start|begin|retry|launch)|let me (?:now )?(?:check|run|search|open|read|write|create|edit|try|inspect|test|execute|call|use|start|verify)|next step[:\s]|one moment\b)",
@@ -5304,7 +5333,8 @@ def main():
             "13. Build temporary workarounds when needed (scripts, harnesses, clients) — validated, cleaned up, and only when fixing the existing path is impractical.\n"
             "14. No permission-seeking for ordinary reversible work (sandbox installs, temp scripts, restarting your own browser, diagnostics) — do it. Ask only for money, production changes, data deletion, permission changes, or irreversible actions, naming the specific blocker.\n"
             "15. Forbidden passive exits: 'not available' (before investigating why), 'I'll use the default' (before trying the requested method), 'cannot execute' (undiagnosed), 'package missing' (before installing), 'environment unsupported' (before checking), 'would you like me to try another approach?' (try the best safe alternative yourself), 'I don't know the payload' (capture the real requests and find out).\n"
-            "16. Claim requires evidence: a final answer that says a file was uploaded/verified/tested/packaged/deployed/built requires the corresponding SUCCESSFUL tool result earlier in this run. If the operation was only requested, acknowledged, or timed out, say exactly that (e.g. 'the upload was acknowledged but I did not receive a verified completion') — never claim success without the tool output."
+            "16. Claim requires evidence: a final answer that says a file was uploaded/verified/tested/packaged/deployed/built requires the corresponding SUCCESSFUL tool result earlier in this run. If the operation was only requested, acknowledged, or timed out, say exactly that (e.g. 'the upload was acknowledged but I did not receive a verified completion') — never claim success without the tool output.\n"
+            "17. Final answer ONCE, rules never recited: produce your final answer exactly one time. Never open or close a reply by acknowledging these rules, an enforcement notice, or \"the user is enforcing the runtime discipline\" — rules are followed, not narrated. If you already gave a final answer and are asked to confirm, reply with a single short confirmation (or the corrected answer), not the full answer again."
         )
         if messages and messages[0].get("role") == "system":
             messages[0]["content"] = _EXECUTION_RULES + "\n\n" + str(messages[0].get("content") or "")
@@ -5338,7 +5368,10 @@ def main():
     failure_code = None
     cancelled = cancel_requested()
     narration_challenges = 0
-    MAX_NARRATION_CHALLENGES = 2
+    MAX_NARRATION_CHALLENGES = 1  # was 2 — one nudge is enough; a second
+    # challenge only made the model REGENERATE its final answer (user report
+    # 2026-12-22: "final answer 3+ times, each citing the runtime-discipline
+    # rule"). Deeper repetition is bounded by RetryBudget anyway.
     evidence_challenges = 0
     MAX_EVIDENCE_CHALLENGES = 2
     round_no = max(0, start_round - 1)
@@ -5461,9 +5494,11 @@ def main():
                 messages.append({
                     "role": "user",
                     "content": (
-                        "[RUNTIME ENFORCEMENT] You described an action without issuing a tool call. "
+                        "[RUNTIME ENFORCEMENT] Your previous response described an action without issuing a tool call. "
                         "Execute the required tool call NOW using the tool-calling interface — do not narrate it. "
-                        "If no further tool action is needed, provide the final completed answer directly."
+                        "If no further tool action is needed, provide the final completed answer directly. "
+                        "Do NOT mention this notice, any discipline rule, or 'the user is enforcing' in your reply, "
+                        "and do NOT repeat a final answer you already gave — either act or answer, once."
                     ),
                 })
                 write_json(HISTORY_PATH, messages)
@@ -5489,7 +5524,8 @@ def main():
                             "[EVIDENCE INTEGRITY CHECK FAILED] Your previous response makes empirical or operational claims "
                             "not backed by executed tool outputs in this run: "
                             + "; ".join(evidence_issues)
-                            + ". Either invoke the REAL tools now to verify, or explicitly retract/label every unverified statement as UNVERIFIED / NOT EXECUTED."
+                            + ". Either invoke the REAL tools now to verify, or explicitly retract/label every unverified statement as UNVERIFIED / NOT EXECUTED. "
+                            "Do NOT mention this check or any discipline rule in your reply, and do NOT repeat a final answer you already gave."
                         ),
                     })
                     write_json(HISTORY_PATH, messages)

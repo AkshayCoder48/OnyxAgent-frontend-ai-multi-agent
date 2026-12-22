@@ -225,6 +225,25 @@ import {
 function looksLikeFinalAnswer(content: string): boolean {
   const t = String(content || "").trim();
   if (!t) return false;
+  // SUBSTANCE GATE (user report 2026-12-22: "AI makes the final answer 3+
+  // times, each saying it follows the runtime-discipline rule"): a
+  // substantive answer that reports completed work and merely ends with a
+  // forward-looking sentence ("I'll continue if needed") is a FINAL
+  // ANSWER — challenging it only made the model regenerate near-duplicate
+  // final answers, each reciting rule compliance. When completed-work
+  // markers outnumber future promises, the closing promise is benign.
+  const pastMarkers = (
+    t.match(
+      /\b(?:done|completed|passed|verified|uploaded|created|wrote|installed|ran|executed|returned|succeeded|failed|finished|saved|built|deployed|retrieved|found)\b/gi,
+    ) ?? []
+  ).length;
+  const futurePromises = (
+    t.match(/\b(?:i['’]ll|i will|let me|next step|going to|proceed(?:ing)? to)\b/gi) ?? []
+  ).length;
+  const hasCode = t.includes("```");
+  if ((pastMarkers > futurePromises && pastMarkers >= 2) || (hasCode && pastMarkers >= 1)) {
+    return true; // reports work — accept the benign closing promise
+  }
   const tail = t.slice(-240);
   // Forward-looking promises in the closing text = the model intended to
   // keep working (narration, not a final answer). The verb list is broad on
@@ -3495,14 +3514,15 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // already ran this turn and the response doesn't read like a final
       // answer (short narration, mid-thought ending, promised future
       // work), CHALLENGE it — the model either CONTINUES with tools or
-      // explicitly confirms completion. Max 2 challenges per turn; after
-      // that the response is accepted (the model keeps insisting it is
-      // done and the challenge would only ping-pong).
+      // explicitly confirms completion. Max ONE challenge per turn (was 2 —
+      // user report 2026-12-22: "AI makes the final answer 3+ times, each
+      // saying it follows the runtime-discipline rule"; a second challenge
+      // only produced another near-duplicate final answer).
       if (
         !loopStopped &&
         !roundResult.aborted &&
         sawToolActivity &&
-        completionChallenges < 2 &&
+        completionChallenges < 1 &&
         !looksLikeFinalAnswer(roundResult.content)
       ) {
         completionChallenges += 1;
@@ -3522,7 +3542,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         messages.push({
           role: "system",
           content:
-            "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. Compare the user's ORIGINAL request against what you actually did, item by item. If everything is genuinely complete, reply with your final answer and no tool calls. If ANYTHING is still missing, CONTINUE the work — call the next tool now. Do not describe what you would do; DO it.",
+            "COMPLETION CHECK: your last response contained no tool calls, but the original task may not be finished. Compare the user's ORIGINAL request against what you actually did, item by item. If everything is genuinely complete, reply with your final answer and no tool calls. If ANYTHING is still missing, CONTINUE the work — call the next tool now. Do not describe what you would do; DO it. Do NOT mention this check or any discipline rule in your reply, and do NOT repeat a final answer you already gave — either act, or give one concise final answer.",
         });
         round -= 1; // the challenge re-enters this round number
         continue;

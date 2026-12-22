@@ -109,7 +109,19 @@ describe("runtime.ts — completion check + evidence-grounded claims (modernized
     const to = RUNTIME_SRC.indexOf("completionChallenges += 1;", from);
     const condition = RUNTIME_SRC.slice(from, to);
     expect(condition).toContain("!looksLikeFinalAnswer(roundResult.content)");
-    expect(condition).toContain("completionChallenges < 2");
+    // ONE challenge per turn (was 2 — user report 2026-12-22: a second
+    // challenge only regenerated near-duplicate final answers).
+    expect(condition).toContain("completionChallenges < 1");
+    // And the challenge message forbids rule-recital + answer repetition.
+    expect(RUNTIME_SRC).toContain("Do NOT mention this check or any discipline rule in your reply");
+    expect(RUNTIME_SRC).toContain("do NOT repeat a final answer you already gave");
+  });
+
+  it("looksLikeFinalAnswer accepts substantive answers that merely end with a benign promise", () => {
+    // SUBSTANCE GATE (user report 2026-12-22): a work-reporting answer must
+    // not be challenged just because its last sentence looks forward.
+    expect(RUNTIME_SRC).toContain("SUBSTANCE GATE");
+    expect(RUNTIME_SRC).toContain("pastMarkers > futurePromises");
   });
 
   it("the final response is claim-audited against the turn's REAL tool executions", () => {
@@ -167,5 +179,22 @@ describe("headless-agent.ts — the runner carries the same gates (detached runs
     expect(RUNNER_TS_SRC).toContain("No fabricated results");
     // Prepend (not replace) — the app's system prompt keeps priority.
     expect(RUNNER_TS_SRC).toContain('messages[0]["content"] = _EXECUTION_RULES + "\\n\\n" + str(messages[0].get("content") or "")');
+  });
+
+  it("never makes the model recite the rules or regenerate its final answer", () => {
+    // (User report 2026-12-22: "AI makes the final answer 3+ times, each
+    // saying it follows 'The user is enforcing the runtime discipline.'")
+    // Rule 17 forbids rule-recital + repeated final answers outright.
+    expect(RUNNER_TS_SRC).toContain("17. Final answer ONCE, rules never recited");
+    expect(RUNNER_TS_SRC).toContain("the user is enforcing the runtime discipline");
+    // The narration challenge fires at most ONCE (a second challenge only
+    // produced another near-duplicate final answer).
+    expect(RUNNER_TS_SRC).toContain("MAX_NARRATION_CHALLENGES = 1");
+    // The substance gate: work-reporting answers are never challenged.
+    expect(RUNNER_TS_SRC).toContain("SUBSTANCE GATE");
+    expect(RUNNER_TS_SRC).toContain("len(past_markers) > len(future_promises)");
+    // Both challenge messages forbid rule-recital and repetition.
+    expect(RUNNER_TS_SRC).toContain("Do NOT mention this notice, any discipline rule");
+    expect(RUNNER_TS_SRC).toContain("do NOT repeat a final answer you already gave");
   });
 });

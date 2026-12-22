@@ -144,16 +144,27 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
     const native = new Set(RUNNER_NATIVE_TOOL_NAMES);
     const bridged = collectBridgeableTools(native);
     const bridgedNames = new Set(bridged.map((t) => t.name));
-    // All twelve registry umbrellas — the model gets the full capability
+    // All eleven registry umbrellas — the model gets the full capability
     // surface (the always-available native granulars PLUS the richer
     // bridged umbrella actions like ocr_document, send_file, image_search).
+    // ("code_exec" was REMOVED as an umbrella — Agent-Honesty PRD §8: the
+    // model kept calling it and failing; run_python / run_terminal are now
+    // DIRECT native keepers, asserted below.)
     for (const umbrella of [
-      "files", "web", "code_exec", "subagents", "schedule",
+      "files", "web", "subagents", "schedule",
       "integrations", "chats", "memory", "todos", "media",
       "workspace", "custom_tools",
     ]) {
       expect(bridgedNames.has(umbrella), `umbrella ${umbrella} bridges to the registry`).toBe(true);
     }
+    expect(bridgedNames.has("code_exec"), "the dead code_exec umbrella is gone").toBe(false);
+    // The execution tools ship DIRECTLY, not behind the dead umbrella:
+    // run_terminal is a runner native; run_python is its own registry tool.
+    expect(native.has("run_terminal"), "run_terminal is a direct native tool").toBe(true);
+    expect(
+      bridgedNames.has("run_python"),
+      "run_python bridges as its own direct tool (no code_exec umbrella)",
+    ).toBe(true);
   });
 
   it("Registry sanity: ask_user registers and ships through the bridge (the E2B lane's real consumer)", () => {
