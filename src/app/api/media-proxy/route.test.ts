@@ -89,6 +89,64 @@ describe("GET /api/media-proxy — the visible-thumbnail contract", () => {
     expect(res.headers.get("cache-control")).toContain("max-age");
   });
 
+  it("HOTLINK LADDER: a 403 with no Referer retries with a same-site Referer (rule34.xxx case)", async () => {
+    const seen: Array<{ url: string; referer?: string }> = [];
+    fetchMock.mockImplementation(async (input: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({ url: String(input), referer: headers["referer"] });
+      // Referer-less request → 403 (host REQUIRES its own Referer);
+      // same-site Referer → real image.
+      if (!headers["referer"]) return jsonResponse({ blocked: true }, 403);
+      return imageResponse(JPEG);
+    });
+    const res = await GET(makeReq("https://rule34.xxx/images/thumb.jpg"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/jpeg");
+    expect(seen).toHaveLength(2);
+    expect(seen[0].referer).toBeUndefined();
+    expect(seen[1].referer).toBe("https://rule34.xxx/");
+  });
+
+  it("HOTLINK LADDER: a 200-OK HTML anti-bot page is retried with the same-site Referer and then succeeds", async () => {
+    const seen: Array<{ referer?: string }> = [];
+    fetchMock.mockImplementation(async (input: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({ referer: headers["referer"] });
+      if (!headers["referer"])
+        return new Response("<html>enable js</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      return imageResponse(JPEG);
+    });
+    const res = await GET(makeReq("https://img.example.net/pic.jpg"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/jpeg");
+    expect(seen).toHaveLength(2);
+  });
+
+  it("HOTLINK LADDER: an explicit ?ref= page URL is sent as the third rung's Referer", async () => {
+    const seen: Array<{ referer?: string }> = [];
+    fetchMock.mockImplementation(async (input: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({ referer: headers["referer"] });
+      if (headers["referer"] !== "https://gallery.example.org/page") return jsonResponse({}, 403);
+      return imageResponse(JPEG);
+    });
+    const req = new Request(
+      "http://localhost:3000/api/media-proxy?url=" +
+        encodeURIComponent("https://cdn.example.org/pic.jpg") +
+        "&ref=" + encodeURIComponent("https://gallery.example.org/page"),
+    );
+    const res = await GET(req as never);
+    expect(res.status).toBe(200);
+    expect(seen.map((s) => s.referer)).toEqual([
+      undefined,
+      "https://cdn.example.org/",
+      "https://gallery.example.org/page",
+    ]);
+  });
+
   it("falls back to the mirrored protocol when the first attempt fails at the network layer", async () => {
     const seen: string[] = [];
     fetchMock.mockImplementation(async (input: string | URL) => {
@@ -119,7 +177,8 @@ describe("GET /api/media-proxy — the visible-thumbnail contract", () => {
   });
 
   it("refuses non-image content (415) — never an open proxy for HTML", async () => {
-    fetchMock.mockResolvedValue(
+    // A FRESH Response per call (real fetch never shares a body stream).
+    fetchMock.mockImplementation(async () =>
       new Response("<script>alert(1)</script>", { status: 200, headers: { "content-type": "text/html" } }),
     );
     const res = await GET(makeReq("https://evil.example.com/page.html"));
