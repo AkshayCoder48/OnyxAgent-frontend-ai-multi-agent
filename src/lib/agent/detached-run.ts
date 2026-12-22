@@ -825,14 +825,18 @@ export function createStallDetector(graceMs: number) {
 const ADOPT_DEAD_GRACE = 5;
 /** DEAD-WHILE-RUNNING grace (PRD §7): polls of status=="running/starting"
  *  while pgrep says the runner process is GONE before the loop lands an
- *  honest failure. Generous (8 × 4s ≈ 32s) on purpose: agent_start writes an
+ *  honest failure. Generous (16 × 2s ≈ 32s) on purpose: agent_start writes an
  *  early "starting" status before the process spawns, a cold-sandbox boot
  *  (resume + redeploy) legitimately takes tens of seconds, and a false
- *  "failed" on a live run is far worse than a 32s-late honest landing. */
-const ADOPT_DEAD_WHILE_RUNNING_GRACE = 8;
+ *  "failed" on a live run is far worse than a 32s-late honest landing.
+ *  (Was 8, tuned for the old 4s poll — the poll cadence dropped to 2s and
+ *  the constant didn't follow, halving the grace to 16s and causing
+ *  false-mid-run failure landings on cold boots = "random auto-stop".) */
+const ADOPT_DEAD_WHILE_RUNNING_GRACE = 16;
 // A queued (cap-limited) execution waits at most ~15 min before an honest
-// stalled-queue landing (225 × the 4s poll).
-const ADOPT_QUEUED_GRACE = 225;
+// stalled-queue landing (450 × the 2s poll — was 225 for the old 4s poll,
+// i.e. an accidental 7.5 min cap that failed legitimately-queued runs).
+const ADOPT_QUEUED_GRACE = 450;
 /** KEY-RESOLUTION GRACE: how long adoptDetachedRun retries the E2B key
  *  resolution (vault decrypt still warming on a cold reload) before giving
  *  up. 30s comfortably covers the Dexie read + vault session restore. */

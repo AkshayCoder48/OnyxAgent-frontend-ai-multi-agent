@@ -34,7 +34,8 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "list_uploaded_files", "read_uploaded_file", "search_documents", "ocr_document",
   ],
   web: ["web_search", "image_search", "video_search", "web_fetch"],
-  code_exec: ["run_python", "run_terminal"],
+  // "code_exec" is GONE (Agent-Honesty PRD §8): the model kept calling the
+  // umbrella and failing. run_python / run_terminal are now DIRECT keepers.
   subagents: [
     "spawn_subagent", "list_subagents", "set_subagent_config", "query_subagent",
     "poll_subagent", "steer_subagent", "complete_subagent", "cancel_subagent",
@@ -50,7 +51,17 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
   memory: ["manage_memory", "project_memory"],
   todos: ["manage_todo", "show_todo"],
   media: ["media_generation", "create_chart", "preview_image"],
-  workspace: ["analyze_workspace", "security_audit", "manage_env_var"],
+  // SNAPSHOT INTELLIGENCE (Agent-Honesty PRD §2): the workspace umbrella now
+  // also absorbs the full persistence/snapshot suite — push/pull aliases AND
+  // the dedicated snapshot-inspection subtools (list/details/manifest/browse/
+  // read/compare/selective-restore).
+  workspace: [
+    "analyze_workspace", "security_audit", "manage_env_var",
+    "push_workspace", "git_commit", "retrieve_workspace", "git_pull",
+    "list_snapshots", "get_snapshot_details", "list_snapshot_files",
+    "read_snapshot_file", "read_snapshot_files", "compare_snapshots",
+    "restore_snapshot_files", "get_snapshot_manifest",
+  ],
   custom_tools: ["create_custom_tool", "manage_custom_tool"],
 };
 

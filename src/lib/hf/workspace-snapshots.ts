@@ -160,6 +160,10 @@ export interface WorkspaceManifest {
   dirs?: string[];
   /** Session that produced this snapshot (background/foreground jobs). */
   sessionId?: string;
+  /** AGENT CHANGE REPORT (Agent-Honesty PRD §3.2) — present ONLY on
+   *  intentional source:"ai_tool" pushes; automatic backups never carry
+   *  one, which is exactly what makes the two unmistakable. */
+  report?: SnapshotChangeReport;
 }
 
 export interface SnapshotPointer {
@@ -176,6 +180,93 @@ export interface SnapshotPointer {
 }
 
 export type PushSource = "ai_tool" | "auto" | "manual" | "restore";
+
+/** AGENT CHANGE REPORT (Agent-Honesty PRD §3.2): the structured, AI-declared
+ *  description of what an INTENTIONAL push contains — added / modified /
+ *  deleted files, partially-completed work, pending follow-ups and
+ *  verification flags. Only ever attached to source:"ai_tool" pushes;
+ *  automatic backups NEVER fabricate reports (they are unmistakable:
+ *  source:"auto", report absent). */
+export interface SnapshotReportEntry {
+  path: string;
+  status?: "verified" | "partial" | string;
+  description?: string;
+}
+
+export interface SnapshotChangeReport {
+  snapshot_type: "agent_job";
+  job_id?: string;
+  session_id?: string;
+  summary?: string;
+  added?: SnapshotReportEntry[];
+  modified?: SnapshotReportEntry[];
+  deleted?: string[];
+  partially_completed?: string[];
+  pending?: string[];
+  verification?: {
+    filesystem_checked?: boolean;
+    files_verified?: boolean;
+    push_confirmed?: boolean;
+  };
+}
+
+/** Normalize + hard-cap an AI-supplied change report so a runaway model
+ *  cannot bloat a manifest (each list ≤ 60 entries, strings capped). */
+export function sanitizeChangeReport(
+  raw: unknown,
+  ctx: { jobId?: string; sessionId?: string },
+): SnapshotChangeReport | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const capStr = (v: unknown, n: number) =>
+    typeof v === "string" && v.trim() ? v.trim().slice(0, n) : undefined;
+  const capList = (v: unknown): string[] =>
+    Array.isArray(v)
+      ? v.filter((x) => typeof x === "string" && x.trim()).slice(0, 60).map((x: string) => x.trim().slice(0, 200))
+      : [];
+  const capEntries = (v: unknown): SnapshotReportEntry[] =>
+    Array.isArray(v)
+      ? v
+          .filter((x) => x && typeof x === "object")
+          .slice(0, 60)
+          .map((x) => {
+            const e = x as Record<string, unknown>;
+            return {
+              path: String(e.path ?? "").trim().slice(0, 300) || "(unspecified)",
+              status: capStr(e.status, 40) as SnapshotReportEntry["status"],
+              description: capStr(e.description, 400),
+            };
+          })
+          .filter((e) => e.path !== "(unspecified)")
+      : [];
+  const added = capEntries(r.added);
+  const modified = capEntries(r.modified);
+  const deleted = capList(r.deleted);
+  const partial = capList(r.partially_completed ?? r.partial);
+  const pending = capList(r.pending);
+  const verification =
+    r.verification && typeof r.verification === "object"
+      ? {
+          filesystem_checked: (r.verification as Record<string, unknown>).filesystem_checked === true,
+          files_verified: (r.verification as Record<string, unknown>).files_verified === true,
+          push_confirmed: (r.verification as Record<string, unknown>).push_confirmed === true,
+        }
+      : undefined;
+  const out: SnapshotChangeReport = {
+    snapshot_type: "agent_job",
+    job_id: capStr(r.job_id, 120) ?? ctx.jobId,
+    session_id: capStr(r.session_id, 120) ?? ctx.sessionId,
+  };
+  const summary = capStr(r.summary, 500);
+  if (summary) out.summary = summary;
+  if (added.length) out.added = added;
+  if (modified.length) out.modified = modified;
+  if (deleted.length) out.deleted = deleted;
+  if (partial.length) out.partially_completed = partial;
+  if (pending.length) out.pending = pending;
+  if (verification) out.verification = verification;
+  return out;
+}
 
 export type CheckpointKind = "snapshot" | "restore";
 
@@ -939,6 +1030,10 @@ export interface PushSnapshotOptions {
   sessionId?: string;
   /** User/AI-stated reason for an explicit checkpoint (shown in metadata). */
   reason?: string;
+  /** Structured change report for an INTENTIONAL agent push (PRD §3.2).
+ *  Sanitized upstream via sanitizeChangeReport; only attached to
+ *  source:"ai_tool" pushes. */
+  report?: SnapshotChangeReport;
 }
 
 interface PendingPart {
@@ -1365,6 +1460,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     deleted: deletedPaths.length ? deletedPaths : undefined,
     dirs: emptyDirs.length ? emptyDirs : undefined,
     sessionId: opts.sessionId,
+    report: opts.source === "ai_tool" ? opts.report : undefined,
     files: newEntries.sort((a, b) => (a.path < b.path ? -1 : 1)),
     totalFiles: newEntries.length,
     totalBytes: newEntries.reduce((s, f) => s + f.size, 0),
@@ -1405,6 +1501,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     workspaceId: WORKSPACE_ID,
     sessionId: opts.sessionId,
     reason: opts.reason?.trim().slice(0, 200) || undefined,
+    report: opts.source === "ai_tool" ? opts.report : undefined,
     createdAt: manifest.createdAt,
     parentSnapshotId: manifest.parentSnapshotId,
     layout: "snapshots-v3",

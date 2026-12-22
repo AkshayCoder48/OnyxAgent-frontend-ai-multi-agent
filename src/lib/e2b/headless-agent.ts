@@ -1127,6 +1127,21 @@ class CancelledError(Exception):
 # request — the regenerated copy would duplicate the streamed text.
 CONTENT_EMITTED = [False]
 
+# NO SILENT STOPS (stream recovery): raw fragments of the CURRENT llm_chat
+# attempt — content and reasoning, in arrival order. When a provider stream
+# dies mid-generation after emitting partial text, these fragments let the
+# runner SALVAGE the partial assistant turn into history and CONTINUE with a
+# continuation directive instead of failing the entire run (one flaky
+# gateway hiccup used to kill multi-hour work).
+STREAM_PARTIAL = {"content": [], "reasoning": []}
+
+def _reset_stream_partial():
+    STREAM_PARTIAL["content"] = []
+    STREAM_PARTIAL["reasoning"] = []
+
+def _partial_stream_content():
+    return "".join(STREAM_PARTIAL["content"]).strip()
+
 def _mark_content_emitted():
     CONTENT_EMITTED[0] = True
 
@@ -3982,6 +3997,7 @@ def parse_sse_stream(resp, req_id):
         text = delta.get("content")
         if isinstance(text, str) and text:
             content_parts.append(text)
+            STREAM_PARTIAL["content"].append(text)  # stream-recovery salvage
             batcher.add(text)
             mark_fragment("content")
         thought = None
@@ -3992,6 +4008,7 @@ def parse_sse_stream(resp, req_id):
                 break
         if thought is not None:
             reasoning_parts.append(thought)
+            STREAM_PARTIAL["reasoning"].append(thought)  # stream-recovery salvage
             think_batcher.add(thought)
             mark_fragment("reasoning")
         raw_tcs = delta.get("tool_calls") or []
@@ -4227,8 +4244,10 @@ def llm_chat(cfg, messages, use_tools, request_id=None):
         "method": "POST",
         "messages_count": len(send_messages),
     })
-    # Each attempt starts with a clean emission slate (the guard above).
+    # Each attempt starts with a clean emission slate (the guard above)
+    # and a clean stream-recovery salvage buffer.
     CONTENT_EMITTED[0] = False
+    _reset_stream_partial()
     try:
         with urllib.request.urlopen(req, timeout=LLM_TIMEOUT_SECONDS) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -4296,12 +4315,18 @@ def llm_chat(cfg, messages, use_tools, request_id=None):
             "duration_ms": int((now() - t_req_started) * 1000),
         })
         text = str(exc)
-        # MID-STREAM FAILURE: content already reached the durable event log
-        # — re-sending would duplicate the streamed text, so this failure
-        # type is NEVER retried (the run lands with the partial work).
+        # MID-STREAM FAILURE: content already reached the durable event log.
+        # The retry ladder must NOT re-send this same request (it would
+        # duplicate the streamed text), so it is classified un-retryable
+        # HERE — but the MAIN LOOP's stream-recovery path salvages the
+        # partial content and continues with a continuation directive
+        # (NO SILENT STOPS: a flaky gateway hiccup must not kill the run).
         if _llm_attempt_emitted():
-            raise LlmError("stream interrupted after partial content: %s" % text,
+            err = LlmError("stream interrupted after partial content: %s" % text,
                            None, "stream_interrupted")
+            err.partial_content = _partial_stream_content()
+            err.partial_reasoning = "".join(STREAM_PARTIAL["reasoning"]).strip()
+            raise err
         if "timed out" in text or "timeout" in text.lower():
             raise LlmError(text, None, "provider_timeout")
         raise LlmError(text, None, "network_error")
@@ -5317,6 +5342,14 @@ def main():
     evidence_challenges = 0
     MAX_EVIDENCE_CHALLENGES = 2
     round_no = max(0, start_round - 1)
+    # NO SILENT STOPS: stream-interruption recovery budget + the salvaged
+    # partial text carried into the final assembled answer. A provider
+    # stream cut after partial content no longer fails the run — the runner
+    # salvages what streamed, asks the model to continue exactly where it
+    # stopped, and merges the pieces at completion.
+    stream_recoveries = 0
+    MAX_STREAM_RECOVERIES = 5
+    stream_recovery_prefix = ""
 
     for round_no in range(start_round, total_rounds + 1):
         if cancel_requested():
@@ -5350,6 +5383,39 @@ def main():
             cancelled = True
             break
         except LlmError as exc:
+            # NO SILENT STOPS — STREAM RECOVERY: a provider stream that died
+            # mid-generation after partial content used to fail the entire
+            # run. Salvage the partial assistant turn into history and
+            # CONTINUE with an explicit continuation directive instead.
+            if (getattr(exc, "code", None) == "stream_interrupted"
+                    and stream_recoveries < MAX_STREAM_RECOVERIES
+                    and round_no < total_rounds):
+                stream_recoveries += 1
+                partial = (getattr(exc, "partial_content", "") or "").strip()
+                emit_event("provider.stream_recovered", {
+                    "round": round_no,
+                    "recovery": stream_recoveries,
+                    "max_recoveries": MAX_STREAM_RECOVERIES,
+                    "partial_chars": len(partial),
+                })
+                if partial:
+                    messages.append({"role": "assistant", "content": partial})
+                    stream_recovery_prefix = (
+                        stream_recovery_prefix.rstrip() + "\n" + partial
+                    ).strip() if stream_recovery_prefix else partial
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[RUNTIME CONTINUATION] Your previous response stream was interrupted "
+                        "mid-generation after the partial text above. Continue EXACTLY where you "
+                        "stopped — do NOT repeat any already-generated text or tool calls, and do "
+                        "not restart the answer. If a tool call was cut mid-argument, re-issue it "
+                        "cleanly now. Then finish the remaining work."
+                    ),
+                })
+                write_json(HISTORY_PATH, messages)
+                write_checkpoint(round_no, "stream_recovered", messages)
+                continue
             failure = str(exc)
             failure_code = getattr(exc, "code", None) or "provider_error"
             break
@@ -5445,6 +5511,17 @@ def main():
                 )
                 entry["content"] = top_banner + str(entry.get("content") or "").strip() + notice
                 messages[-1]["content"] = entry["content"]
+                write_json(HISTORY_PATH, messages)
+            # STREAM RECOVERY MERGE: if any round was salvaged mid-stream,
+            # the final answer is the salvaged partial text + the completed
+            # continuation — assembled into one coherent message so history
+            # and the landed result match what the live stream showed.
+            if stream_recovery_prefix:
+                merged = (stream_recovery_prefix.rstrip()
+                          + "\n"
+                          + str(entry.get("content") or "").lstrip()).strip()
+                entry["content"] = merged
+                messages[-1]["content"] = merged
                 write_json(HISTORY_PATH, messages)
             final_text = entry["content"]
             write_checkpoint(round_no, "iteration_completed", messages, status="completed")
