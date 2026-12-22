@@ -256,10 +256,11 @@ describe("Dexie v3 → v4 upgrade", () => {
     // v4 added the project tables; v5 added detached_runs (sandbox-agent
     // "close and resume"); v6 added the business tables; v7 added its
     // stores; v8 DROPS the business tables (Business Mode removal); v9
-    // DROPS background_tasks (Trigger.dev removal) — all additive/destructive
-    // migrations, so a legacy v3 database upgrades straight through to the
-    // current version.
-    expect(app.verno).toBe(9);
+    // DROPS background_tasks (Trigger.dev removal); v10 adds skill_registry
+    // (unified skill registry) and v11 adds workspace_snapshots (Workspace
+    // Time Machine) — all additive/destructive migrations, so a legacy v3
+    // database upgrades straight through to the current version.
+    expect(app.verno).toBe(11);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");
@@ -268,6 +269,18 @@ describe("Dexie v3 → v4 upgrade", () => {
     // New v4 tables are present and writable.
     await app.projects.add(makeProject("p-upgrade"));
     await app.project_memories.add(makeMemory("m-upgrade", "p-upgrade", "note"));
+    // v10/v11 tables (skill registry + workspace snapshots) are writable.
+    await app.skill_registry.add({
+      id: "rea:test/skill", user_id: "global", name: "skill", description: "d",
+      category: "test", path: "skills/test/skill/SKILL.md", sha: "abc", updated_at: "2026-12-22T00:00:00Z",
+    });
+    await app.workspace_snapshots.add({
+      id: "wsnap_upgrade", user_id: "u1", conversation_id: null, name: "upgrade probe",
+      description: "", kind: "manual", created_at: Date.now(), file_count: 0, total_bytes: 0,
+      partial: false, manifest: [], integrity: { status: "unverified", verifiedAt: null, filesChecked: 0, mismatches: [] },
+    });
+    expect(await app.skill_registry.get("rea:test/skill")).toBeDefined();
+    expect(await app.workspace_snapshots.get("wsnap_upgrade")).toBeDefined();
     await app.approval_requests.add({
       id: "apr_upgrade",
       project_id: "p-upgrade",

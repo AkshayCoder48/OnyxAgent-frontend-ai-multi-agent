@@ -83,8 +83,17 @@ export interface ProjectMemoryItem {
     | "constraint"
     | "task"
     | "reference"
-    | "bug"
-    | "file_ref";
+    // Task memory (PRD §6.4): compact, searchable project-level facts the
+    // agent needs across chats — never whole conversations.
+    | "architecture"
+    | "file_ref"
+    | "framework"
+    | "build_command"
+    | "test_command"
+    | "convention"
+    | "known_failure"
+    | "recovery_point"
+    | "bug";
   content: string;
   source_conversation_ids: string[];
   /** 0..1 */

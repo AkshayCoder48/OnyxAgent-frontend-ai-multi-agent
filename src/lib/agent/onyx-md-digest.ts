@@ -8,8 +8,8 @@
 // know their complete tool surface, and the availability rules make
 // "I don't have that tool" claims about registered tools a prompt violation.
 //
-// UMBRELLA CONSOLIDATION: the surface is 23 tools — 12 action-based
-// umbrella tools + 11 standalone keepers. Each umbrella takes ONE
+// UMBRELLA CONSOLIDATION: the surface is 29 tools — 12 action-based
+// umbrella tools + 17 standalone keepers. Each umbrella takes ONE
 // required `action` argument whose value is the exact granular operation
 // name. The granular tools remain REGISTERED + callable (umbrella dispatch,
 // legacy calls) but are hidden from the model-visible list. The generator
@@ -24,7 +24,7 @@
 // UMBRELLAS map + src/lib/agent/tool-umbrella.ts, then re-run the generator.
 
 /** Must start with this heading — injection sites use it as the idempotency marker. */
-export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (23 total)
+export const ONYX_MD_DIGEST = `## TOOL DIGEST — every model-visible tool (29 total)
 
 Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final word on what is callable THIS turn.
 
@@ -51,6 +51,15 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - use_browser — ONLY for pages needing real interaction (click, type, login, JS): navigate, click, type, extract_text, inspect, snapshot, screenshot, wait, back/forward, close +…
 - ask_user — When the user says "ask me …", "quiz me" or wants ANY questions (MCQ, survey, checklist), ALWAYS call ask_user and GENERATE the questions yourself — never as plain text. Supply…
 - current_datetime — Current UTC date/time in ISO 8601 — whenever time matters.
+- skill_intelligence — Progressive skill discovery over the unified registry (master + user + imported REA skills): discover (classify task → ranked candidates → selected), load (selected skills'…
+- plan_task — Classify a task BEFORE executing (category, required tools, expected outputs, verification criteria; complex tasks get a step-by-step execution plan + specialist roles) ·…
+- visual_intelligence — Screenshot-to-website engine: analyze_reference (computed design facts — palette, layout bands, density, theme — + a spec skeleton you complete BEFORE writing code) · compare…
+- analyze_js_bundle — Inspect an authorized bundle in the workspace: inventory, frameworks, source-map detection/parsing, module boundaries, routes, API endpoints, assets, styling, redacted secret…
+- workspace_time_machine — Workspace snapshots: create (manual/pre_change/post_change/checkpoint) · list / get / verify (re-hash stored files — only then "verified") · diff (added/modified/deleted/renamed +…
+- autonomous_qa — QA engine: plan_checks (which checks APPLY) · record_check (REAL results only — passed/failed/not_tested/blocked/partially_verified + evidence) · bug_report (with reproduction…
+- browser_intelligence — Browser inspection: debug_report (console + page errors + failed network, redacted) · performance_report (REAL in-page measurements: timing, CLS, largest assets) · network_report…
+- verify_evidence — Evidence-based completion: claim (record a completion claim — starts UNVERIFIED) · verify / verify_file (attach the OBSERVED evidence: exit codes, listings) · report…
+- route_tool — Universal capability router: name the capability (web_search, file_write, visual_compare…), pass the arguments — picks the best available tool, falls back on failure, reports…
 
 ### Availability rules (anti-hallucination)
 - EVERY tool listed above is REAL and CALLABLE. If a tool is in your tool definitions, you HAVE it — NEVER say "I don't have access to that tool" or "I forgot I had those tools" without trying the call first.
@@ -58,7 +67,7 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - Be honest BOTH ways: never deny a tool you have; never claim or call a tool that is absent from your definitions this turn.
 - Detailed usage, execution policies and the full GenUI reference: \`/home/user/Onyx.md\` — read it (the files umbrella's read_file action) when you need more than this digest.`;
 
-/** Every model-visible tool name: the 12 umbrellas + 11 keepers
+/** Every model-visible tool name: the 12 umbrellas + 17 keepers
  * (digest ⇄ registry parity is test-enforced against listTools() — hidden
  * granular tools are excluded by design). */
-export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","knowledge_base","manage_skill","manage_mcp","workflow","use_browser","ask_user","current_datetime"];
+export const ONYX_MD_DIGEST_TOOLS: readonly string[] = ["files","web","code_exec","subagents","schedule","integrations","chats","memory","todos","media","workspace","custom_tools","clear_todo","knowledge_base","manage_skill","manage_mcp","workflow","use_browser","ask_user","current_datetime","skill_intelligence","plan_task","visual_intelligence","analyze_js_bundle","workspace_time_machine","autonomous_qa","browser_intelligence","verify_evidence","route_tool"];

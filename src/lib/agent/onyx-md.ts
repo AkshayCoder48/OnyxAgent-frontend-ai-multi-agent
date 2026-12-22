@@ -28,7 +28,7 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 
 ---
 
-## Tool Compendium (69 tools)
+## Tool Compendium (74 tools)
 
 > This compendium is the source for the TOOL DIGEST injected into every
 > system prompt (\`scripts/gen-onyx-md.ts\` derives it automatically). Keep
@@ -145,6 +145,22 @@ When the user connects Composio (Settings → Integrations), you can use externa
 | **composio_search_tools** | FIRST STEP for external-app tasks: describe the use case plainly; returns matching tool slugs + platforms. |
 | **composio_connect_platform** | Get the OAuth link for a platform (slug like \`slack\`). Share it and WAIT — you cannot authorize yourself. |
 | **composio_execute_tool** | Execute a discovered tool: \`toolName\` + \`args\` per its schema. \`CONNECTION_REQUIRED\` → share a connect link and wait. |
+
+### Autonomous development & verification (the reliability loop)
+
+The plan → build → verify loop for non-trivial work, plus the advanced engines. Discovery of the 500+ skill registry NEVER loads the whole library — discover ranks, load fetches only the selected.
+
+| Tool | Use |
+|---|---|
+| **skill_intelligence** | Progressive skill discovery over the unified registry (master + user + imported REA skills): \`discover\` (classify task → ranked candidates → selected), \`load\` (selected skills' instructions, safety-wrapped as UNTRUSTED), \`record\` (log an EXECUTED workflow + verification — reading ≠ executing), \`registry\`, \`sync_rea\` (refresh from upstream), \`set_enabled\`, \`prompts\` (prompt-vault search). |
+| **plan_task** | Classify a task BEFORE executing (category, required tools, expected outputs, verification criteria; complex tasks get a step-by-step execution plan + specialist roles) · \`inspect_project\` (real project scan: frameworks, boundaries, API contracts, DB schemas, env NAMES only, build/test commands) · \`deployment_checklist\` (local success / build / deployment / verified production — never interchangeable). |
+| **visual_intelligence** | Screenshot-to-website engine: \`analyze_reference\` (computed design facts — palette, layout bands, density, theme — + a spec skeleton you complete BEFORE writing code) · \`compare\` (documented pixel diff: changed-pixel share, clustered regions ranked by impact — never an invented score) · \`reconstruct_start\` / \`reconstruct_record\` / \`reconstruct_status\` / \`reconstruct_report\` (the visual self-improvement loop with an iteration cap and an honest Visual Quality Report). |
+| **analyze_js_bundle** | Inspect an authorized bundle in the workspace: inventory, frameworks, source-map detection/parsing, module boundaries, routes, API endpoints, assets, styling, redacted secret detection. Original source is claimed recovered ONLY when a source map carried sourcesContent. |
+| **workspace_time_machine** | Workspace snapshots: \`create\` (manual/pre_change/post_change/checkpoint) · \`list\` / \`get\` / \`verify\` (re-hash stored files — only then "verified") · \`diff\` (added/modified/deleted/renamed + line diffs) · \`search\` (filename/folder/extension/exact/content/semantic) · \`fuse\` (merge snapshots; conflicts detected, NEVER silently overwritten) · \`list_files\` / \`read_file\` / \`compare_file\` (historical, from the snapshot) · \`restore\` (workspace/files/dirs — ALWAYS preceded by an automatic recovery point) · \`delete\`. Create a \`pre_change\` snapshot before risky edits. |
+| **autonomous_qa** | QA engine: \`plan_checks\` (which checks APPLY) · \`record_check\` (REAL results only — passed/failed/not_tested/blocked/partially_verified + evidence) · \`bug_report\` (with reproduction evidence) · \`repair_step\` (Detect→Reproduce→Diagnose→Plan→Fix→Test→Verify; identical repeated fixes refused) · \`final_gate\` (honest verdict — never "fully verified" while a critical applicable check failed or was not run) · \`visual_baseline\` / \`visual_compare\` / \`visual_baselines\` (visual regression). |
+| **browser_intelligence** | Browser inspection: \`debug_report\` (console + page errors + failed network, redacted) · \`performance_report\` (REAL in-page measurements: timing, CLS, largest assets) · \`network_report\` · \`har_export\` (partial HAR, redacted) · \`sessions\` / \`recover_session\` (restart → re-open → verify — never pretend state survived). |
+| **verify_evidence** | Evidence-based completion: \`claim\` (record a completion claim — starts UNVERIFIED) · \`verify\` / \`verify_file\` (attach the OBSERVED evidence: exit codes, listings) · \`report\` (verified/unverified/contradicted + verdict) · \`reset\`. Call \`report\` before declaring any task complete. |
+| **route_tool** | Universal capability router: name the capability (web_search, file_write, visual_compare…), pass the arguments — picks the best available tool, falls back on failure, reports honestly. Use when a direct tool call failed or several tools could do the job. |
 
 ---
 

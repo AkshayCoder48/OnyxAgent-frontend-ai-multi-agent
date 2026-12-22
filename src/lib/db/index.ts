@@ -238,6 +238,48 @@ export interface TodoListRow {
 // Dexie subclass — typed tables for the whole app.
 // ---------------------------------------------------------------------------
 
+/** Unified skill registry — REA_Skill manifest rows (user_id "global";
+ * the bundled seed materializes here and the synchronizer refreshes it
+ * from the upstream GitHub API). */
+export interface SkillRegistryRow {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string;
+  category: string;
+  /** Repo-relative SKILL.md path. */
+  path: string;
+  /** Git blob SHA (GitHub trees-API comparable). */
+  sha: string;
+  updated_at: string;
+}
+
+/** Workspace Time Machine snapshot (PRD §5) — the Dexie row; file blobs
+ * live in OPFS under users/<uid>/snapshots/<id>/…, addressed by the
+ * per-file sha256 manifest so integrity can be re-verified any time. */
+export interface WorkspaceSnapshotRow {
+  id: string;
+  user_id: string;
+  conversation_id: string | null;
+  name: string;
+  description: string;
+  kind: "manual" | "auto" | "pre_change" | "post_change" | "failure_recovery" | "checkpoint" | "fusion";
+  created_at: number;
+  file_count: number;
+  total_bytes: number;
+  /** Caps (file count / total bytes) truncated the capture — flagged. */
+  partial: boolean;
+  partial_reason?: string;
+  manifest: Array<{ path: string; size: number; sha256: string; binary: boolean }>;
+  integrity: {
+    status: "unverified" | "verified" | "partial" | "mismatch";
+    verifiedAt: string | null;
+    filesChecked: number;
+    mismatches: string[];
+  };
+}
+
+
 /** Detached sandbox-agent run (the "close and resume" architecture): the
  *  orchestration loop runs INSIDE the E2B sandbox as a nohup Python process,
  *  so it survives the browser closing. One row per started run; the row is
@@ -295,6 +337,8 @@ export class AppDatabase extends Dexie {
   approval_requests!: Table<ApprovalRequest, string>;
   message_search_index!: Table<MessageSearchRow, string>;
   detached_runs!: Table<DetachedRunRow, string>;
+  skill_registry!: Table<SkillRegistryRow, string>;
+  workspace_snapshots!: Table<WorkspaceSnapshotRow, string>;
 
   constructor(name = "agent-chat-app") {
     super(name);
@@ -411,6 +455,21 @@ export class AppDatabase extends Dexie {
     // every client upgrades through the same chain.
     this.version(9).stores({
       background_tasks: null,
+    });
+
+    // Version 10: unified skill registry — the REA_Skill manifest rows
+    // (user_id "global"). Written by the seed materializer and refreshed
+    // by the synchronizer; user enable/disable state stays in localStorage
+    // so syncs can never clobber local preferences.
+    this.version(10).stores({
+      skill_registry: "&id, user_id, category, updated_at",
+    });
+
+    // Version 11: Workspace Time Machine — persistent, verifiable snapshots
+    // of the E2B workspace (PRD §5). Blobs in OPFS, manifest + integrity
+    // in Dexie.
+    this.version(11).stores({
+      workspace_snapshots: "&id, user_id, conversation_id, kind, created_at",
     });
   }
 }

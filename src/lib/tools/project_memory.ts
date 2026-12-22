@@ -42,15 +42,66 @@ const MEMORY_CATEGORIES: ProjectMemoryCategory[] = [
   "reference",
   "bug",
   "file_ref",
+  // Task memory (PRD §6.4): compact, searchable project-level facts —
+  // architecture, paths, frameworks, build/test commands, conventions,
+  // known failures, recovery points. Never whole conversations.
+  "architecture",
+  "framework",
+  "build_command",
+  "test_command",
+  "convention",
+  "known_failure",
+  "recovery_point",
 ];
 
 const PROJECT_MEMORY_DESCRIPTION = `Manage THIS project's memory — durable facts shared across all of the project's chats (conversations). Memory plus cross-chat retrieval inform every future chat in this project, so save things worth remembering and cite sources when you use remembered context. Pass \`action\` plus the fields it needs:
 
-- action "save": persist a durable project fact. Requires \`category\` (${MEMORY_CATEGORIES.join(", ")}) and \`content\` (max 2000 chars); optional \`source_note\` provenance. Save: architectural decisions, user-approved preferences, important constraints, known bugs, file/directory references, implementation status. Do NOT save transient chatter or unverified guesses.
+- action "save": persist a durable project fact. Requires \`category\` (${MEMORY_CATEGORIES.join(", ")}) and \`content\` (max 2000 chars); optional \`source_note\` provenance. Save: architectural decisions, user-approved preferences, important constraints, known bugs, file/directory references, implementation status, build/test commands, known failures, recovery points. Do NOT save transient chatter or unverified guesses.
+- action "brief": the COMPACT task-memory brief — the distilled project facts (architecture, build/test commands, conventions, known failures, recovery points) capped to a small character budget. Read this instead of scrolling old conversations.
 - action "list": list the project's memories (id, category, content, pinned). Optional \`category\` filter.
 - action "update": replace a memory's content. Requires \`memory_id\` + \`content\`.
 - action "delete": remove a memory. Requires \`memory_id\`.
 - action "pin": pin/unpin a memory — pinned items are ALWAYS included in the project context. Requires \`memory_id\` + \`pinned\` (boolean).`;
+
+/** Categories that feed the compact task-memory brief (PRD §6.4). */
+const BRIEF_CATEGORY_ORDER: ProjectMemoryCategory[] = [
+  "architecture",
+  "framework",
+  "build_command",
+  "test_command",
+  "convention",
+  "known_failure",
+  "recovery_point",
+  "file_ref",
+  "decision",
+];
+
+/** Compact brief budget — memory must stay small and searchable, never a
+ * conversation dump. */
+const BRIEF_MAX_CHARS = 4000;
+
+export function buildMemoryBrief(items: ProjectMemoryItem[]): string[] {
+  const lines: string[] = [];
+  let used = 0;
+  const byCategory = new Map<ProjectMemoryCategory, ProjectMemoryItem[]>();
+  for (const item of items) {
+    const arr = byCategory.get(item.category) ?? [];
+    arr.push(item);
+    byCategory.set(item.category, arr);
+  }
+  for (const category of BRIEF_CATEGORY_ORDER) {
+    const entries = (byCategory.get(category) ?? []).sort((a, b) =>
+      (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated_at.localeCompare(a.updated_at),
+    );
+    for (const e of entries) {
+      const line = `[${category}] ${e.content}`;
+      if (used + line.length > BRIEF_MAX_CHARS) return [...lines, "(brief truncated at its character budget)"];
+      lines.push(line);
+      used += line.length;
+    }
+  }
+  return lines;
+}
 
 /** Summary shape shared by every successful action result. */
 function summarize(item: ProjectMemoryItem) {
@@ -90,7 +141,7 @@ registerTool(
     properties: {
       action: {
         type: "string",
-        enum: ["save", "list", "update", "delete", "pin"],
+        enum: ["save", "brief", "list", "update", "delete", "pin"],
         description: "Which memory operation to perform.",
       },
       category: {
@@ -174,6 +225,21 @@ registerTool(
             ? "Memory saved (it superseded a near-duplicate older item)"
             : "Memory saved",
           memory: describeSave(result),
+        };
+      } catch (e) {
+        return { error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+
+    // ---- action: brief (compact task memory, PRD §6.4) ----
+    if (action === "brief") {
+      try {
+        const items = await listMemories(project.id);
+        const brief = buildMemoryBrief(items);
+        return {
+          project_id: project.id,
+          brief,
+          note: "Compact project brief — read this instead of re-reading old conversations. Save durable facts (build/test commands, architecture, known failures, recovery points) with action 'save' so future chats get them here.",
         };
       } catch (e) {
         return { error: e instanceof Error ? e.message : String(e) };
