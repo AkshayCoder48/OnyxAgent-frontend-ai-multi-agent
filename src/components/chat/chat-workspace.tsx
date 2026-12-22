@@ -21,6 +21,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useChatSidebarStore, useConversationStore, useAuthStore, useChatStore } from "@/stores";
+import { useChatHeaderStore } from "@/stores/chat-header-store";
 import { useConversations } from "@/hooks";
 import { startNewChatSession } from "@/lib/chat/new-chat";
 import { useSettings } from "@/hooks/use-data";
@@ -172,6 +173,10 @@ export function ChatWorkspace() {
   // re-renders the workspace (the old no-selector call subscribed it to the
   // entire chat-sidebar store).
   const openChatSidebar = useChatSidebarStore((s) => s.open);
+  // HIDE CHAT HEADER (PRD 2026-12-22): persisted appearance preference
+  // (Settings → Appearance). Selector-only subscription — no workspace
+  // re-render beyond the header itself collapsing.
+  const headerHidden = useChatHeaderStore((s) => s.hidden);
   const currentConversationId = useConversationStore((s) => s.currentConversationId);
   const isTemporaryMode = useConversationStore((s) => s.isTemporaryMode);
   const {
@@ -482,13 +487,27 @@ export function ChatWorkspace() {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Glass top bar (Terra spec): serif conversation title on the left,
             project subheader integrated cleanly inside the header when a
-            project workspace is active, and panel toggles on the right. */}
+            project workspace is active, and panel toggles on the right.
+
+            HIDE CHAT HEADER (PRD 2026-12-22): the toggle lives in Settings →
+            Appearance; the state persists across chats (zustand persist).
+            The workspace is a flex column (this bar shrink-0, chat area
+            flex-1 min-h-0), so collapsing the bar to height 0 grows the
+            chat viewport automatically — no fixed heights to recompute.
+            The bar stays MOUNTED and animates height/opacity so the
+            transition is seamless in BOTH directions. */}
         <div
           data-project-chrome={activeProject?.id}
+          data-header-hidden={headerHidden || undefined}
+          inert={headerHidden || undefined}
           className={cn(
             "glass-header flex shrink-0 items-center justify-between gap-2 border-b px-2 sm:px-4",
             activeProject ? "min-h-12 py-1.5" : "h-12",
+            "transition-[height,min-height,max-height,opacity,padding] duration-[220ms] ease-[cubic-bezier(0.32,0.72,0,1)]",
+            headerHidden &&
+              "pointer-events-none h-0 max-h-0 min-h-0 overflow-hidden border-b-0 py-0 opacity-0",
           )}
+          aria-hidden={headerHidden || undefined}
           style={
             projectAccent
               ? {
@@ -503,11 +522,11 @@ export function ChatWorkspace() {
               variant="ghost"
               size="sm"
               onClick={openChatSidebar}
-              className="animate-press fluid-chip h-8 w-8 shrink-0 p-0 md:hidden"
+              className="animate-press fluid-chip h-9 w-9 shrink-0 p-0 md:hidden"
               title="Open conversations"
               aria-label="Open conversations"
             >
-              <Menu className="h-4 w-4" />
+              <Menu className="h-4 w-4" aria-hidden />
             </Button>
             {/* Hidden (fully) on desktop — the only way back besides Ctrl/
                 Cmd+B, so it belongs in the header, always one click away. */}
@@ -578,19 +597,25 @@ export function ChatWorkspace() {
             {/* THE ONE HEADER OPTION (user directive 2026-10-21): every other
                 chat-header button collapsed into a single ⋮ control that
                 expands into the full list. Each entry toggles its panel; the
-                open one carries a check so the state is readable in place. */}
+                open one carries a check so the state is readable in place.
+
+                BUTTONIZED (PRD 2026-12-22): a real 36px-touch-target button
+                with hover/active/focus-visible states + Radix keyboard
+                handling (Enter/Space/Arrows); the dropdown itself animates
+                open/closed (fade+zoom+slide via dropdown-menu.tsx). */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="animate-press fluid-chip text-muted-foreground hover:text-foreground relative h-8 w-8 p-0"
+                  className="animate-press fluid-chip text-muted-foreground hover:text-foreground relative h-9 w-9 p-0"
                   title="Chat options"
                   aria-label="Open chat options"
+                  aria-haspopup="menu"
                 >
-                  <EllipsisVertical className="h-4 w-4" />
+                  <EllipsisVertical className="h-4 w-4" aria-hidden />
                   {unseenErrors > 0 && (
-                    <span className="bg-destructive absolute top-1 right-1 h-2 w-2 rounded-full" aria-hidden />
+                    <span className="bg-destructive absolute top-1 right-1 h-2 w-2 rounded-full" aria-label={`${unseenErrors} unseen errors`} aria-hidden />
                   )}
                 </Button>
               </DropdownMenuTrigger>

@@ -20,11 +20,13 @@ import {
   relativeLuminance,
 } from "@/lib/appearance";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { MoreOptions } from "@/components/settings/more-options";
 import { StreamingAnimPicker } from "@/components/settings/streaming-anim-picker";
 import { resetStreamingAnim } from "@/lib/streaming-motion";
 import { useCursorStore } from "@/stores/cursor-store";
+import { useChatHeaderStore } from "@/stores/chat-header-store";
 import { sanitizeSvgMarkup } from "@/lib/sanitize-svg";
 import { MorphGlyph } from "@/components/assistant-ui/elements/morph-glyph";
 import { StreamCursor } from "@/components/assistant-ui/elements/stream-cursor";
@@ -109,6 +111,9 @@ function normalizeHex(v: string): string {
 }
 
 export function SectionAppearance() {
+  // Chat header visibility (PRD 2026-12-22) — persisted per browser.
+  const chatHeaderHidden = useChatHeaderStore((st) => st.hidden);
+  const setChatHeaderHidden = useChatHeaderStore((st) => st.setHidden);
   const theme = useThemeStore((s) => s.theme);
   const setTheme = useThemeStore((s) => s.setTheme);
   const [mounted, setMounted] = React.useState(false);
@@ -465,6 +470,26 @@ export function SectionAppearance() {
 
       {/* ── Streaming cursor (user directive 2026-12-20) ── */}
       <StreamingCursorSettings />
+
+      {/* ── Chat header visibility (PRD 2026-12-22) ── */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <Label htmlFor="chat-header-hidden">Show chat header</Label>
+            <p className="text-muted-foreground text-xs">
+              The top bar with the chat title, menu and panels. Hide it for a
+              maximized conversation view — the chat grows to fill the space
+              and this setting applies to every chat.
+            </p>
+          </div>
+          {/* Switch ON = header visible; the store's `hidden` is inverted. */}
+          <Switch
+            id="chat-header-hidden"
+            checked={!chatHeaderHidden}
+            onCheckedChange={(visible) => setChatHeaderHidden(!visible)}
+          />
+        </div>
+      </section>
 
       {/* ── Reset appearance (PRD §1.3) ── */}
       <section className="space-y-3">
