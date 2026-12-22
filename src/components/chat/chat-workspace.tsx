@@ -505,7 +505,7 @@ export function ChatWorkspace() {
           className={cn(
             "glass-header flex shrink-0 items-center justify-between gap-2 border-b px-2 sm:px-4",
             activeProject ? "min-h-12 py-1.5" : "h-12",
-            "transition-[height,min-height,max-height,opacity,padding] duration-[220ms] ease-[cubic-bezier(0.32,0.72,0,1)]",
+            "transition-[height,min-height,max-height,opacity,padding] duration-[var(--dur-sidebar)] ease-[cubic-bezier(0.32,0.72,0,1)]",
             headerHidden &&
               "pointer-events-none h-0 max-h-0 min-h-0 overflow-hidden border-b-0 py-0 opacity-0",
           )}

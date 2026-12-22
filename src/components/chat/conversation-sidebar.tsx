@@ -1210,7 +1210,9 @@ function ViewTab({
       type="button"
       onClick={onClick}
       className={cn(
-        "flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+        // TAB SCENARIO (PRD 2026-12-22): the switch rides the central
+        // --dur-tab token via the .anim-tab utility (motion.css).
+        "anim-tab flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium",
         active
           ? "bg-background text-foreground shadow-sm"
           : "text-muted-foreground hover:text-foreground",

@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
  * of their own buttons).
  */
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium active:scale-95 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 [transition:color_.25s,background-color_.25s,border-color_.25s,box-shadow_.25s,transform_.15s_ease-out,background-position_.6s_cubic-bezier(0.25,1,0.5,1)]",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium active:scale-95 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 [transition:color_.25s,background-color_.25s,border-color_.25s,box-shadow_.25s,transform_var(--dur-button-feedback)_ease-out,background-position_.6s_cubic-bezier(0.25,1,0.5,1)]",
   {
     variants: {
       variant: {

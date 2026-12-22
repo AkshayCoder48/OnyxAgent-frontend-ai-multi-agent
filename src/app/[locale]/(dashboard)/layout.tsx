@@ -1,6 +1,7 @@
 import { Header } from "@/components/layout";
 import { AuthGuard } from "@/components/layout/auth-guard";
 import { PageTransition } from "@/components/layout/page-transition";
+import { MotionProvider } from "@/components/motion";
 import { PrivacyLock } from "@/components/layout/privacy-lock-screen";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -28,7 +29,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             params excluded, so conversation switches inside /chat do NOT
             re-key), disabled under prefers-reduced-motion via .page-enter.
           */}
-          <PageTransition>{children}</PageTransition>
+          <MotionProvider>
+            <PageTransition>{children}</PageTransition>
+          </MotionProvider>
         </main>
       </div>
       {/* PRIVACY LOCK (2026-12-21 Security & Privacy Center): the idle

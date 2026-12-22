@@ -1,7 +1,12 @@
 "use client";
 
 import * as React from "react";
+import { MotionConfig } from "framer-motion";
 import { cn } from "@/lib/utils";
+import {
+  MOTION_DURATIONS,
+  type MotionScenario,
+} from "@/lib/motion-tokens";
 
 /**
  * Motion primitives — the ONE reusable React layer over the motion.css
@@ -14,6 +19,12 @@ import { cn } from "@/lib/utils";
  * Prefer the raw classes (mb-object-in etc.) inside CSS-driven surfaces;
  * reach for these components where React needs to CONTROL the motion
  * (delays, presence exits, pointer interaction).
+ *
+ * SCENARIOS (PRD 2026-12-22): every primitive accepts `scenario` — one of
+ * the 8 standardized interaction scenarios (button / dropdown / modal /
+ * tab / sidebar / prompt / content / layout). It resolves the canonical
+ * duration from the central registry (src/lib/motion-tokens.ts) so JS-
+ * driven motion can never drift from the CSS tokens.
  */
 
 // ── MotionContainer ─────────────────────────────────────────────────────────
@@ -36,6 +47,9 @@ export interface MotionContainerProps extends React.HTMLAttributes<HTMLElement> 
   delay?: number;
   /** Duration override in ms (drives the --mb-dur token). */
   duration?: number;
+  /** Standard scenario (PRD 2026-12-22) — resolves the canonical duration
+   *  from the central registry; an explicit `duration` still wins. */
+  scenario?: MotionScenario;
   as?: "div" | "span" | "li" | "section";
 }
 
@@ -44,18 +58,20 @@ export function MotionContainer({
   variant = "blur",
   delay,
   duration,
+  scenario,
   className,
   style,
   as = "div",
   ...rest
 }: MotionContainerProps) {
   const Tag = as as "div";
+  const resolvedDuration = duration ?? (scenario ? MOTION_DURATIONS[scenario].ms : undefined);
   return (
     <Tag
       className={cn(VARIANT_CLASS[variant], className)}
       style={{
         ...(delay !== undefined ? { animationDelay: `${delay}ms` } : {}),
-        ...(duration !== undefined ? { "--mb-dur": `${duration}ms` } : {}),
+        ...(resolvedDuration !== undefined ? { "--mb-dur": `${resolvedDuration}ms` } : {}),
         ...style,
       }}
       {...rest}
@@ -231,6 +247,20 @@ export function MagneticHover({
   );
 }
 
+// ── MotionProvider ───────────────────────────────────────────────────────────
+
+/**
+ * Engine-level accessibility (PRD 2026-12-22): framer-motion's
+ * MotionConfig with reducedMotion="user" makes EVERY animation inside
+ * framer-motion trees skip transform/layout motion the moment the OS
+ * prefers reduced motion (opacity-only fallbacks remain, so state changes
+ * stay legible). Mount once high in the tree — call sites never have to
+ * remember to check.
+ */
+export function MotionProvider({ children }: { children: React.ReactNode }) {
+  return <MotionConfig reducedMotion="user">{children}</MotionConfig>;
+}
+
 // ── SharedLayout ────────────────────────────────────────────────────────────
 
 /**
@@ -241,4 +271,4 @@ export function MagneticHover({
  * trees; this wrapper exists so call sites never depend on the library
  * choice.
  */
-export { motion, AnimatePresence } from "framer-motion";
+export { motion, AnimatePresence, MotionConfig } from "framer-motion";

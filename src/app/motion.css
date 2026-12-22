@@ -33,6 +33,102 @@
   --dur-reveal: 200ms;     /* small components, rows */
   --dur-appear: 280ms;     /* cards, gen UI, sources, tool output */
   --dur-panel: 320ms;      /* modals, drawers, page transitions */
+
+  /* SCENARIO DURATIONS (PRD 2026-12-22 "Complete Animation System" — the
+     standard table, mirrored in src/lib/motion-tokens.ts so JS-driven
+     animations resolve the SAME values; keep both sides in sync).
+     Each is the canonical value of a comfort window:
+       button  100–160ms · dropdown 150–200ms · modal 180–240ms
+       tab     160–220ms · sidebar 220–300ms · prompt 180–250ms
+       content 120–180ms · layout   150–220ms */
+  --dur-button-feedback: 130ms;  /* tactile press/hover feedback */
+  --dur-dropdown: 175ms;        /* menus, popovers */
+  --dur-modal: 210ms;            /* dialogs, sheets, drawers */
+  --dur-tab: 190ms;              /* tab/segment switches */
+  --dur-sidebar: 260ms;          /* sidebar collapse/expand, panel width */
+  --dur-prompt: 215ms;           /* prompt dock growth, attachment rows */
+  --dur-content: 150ms;          /* message/tool-result appear */
+  --dur-layout: 185ms;            /* small layout shifts (rows, chips) */
+}
+
+/* ---- 1b · Scenario utilities --------------------------------------------
+   The 8 PRD scenarios as ready-made classes: GPU-only properties
+   (transform/opacity), token timing, one class per intent. Use these (or
+   the scenario CSS vars) instead of inventing per-surface values — the
+   whole app then shifts timing in ONE place. */
+
+/* Button/menu-item feedback — press compression + hover lift (composited). */
+.anim-button {
+  transition:
+    transform var(--dur-button-feedback) var(--ease-standard),
+    background-color var(--dur-button-feedback) var(--ease-standard),
+    color var(--dur-button-feedback) var(--ease-standard),
+    opacity var(--dur-button-feedback) var(--ease-standard);
+}
+.anim-button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Dropdown/popover surface — pop-in settle (pair with data-[state=closed]
+ * variants where Radix drives the classes). */
+.anim-dropdown {
+  animation: mb-scale-in var(--dur-dropdown) var(--ease-enter) backwards;
+}
+
+/* Modal/dialog/sheet surface — spring-settled rise. */
+@keyframes anim-modal-in {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+.anim-modal {
+  animation: anim-modal-in var(--dur-modal) var(--ease-spring) backwards;
+}
+
+/* Tab/segment switch — the sliding indicator container + its thumb are
+   width/transform morphs; the thumb moves with the sidebar spring. */
+.anim-tab {
+  transition:
+    transform var(--dur-tab) var(--ease-standard),
+    width var(--dur-tab) var(--ease-standard),
+    color var(--dur-tab) var(--ease-standard),
+    background-color var(--dur-tab) var(--ease-standard),
+    opacity var(--dur-tab) var(--ease-standard);
+}
+
+/* Sidebar/panel — width + opacity morph (the conv-sidebar already uses
+   its own 250ms rule below; this is the shared token equivalent). */
+.anim-sidebar {
+  transition:
+    width var(--dur-sidebar) var(--ease-spring),
+    opacity var(--dur-sidebar) var(--ease-standard),
+    transform var(--dur-sidebar) var(--ease-spring);
+}
+
+/* Prompt dock — height/border/shadow morph (the mb-morph upgrade). */
+.anim-prompt {
+  transition:
+    height var(--dur-prompt) var(--ease-standard),
+    border-color var(--dur-prompt) var(--ease-standard),
+    box-shadow var(--dur-prompt) var(--ease-standard),
+    background-color var(--dur-prompt) var(--ease-standard);
+}
+
+/* Content appear — message rows, tool results, streamed blocks: the row
+   reveal at the CONTENT scenario duration. */
+.anim-content {
+  animation: mb-row-in var(--dur-content) var(--ease-enter) backwards;
+}
+
+/* Small layout shift — rows/chips/panels that resize or move without
+   entering/exiting (grid-template-rows collapses, spacing changes). */
+.anim-layout {
+  transition:
+    grid-template-rows var(--dur-layout) var(--ease-standard),
+    height var(--dur-layout) var(--ease-standard),
+    max-height var(--dur-layout) var(--ease-standard),
+    margin var(--dur-layout) var(--ease-standard),
+    opacity var(--dur-layout) var(--ease-standard),
+    transform var(--dur-layout) var(--ease-standard);
 }
 
 /* ---- 2 · Object entrances — fade in with motion blur ------------------
@@ -124,13 +220,15 @@ button:active:not(:disabled):not([role="menuitem"]) {
 
 /* ---- 5 · Composer morphing ---------------------------------------------
    The prompt dock's height changes (textarea growth, attachment rows,
-   quote previews) interpolate instead of snapping. */
+   quote previews) interpolate instead of snapping. (PRD 2026-12-22: the
+   durations now ride the scenario token --dur-prompt; .anim-prompt is the
+   same recipe as a ready-made class.) */
 .mb-morph {
   transition:
-    height 220ms var(--ease-standard),
-    border-color 200ms var(--ease-standard),
-    box-shadow 240ms var(--ease-standard),
-    background-color 240ms var(--ease-standard);
+    height var(--dur-prompt) var(--ease-standard),
+    border-color var(--dur-prompt) var(--ease-standard),
+    box-shadow var(--dur-prompt) var(--ease-standard),
+    background-color var(--dur-prompt) var(--ease-standard);
 }
 
 /* ---- 6 · Chat underlay (Task 24 glass fix) ----------------------------
@@ -276,9 +374,23 @@ button:active:not(:disabled):not([role="menuitem"]) {
   .mb-object-out,
   .mb-collapse[data-open="true"] > *,
   .mb-stagger > *,
-  .mb-press {
+  .mb-press,
+  /* PRD 2026-12-22 scenario utilities — every one stands down too. */
+  .anim-dropdown,
+  .anim-modal,
+  .anim-content {
     animation: none;
     transition: none;
+  }
+  .anim-button,
+  .anim-tab,
+  .anim-sidebar,
+  .anim-prompt,
+  .anim-layout {
+    transition: none;
+  }
+  .anim-button:active:not(:disabled) {
+    transform: none;
   }
   .striped-spinner {
     animation: none;

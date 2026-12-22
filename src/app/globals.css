@@ -3104,9 +3104,10 @@ html.theme-transitioning .animate-backdrop {
    ============================================================ */
 .conv-sidebar {
   /* At rest EXPANDED the sidebar lets row context menus hang past its
-     edge (the conversation rows' dropdowns are not portaled). */
+     edge (the conversation rows' dropdowns are not portaled). The width
+     transition rides the SCENARIO token --dur-sidebar (PRD 2026-12-22). */
   overflow: visible;
-  transition: width 250ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: width var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1);
 }
 /* While collapsed — or for the duration of the width animation — the
    shrinking pane must clip (data-animating is set by the component for

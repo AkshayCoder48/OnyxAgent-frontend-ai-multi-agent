@@ -18,8 +18,10 @@ import { X } from "lucide-react";
  * close — the delayed unmount just settles the DOM afterwards.
  */
 
-/** Exit duration — matches the `duration-300` on the drawer + scrim. */
-const SHEET_EXIT_MS = 220;
+/** Exit duration — matches the drawer's --dur-sidebar token + the scrim's
+ * --dur-modal token (whichever is longer) so the settle-detection timer
+ * never cuts an exit animation short. */
+const SHEET_EXIT_MS = 320;
 
 /** True while the sheet is playing its closing animation. */
 const SheetClosingContext = React.createContext(false);
@@ -148,7 +150,7 @@ export function Sheet({
         <div
           className={cn(
             "fixed inset-0",
-            closing ? "animate-out fade-out duration-200 will-change-[opacity]" : "animate-in fade-in duration-200 will-change-[opacity]",
+            closing ? "animate-out fade-out duration-[var(--dur-modal)] will-change-[opacity]" : "animate-in fade-in duration-[var(--dur-modal)] will-change-[opacity]",
           )}
           style={{ backgroundColor: "var(--glass-scrim)" }}
           onClick={() => onOpenChange(false)}
@@ -167,8 +169,8 @@ export function SheetContent({ children, className, side = "left" }: SheetConten
       className={cn(
         "bg-background fixed inset-y-0 z-50 flex w-72 flex-col shadow-lg transform-gpu will-change-transform [contain:layout_paint_style]",
         closing
-          ? `animate-out duration-200 ${side === "left" ? "slide-out-to-left left-0" : "slide-out-to-right right-0"}`
-          : `animate-in duration-200 ${side === "left" ? "slide-in-from-left left-0" : "slide-in-from-right right-0"}`,
+          ? `animate-out duration-[var(--dur-sidebar)] ${side === "left" ? "slide-out-to-left left-0" : "slide-out-to-right right-0"}`
+          : `animate-in duration-[var(--dur-sidebar)] ${side === "left" ? "slide-in-from-left left-0" : "slide-in-from-right right-0"}`,
         className,
       )}
     >
