@@ -56,12 +56,16 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
   web: {
     category: "web",
     description: `Search and read the web. ONE tool, ONE \`action\` parameter:
-- "web_search" (query, safeSearch?) — text web search; titles, URLs, snippets. The first step for finding information.
-- "image_search" (query, safeSearch?) — pictures: URLs, thumbnails, dimensions, sources.
-- "video_search" (query, safeSearch?) — videos: titles, URLs, thumbnails, durations, channels.
+- "search" (query, type, limit?, page?, safeSearch?, …) — THE unified search tool (Yandex primary, Miklium + DuckDuckGo automatic fallbacks; the response's \`provider\` says who answered):
+  - type "web" (query) — text web search; titles, URLs, snippets. The first step for finding information.
+  - type "images" (query) — pictures: image URLs, thumbnails, dimensions, source pages.
+  - type "videos" (query) — videos: titles, URLs, thumbnails, durations, channels.
+  - type "reverse_image" (imageUrl) — find the web pages holding one picture (needs a DIRECT, public image link).
+  - type "suggestions" (query) — as-you-type autocomplete suggestions.
+  Pick the type that MATCHES the ask — pictures need "images", videos need "videos": NEVER substitute web results for an image or video ask. Optional: page (web/images/videos), sortBy "best_match"|"newest_first" (web/videos), domain yandex.com|yandex.ru|yandex.com.tr (web), region (web/suggestions), language en|tr (suggestions).
 - "web_fetch" (url) — read a page's full text — the DEFAULT way to READ any page (try /llms.txt for docs). For pages that need real interaction (clicks, login, JS, anti-bot) use the cloak-browser SKILL through run_python/run_terminal (read /home/user/skills/cloak-browser/SKILL.md first).
 
-\`safeSearch\` (all three search actions): true filters adult/explicit content; false returns fully unfiltered results; omit for the deployment default (unfiltered). Set false explicitly for sensitive-topic research where filtering drops legitimate results; set true when the user asks for family-friendly/safe results.`,
+\`safeSearch\` (search): true filters adult/explicit content; false returns fully unfiltered results; omit for the deployment default (unfiltered). Set false explicitly for sensitive-topic research where filtering drops legitimate results; set true when the user asks for family-friendly/safe results. NEVER claim a search succeeded without the tool's real response, and NEVER fabricate results — cite URLs that actually came back.`,
   },
   subagents: {
     category: "orchestration",

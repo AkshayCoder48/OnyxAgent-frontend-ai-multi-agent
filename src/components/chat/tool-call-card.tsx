@@ -665,10 +665,23 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // the REAL app logo + name, resolved dynamically from Composio metadata.
   const isComposio = isComposioToolName(toolCall.name);
   const branding = useComposioBranding(useAuthStore((s) => s.user?.id), toolCall);
-  // DDG search tools — detect specialized renderer (collapsed by default).
-  const isDDGWebSearch = toolCall.name === "web_search" && toolCall.status === "completed";
-  const isDDGImageSearch = toolCall.name === "image_search" && toolCall.status === "completed";
-  const isDDGVideoSearch = toolCall.name === "video_search" && toolCall.status === "completed";
+  // Search tools — detect specialized renderer (collapsed by default).
+  // The unified `search` tool (2026-12-22) joins the legacy granular names
+  // (which remain recognized for HISTORICAL chats — the tools themselves
+  // were removed with the DDG-first stack).
+  const searchTypeOf = (tc: typeof toolCall): string => {
+    if (tc.name !== "search") return tc.name;
+    return typeof tc.args?.type === "string" ? `search:${tc.args.type}` : "search:web";
+  };
+  const isDDGWebSearch =
+    (toolCall.name === "web_search" || (toolCall.name === "search" && searchTypeOf(toolCall) === "search:web")) &&
+    toolCall.status === "completed";
+  const isDDGImageSearch =
+    (toolCall.name === "image_search" || (toolCall.name === "search" && searchTypeOf(toolCall) === "search:images")) &&
+    toolCall.status === "completed";
+  const isDDGVideoSearch =
+    (toolCall.name === "video_search" || (toolCall.name === "search" && searchTypeOf(toolCall) === "search:videos")) &&
+    toolCall.status === "completed";
 
   // ALL tool calls (including web_search, image_search, video_search,
   // run_terminal, run_python, edit_file, etc.) start collapsed by default and
@@ -750,7 +763,8 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   const webResults =
     (toolCall.name === "web_search_tool" ||
       toolCall.name === "search_web" ||
-      toolCall.name === "web_search") &&
+      toolCall.name === "web_search" ||
+      (toolCall.name === "search" && toolCall.args?.type === "web")) &&
     toolCall.status === "completed" &&
     typeof toolCall.result === "string"
       ? parseWebSearch(toolCall.result)

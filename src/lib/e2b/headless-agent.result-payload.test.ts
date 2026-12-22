@@ -19,7 +19,7 @@ describe("headless runner tool.result event payload (v18+)", () => {
     // inside the sandbox with no open app session — the 40s bridge
     // fastfail fix).
     expect(HEADLESS_RUNNER_VERSION).toBeGreaterThanOrEqual(20);
-    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 20");
+    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 23");
   });
 
   it("never slices the tool.result event payload to 4000 chars", () => {

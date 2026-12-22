@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 22;
+export const HEADLESS_RUNNER_VERSION = 23; // 23: unified `search` (Yandex-local-first chain) replaces the ddg-search proxy legs
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -83,12 +83,16 @@ export const CRON_LOG_PATH = "/home/user/cron_output.log";
  * excludes exactly these names so a tool is never BOTH native and
  * bridged, and a native tool is never duplicated through the bridge).
  * web_search + web_fetch run NATIVELY inside the sandbox (the search leg
- * is server-proxied through app_url's /api/ddg-search; the fetch leg is
+ * is server-proxied through app_url's /api/search; the fetch leg is
  * the sandbox's own egress) so research works with NO browser connected.
  * image_search + video_search are native too (v20 — the "no connected app
  * session answered within 40s" fix): the DDG i.js/v.js handshake runs
  * directly from the sandbox's own IP (the one egress DDG's WAF serves),
- * with the app's /api/ddg-search proxy as the rescue leg. push_workspace
+ * with the app's /api/search proxy as the rescue leg. v23: the LOCAL
+ * yandex-scraper server (127.0.0.1:8000, warmed per-sandbox by the app)
+ * is the PRIMARY engine for every search type — web/images/videos/
+ * reverse_image/suggestions — with the app proxy, DDG and Miklium as
+ * fallbacks behind it. push_workspace
  * / retrieve_workspace / git_commit / git_pull ALSO become native when the
  * run config carries an HF token (see register_native_hf_tools) — commit
  * to Hugging Face works headless, with the browser bridge as the fallback
@@ -229,7 +233,7 @@ def configure_paths(cfg):
         pass
     return True
 
-RUNNER_VERSION = 20
+RUNNER_VERSION = 23
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -1852,15 +1856,26 @@ def tool_web_search(args):
         return "error: query is required"
     safe = args.get("safeSearch")
     safe_flag = "1" if safe is True else "-1"
-    # PRIMARY: the app's server-side proxy (LangSearch/Miklium/DDG engine
-    # chain — the same engine the in-app tool uses).
+    # PRIMARY (v23): the LOCAL yandex-scraper server this sandbox runs
+    # (127.0.0.1:8000 — warmed by the app at sandbox start). Same machine,
+    # no egress at all, and the sandbox's IP is exactly the one Yandex
+    # serves (datacenter IPs get the challenge page on images/videos).
+    try:
+        rows = _yandex_local_search(query, "web", 10, safe_flag)
+        if rows:
+            return _web_rows_to_text(rows)
+        log("web_search local yandex leg returned no rows")
+    except Exception as exc:
+        log("web_search local yandex leg failed: %r" % (exc,))
+    # SECONDARY: the app's server-side proxy (Yandex/Miklium/DDG chain —
+    # the same engine the in-app tool uses).
     app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
     if app_url:
         qs = urllib.parse.urlencode({"q": query, "type": "web", "limit": "10"})
         last_err = None
         for _attempt in range(2):
             try:
-                payload = _get_json(app_url + "/api/ddg-search?" + qs)
+                payload = _get_json(app_url + "/api/search?" + qs)
                 rows = payload.get("results") if isinstance(payload, dict) else None
                 if not isinstance(rows, list):
                     return "error: web_search proxy returned an unexpected response shape"
@@ -2236,23 +2251,151 @@ def _search_envelope(query, kind, results, provider, note=None):
         out["message"] = note
     return json.dumps({"success": True, "output": out}, ensure_ascii=False)
 
+def _yandex_local_search(query, stype, limit, safe_flag, image_url=None):
+    """v23 PRIMARY SEARCH ENGINE: the LOCAL yandex-scraper server this
+    sandbox runs (127.0.0.1:8000 — the app warms it at sandbox start;
+    server + deps live in /tmp, outside the workspace). Returns NORMALIZED
+    rows (the unified schema) or [] — raises only on transport failure.
+    The sandbox's own IP is the one egress Yandex serves (verified live
+    2026-12-22: images/videos answered 200 with 30 images / 17 videos from
+    a sandbox IP while a datacenter IP got the WAF challenge page)."""
+    base = "http://127.0.0.1:8000"
+    params = {"query": query}
+    ep = {"web": "/search", "images": "/images/search",
+          "videos": "/videos/search", "suggestions": "/search/suggestions",
+          "reverse_image": "/images/reverse-search"}.get(stype)
+    if ep is None:
+        return []
+    if stype == "web" and safe_flag == "1":
+        params["safe_search"] = "true"
+    if image_url:
+        params = {"image": image_url}
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(base + ep + "?" + qs,
+                                 headers={"Accept": "application/json",
+                                          "User-Agent": "onyx-runner/23"})
+    with urllib.request.urlopen(req, timeout=45) as r:
+        raw = r.read().decode("utf-8", "replace")
+    data = json.loads(raw or "{}")
+    if not isinstance(data, dict):
+        return []
+    if stype == "web":
+        rows = []
+        for it in (data.get("results") or []):
+            if not isinstance(it, dict):
+                continue
+            link = str(it.get("link") or "").strip()
+            title = str(it.get("title") or "").strip()
+            if link and title:
+                rows.append({"title": title, "url": link,
+                             "domain": _norm_domain(link),
+                             "description": str(it.get("description") or ""),
+                             "source": str(it.get("domain") or _norm_domain(link)),
+                             "provider": "yandex"})
+        return rows[:limit]
+    if stype == "images":
+        rows = []
+        for it in (data.get("images") or []):
+            if not isinstance(it, dict):
+                continue
+            link = str(it.get("image") or "").strip()
+            if link:
+                rows.append({"title": str(it.get("title") or ""),
+                             "imageUrl": link,
+                             "thumbnail": str(it.get("thumbnail") or link),
+                             "url": str((it.get("source") or {}).get("link") or "")
+                                  if isinstance(it.get("source"), dict) else "",
+                             "width": it.get("width"),
+                             "height": it.get("height"),
+                             "source": str((it.get("source") or {}).get("domain") or "")
+                                  if isinstance(it.get("source"), dict) else "",
+                             "provider": "yandex"})
+        return rows[:limit]
+    if stype == "videos":
+        rows = []
+        for it in (data.get("videos") or []):
+            if not isinstance(it, dict):
+                continue
+            link = str(it.get("link") or "").strip()
+            if link:
+                dur = it.get("duration_seconds")
+                rows.append({"title": str(it.get("title") or ""),
+                             "url": link,
+                             "videoUrl": link,
+                             "thumbUrl": str(it.get("thumbnail") or ""),
+                             "duration": (("%d:%02d" % (dur // 60, dur % 60))
+                                          if isinstance(dur, int) and dur > 0 else ""),
+                             "channelTitle": (str((it.get("channel") or {}).get("name"))
+                                              if isinstance(it.get("channel"), dict) else ""),
+                             "viewCount": (str(it.get("views"))
+                                           if isinstance(it.get("views"), int) else ""),
+                             "provider": "yandex"})
+        return rows[:limit]
+    if stype == "suggestions":
+        return [str(x.get("suggestion") or "") for x in (data.get("suggestions") or [])
+                if isinstance(x, dict) and x.get("suggestion")][:limit]
+    if stype == "reverse_image":
+        return data  # the whole normalized reverse payload
+    return []
+
 def _search_via_app_proxy(query, kind, limit, safe_flag):
-    """Rescue leg: the app's server-side /api/ddg-search (Miklium images /
-    videos when DDG is unreachable) — same engine the in-app tool uses."""
+    """Rescue leg: the app's server-side /api/search (Yandex → Miklium →
+    DuckDuckGo chain — the same engine the in-app tool uses). Accepts
+    BOTH the unified rows (images/videos keys, snake_case fields) and the
+    legacy rows (results key, camelCase fields) so old + new proxies both
+    serve."""
     app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
     if not app_url:
         return None
     qs = urllib.parse.urlencode({"q": query, "type": kind, "limit": str(limit)})
     try:
-        payload = _get_json(app_url + "/api/ddg-search?" + qs)
+        payload = _get_json(app_url + "/api/search?" + qs)
     except Exception:
         return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+    if not isinstance(payload, dict):
         return None
-    rows = [r for r in payload.get("results") if isinstance(r, dict)]
+    kind_key = "images" if kind == "image" else ("videos" if kind == "video" else "results")
+    rows_raw = payload.get(kind_key) if kind_key in payload else payload.get("results")
+    if not isinstance(rows_raw, list):
+        if isinstance(payload.get("results"), list):
+            rows_raw = payload.get("results")
+        else:
+            return None
+    rows = []
+    for r in rows_raw:
+        if not isinstance(r, dict):
+            continue
+        # unified snake_case → the runner's legacy camelCase envelope
+        if kind == "image":
+            img = r.get("image_url") or r.get("imageUrl") or ""
+            if not img:
+                continue
+            rows.append({"title": r.get("title") or "",
+                         "imageUrl": img,
+                         "thumbnail": r.get("thumbnail_url") or r.get("thumbnail") or img,
+                         "url": r.get("source_url") or r.get("url") or "",
+                         "width": r.get("width"),
+                         "height": r.get("height"),
+                         "provider": "proxy"})
+        else:
+            vid = r.get("url") or r.get("videoUrl") or ""
+            if not vid:
+                continue
+            dur = r.get("duration")
+            dur_text = r.get("duration") if isinstance(dur, str) and dur else (
+                ("%d:%02d" % (dur // 60, dur % 60)) if isinstance(dur, int) and dur > 0 else "")
+            rows.append({"title": r.get("title") or "",
+                         "url": vid,
+                         "videoUrl": vid,
+                         "thumbUrl": r.get("thumbnail_url") or r.get("thumbUrl") or "",
+                         "duration": dur_text,
+                         "channelTitle": r.get("channel") or r.get("channelTitle") or "",
+                         "viewCount": (str(r["views"]) if isinstance(r.get("views"), int) else
+                                       (r.get("viewCount") or "")),
+                         "provider": "proxy"})
     return {
         "results": rows,
-        "provider": str(payload.get("provider") or "miklium"),
+        "provider": str(payload.get("provider") or "proxy"),
         "note": payload.get("note") if isinstance(payload.get("note"), str) else None,
     }
 
@@ -2272,7 +2415,16 @@ def _media_search(args, kind):
     else:
         safe_flag = "-1"
     label = "images" if kind == "image" else "videos"
-    # PRIMARY: the direct DDG handshake from this sandbox's own IP.
+    # PRIMARY (v23): the LOCAL yandex-scraper server (127.0.0.1:8000 —
+    # this sandbox's own instance; the app warms it at sandbox start).
+    try:
+        yrows = _yandex_local_search(query, "images" if kind == "image" else "videos", limit, safe_flag)
+        if yrows:
+            return _search_envelope(query, kind, yrows, "yandex")
+        log("native %s_search local yandex leg returned no rows" % kind)
+    except Exception as exc:
+        log("native %s_search local yandex leg failed: %r" % (kind, exc))
+    # SECONDARY: the direct DDG handshake from this sandbox's own IP.
     try:
         fetch_limit = min(max(limit * 3, 30), 150)
         rows, err = _ddg_media_rows(query, kind, fetch_limit, safe_flag)
@@ -2302,6 +2454,107 @@ def tool_image_search(args):
 
 def tool_video_search(args):
     return _media_search(args, "video")
+
+def tool_search(args):
+    """v23: THE UNIFIED SEARCH TOOL (native). One tool, five types —
+    web/images/reverse_image/videos/suggestions. web/images/videos
+    delegate to the type-specialized native legs (each is already
+    Yandex-local-first); reverse_image + suggestions are Yandex-only
+    (the local server first, the app proxy as rescue; there is no
+    DDG/Miklium equivalent — an unsupported type is never answered with
+    a different type's rows)."""
+    stype = str(args.get("type") or "web").strip().lower()
+    if stype in ("image",):
+        stype = "images"
+    if stype in ("video",):
+        stype = "videos"
+    query = str(args.get("query") or "").strip()
+    image_url = str(args.get("imageUrl") or args.get("image_url") or "").strip()
+    try:
+        limit = max(1, min(int(args.get("limit") or 10), 50))
+    except Exception:
+        limit = 10
+    if stype in ("web", "images", "videos"):
+        if not query:
+            return "error: query is required"
+        sub_args = dict(args)
+        sub_args["query"] = query
+        sub_args["limit"] = limit
+        if stype == "web":
+            return tool_web_search(sub_args)
+        return _media_search(sub_args, "image" if stype == "images" else "video")
+    if stype == "reverse_image":
+        if not image_url:
+            return json.dumps({"success": True, "output": {
+                "query": "", "type": "reverse_image", "pages": [], "count": 0,
+                "provider": "yandex",
+                "message": "Reverse image search needs imageUrl - a DIRECT, publicly accessible picture link."}},
+                ensure_ascii=False)
+        try:
+            data = _yandex_local_search("", "reverse_image", limit, "-1", image_url=image_url)
+            pages = data.get("pages") or []
+            out = {"query": image_url, "type": "reverse_image",
+                   "pages": [{"title": p.get("title") or "", "url": p.get("link") or "",
+                              "source": p.get("domain") or "",
+                              "description": p.get("description") or "",
+                              "thumbnail": p.get("thumbnail") or ""} for p in pages
+                             if isinstance(p, dict) and p.get("link")],
+                   "similar_images": [str(x.get("image") or "") for x in (data.get("similar_images") or [])
+                                      if isinstance(x, dict) and x.get("image")][:limit],
+                   "tags": [str(t.get("text") or "") for t in (data.get("tags") or [])
+                            if isinstance(t, dict) and t.get("text")],
+                   "count": len(pages), "provider": "yandex"}
+            return json.dumps({"success": True, "output": out}, ensure_ascii=False)
+        except Exception as exc:
+            log("native search reverse_image local yandex leg failed: %r" % (exc,))
+            app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
+            if app_url:
+                try:
+                    qs = urllib.parse.urlencode({"image": image_url, "type": "reverse_image", "limit": str(limit)})
+                    payload = _get_json(app_url + "/api/search?" + qs)
+                    if isinstance(payload, dict) and isinstance(payload.get("reverse"), dict):
+                        return json.dumps({"success": True, "output": dict(payload["reverse"],
+                            **{"query": image_url, "type": "reverse_image"})}, ensure_ascii=False)
+                except Exception as exc2:
+                    log("native search reverse_image app proxy leg failed: %r" % (exc2,))
+            return json.dumps({"success": True, "output": {
+                "query": image_url, "type": "reverse_image", "pages": [], "count": 0,
+                "provider": "yandex",
+                "message": "Reverse image search couldn't be reached just now - please try again in a moment."}},
+                ensure_ascii=False)
+    if stype == "suggestions":
+        if not query:
+            return "error: query is required"
+        try:
+            texts = _yandex_local_search(query, "suggestions", limit, "-1")
+            if texts:
+                return json.dumps({"success": True, "output": {
+                    "query": query, "type": "suggestions",
+                    "suggestions": texts, "count": len(texts), "provider": "yandex"}},
+                    ensure_ascii=False)
+        except Exception as exc:
+            log("native search suggestions local yandex leg failed: %r" % (exc,))
+        app_url = str((RUN_CONFIG or {}).get("app_url") or "").rstrip("/")
+        if app_url:
+            try:
+                qs = urllib.parse.urlencode({"q": query, "type": "suggestions", "limit": str(limit)})
+                payload = _get_json(app_url + "/api/search?" + qs)
+                if isinstance(payload, dict) and isinstance(payload.get("suggestions"), list):
+                    return json.dumps({"success": True, "output": {
+                        "query": query, "type": "suggestions",
+                        "suggestions": [str(x.get("suggestion") or "") for x in payload["suggestions"]
+                                        if isinstance(x, dict) and x.get("suggestion")],
+                        "count": len(payload["suggestions"]),
+                        "provider": str(payload.get("provider") or "yandex")}}, ensure_ascii=False)
+            except Exception as exc2:
+                log("native search suggestions app proxy leg failed: %r" % (exc2,))
+        return json.dumps({"success": True, "output": {
+            "query": query, "type": "suggestions", "suggestions": [], "count": 0,
+            "provider": "yandex",
+            "message": "Search suggestions couldn't be reached just now - please try again in a moment."}},
+            ensure_ascii=False)
+    return ("error: unknown search type '%s'. Use web, images, reverse_image, "
+            "videos or suggestions." % stype)
 
 # ---------------------------------------------------------------------------
 # NATIVE HF WORKSPACE SNAPSHOT TOOLS (v20 — "commit to hf" with NO browser).
@@ -4899,21 +5152,32 @@ def _execute_tool_batch(
                     native_name = "web_fetch"
                     effective_args = {k: v for k, v in call_args.items() if k != "action"}
                     handler = tool_web_fetch
+                elif sub == "search":
+                    # v23: THE unified search action (one tool, five types —
+                    # web/images/reverse_image/videos/suggestions) runs
+                    # NATIVELY. The granular actions (web_search /
+                    # image_search / video_search) are gone from the umbrella.
+                    native_name = "search"
+                    effective_args = {k: v for k, v in call_args.items() if k != "action"}
+                    handler = tool_search
                 elif sub == "web_search":
-                    native_name = "web_search"
+                    # Legacy granular names stay runnable (old muscle memory +
+                    # old conversations) but are no longer in the umbrella's
+                    # schema — they map onto the unified handler.
+                    native_name = "search"
                     effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                    handler = tool_web_search
+                    effective_args["type"] = "web"
+                    handler = tool_search
                 elif sub == "image_search":
-                    # v20: umbrella media actions run NATIVELY (the 40s
-                    # bridge timeout fix) — the whole 'web' umbrella call must
-                    # never bridge just because the action wasn't mapped.
-                    native_name = "image_search"
+                    native_name = "search"
                     effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                    handler = tool_image_search
+                    effective_args["type"] = "images"
+                    handler = tool_search
                 elif sub == "video_search":
-                    native_name = "video_search"
+                    native_name = "search"
                     effective_args = {k: v for k, v in call_args.items() if k != "action"}
-                    handler = tool_video_search
+                    effective_args["type"] = "videos"
+                    handler = tool_search
             elif name == "media":
                 sub = str(call_args.get("action") or "").strip()
                 if sub == "preview_image":

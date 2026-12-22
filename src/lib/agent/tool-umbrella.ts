@@ -33,9 +33,13 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "send_file", "send_folder", "verify_path", "create_file_chunk",
     "list_uploaded_files", "read_uploaded_file", "search_documents", "ocr_document",
   ],
-  web: ["web_search", "image_search", "video_search", "web_fetch"],
+  web: ["search", "web_fetch"],
   // "code_exec" is GONE (Agent-Honesty PRD §8): the model kept calling the
   // umbrella and failing. run_python / run_terminal are now DIRECT keepers.
+  // "search" is the UNIFIED search tool (2026-12-22 PRD): one tool, five
+  // types (web/images/reverse_image/videos/suggestions), provider chain
+  // Yandex → Miklium → DuckDuckGo. web_search / image_search / video_search
+  // were removed the same day — the granular actions are gone.
   subagents: [
     "spawn_subagent", "list_subagents", "set_subagent_config", "query_subagent",
     "poll_subagent", "steer_subagent", "complete_subagent", "cancel_subagent",

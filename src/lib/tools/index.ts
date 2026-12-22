@@ -34,7 +34,7 @@ import "./mcp_tools";
 import "./env_vars";
 import "./skill_tools";
 import "./mcp_management";
-import "./ddg_search";
+import "./search";
 import "./web_fetch";
 import "./security_audit";
 import "./workflow";

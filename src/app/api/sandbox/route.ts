@@ -37,6 +37,7 @@ import { ONYX_MD } from "@/lib/agent/onyx-md";
 import { advanceEventCursor } from "@/lib/agent/event-cursor";
 import { MASTER_SKILLS, MASTER_SKILLS_VERSION } from "@/lib/agent/master-skills";
 import { ensureMasterSkillsInBackground } from "@/lib/e2b/attach-master-skills";
+import { warmYandexServerInBackground } from "@/lib/search/yandex-sandbox";
 import {
   backupSandboxWorkspace,
   getBackupStatus,
@@ -282,7 +283,7 @@ interface CacheEntry {
  *  the cloak-browser SKILL in the master library, run through run_python/run_terminal
  *  (self-healing recipes + the optional Pro key via Settings → API Keys); master library
  *  grew to 56 skills (cloak-browser added). */
-const AGENT_MD_VERSION = 12;
+const AGENT_MD_VERSION = 13; // 13: unified `search` tool (Yandex-first chain) replaces web_search/image_search/video_search
 
 /** Where a sandbox records the Onyx.md version it carries (same stamping
  *  pattern as the master-skills version). Cold-start reconnects read this
@@ -1474,6 +1475,16 @@ async function createAndCacheSandbox(
   // skill tools retry on next use if they beat it.
   ensureMasterSkillsInBackground(sandbox);
 
+  // YANDEX SEARCH SERVER (2026-12-22 PRD §3): every sandbox gets its own
+  // self-hosted yandex-scraper instance on 127.0.0.1:8000 — fire-and-
+  // forget warm-up, deduped + cooldown-guarded + crash-recoverable
+  // inside ensureYandexServer. The sandbox returns to the caller
+  // INSTANTLY; the warm promise is shared with the search route, so
+  // first searches fall back to Miklium/DDG only when the bootstrap
+  // genuinely cannot finish. One server per sandbox — never shared
+  // across sandboxes, dies with this sandbox (no stale references).
+  warmYandexServerInBackground(sandbox, `yandex|sdk|${cacheKey}`);
+
   return sandbox;
 }
 
@@ -2305,6 +2316,37 @@ export async function POST(req: NextRequest) {
         // outlive the request window on self-host.
         const rawTimeout = Number(args.timeout);
         const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, 600) : 120;
+        // MANAGED BACKGROUND PROCESS (Yandex per-sandbox search server,
+        // 2026-12-22): args.background:true starts an SDK-SUPERVISED
+        // background command — it survives past this exec and dies with
+        // the sandbox (a plain `nohup … &` inside a foreground exec gets
+        // SIGTERM'd when the exec's process group is reaped — live-verified).
+        if (args.background === true) {
+          try {
+            await sandbox.commands.run(command, {
+              cwd,
+              background: true,
+              timeoutMs: timeout * 1000,
+            });
+            return NextResponse.json({
+              sandboxId: sandbox.sandboxId,
+              background: true,
+              stdout: "",
+              stderr: "",
+              exit_code: null,
+            });
+          } catch (bgErr) {
+            const errMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
+            return NextResponse.json({
+              sandboxId: sandbox.sandboxId,
+              background: true,
+              stdout: "",
+              stderr: errMsg,
+              exit_code: -1,
+              error: errMsg,
+            });
+          }
+        }
         try {
           const result = await sandbox.commands.run(command, {
             cwd,

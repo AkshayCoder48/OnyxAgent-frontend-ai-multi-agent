@@ -87,7 +87,7 @@ export interface DetachedRunConfig {
   temperature?: number | null;
   max_rounds?: number;
   /** The app's public origin — the runner's NATIVE web_search calls its
-   *  /api/ddg-search proxy (the same engine the in-app tool uses), so web
+   *  /api/search proxy (the same engine the in-app tool uses), so web
    *  research works with no browser connected. */
   app_url?: string;
   /** Hugging Face token — enables the runner's NATIVE workspace snapshot
@@ -471,7 +471,7 @@ export interface StartDetachedRunInput {
   history: Array<{ role: string; content: string }>;
   maxRounds?: number;
   /** The app's public origin — gives the runner's NATIVE web_search a
-   *  server-proxied engine (its /api/ddg-search, the same one the in-app
+   *  server-proxied engine (its /api/search, the same one the in-app
    *  tool uses) so research works with NO browser connected. */
   appUrl?: string;
   /** Hugging Face token (decrypted from the vault at dispatch). When present

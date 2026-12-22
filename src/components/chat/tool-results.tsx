@@ -514,8 +514,12 @@ export function WebSearchResults({ result }: ResultProps) {
 }
 
 // ---- Image Search Results — Swipeable Carousel ----
-// Served by DuckDuckGo (provider "ddg"): result shape
-// { imageUrl, title, url (reference page), width, height, thumbnail, domain }
+// Two row shapes render here:
+//  · legacy (provider rows): { imageUrl, title, url (reference page), width,
+//    height, thumbnail, domain } under output.results
+//  · UNIFIED (2026-12-22, PRD §6): { title, image_url, thumbnail_url,
+//    source_url, width, height } under output.images — the unified `search`
+//    tool's normalized payload (Yandex/Miklium/DDG all normalize to it).
 export function ImageSearchResults({ result }: ResultProps) {
   const parsed = parseResult<{
     output?: {
@@ -530,9 +534,29 @@ export function ImageSearchResults({ result }: ResultProps) {
         source?: string;
         domain?: string;
       }>;
+      images?: Array<{
+        title?: string;
+        image_url?: string;
+        thumbnail_url?: string;
+        source_url?: string;
+        width?: number | null;
+        height?: number | null;
+        file_type?: string | null;
+      }>;
     };
   }>(result);
-  const results = parsed?.output?.results ?? [];
+  // Unified rows first, then legacy — one resolved shape downstream.
+  const results = (parsed?.output?.images ?? parsed?.output?.results ?? []).map((row) => {
+    const unified = row as { image_url?: string; thumbnail_url?: string; source_url?: string; width?: number | null; height?: number | null };
+    return {
+      title: row.title,
+      imageUrl: (row as { imageUrl?: string }).imageUrl ?? unified.image_url,
+      thumbnail: (row as { thumbnail?: string }).thumbnail ?? unified.thumbnail_url,
+      url: (row as { url?: string }).url ?? unified.source_url,
+      width: unified.width ?? undefined,
+      height: unified.height ?? undefined,
+    };
+  });
   const [currentIdx, setCurrentIdx] = React.useState(0);
   const touchStartX = React.useRef<number | null>(null);
 
@@ -671,9 +695,29 @@ export function ImageSearchResults({ result }: ResultProps) {
   );
 }
 
-// ---- Video Search Results (DuckDuckGo) ----
-// The v.js backend returns: { videoUrl, thumbUrl, title, description,
-// duration, channelTitle, viewCount, likeCount, domain } (provider "ddg").
+// format seconds → "m:ss" / "h:mm:ss" (unified video rows carry numbers).
+function formatSeconds(total: number): string {
+  const s = Math.max(0, Math.round(total));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  return `${h > 0 ? `${h}:` : ""}${mm}:${String(sec).padStart(2, "0")}`;
+}
+
+// format a view count number → "1.2K" / "3.4M" (unified video rows).
+function formatViews(views: number): string {
+  if (views >= 1e6) return `${(views / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+  if (views >= 1e3) return `${(views / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(views);
+}
+
+// ---- Video Search Results (DuckDuckGo legacy + unified) ----
+//  · legacy (v.js rows): { videoUrl, thumbUrl, title, description, duration,
+//    channelTitle, viewCount, likeCount, domain } under output.results
+//  · UNIFIED (2026-12-22, PRD §6): { title, url, thumbnail_url, duration
+//    (seconds), views (number), channel, published_at, embed_url } under
+//    output.videos — the unified `search` tool's normalized payload.
 export function VideoSearchResults({ result }: ResultProps) {
   const parsed = parseResult<{
     output?: {
@@ -693,9 +737,38 @@ export function VideoSearchResults({ result }: ResultProps) {
         likeCount?: string;
         domain?: string;
       }>;
+      videos?: Array<{
+        title?: string;
+        url?: string;
+        thumbnail_url?: string | null;
+        duration?: number | null;
+        views?: number | null;
+        channel?: string | null;
+        published_at?: string | null;
+        embed_url?: string | null;
+      }>;
     };
   }>(result);
-  const results = parsed?.output?.results ?? [];
+  // Unified rows first, then legacy — normalized to ONE display shape.
+  const results = (parsed?.output?.videos ?? parsed?.output?.results ?? []).map((row) => {
+    const legacy = row as { videoUrl?: string; thumbUrl?: string; thumbnail?: string; channelTitle?: string; viewCount?: string; duration?: string };
+    const unified = row as { thumbnail_url?: string | null; duration?: number | null; views?: number | null; channel?: string | null };
+    const durationText =
+      legacy.duration ??
+      (typeof unified.duration === "number" && unified.duration > 0
+        ? formatSeconds(unified.duration)
+        : undefined);
+    const viewsText = legacy.viewCount ?? (typeof unified.views === "number" && unified.views > 0 ? formatViews(unified.views) : undefined);
+    return {
+      title: row.title,
+      url: row.url,
+      videoUrl: legacy.videoUrl,
+      thumbUrl: legacy.thumbUrl ?? legacy.thumbnail ?? unified.thumbnail_url ?? undefined,
+      channel: legacy.channelTitle ?? unified.channel ?? undefined,
+      duration: durationText,
+      viewCount: viewsText,
+    };
+  });
   if (results.length === 0) return <SearchOutcomeNotice result={result} icon={Video} kindLabel="videos" />;
 
   return (
@@ -708,9 +781,9 @@ export function VideoSearchResults({ result }: ResultProps) {
       </div>
       <div className="space-y-1.5">
         {results.map((item, i) => {
-          const thumb = item.thumbUrl || item.imageUrl || item.thumbnail;
+          const thumb = item.thumbUrl;
           const linkUrl = safeHref(item.videoUrl || item.url);
-          const channel = item.channelTitle || item.source;
+          const channel = item.channel;
           return (
             <a
               key={i}
@@ -741,15 +814,6 @@ export function VideoSearchResults({ result }: ResultProps) {
                       <Eye className="h-2.5 w-2.5" />
                       {formatCount(item.viewCount)}
                     </span>
-                  )}
-                  {item.likeCount && (
-                    <span className="flex items-center gap-0.5">
-                      <ThumbsUp className="h-2.5 w-2.5" />
-                      {formatCount(item.likeCount)}
-                    </span>
-                  )}
-                  {item.domain && (
-                    <span className="truncate">{item.domain}</span>
                   )}
                 </div>
               </div>
@@ -823,6 +887,17 @@ export function ToolResultRenderer({ toolName, ...props }: ResultProps & { toolN
       return <ImageSearchResults {...props} />;
     case "video_search":
       return <VideoSearchResults {...props} />;
+    case "search": {
+      // THE UNIFIED SEARCH TOOL (2026-12-22): one tool, five types — the
+      // args.type picks the specialized renderer; reverse_image and
+      // suggestions render through the generic JSON card (their payloads
+      // are lists of pages/sizes/strings).
+      const type = typeof props.args?.type === "string" ? (props.args.type as string) : "web";
+      if (type === "images") return <ImageSearchResults {...props} />;
+      if (type === "videos") return <VideoSearchResults {...props} />;
+      if (type === "web") return <WebSearchResults {...props} />;
+      return <GenericToolResult {...props} />;
+    }
     default:
       return <GenericToolResult {...props} />;
   }

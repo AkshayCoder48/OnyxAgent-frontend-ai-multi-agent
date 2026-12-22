@@ -840,7 +840,7 @@ export function SectionApiKeys() {
             title="LangSearch"
             href="https://langsearch.com"
             badge={<StatusBadge state={flags.langsearch ? "connected" : "off"} label={flags.langsearch ? "connected" : "optional"} />}
-            description="Optional — richer web_search summaries; falls back to DuckDuckGo when blank."
+            description="Not used by search since 2026-12-22 — the unified search tool runs Yandex → Miklium → DuckDuckGo and no longer reads this key. Kept so your saved value stays intact."
           >
             <KeyInput
               id="api-key-langsearch"

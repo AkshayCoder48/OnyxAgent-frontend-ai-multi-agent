@@ -195,21 +195,35 @@ export function parseSearchResultShape(result: unknown): SearchShapeSpec | null 
     rec.output && typeof rec.output === "object" && !Array.isArray(rec.output)
       ? (rec.output as Record<string, unknown>)
       : rec;
-  const results = output.results ?? output.items;
+  // Unified `search` payloads key their rows by type (images/videos) —
+  // alongside the legacy results/items key (2026-12-22).
+  const typeHint = typeof output.type === "string" ? (output.type as string).toLowerCase() : "";
+  const resultsByType =
+    typeHint === "images" && Array.isArray(output.images)
+      ? (output.images as unknown[])
+      : typeHint === "videos" && Array.isArray(output.videos)
+        ? (output.videos as unknown[])
+        : null;
+  const results = resultsByType ?? output.results ?? output.items;
   if (!Array.isArray(results) || results.length === 0) return null;
   const items = results.filter(
     (r): r is Record<string, unknown> => !!r && typeof r === "object" && !Array.isArray(r),
   );
   if (items.length === 0) return null;
 
-  const type = typeof output.type === "string" ? (output.type as string).toLowerCase() : "";
+  if (resultsByType) {
+    return { kind: typeHint === "images" ? "image" : "video", results: items };
+  }
+  const type = typeHint;
   if (type === "video" || type === "image" || type === "web") {
     return { kind: type, results: items };
   }
-  // Field-signature inference (type missing / renamed).
+  // Field-signature inference (type missing / renamed) — accepts the
+  // unified snake_case fields too (image_url / thumbnail_url / duration).
   const has = (k: string) => items.some((it) => typeof it[k] === "string" && (it[k] as string));
-  if (has("videoUrl") || has("duration")) return { kind: "video", results: items };
-  if (has("imageUrl") || has("thumbnail")) return { kind: "image", results: items };
+  const hasNum = (k: string) => items.some((it) => typeof it[k] === "number");
+  if (has("videoUrl") || has("duration") || hasNum("duration")) return { kind: "video", results: items };
+  if (has("imageUrl") || has("thumbnail") || has("image_url") || has("thumbnail_url")) return { kind: "image", results: items };
   if (has("url") || has("description") || has("snippet")) return { kind: "web", results: items };
   return null;
 }
@@ -386,14 +400,29 @@ export function useGenerativeToolPayload(toolCall: ToolCall): React.ReactNode {
       case "web_search":
       case "image_search":
       case "video_search": {
-        // DDG/LangSearch JSON payload { output: { results, provider } } —
-        // the card's own parser handles it. A plain-TEXT result (the raw
-        // echo format) still gets a card through the text parser's
-        // synthetic envelope.
+        // Legacy granular tools (removed 2026-12-22; historical chats
+        // still render). DDG/LangSearch JSON payload
+        // { output: { results, provider } } — the card's own parser
+        // handles it. A plain-TEXT result (the raw echo format) still gets
+        // a card through the text parser's synthetic envelope.
         const shape = parseSearchResultShape(toolCall.result);
         if (shape?.synthetic) return searchCardForShape(shape, toolCall.result);
         if (toolCall.name === "web_search") return <DDGWebResults result={toolCall.result} />;
         if (toolCall.name === "image_search") return <DDGImageResults result={toolCall.result} />;
+        return <DDGVideoResults result={toolCall.result} />;
+      }
+      case "search": {
+        // THE UNIFIED SEARCH TOOL (2026-12-22) — one tool, five types.
+        // web/images/videos get the specialized search cards (the
+        // renderers + shape parser both understand the unified snake_case
+        // payload); reverse_image / suggestions have no media card — the
+        // generic JSON renderer (tool-results.tsx) carries them.
+        const searchType = typeof toolCall.args?.type === "string" ? (toolCall.args.type as string) : "web";
+        if (searchType === "reverse_image" || searchType === "suggestions") return null;
+        const shape = parseSearchResultShape(toolCall.result);
+        if (shape?.synthetic) return searchCardForShape(shape, toolCall.result);
+        if (searchType === "web") return <DDGWebResults result={toolCall.result} />;
+        if (searchType === "images") return <DDGImageResults result={toolCall.result} />;
         return <DDGVideoResults result={toolCall.result} />;
       }
       case "web_search_tool":
@@ -519,6 +548,7 @@ export function hasGenerativePayload(toolCall: ToolCall): boolean {
     case "web_search":
     case "image_search":
     case "video_search":
+    case "search":
     case "web_search_tool":
     case "search_web":
     case "web_fetch":

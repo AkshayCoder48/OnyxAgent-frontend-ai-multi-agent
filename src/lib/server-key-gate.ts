@@ -11,7 +11,7 @@
  *   · /api/executions* — resolveApiKey() had NO gate at all (the worst hole:
  *     anonymous POST → operator-keyed sandbox + attacker-controlled runner
  *     config);
- *   · /api/ddg-search, /api/vision — no gate, no rate limit.
+ *   · /api/search, /api/vision — no gate, no rate limit.
  *
  * This module is the single choke point. A request may spend the SERVER env
  * key only when it proves it comes from THIS deployment:
