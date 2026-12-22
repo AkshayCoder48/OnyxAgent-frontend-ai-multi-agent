@@ -476,7 +476,7 @@ Use restore/restore_files when the workspace is unexpectedly empty or stale, fil
           snapshots: rows
             .filter((r) => r.kind === "snapshot")
             .map((r) => ({
-              snapshot_id: r.id, generation: r.generation, created_at: r.createdAt,
+              snapshot_id: r.id, name: r.name, generation: r.generation, created_at: r.createdAt,
               files: r.totalFiles, bytes: r.totalBytes, source: r.source,
               snapshot_type: snapshotTypeOf(r.source),
               active: r.active, protected: !!r.protected,
@@ -629,6 +629,7 @@ Use restore/restore_files when the workspace is unexpectedly empty or stale, fil
         return {
           ok: true, status: "success", tool: "retrieve_workspace", action: "details",
           snapshot_id: snapId,
+          name: manifest.name ?? row?.name ?? null,
           snapshot_type: snapshotTypeOf(manifest.source),
           generation: manifest.generation,
           created_at: manifest.createdAt,
@@ -1077,14 +1078,14 @@ function snapshotAlias(
 
 snapshotAlias(
   "list_snapshots",
-  `List every workspace snapshot (Agent-Honesty PRD §2.1): id, generation, created_at, file count, bytes, source, snapshot_type ("agent_job" = intentional agent push with a change report; "automatic_backup" = lifecycle backup; "manual"; "restore_point"), active + protected flags — PLUS the local sandbox state ("empty" / "default" = a RESET sandbox → restore instead of rebuilding). Decide FIRST, restore second.`,
+  `List every workspace snapshot: NAME (human-readable — show names to the user, not raw ids), id, generation, created_at, file count, bytes, source, snapshot_type ("agent_job" = intentional agent push with a change report; "automatic_backup" = lifecycle backup; "manual"; "restore_point"), active + protected flags — PLUS the local sandbox state ("empty" / "default" = a RESET sandbox → restore instead of rebuilding). Decide FIRST, restore second.`,
   { action: "list" },
   [],
 );
 
 snapshotAlias(
   "get_snapshot_details",
-  `Full metadata of one snapshot (Agent-Honesty PRD §2.1): parent snapshot, session id, generation, created_at, source/type, changed/deleted file counts, and the full AGENT CHANGE REPORT (added / modified / deleted / partially_completed / pending / verification) when the snapshot was an intentional agent push. Defaults to the active snapshot.`,
+  `Full metadata of one snapshot: NAME, parent snapshot, session id, generation, created_at, source/type, changed/deleted file counts, and the full AGENT CHANGE REPORT (added / modified / deleted / partially_completed / pending / verification) when the snapshot was an intentional agent push. Defaults to the active snapshot.`,
   { action: "details" },
   ["snapshot_id"],
 );
@@ -1126,7 +1127,7 @@ snapshotAlias(
 
 snapshotAlias(
   "get_snapshot_manifest",
-  `A snapshot's complete file manifest (Agent-Honesty PRD §2.1): version, generation, parent, session, change report, total files/bytes, empty dirs, deletion records, and the per-file list (path, size, sha256 prefix, parts — 400-entry cap). Defaults to the active snapshot. Read-only.`,
+  `A snapshot's complete file manifest: NAME, version, generation, parent, session, change report, total files/bytes, empty dirs, deletion records, and the per-file list (path, size, sha256 prefix, parts — 400-entry cap). Defaults to the active snapshot. Read-only.`,
   { action: "manifest" },
   ["snapshot_id"],
 );

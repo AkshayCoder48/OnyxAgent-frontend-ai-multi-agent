@@ -142,6 +142,11 @@ export interface WorkspaceManifest {
   generation: number;
   createdAt: string;
   source: PushSource;
+  /** HUMAN-READABLE NAME (PRD 2026-12-22 "fix Snapshot #0"): derived at
+   *  push time from the reason / change-report summary / source+time — the
+   *  id stays an opaque snap_g…, the NAME is what every surface shows.
+   *  Absent on legacy manifests (readers derive the same fallback). */
+  name?: string;
   files: SnapshotFileMeta[];
   totalFiles: number;
   totalBytes: number;
@@ -270,6 +275,67 @@ export function sanitizeChangeReport(
 
 export type CheckpointKind = "snapshot" | "restore";
 
+/** Format a timestamp compactly for a snapshot name: "Dec 22, 14:30".
+ *  Locale-stable (month abbreviations in English) so names are identical
+ *  on every device, and never re-derived differently later. */
+function formatSnapshotStamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "unknown time";
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${months[d.getMonth()]} ${d.getDate()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Clean a free-text phrase (reason / summary) into a snapshot name:
+ *  strip markdown decoration, collapse whitespace, drop trailing
+ *  punctuation, cut at a sentence boundary within the cap. */
+function cleanSnapshotPhrase(raw: string, cap: number): string {
+  const cleaned = raw
+    .replace(/[`*_#>~\[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!,:;\s]+$/, "");
+  if (cleaned.length <= cap) return cleaned;
+  const cut = cleaned.slice(0, cap);
+  const stop = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("; "), cut.lastIndexOf(" — "), cut.lastIndexOf(" - "), cut.lastIndexOf(" "));
+  return (stop > cap * 0.4 ? cut.slice(0, stop) : cut).trim().replace(/[.!,:;\s]+$/, "") + "…";
+}
+
+/** Derive a MEANINGFUL, human-readable snapshot name (PRD 2026-12-22 "fix
+ *  Snapshot #0": every snapshot needs a name that says what it IS).
+ *  Priority: an existing descriptive phrase (the push reason, then the
+ *  change-report summary) — else a readable source+time fallback. The
+ *  snapshot ID stays opaque and independent; this name is pure display,
+ *  used consistently by the checkpoints UI, tool results and search. */
+export function deriveSnapshotName(input: {
+  source: PushSource | string;
+  reason?: string;
+  reportSummary?: string;
+  createdAt: string | Date;
+  /** v2 legacy tree (pre-v3 imports) — labelled honestly as imported. */
+  legacy?: boolean;
+}): string {
+  const iso = input.createdAt instanceof Date ? input.createdAt.toISOString() : String(input.createdAt || "");
+  const phrase = cleanSnapshotPhrase(String(input.reason ?? ""), 64);
+  if (phrase && phrase.length >= 3) return phrase;
+  const summary = cleanSnapshotPhrase(String(input.reportSummary ?? ""), 64);
+  if (summary && summary.length >= 3) return summary;
+  const stamp = formatSnapshotStamp(iso);
+  if (input.legacy) return `Imported snapshot · ${stamp}`;
+  switch (input.source) {
+    case "ai_tool":
+      return `Agent checkpoint · ${stamp}`;
+    case "auto":
+      return `Auto-save · ${stamp}`;
+    case "manual":
+      return `Manual save · ${stamp}`;
+    case "restore":
+      return `Restore point · ${stamp}`;
+    default:
+      return `Snapshot · ${stamp}`;
+  }
+}
+
 export interface CheckpointMeta {
   id: string;
   kind: CheckpointKind;
@@ -278,6 +344,11 @@ export interface CheckpointMeta {
   totalFiles: number;
   totalBytes: number;
   source: PushSource;
+  /** Display name (PRD 2026-12-22): meaningful by construction — written at
+   *  push time, derived as a fallback at list time for legacy rows. The
+   *  checkpoints UI, tool results and snapshot search all show THIS, so a
+   *  name is consistent across every surface. */
+  name?: string;
   /** Restored-from snapshot id (kind:"restore" rows). */
   restoredSnapshotId?: string;
   /** User protection against deletion + auto-cleanup (PRD §6.3). */
@@ -346,6 +417,9 @@ export interface HfPushResult {
   status: "success" | "already_up_to_date" | "partial" | "error" | "not_configured" | "empty_blocked";
   tool: "push_workspace";
   snapshotId?: string;
+  /** Human-readable snapshot name (PRD 2026-12-22) — shown by the tool
+   *  result card; identical to the checkpoints panel row title. */
+  name?: string;
   generation?: number;
   filesTotal: number;
   filesChanged: number;
@@ -1318,6 +1392,14 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     base.ok = true;
     base.status = "already_up_to_date";
     base.snapshotId = pointer.snapshotId;
+    // Name the EXISTING snapshot in the result (best-effort — the pointer
+    // does not carry it; the manifest does).
+    try {
+      const pm = await readManifest(hf, pointer.snapshotId);
+      base.name = pm?.name;
+    } catch {
+      /* naming is cosmetic — never fail the push result over it */
+    }
     base.generation = pointer.generation;
     base.manifestCommitted = true;
     base.snapshotActivated = true;
@@ -1353,6 +1435,14 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     base.status = "already_up_to_date";
     base.snapshotId = snapshotId;
     base.generation = generation;
+    // Naming (PRD 2026-12-22): the identical snapshot already exists —
+    // surface the name its manifest recorded (or the derived fallback).
+    try {
+      const pm = await readManifest(hf, snapshotId);
+      base.name = pm?.name ?? deriveSnapshotName({ source: opts.source, reason: opts.reason, reportSummary: opts.report?.summary, createdAt: new Date() });
+    } catch {
+      base.name = deriveSnapshotName({ source: opts.source, reason: opts.reason, reportSummary: opts.report?.summary, createdAt: new Date() });
+    }
     base.manifestCommitted = true;
     base.snapshotActivated = true;
     base.durationMs = metrics.totalMs = Date.now() - t0;
@@ -1455,6 +1545,12 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     generation,
     createdAt: new Date().toISOString(),
     source: opts.source,
+    name: deriveSnapshotName({
+      source: opts.source,
+      reason: opts.reason,
+      reportSummary: opts.report?.summary,
+      createdAt: new Date(),
+    }),
     idempotencyKey,
     parentSnapshotId: parentManifest?.snapshotId,
     deleted: deletedPaths.length ? deletedPaths : undefined,
@@ -1466,6 +1562,9 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     totalBytes: newEntries.reduce((s, f) => s + f.size, 0),
   };
   const manifestJson = JSON.stringify(manifest);
+  // Naming (PRD 2026-12-22): the result carries the manifest's name so the
+  // tool-result card and the checkpoints panel show the SAME title.
+  base.name = manifest.name;
   const newPointer: SnapshotPointer = {
     v: 2,
     workspaceId: WORKSPACE_ID,
@@ -1488,6 +1587,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       kind: "snapshot" as const,
       createdAt: manifest.createdAt,
       generation,
+      name: manifest.name,
       totalFiles: manifest.totalFiles,
       totalBytes: manifest.totalBytes,
       source: opts.source,
@@ -2194,6 +2294,20 @@ export async function listCheckpoints(hf: HfHubClient): Promise<{
   for (const m of checkpoints?.items ?? []) {
     byId.set(m.id, { ...m, active: m.kind === "snapshot" && m.id === pointer?.snapshotId });
   }
+  // NAMING GUARANTEE (PRD 2026-12-22 "fix Snapshot #0"): every row the UI
+  // ever sees carries a meaningful name. Rows written before this change
+  // (and v2 imports) get a deterministic fallback derived from the SAME
+  // metadata the push-time naming used — so legacy rows and fresh rows
+  // read alike, and nothing ever renders as "Snapshot #0".
+  for (const row of byId.values()) {
+    if (!row.name || !row.name.trim()) {
+      row.name = deriveSnapshotName({
+        source: row.source,
+        createdAt: row.createdAt,
+        legacy: row.generation === 0,
+      });
+    }
+  }
   const rows = [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   return { rows: rows.slice(0, CHECKPOINT_LIST_CAP), pointer };
 }
@@ -2215,6 +2329,9 @@ async function listV2CheckpointRows(hf: HfHubClient): Promise<CheckpointMeta[]> 
           kind: "snapshot",
           createdAt: new Date(rec.createdAt).toISOString(),
           generation: 0,
+          // v2 imports have no descriptive metadata — the naming fallback
+          // in listCheckpoints derives "Imported snapshot · <time>" from
+          // generation 0 + source (never "Snapshot #0").
           totalFiles: rec.fileCount ?? rec.files?.length ?? 0,
           totalBytes: rec.totalBytes ?? 0,
           source: v2Source(rec.trigger),
@@ -2398,11 +2515,24 @@ function blobPathsFor2(resolved: ResolvedSnapshot): string[] {
 /** Record a restore event in the checkpoints list (PRD §6.3). */
 export async function recordRestoreEvent(hf: HfHubClient, snapshotId: string, generation: number): Promise<void> {
   const checkpoints = (await readCheckpoints(hf).catch(() => null)) ?? { v: 2 as const, items: [] };
+  // Name the restore event after the snapshot it restored, when the
+  // manifest carries one (legacy: readable source+time fallback).
+  let restoredName: string | undefined;
+  try {
+    const resolved = await resolveSnapshot(hf, snapshotId);
+    restoredName = resolved?.manifest?.name;
+  } catch {
+    restoredName = undefined;
+  }
   checkpoints.items.push({
     id: `restore_${Date.now().toString(36)}`,
     kind: "restore",
     createdAt: new Date().toISOString(),
     generation,
+    name:
+      restoredName?.trim()
+        ? `Restore of ${restoredName.trim().slice(0, 60)}`
+        : deriveSnapshotName({ source: "restore", createdAt: new Date() }),
     totalFiles: 0,
     totalBytes: 0,
     source: "restore",

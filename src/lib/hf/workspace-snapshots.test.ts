@@ -12,6 +12,7 @@ import {
   pushWorkspaceSnapshot,
   retrieveWorkspaceSnapshot,
   listCheckpoints,
+  deriveSnapshotName,
   deleteSnapshot,
   protectSnapshot,
   getSnapshotFileTree,
@@ -793,6 +794,76 @@ describe("snapshot management", () => {
     expect(activeRow?.active).toBe(true);
     expect(activeRow?.changedFiles).toBe(1);
     expect(rows.find((r) => r.id !== second)?.active).toBe(false);
+  });
+});
+
+// ── NAMING (PRD 2026-12-22 "fix Snapshot #0") ────────────────────────────────
+describe("snapshot naming — every snapshot has a meaningful name", () => {
+  it("deriveSnapshotName: reason first, then report summary, then source+time fallback", () => {
+    const at = "2026-12-22T10:30:00.000Z";
+    // 1. an existing descriptive phrase wins
+    expect(deriveSnapshotName({ source: "ai_tool", reason: "Build the landing page", createdAt: at }))
+      .toBe("Build the landing page");
+    // 2. markdown decoration is stripped from the phrase
+    expect(deriveSnapshotName({ source: "ai_tool", reason: "**`fix: auth flow`**", createdAt: at }))
+      .toBe("fix: auth flow");
+    // 3. over-long phrases are cut at a boundary with an ellipsis, capped at 64
+    const long = deriveSnapshotName({ source: "ai_tool", reason: "word ".repeat(40), createdAt: at });
+    expect(long.length).toBeLessThanOrEqual(66);
+    expect(long.endsWith("…")).toBe(true);
+    // 4. report summary is second priority
+    expect(deriveSnapshotName({ source: "ai_tool", reportSummary: "Added tests and fixed the parser", createdAt: at }))
+      .toBe("Added tests and fixed the parser");
+    // 5. readable source+time fallbacks — never "Snapshot #0"
+    expect(deriveSnapshotName({ source: "auto", createdAt: at })).toMatch(/^Auto-save . .+$/);
+    expect(deriveSnapshotName({ source: "ai_tool", createdAt: at })).toMatch(/^Agent checkpoint . .+$/);
+    expect(deriveSnapshotName({ source: "manual", createdAt: at })).toMatch(/^Manual save . .+$/);
+    expect(deriveSnapshotName({ source: "restore", createdAt: at })).toMatch(/^Restore point . .+$/);
+    expect(deriveSnapshotName({ source: "auto", createdAt: at, legacy: true })).toMatch(/^Imported snapshot /);
+    // 6. junk phrases (too short / only punctuation) fall through
+    expect(deriveSnapshotName({ source: "auto", reason: "..", createdAt: at })).toMatch(/^Auto-save /);
+  });
+
+  it("pushes persist a name; every listing row carries one (no more Snapshot #0)", async () => {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({ "a.txt": "alpha" });
+    const first = await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient,
+      hf: asHf(hf),
+      source: "ai_tool",
+      reason: "Initial dashboard build",
+    });
+    expect(first.name).toBe("Initial dashboard build");
+    e2b = makeE2B({ "a.txt": "alpha v2" });
+    const second = await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient,
+      hf: asHf(hf),
+      source: "auto",
+    });
+    expect(second.name).toMatch(/^Auto-save /);
+
+    // The checkpoints listing (what the UI renders) shows BOTH names.
+    const { rows } = await listCheckpoints(asHf(hf));
+    expect(rows.length).toBe(2);
+    for (const r of rows) {
+      expect(typeof r.name).toBe("string");
+      expect(r.name?.length ?? 0).toBeGreaterThanOrEqual(3);
+      expect(r.name).not.toMatch(/^#\d/);
+    }
+    expect(rows.find((r) => r.id === first.snapshotId)?.name).toBe("Initial dashboard build");
+    expect(rows.find((r) => r.id === second.snapshotId)?.name).toMatch(/^Auto-save /);
+
+    // Legacy rows (name missing, v2-style generation 0) get the derived
+    // fallback at LIST time — the UI never sees an unnamed row.
+    const legacyRow = { id: "snap_g0_legacy000", kind: "snapshot" as const, createdAt: "2026-11-01T08:00:00.000Z", generation: 0, totalFiles: 3, totalBytes: 100, source: "auto" as const };
+    // simulate: the checkpoints.json content plus a nameless row
+    const cpPath = "checkpoints.json";
+    const existing = JSON.parse(Buffer.from(hf.files.get(cpPath) ?? "", "base64").toString("utf-8"));
+    existing.items.push(legacyRow);
+    hf.files.set(cpPath, Buffer.from(JSON.stringify(existing), "utf-8").toString("base64"));
+    const { rows: rows2 } = await listCheckpoints(asHf(hf));
+    const legacy = rows2.find((r) => r.id === legacyRow.id);
+    expect(legacy?.name).toMatch(/^Imported snapshot /);
   });
 });
 

@@ -275,7 +275,7 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
         }
         await withWorkspaceLease("checkpoint-copy", async () => {
           const { bytesToBase64 } = await import("@/lib/hf/workspace-snapshots");
-          const target = node.path.replace(/\/[^/]+$/, (m) => ` (from ${row.generation})${m}`);
+          const target = node.path.replace(/\/[^/]+$/, (m) => ` (from ${row.name ?? row.id.slice(0, 14)})${m}`);
           const res = await client.batchWriteBytes([{ path: target, base64: bytesToBase64(bytes) }]);
           if (res.errors?.length) throw new Error(res.errors[0]?.error ?? "write failed");
           bumpWorkspaceVersion("files");
@@ -442,7 +442,7 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold flex items-center gap-1.5">
                   <Camera className="h-4 w-4 shrink-0" />
-                  <span className="truncate">Snapshot #{detail.generation}</span>
+                  <span className="truncate" title={detail.name}>{detail.name ?? `Snapshot · ${formatWhen(detail.createdAt)}`}</span>
                 </h3>
                 <p className="text-[10px] text-muted-foreground truncate">
                   {formatWhen(detail.createdAt)} · {detail.totalFiles} files · {formatSize(detail.totalBytes)} · immutable
@@ -544,7 +544,7 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
         <ConfirmDialog
           open={!!confirmRestore}
           onOpenChange={(o) => !o && setConfirmRestore(null)}
-          title={`Restore snapshot #${confirmRestore?.generation ?? ""}?`}
+          title={`Restore “${confirmRestore?.name ?? "snapshot"}”?`}
           description={`Created ${confirmRestore ? formatWhen(confirmRestore.createdAt) : ""} · ${confirmRestore?.totalFiles ?? 0} files · ${confirmRestore ? formatSize(confirmRestore.totalBytes) : ""}. Restoring REPLACES the current workspace with this snapshot (the current active snapshot is preserved and can itself be restored later).`}
           confirmLabel="Restore workspace"
           destructive
@@ -654,9 +654,19 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
               <li key={row.id} className="flex items-center hover:bg-foreground/5 transition-colors border-b border-border/40">
                 <div className="flex-1 px-3 py-2 min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-medium truncate">
-                      {row.kind === "snapshot" ? `Snapshot #${row.generation}` : `Restored #${row.generation}`}
+                    {/* NAMING (PRD 2026-12-22 "fix Snapshot #0"): every row
+                        carries a meaningful name (push-time reason/report or a
+                        readable source+time fallback) — the generation only
+                        rides along as a small badge for v3 rows. */}
+                    <span className="text-xs font-medium truncate" title={row.name}>
+                      {row.name
+                        ?? (row.kind === "snapshot"
+                          ? `Snapshot · ${formatWhen(row.createdAt)}`
+                          : `Restore · ${formatWhen(row.createdAt)}`)}
                     </span>
+                    {row.kind === "snapshot" && row.generation > 0 && (
+                      <span className="rounded-full bg-muted px-1.5 text-[9px] font-semibold text-muted-foreground shrink-0">G{row.generation}</span>
+                    )}
                     {row.active && (
                       <span className="rounded-full bg-primary/10 text-primary px-1.5 text-[9px] font-semibold shrink-0">ACTIVE</span>
                     )}
@@ -685,7 +695,7 @@ export function CheckpointsPanel({ userId, client, locked, onBack, onWorkspaceCh
       <ConfirmDialog
         open={!!confirmRestore}
         onOpenChange={(o) => !o && setConfirmRestore(null)}
-        title={`Restore snapshot #${confirmRestore?.generation ?? ""}?`}
+        title={`Restore “${confirmRestore?.name ?? "snapshot"}”?`}
         description={`Created ${confirmRestore ? formatWhen(confirmRestore.createdAt) : ""} · ${confirmRestore?.totalFiles ?? 0} files · ${confirmRestore ? formatSize(confirmRestore.totalBytes) : ""}. Restoring REPLACES the current workspace with this snapshot (the current active snapshot is preserved and can itself be restored later).`}
         confirmLabel="Restore workspace"
         destructive

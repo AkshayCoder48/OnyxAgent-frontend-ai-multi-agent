@@ -40,6 +40,8 @@ interface WsSyncResult {
   downloadedBytes?: number;
   /** HF-engine structured fields (Workspace Persistence PRD §3.3). */
   snapshotId?: string;
+  /** Human-readable snapshot name (PRD 2026-12-22 "fix Snapshot #0"). */
+  name?: string;
   generation?: number;
   filesTotal?: number;
   filesChanged?: number;
@@ -367,14 +369,14 @@ export function WorkspaceSyncResult({ toolCall }: { toolCall: ToolCall }) {
                   The active snapshot already matches the workspace — nothing to upload
                 </StatRow>
                 <StatRow icon={Cloud} tone="muted">
-                  Snapshot {parsed.snapshotId} · generation {parsed.generation ?? "?"}
+                  {parsed.name ?? "Snapshot"} · {parsed.snapshotId} · generation {parsed.generation ?? "?"}
                 </StatRow>
               </>
             ) : (
               <>
                 <StatRow icon={Check}>
                   {parsed.snapshotActivated
-                    ? `Snapshot activated — ${parsed.filesTotal ?? 0} files in snapshot ${parsed.snapshotId} (gen ${parsed.generation ?? "?"})`
+                    ? `Snapshot “${parsed.name ?? parsed.snapshotId}” activated — ${parsed.filesTotal ?? 0} files (gen ${parsed.generation ?? "?"})`
                     : `${parsed.syncedFiles ?? parsed.filesTotal ?? 0} files synchronized`}
                 </StatRow>
                 {(parsed.blobsExpected ?? 0) > 0 && (
