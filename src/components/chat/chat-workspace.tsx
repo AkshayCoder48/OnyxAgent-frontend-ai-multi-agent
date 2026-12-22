@@ -51,6 +51,7 @@ import {
   MessageSquareDashed,
   PanelLeftOpen,
   ScrollText,
+  Save,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -190,6 +191,7 @@ export function ChatWorkspace() {
     // 12); hiding happens via the picker on the /hiddens page and management
     // lives there too (/hide command removed 2026-12-22).
     discardTemporaryConversation,
+    saveTemporaryConversation,
   } = useConversations();
   const projectActive = useProjectActivity(activeProject?.id ?? null);
   const projectAccent = activeProject ? normalizeAccent(activeProject.accent_color) : null;
@@ -645,6 +647,34 @@ export function ChatWorkspace() {
                     deliberate action on the Hidden page's picker (/hiddens),
                     and hidden chats remain managed there with its Unhide
                     control and the /unhide command inside a hidden chat. */}
+                {/* SAVE TEMP → ALL CHATS (PRD 2026-12-22): convert this
+                    temporary chat into a normal saved conversation — full
+                    history intact, no duplicates. */}
+                {isTemporaryMode && (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      if (!currentConversationId) return;
+                      void (async () => {
+                        try {
+                          const saved = await saveTemporaryConversation(currentConversationId);
+                          toast.success("Saved to All Chats", {
+                            description: saved?.title
+                              ? `“${saved.title}” is now in your chat history.`
+                              : "This chat is now in your chat history.",
+                          });
+                        } catch (err) {
+                          toast.error(err instanceof Error ? err.message : "Could not save the chat", {
+                            description: "The temporary chat is unchanged.",
+                          });
+                        }
+                      })();
+                    }}
+                    className="gap-2.5"
+                  >
+                    <Save className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="flex-1">Save to All Chats</span>
+                  </DropdownMenuItem>
+                )}
                 {/* Close / discard Temporary Chat from the header menu. */}
                 {isTemporaryMode && (
                   <DropdownMenuItem

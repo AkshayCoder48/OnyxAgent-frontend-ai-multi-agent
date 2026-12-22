@@ -23,7 +23,7 @@ import { useSlashCommands } from "@/hooks";
 import { conversationMessageToChatMessage } from "@/lib/conversation-to-chat";
 import { genuiPerfLog } from "@/lib/genui/perf";
 import { executionHub } from "@/lib/agent/execution-hub";
-import { ArrowDown, Eye, EyeOff, Hourglass, MessageSquareDashed, ShieldCheck, X } from "lucide-react";
+import { ArrowDown, Eye, EyeOff, Hourglass, Loader2, MessageSquareDashed, Save, ShieldCheck, X } from "lucide-react";
 import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -386,6 +386,7 @@ export const ChatContainer = memo(function ChatContainer(
     loadEarlierMessages,
     unhideConversation,
     discardTemporaryConversation,
+    saveTemporaryConversation,
   } = useConversations();
   const [tempCloseGuardOpen, setTempCloseGuardOpen] = useState(false);
   // Windowed-hydration backfill flags (drive the "Load earlier messages"
@@ -1003,6 +1004,31 @@ export const ChatContainer = memo(function ChatContainer(
     void discardTemporaryConversation(currentConversationId);
   }, [stopGeneration, discardTemporaryConversation, currentConversationId]);
 
+  // SAVE TEMP → ALL CHATS (PRD 2026-12-22): convert the CURRENT temporary
+  // chat into a normal saved conversation. Everything (messages, tool
+  // calls + results, attachments, timestamps) is already persisted under
+  // the same id — the service flips the flag, derives a real title, and
+  // this handler drops temp mode + lands a success toast. On failure the
+  // temporary chat is untouched and an honest error is shown.
+  const [savingTemporary, setSavingTemporary] = useState(false);
+  const handleSaveTemporaryToAllChats = useCallback(async () => {
+    const convId = currentConversationId;
+    if (!convId || savingTemporary) return;
+    setSavingTemporary(true);
+    try {
+      const saved = await saveTemporaryConversation(convId);
+      toast.success("Saved to All Chats", {
+        description: saved?.title ? `“${saved.title}” is now in your chat history.` : "This chat is now in your chat history.",
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save the chat", {
+        description: "The temporary chat is unchanged.",
+      });
+    } finally {
+      setSavingTemporary(false);
+    }
+  }, [currentConversationId, savingTemporary, saveTemporaryConversation]);
+
   const handleUnhideCurrent = useCallback(() => {
     if (!currentConversationId) return;
     void (async () => {
@@ -1058,6 +1084,8 @@ export const ChatContainer = memo(function ChatContainer(
         privacyMode={privacyMode}
         privateKeyboard={privateKeyboard}
         onCloseTemporaryChat={handleRequestCloseTemporary}
+        onSaveTemporaryChat={isTemporaryMode ? handleSaveTemporaryToAllChats : undefined}
+        savingTemporary={savingTemporary}
         onUnhideChat={isHiddenChat ? handleUnhideCurrent : undefined}
       />
       <AlertDialog open={tempCloseGuardOpen} onOpenChange={setTempCloseGuardOpen}>
@@ -1136,17 +1164,23 @@ interface ChatUIProps {
   privacyMode?: ChatPrivacyMode;
   privateKeyboard?: boolean;
   onCloseTemporaryChat?: () => void;
+  onSaveTemporaryChat?: () => void;
+  savingTemporary?: boolean;
   onUnhideChat?: () => void;
 }
 
 export function AutoFadingPrivacyNotice({
   privacyMode,
   onCloseTemporaryChat,
+  onSaveTemporaryChat,
+  savingTemporary = false,
   onUnhideChat,
   fadeDelayMs = 3200,
 }: {
   privacyMode: Exclude<ChatPrivacyMode, "normal">;
   onCloseTemporaryChat?: () => void;
+  onSaveTemporaryChat?: () => void;
+  savingTemporary?: boolean;
   onUnhideChat?: () => void;
   fadeDelayMs?: number;
 }) {
@@ -1223,6 +1257,27 @@ export function AutoFadingPrivacyNotice({
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
+        {/* SAVE TO ALL CHATS (PRD 2026-12-22): converts THIS temporary chat
+            into a normal saved conversation in place — full history intact,
+            no duplicates, temp state removed on success. */}
+        {isTemp && onSaveTemporaryChat && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={onSaveTemporaryChat}
+            disabled={savingTemporary}
+            className="h-6 px-2 text-[11px] font-medium"
+            title="Save this chat to All Chats"
+          >
+            {savingTemporary ? (
+              <Loader2 className="mr-1 h-3 w-3 animate-spin" aria-hidden />
+            ) : (
+              <Save className="mr-1 h-3 w-3" aria-hidden />
+            )}
+            {savingTemporary ? "Saving…" : "Save"}
+          </Button>
+        )}
         {isTemp && onCloseTemporaryChat && (
           <Button
             type="button"

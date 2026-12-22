@@ -166,6 +166,73 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(chatContainerSrc).not.toContain("conversationService.hide(convId, true)");
   });
 
+  it("saves a Temporary Chat to All Chats in place — full history intact, no duplicates, temp state cleared", async () => {
+    startTemporaryChatSession();
+    const tempConv = await conversationService.create(USER_ID, "Temporary chat", undefined, {
+      isTemporary: true,
+    });
+    // A full conversation: user + assistant messages, a tool call + result,
+    // an attachment record — all persisted under the SAME id.
+    const userMsg = await conversationService.addMessage(tempConv.id, USER_ID, {
+      role: "user",
+      content: "Build me a landing page for a coffee shop",
+    });
+    await conversationService.addMessage(tempConv.id, "assistant", {
+      role: "assistant",
+      content: "Done — the landing page is ready.",
+      toolCalls: [
+        {
+          id: "tc-save-1",
+          name: "create_file",
+          args: { path: "index.html", content: "<h1>Brew</h1>" },
+          status: "success",
+          result: "created index.html",
+        },
+      ],
+    });
+    await db.chat_files.add({
+      id: "file-save-1",
+      conversation_id: tempConv.id,
+      user_id: USER_ID,
+      name: "logo.png",
+      mime_type: "image/png",
+      size: 1234,
+      storage_key: "local:logo.png",
+      created_at: new Date().toISOString(),
+    } as never);
+
+    // Preconditions: invisible in the list, temp mode on.
+    expect(await conversationService.list(USER_ID, { includeArchived: true })).toEqual([]);
+    expect(useConversationStore.getState().isTemporaryMode).toBe(true);
+
+    // SAVE → ALL CHATS.
+    const saved = await conversationService.saveTemporaryToAllChats(tempConv.id);
+    expect(saved).not.toBeNull();
+    expect(saved?.is_temporary).toBeFalsy();
+    // Same id — in place, no duplicate row.
+    expect(saved?.id).toBe(tempConv.id);
+    const rows = await db.conversations.where("user_id").equals(USER_ID).toArray();
+    expect(rows.filter((r) => r.id === tempConv.id)).toHaveLength(1);
+
+    // The full history is intact under the SAME conversation id.
+    const msgs = await conversationService.getMessages(tempConv.id, USER_ID);
+    expect(msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(msgs[0]?.content).toBe(userMsg.content);
+    const files = await db.chat_files.where("conversation_id").equals(tempConv.id).toArray();
+    expect(files.map((f) => f.name)).toEqual(["logo.png"]);
+
+    // NOW openable from the regular list; the title was derived from the
+    // first user message (not the generic "Temporary chat").
+    const list = await conversationService.list(USER_ID, { includeArchived: true });
+    expect(list.map((c) => c.id)).toEqual([tempConv.id]);
+    expect(list[0]?.title).toContain("landing page");
+
+    // Idempotent: saving again does not create a duplicate and succeeds.
+    const again = await conversationService.saveTemporaryToAllChats(tempConv.id);
+    expect(again?.id).toBe(tempConv.id);
+    expect(await db.conversations.where("user_id").equals(USER_ID).count()).toBe(1);
+  });
+
   it("isolates Temporary Chats from regular history, Hidden Chats, search, and cleans up safely", async () => {
     startTemporaryChatSession();
     expect(useConversationStore.getState().isTemporaryMode).toBe(true);

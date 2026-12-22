@@ -692,6 +692,36 @@ export function useConversations() {
     startNewChatSession();
   }, []);
 
+  // SAVE TEMPORARY → ALL CHATS (PRD 2026-12-22): flips the SAME Dexie row
+  // into a normal saved conversation — the full history (messages, tool
+  // calls, attachments, timestamps) was already persisted under this id,
+  // so nothing is copied and no duplicate can exist. On success the temp
+  // mode flag drops and the conversation lands in the regular list cache
+  // (openable from All Chats, survives refresh). On failure the error
+  // propagates and the temporary chat stays EXACTLY as it was.
+  const saveTemporaryConversation = useCallback(
+    async (id?: string | null): Promise<Conversation | null> => {
+      const targetId = id ?? useConversationStore.getState().currentConversationId;
+      if (!targetId) return null;
+      const saved = await conversationService.saveTemporaryToAllChats(targetId);
+      if (!saved) throw new Error("The temporary chat could not be found — nothing was saved.");
+      // Leave temporary mode BEFORE touching caches so the UI reads as a
+      // normal chat the moment the toast lands.
+      useConversationStore.getState().setTemporaryMode(false);
+      const list = queryClient.getQueryData<Conversation[]>(listKey) ?? [];
+      if (!list.some((c) => c.id === saved.id)) {
+        writeCache((prev) =>
+          [saved, ...prev.filter((c) => c.id !== saved.id)].sort((a, b) =>
+            (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
+          ),
+        );
+      }
+      notifyConversationsChanged();
+      return saved;
+    },
+    [listKey, queryClient, writeCache],
+  );
+
   return {
     conversations,
     hiddenConversations,
@@ -720,5 +750,6 @@ export function useConversations() {
     startNewChat,
     startTemporaryChat,
     discardTemporaryConversation,
+    saveTemporaryConversation,
   };
 }

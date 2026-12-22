@@ -558,6 +558,54 @@ export const conversationService = {
   },
 
   /**
+   * SAVE TEMP → ALL CHATS (PRD 2026-12-22): convert a Temporary Chat into a
+   * NORMAL saved conversation — in place, preserving the complete
+   * conversation exactly as it is (messages, tool calls + results,
+   * attachments, metadata, ordering, timestamps — all already persisted in
+   * Dexie under the SAME id; only the visibility flag changes, so no
+   * duplicate is even possible). Derives a real title from the first user
+   * message when the row still carries the generic "Temporary chat" one.
+   * Idempotent: a row that is already non-temporary returns as-is.
+   * On success the conversation is openable from All Chats and searchable;
+   * a failure throws (the caller keeps the temporary state intact).
+   */
+  async saveTemporaryToAllChats(id: string): Promise<Conversation | null> {
+    const row = await db.conversations.get(id);
+    if (!row) return null;
+    if (!row.is_temporary) {
+      // Already a normal chat — nothing to convert (no duplicate row ever).
+      return toConversation(row);
+    }
+    // Title: keep a user-given title; derive one from the first user message
+    // when the row still carries the generic default.
+    let title = row.title ?? undefined;
+    const generic = !title || /^temporary chat$/i.test(title.trim());
+    if (generic) {
+      try {
+        const firstUser = await db.messages
+          .where("conversation_id")
+          .equals(id)
+          .and((m) => m.role === "user")
+          .first();
+        const text = (firstUser?.content ?? "").toString().replace(/\s+/g, " ").trim();
+        if (text) title = text.slice(0, 60) + (text.length > 60 ? "…" : "");
+      } catch {
+        /* keep the generic title on any message read failure */
+      }
+    }
+    const ts = nowISO();
+    await db.conversations.update(id, {
+      is_temporary: false,
+      updated_at: ts,
+      ...(title ? { title } : {}),
+    });
+    // The conversation becomes searchable (temp chats are never indexed).
+    scheduleSearchIndexing(id);
+    const saved = await db.conversations.get(id);
+    return saved ? toConversation(saved) : null;
+  },
+
+  /**
    * Remove orphaned temporary conversations (e.g. after a page reload) whose
    * ids are NOT currently running in the ExecutionHub / detached runner.
    */
