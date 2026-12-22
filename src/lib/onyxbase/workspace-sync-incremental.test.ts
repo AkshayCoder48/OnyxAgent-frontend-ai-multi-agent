@@ -245,11 +245,16 @@ describe("wiring — downloads + tool cadence", () => {
     expect(CLIENT).toContain('"x-e2b-key"'); // key stays out of URLs/logs
   });
 
-  it("push_workspace guidance: milestones + auto-persistence context (PRD §4.3), never 'after every task'", () => {
+  it("push_workspace guidance: MANDATORY end-of-file-work checkpoint (2026-12-22 fix), never 'after every task'", () => {
     const TOOL = read("src/lib/tools/workspace_sync.ts");
     expect(TOOL).not.toContain("Call this after every meaningful task");
-    expect(TOOL).toContain("MAJOR milestone");
-    expect(TOOL).toContain("persisted AUTOMATICALLY by the execution lifecycle");
+    // Policy flipped 2026-12-22 ("AI not pushing workspace" fix): the
+    // tool is now MANDATORY at the end of ANY file-producing turn — the
+    // old "OPTIONAL / MAJOR milestone only" guidance left files unsaved
+    // whenever the auto-save safety net was silently off.
+    expect(TOOL).toContain("MANDATORY AT THE END OF FILE WORK");
+    expect(TOOL).not.toContain("OPTIONAL TOOL");
+    expect(TOOL).toContain("a single file or a hundred");
     // The never-wipe guard + shared-engine wiring live in the HF snapshot
     // engine (the v2 KV lane was replaced by the HF-only backend).
     const ENGINE = read("src/lib/hf/workspace-snapshots.ts");

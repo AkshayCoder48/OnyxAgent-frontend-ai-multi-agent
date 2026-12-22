@@ -32,6 +32,8 @@ import {
   Music,
   Video,
   X,
+  AlertTriangle,
+  CheckCircle2,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useMobilePanelClose } from "@/components/chat/docked-panel";
@@ -63,6 +65,7 @@ import {
 } from "@/lib/hf/workspace-snapshots";
 import { resolveHfWorkspace } from "@/lib/hf/workspace-creds";
 import { markPersistedClean } from "@/lib/hf/auto-persist";
+import { getPersistStatus, subscribePersistStatus, setPersistStatus, type PersistStatus } from "@/lib/hf/persist-status";
 import { withWorkspaceLease, WORKSPACE_LOCKED_MESSAGE } from "@/lib/hf/workspace-lease";
 
 interface WorkspaceEntry {
@@ -268,6 +271,19 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
   const [pushStage, setPushStage] = useState<string | null>(null);
   const [retrieveStage, setRetrieveStage] = useState<string | null>(null);
 
+  // ── AUTO-SAVE STATUS LINE (2026-12-22 "AI not pushing workspace" fix) ──
+  // The last persistence outcome of the auto lane, live. A failure is
+  // AMBER + actionable (the push button retries); a success is a quiet
+  // green confirmation with the snapshot id.
+  const [autoSave, setAutoSave] = useState<PersistStatus | null>(() => getPersistStatus("auto"));
+  useEffect(
+    () =>
+      subscribePersistStatus((s) => {
+        if (s?.lane === "auto") setAutoSave(s);
+      }),
+    [],
+  );
+
   // ── PERSISTENT UPLOADS (File Persistence PRD §4) ─────────────────────
   // The Uploads section is backed by the canonical uploads registry
   // (chat_files + OPFS bytes) — NOT a virtual UI list. It survives refresh,
@@ -397,6 +413,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
           hf: hf.hf,
           source: "manual",
           onStage: (ev: StageEvent) => setPushStage(ev.detail),
+        });
+        const manualOk = result.ok && (result.status === "success" || result.status === "already_up_to_date");
+        setPersistStatus({
+          at: Date.now(), lane: "manual", ok: manualOk, status: result.status,
+          detail: result.errors[0]?.message, filesChanged: result.filesChanged,
+          snapshotId: result.snapshotId,
         });
         if (result.status === "already_up_to_date") {
           toast.success("Workspace already up to date", {
@@ -778,6 +800,28 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
             <Folder className="h-4 w-4" />
             Files
           </h3>
+          {/* Auto-save status chip (2026-12-22 fix): the user finally SEES
+              whether the workspace is actually being checkpointed — a silent
+              auto-save failure used to lose files with zero indication. */}
+          {autoSave && !autoSave.ok ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+              title={`${autoSave.status}${autoSave.detail ? ` — ${autoSave.detail}` : ""} — latest files are not checkpointed. Use the Push Workspace button (cloud icon) to retry, or add a Hugging Face token in Settings → API Keys.`}
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              <span className="max-w-[110px] truncate">
+                {autoSave.status === "not_configured" ? "Auto-save off — no HF token" : `Auto-save failed: ${autoSave.status}`}
+              </span>
+            </span>
+          ) : autoSave?.ok && autoSave.status !== "skipped:disabled" ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+              title={`Last automatic checkpoint at ${new Date(autoSave.at).toLocaleString()} (${autoSave.status}${autoSave.snapshotId ? `, snapshot ${autoSave.snapshotId}` : ""})`}
+            >
+              <CheckCircle2 className="h-3 w-3 shrink-0" />
+              Saved {new Date(autoSave.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+            </span>
+          ) : null}
           <div className="flex items-center gap-1">
             {/* Push Workspace — manual checkpoint to Hugging Face (PRD §2) */}
             <Button

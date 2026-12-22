@@ -37,6 +37,7 @@ import {
 import { resolveHfWorkspace, stampHfLastPushed } from "@/lib/hf/workspace-creds";
 import { isExcludedPath } from "@/lib/onyxbase/ignore";
 import { finalizeWorkspaceCheckpoint, markPersistedClean } from "@/lib/hf/auto-persist";
+import { setPersistStatus } from "@/lib/hf/persist-status";
 
 // ---------------------------------------------------------------------------
 // Shared credential resolution (BYOK from the encrypted vault).
@@ -96,24 +97,20 @@ const EMPTY_RETRIEVE: HfRetrieveResult = {
 };
 
 // ---------------------------------------------------------------------------
-// push_workspace — OPTIONAL explicit checkpoint (PRD §9)
+// push_workspace — the END-OF-FILE-WORK checkpoint (PRD §9 + the
+// 2026-12-22 "AI not pushing workspace" fix: any file-producing turn ends
+// with ONE verified push; auto-persist remains the safety net)
 // ---------------------------------------------------------------------------
 
 registerTool(
   "push_workspace",
   `Create a verified, immutable snapshot of the COMPLETE current workspace and make it the active checkpoint in the user's Hugging Face repo (private dataset).
 
-OPTIONAL TOOL — the workspace is persisted AUTOMATICALLY by the execution lifecycle: a checkpoint is pushed when a run completes, stops, is interrupted, or fails. You do NOT need to call this for normal saving.
+MANDATORY AT THE END OF FILE WORK: ANY turn that created, modified, or deleted files must finish with ONE push_workspace call (a single file or a hundred — same guarantee). Call it ONCE at the END of the work, not after each small operation, and never twice in a row with nothing changed in between (an unchanged push returns status "already_up_to_date" with NO new snapshot — duplicates are avoided automatically).
 
-Call push_workspace ONLY when:
-- The user explicitly asks to save/push the workspace.
-- You just completed a MAJOR milestone and want an immediate explicit checkpoint.
-- You are about to run a risky operation and want to protect current work.
-- Auto-persistence reported a failure and the user wants a retry.
+Also call it when the user explicitly asks to save, or right before a risky operation to protect current work.
 
 MEANINGFUL PUSHES REQUIRE A CHANGE REPORT (Agent-Honesty PRD §3): when you push after finishing real work, fill in summary + added/modified/deleted + partially_completed + pending. The report is stored in the snapshot manifest so any later recovery KNOWS what that snapshot contains and what was left unfinished — without it, future-you (or the user) must re-diff snapshots to find out. Automatic lifecycle backups never carry reports; an intentional agent push with a report is unmistakable (snapshot_type "agent_job").
-
-Do NOT call it repeatedly after every small operation, and do not call it when nothing changed — an unchanged push returns status "already_up_to_date" with NO new snapshot (duplicate snapshots are avoided automatically).
 
 How it works: files are hashed, changed blobs are uploaded and VERIFIED (a snapshot is activated only after every referenced blob is confirmed stored), then the manifest + active pointer are committed atomically. Content-addressed blobs make retries cheap — after an interruption, re-running reuses everything already uploaded.
 
@@ -122,9 +119,9 @@ Results (structured, trustworthy):
 - status "already_up_to_date" — the cloud already matches the workspace.
 - status "partial" — NOTHING was committed; safe to re-run (blobs are reused).
 - status "empty_blocked" — the sandbox has no syncable files; retrieve first (force=true needs the user's explicit confirmation).
-- status "not_configured" — no HF token saved.
+- status "not_configured" — no HF token saved. Tell the user plainly: their files are NOT being saved until they add a write-enabled Hugging Face token in Settings → API Keys.
 
-Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date.`,
+Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date — if it returned not_configured or an error, SAY SO; files that were never checkpointed WILL be lost when the sandbox resets.`,
   {
     type: "object",
     properties: {
@@ -184,10 +181,18 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
   async (args, ctx) => {
     const sbx = await chatSandboxForCtx(ctx);
     if (!sbx) {
+      setPersistStatus({
+        at: Date.now(), lane: "ai_tool", ok: false, status: "error",
+        detail: "push_workspace: no E2B sandbox available.",
+      });
       return { ...EMPTY_PUSH, errors: [{ code: "E2B_UNAVAILABLE", message: NO_KEY_ERROR }] } satisfies HfPushResult;
     }
     const creds = await resolveHfForCtx(ctx);
     if (!creds.ok || !creds.hf || !creds.userId) {
+      setPersistStatus({
+        at: Date.now(), lane: "ai_tool", ok: false, status: "not_configured",
+        detail: "push_workspace: no Hugging Face token configured.",
+      });
       return {
         ...EMPTY_PUSH,
         status: "not_configured",
@@ -228,8 +233,15 @@ Wait for the structured result and report its ACTUAL numbers. Never claim the wo
     } catch (e) {
       result = { ...EMPTY_PUSH, errors: [{ code: "KV_WRITE_FAILED", message: e instanceof Error ? e.message : "push failed" }] };
     }
-    // Stamp the clean markers so the next auto-persist skips a duplicate.
-    if (result.ok && (result.status === "success" || result.status === "already_up_to_date")) {
+    // Stamp the clean markers so the next auto-persist skips a duplicate,
+    // and record the ai_tool outcome (the model + Files panel read it).
+    const pushOk = result.ok && (result.status === "success" || result.status === "already_up_to_date");
+    setPersistStatus({
+      at: Date.now(), lane: "ai_tool", ok: pushOk, status: result.status,
+      detail: result.errors?.[0]?.message, filesChanged: result.filesChanged,
+      snapshotId: result.snapshotId,
+    });
+    if (pushOk) {
       markPersistedClean();
       await stampHfLastPushed(creds.userId).catch(() => undefined);
     }
@@ -280,7 +292,7 @@ registerTool(
   "git_commit",
   `git_commit — commit + push the workspace (GitHub-style alias of push_workspace). Creates a verified, immutable snapshot (a "commit") of the COMPLETE current workspace and makes it the active checkpoint ("default branch") in the user's Hugging Face repo (private dataset).
 
-OPTIONAL TOOL — the workspace auto-saves when a run completes/stops/fails; commit only when the user asks, at major milestones, or before risky operations. An unchanged commit returns status "already_up_to_date" (no duplicate). Meaningful commits should fill in the change report (summary / added / modified / deleted / partially_completed / pending) — it is stored in the snapshot manifest for later recovery. Wait for the structured result and report its real numbers; never claim you committed without it.`,
+MANDATORY AT THE END OF FILE WORK — ANY turn that created, modified, or deleted files must finish with ONE commit (a single file or a hundred — same guarantee; the auto-save is the safety net, NOT the primary save). Also commit when the user asks to save or before risky operations. An unchanged commit returns status "already_up_to_date" (no duplicate). Meaningful commits fill in the change report (summary / added / modified / deleted / partially_completed / pending) — it is stored in the snapshot manifest for later recovery. Wait for the structured result and report its real numbers; never claim you committed without it — on not_configured or an error, say so plainly (files that were never committed WILL be lost when the sandbox resets).`,
   {
     type: "object",
     properties: {

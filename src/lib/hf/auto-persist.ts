@@ -26,6 +26,35 @@ import { getWorkspaceFsVersion } from "@/lib/tools/workspace-snapshot";
 import { pushWorkspaceSnapshot, type HfPushResult, type PushSource } from "./workspace-snapshots";
 import { resolveHfWorkspace, stampHfLastPushed } from "./workspace-creds";
 import { getE2BClient } from "@/lib/e2b/client";
+import {
+  setPersistStatus,
+  shouldToastFailure,
+  type PersistStatus,
+} from "./persist-status";
+
+/** Fire the user-visible failure surface for a lost-work outcome. Never
+ *  throws; the toast is best-effort (the persisted status record is the
+ *  durable surface — the model + Files panel read that regardless). */
+async function surfacePersistFailure(s: PersistStatus): Promise<void> {
+  if (!shouldToastFailure(s)) return;
+  try {
+    const { toast } = await import("sonner");
+    if (s.status === "not_configured") {
+      toast.error("Workspace auto-save is OFF — files are NOT being saved", {
+        description:
+          "No Hugging Face token is configured. Files in this sandbox will be LOST when it resets. Add a write-enabled token in Settings → API Keys → Hugging Face, or use Push Workspace in the Files panel.",
+        duration: 12000,
+      });
+    } else {
+      toast.error("Workspace auto-save failed", {
+        description: `${s.detail ?? s.status}. Latest files are not checkpointed yet — the next run retries automatically, or use Push Workspace in the Files panel now.`,
+        duration: 10000,
+      });
+    }
+  } catch {
+    /* sonner unavailable (tests/SSR) — the status record still stands */
+  }
+}
 
 const LAST_FS_VERSION_KEY = "onyx:hf:last-fs-version";
 
@@ -119,7 +148,10 @@ export async function finalizeWorkspaceCheckpoint(
 async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult | null> {
   try {
     // 1. Dirty gate — no file tool ran since the last persist → skip.
-    if (!workspaceDirtySinceLastPersist()) return null;
+    if (!workspaceDirtySinceLastPersist()) {
+      setPersistStatus({ at: Date.now(), lane: "auto", ok: true, status: "skipped:not_dirty" });
+      return null;
+    }
 
     // 2. Resolve identities + credentials.
     const [{ settingsService }, { useAuthStore }] = await Promise.all([
@@ -127,13 +159,37 @@ async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult
       import("@/stores"),
     ]);
     const userId = opts.userId ?? useAuthStore.getState().user?.id;
-    if (!userId) return null;
+    if (!userId) {
+      setPersistStatus({
+        at: Date.now(), lane: "auto", ok: false, status: "not_configured",
+        detail: "No signed-in user — the automatic checkpoint cannot resolve credentials.",
+      });
+      return null;
+    }
 
     const e2bKey = await settingsService.getDecryptedSandboxKey(userId);
-    if (!e2bKey) return null;
+    if (!e2bKey) {
+      setPersistStatus({
+        at: Date.now(), lane: "auto", ok: false, status: "not_configured",
+        detail: "No E2B sandbox key — the automatic checkpoint cannot reach the workspace.",
+      });
+      return null;
+    }
 
     const hfWs = await resolveHfWorkspace(userId);
-    if (!hfWs) return null; // HF not configured — auto-persist quietly off.
+    if (!hfWs) {
+      // HF not configured. Previously this was "quietly off" — the exact
+      // silent lane that lost user files (2026-12-22 report: "AI not pushing
+      // workspace after creating files"). Record it + toast so the user
+      // KNOWS their files are not being saved.
+      const status: PersistStatus = {
+        at: Date.now(), lane: "auto", ok: false, status: "not_configured",
+        detail: "No Hugging Face token configured (Settings → API Keys → Hugging Face).",
+      };
+      setPersistStatus(status);
+      void surfacePersistFailure(status);
+      return null;
+    }
 
     // 3. Target the SAME sandbox the agent's tools used: per-conversation
     //    in "separate" mode, the shared sandbox otherwise.
@@ -143,7 +199,10 @@ async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult
     // pushes — the workspace is only saved by an explicit push_workspace
     // call. Read early (before any snapshot work) so opting out costs a
     // settings row, not a workspace scan.
-    if (settings.auto_workspace_persist === false) return null;
+    if (settings.auto_workspace_persist === false) {
+      setPersistStatus({ at: Date.now(), lane: "auto", ok: true, status: "skipped:disabled" });
+      return null;
+    }
     const mode = settings.sandbox_mode === "separate" ? "separate" : "shared";
     const client = getE2BClient(
       e2bKey,
@@ -164,17 +223,36 @@ async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult
       },
     });
 
-    // 5. Stamp the clean marker + the "last pushed" display field.
-    if (result.ok && (result.status === "success" || result.status === "already_up_to_date")) {
+    // 5. Stamp the clean marker + the "last pushed" display field, and
+    //    record the outcome (the model + Files panel read it next turn).
+    const finalOk = result.ok && (result.status === "success" || result.status === "already_up_to_date");
+    setPersistStatus({
+      at: Date.now(),
+      lane: "auto",
+      ok: finalOk,
+      status: result.status,
+      detail: result.errors?.[0]?.message,
+      filesChanged: result.filesChanged,
+      snapshotId: result.snapshotId,
+    });
+    if (!finalOk) void surfacePersistFailure({
+      at: Date.now(), lane: "auto", ok: false, status: result.status,
+      detail: result.errors?.[0]?.message, filesChanged: result.filesChanged, snapshotId: result.snapshotId,
+    });
+    if (finalOk) {
       lsSet(LAST_FS_VERSION_KEY, String(getWorkspaceFsVersion()));
       await stampHfLastPushed(userId);
     }
     return result;
   } catch (e) {
-    // Never break the execution lifecycle — log and move on.
-    console.warn(
-      `[auto-persist:${opts.source}] automatic checkpoint failed${e instanceof Error ? `: ${e.message}` : ""}`,
-    );
+    // Never break the execution lifecycle — log, record, surface.
+    const detail = e instanceof Error ? e.message : "unknown error";
+    console.warn(`[auto-persist:${opts.source}] automatic checkpoint failed: ${detail}`);
+    const status: PersistStatus = {
+      at: Date.now(), lane: "auto", ok: false, status: "error", detail,
+    };
+    setPersistStatus(status);
+    void surfacePersistFailure(status);
     return null;
   }
 }

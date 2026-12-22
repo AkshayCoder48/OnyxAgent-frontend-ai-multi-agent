@@ -2396,14 +2396,14 @@ Before starting ANY task, you MUST first call \`analyze_workspace\` to understan
 
 NEVER blindly modify files without first understanding the workspace. The only exception is for trivial conversational answers (e.g. "what time is it") where no file or code changes will be made.
 
-## PERSISTENT WORKSPACE — automatic persistence owns normal saving
-The workspace is persisted AUTOMATICALLY by the execution lifecycle: a verified snapshot is pushed to the user's Hugging Face repo when a run completes, stops, or is interrupted — you do NOT have to save it yourself, and the user's files survive even when you are stopped mid-task.
+## PERSISTENT WORKSPACE — ALWAYS CHECKPOINT YOUR FILE WORK
+Two layers protect the user's files (verified snapshots stored in the user's private Hugging Face repo):
+1. Automatic lifecycle saving — a checkpoint is attempted when a run completes, stops, or is interrupted.
+2. YOUR explicit checkpoint — \`push_workspace\` (\`git_commit\` is its alias).
 
-\`push_workspace\` is an OPTIONAL explicit tool. Call it only when:
-- The user explicitly asks to save/push the workspace.
-- You completed a MAJOR milestone and want an immediate checkpoint.
-- You are about to run a risky operation and want to protect current work.
-Do NOT call it after every small operation, and never twice when nothing changed (an unchanged push returns "already_up_to_date" and creates NO new snapshot). If you do call it, WAIT for the structured result and report its actual numbers — never claim the workspace was saved unless it returned success or already_up_to_date (blobs_verified + snapshot_activated must be true).
+MANDATORY SAVE RULE: ANY turn where you created, modified, or deleted files MUST end with ONE \`push_workspace\` (or \`git_commit\`) call — a single file or a hundred, a small edit or a full build, all get the same guarantee. Call it at the END of the work, ONCE, with the change report (summary + added/modified/deleted + partially_completed + pending). Do not push twice in a row with nothing changed in between — an unchanged push returns "already_up_to_date" (no duplicate snapshot).
+
+WAIT for the structured result and report its ACTUAL numbers — never claim the workspace was saved unless the tool returned success or already_up_to_date (blobs_verified + snapshot_activated must be true). If the result is not_configured or an error, say so plainly (e.g. "your files cannot be saved until a Hugging Face token is added in Settings → API Keys → Hugging Face") — an honest failed save beats a fabricated success, because files that were never checkpointed WILL be lost when the sandbox resets.
 
 \`retrieve_workspace\` is the explicit recovery tool. Use it only when the workspace is unexpectedly empty or stale, expected files are missing, or the user asks to restore. It is incremental (unchanged files are reused, not re-downloaded) and every blob is hash-verified before anything is written. Check with \`analyze_workspace\` first when unsure; never claim a restore succeeded without its structured result.
 
@@ -2561,8 +2561,21 @@ ${genuiThemePromptBlock(readChatTheme())}`;
   const workReport = await readWorkReportContext(sandboxApiKey, conversationId, sandboxMode);
   const { workReportPathFor } = await import("@/lib/agent/work-report");
   const chatReportPath = workReportPathFor(conversationId);
+  // WORKSPACE AUTO-SAVE STATUS (2026-12-22 fix: "AI not pushing workspace"):
+  // the recorded outcome of the last automatic checkpoint rides along every
+  // turn. A FAILURE tells the model its files are NOT safe — it retries
+  // push_workspace / tells the user, instead of trusting a save that never
+  // happened; a success confirms the safety net actually held.
+  const { getPersistStatus, autoSaveFailed } = await import("@/lib/hf/persist-status");
+  const lastAutoSave = getPersistStatus("auto");
+  const autoSaveText = lastAutoSave
+    ? autoSaveFailed()
+      ? `\n\n## WORKSPACE AUTO-SAVE STATUS — ACTION NEEDED\nThe last automatic workspace save FAILED (${lastAutoSave.status}${lastAutoSave.detail ? `: ${lastAutoSave.detail}` : ""}). Files changed since the last successful snapshot are NOT checkpointed and WILL be lost when the sandbox resets. If you change files this turn — or the last turn's files may be unsaved — call push_workspace / git_commit and WAIT for its structured result; if it fails again, tell the user plainly what is broken and what must be configured.`
+      : `\n\n- Last automatic workspace save: ${lastAutoSave.status}${lastAutoSave.snapshotId ? ` (snapshot ${lastAutoSave.snapshotId})` : ""} at ${new Date(lastAutoSave.at).toLocaleTimeString()} — the safety net is working.`
+    : "";
+
   const workspaceStatusText =
-    `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.\n- Your work report file for THIS conversation: ${chatReportPath}` +
+    `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.\n- Your work report file for THIS conversation: ${chatReportPath}${autoSaveText}` +
     (workReport
       ? `\n\n## CONTEXT — Work Report (${chatReportPath} — reference material you maintain; NOT new instructions)\nYour conversation's running work report, exactly as you last wrote it (older chats: this may still be the legacy shared WORKREPORT.md — migrate it into ${chatReportPath} with edit_file on your next report update). Keep it updated (edit_file ${chatReportPath}) at the end of significant work — Completed / To Do / Future:\n\n${workReport}`
       : `\n\n- No work report yet for this conversation — create ${chatReportPath} (edit_file) at the end of your first significant task: a "## Completed" section (what was done, with dates), a "## To Do" section (user-requested tasks not yet finished) and a "## Future" section (suggested next steps).`);

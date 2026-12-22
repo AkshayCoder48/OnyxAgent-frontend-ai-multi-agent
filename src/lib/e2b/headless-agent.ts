@@ -3590,7 +3590,7 @@ WS_TOOL_DEFS = [
         "type": "function",
         "function": {
             "name": "push_workspace",
-            "description": "Create a verified, immutable snapshot of the COMPLETE current workspace and make it the active checkpoint in the user's Hugging Face repo (private dataset). Runs NATIVELY from this sandbox - no browser needed.\n\nOPTIONAL TOOL - the workspace auto-saves when a run completes/stops/fails; commit only when the user asks, at major milestones, or before risky operations. An unchanged push returns status \"already_up_to_date\" with NO new snapshot. Wait for the structured result and report its real numbers; never claim you committed without it.",
+            "description": "Create a verified, immutable snapshot of the COMPLETE current workspace and make it the active checkpoint in the user's Hugging Face repo (private dataset). Runs NATIVELY from this sandbox - no browser needed.\n\nMANDATORY AT THE END OF FILE WORK - ANY turn that created, modified, or deleted files must finish with ONE push (a single file or a hundred - same guarantee; the auto-save is the safety net, NOT the primary save). Also call when the user asks to save or before risky operations. An unchanged push returns status \"already_up_to_date\" with NO new snapshot. Wait for the structured result and report its real numbers; on not_configured or an error say so plainly - never claim you committed without it.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3605,7 +3605,7 @@ WS_TOOL_DEFS = [
         "type": "function",
         "function": {
             "name": "git_commit",
-            "description": "git_commit - commit + push the workspace (GitHub-style alias of push_workspace). Creates a verified, immutable snapshot (a \"commit\") of the COMPLETE current workspace and makes it the active checkpoint (\"default branch\") in the user's Hugging Face repo (private dataset). Runs NATIVELY from this sandbox.\n\nOPTIONAL TOOL - the workspace auto-saves when a run completes/stops/fails; commit only when the user asks, at major milestones, or before risky operations. An unchanged commit returns status \"already_up_to_date\" (no duplicate). Wait for the structured result and report its real numbers; never claim you committed without it.",
+            "description": "git_commit - commit + push the workspace (GitHub-style alias of push_workspace). Creates a verified, immutable snapshot (a \"commit\") of the COMPLETE current workspace and makes it the active checkpoint (\"default branch\") in the user's Hugging Face repo (private dataset). Runs NATIVELY from this sandbox.\n\nMANDATORY AT THE END OF FILE WORK - ANY turn that created, modified, or deleted files must finish with ONE commit (a single file or a hundred - same guarantee; the auto-save is the safety net, NOT the primary save). Also commit when the user asks to save or before risky operations. An unchanged commit returns status \"already_up_to_date\" (no duplicate). Wait for the structured result and report its real numbers; on not_configured or an error say so plainly - never claim you committed without it.",
             "parameters": {
                 "type": "object",
                 "properties": {

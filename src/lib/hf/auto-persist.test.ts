@@ -12,6 +12,7 @@ let fsVersion = 0;
 // opt-out gate (vi.hoisted so the vi.mock factory can close over it).
 const h = vi.hoisted(() => ({
   settings: { sandbox_mode: "shared" as string, auto_workspace_persist: true },
+  hfNull: false,
 }));
 
 vi.mock("@/lib/tools/workspace-snapshot", () => ({
@@ -31,7 +32,7 @@ vi.mock("@/stores", () => ({
   useAuthStore: { getState: () => ({ user: { id: "u1" } }) },
 }));
 vi.mock("@/lib/hf/workspace-creds", () => ({
-  resolveHfWorkspace: async () => ({ hf: { __hf: true }, repoId: "u/onyxagent-workspace" }),
+  resolveHfWorkspace: async () => (h.hfNull ? null : { hf: { __hf: true }, repoId: "u/onyxagent-workspace" }),
   stampHfLastPushed: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/hf/workspace-snapshots", () => ({
@@ -39,12 +40,15 @@ vi.mock("@/lib/hf/workspace-snapshots", () => ({
 }));
 
 import { finalizeWorkspaceCheckpoint, markPersistedClean, workspaceDirtySinceLastPersist } from "./auto-persist";
+import { getPersistStatus, resetPersistStatusForTests } from "./persist-status";
 
 describe("auto-persist", () => {
   beforeEach(() => {
     pushMock.mockReset();
     fsVersion = 0;
     h.settings = { sandbox_mode: "shared", auto_workspace_persist: true };
+    h.hfNull = false;
+    resetPersistStatusForTests();
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", {
       getItem: (k: string) => store.get(k) ?? null,
@@ -96,6 +100,53 @@ describe("auto-persist", () => {
     pushMock.mockRejectedValue(new Error("hub down"));
     const res = await finalizeWorkspaceCheckpoint({ source: "auto", reason: "execution:failed" });
     expect(res).toBeNull();
+  });
+
+  // ── OUTCOME RECORDING (2026-12-22 "AI not pushing workspace" fix) ──────
+  // Every lane outcome lands in the persist-status board so the model
+  // (next-turn prompt) and the Files panel can see it.
+
+  it("records a successful auto-save on the auto lane", async () => {
+    fsVersion = 7;
+    pushMock.mockResolvedValue({ ok: true, status: "success", snapshotId: "snap-42", filesChanged: 12 });
+    await finalizeWorkspaceCheckpoint({ source: "auto", reason: "execution:completed" });
+    const s = getPersistStatus("auto");
+    expect(s).not.toBeNull();
+    expect(s?.ok).toBe(true);
+    expect(s?.status).toBe("success");
+    expect(s?.snapshotId).toBe("snap-42");
+    expect(s?.filesChanged).toBe(12);
+  });
+
+  it("NO HF TOKEN: records not_configured as a FAILURE on the auto lane (no more silent off)", async () => {
+    fsVersion = 7; // dirty — files exist that would be lost
+    h.hfNull = true;
+    const res = await finalizeWorkspaceCheckpoint({ source: "auto", reason: "execution:completed" });
+    expect(res).toBeNull();
+    expect(pushMock).not.toHaveBeenCalled();
+    const s = getPersistStatus("auto");
+    expect(s).not.toBeNull();
+    expect(s?.ok).toBe(false);
+    expect(s?.status).toBe("not_configured");
+  });
+
+  it("a failed push records the error on the auto lane", async () => {
+    fsVersion = 9;
+    pushMock.mockResolvedValue({ ok: false, status: "error", errors: [{ code: "KV_WRITE_FAILED", message: "boom" }] });
+    await finalizeWorkspaceCheckpoint({ source: "auto", reason: "execution:completed" });
+    const s = getPersistStatus("auto");
+    expect(s?.ok).toBe(false);
+    expect(s?.status).toBe("error");
+    expect(s?.detail).toBe("boom");
+  });
+
+  it("clean workspace records a benign skipped:not_dirty (ok=true, NOT a failure)", async () => {
+    fsVersion = 7;
+    markPersistedClean();
+    await finalizeWorkspaceCheckpoint({ source: "auto", reason: "execution:completed" });
+    const s = getPersistStatus("auto");
+    expect(s?.ok).toBe(true);
+    expect(s?.status).toBe("skipped:not_dirty");
   });
 
   it("AUTO-COMMIT OPT-OUT (user directive 2026-12-20): toggle off → NO push, even on a dirty workspace", async () => {
