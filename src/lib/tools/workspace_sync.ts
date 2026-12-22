@@ -345,11 +345,18 @@ interface RetrieveArgs {
     | "details"
     | "manifest"
     | "diff"
-    | "restore_files";
+    | "restore_files"
+    | "search";
   snapshot_id?: string;
   path?: string;
   paths?: string[];
   compare_snapshot_id?: string;
+  /** action:"search" — the search query (filename / folder / content). */
+  query?: string;
+  /** action:"search" — filename | content | all (default all). */
+  mode?: "filename" | "content" | "all";
+  /** action:"search" — restrict to these snapshot ids (default: every snapshot). */
+  snapshot_ids?: string[];
 }
 
 /** PRD §3.3 — the human-readable snapshot TYPE derived from source.
@@ -385,8 +392,9 @@ Actions (all read-only except restore/restore_files):
 - blobs — the snapshot's content-addressed blob inventory (sha, size, parts, which files reference it).
 - restore — restore the latest ACTIVE snapshot (default) or a specific snapshot_id. Incremental (matching files reused), every blob hash-verified BEFORE anything is written, extraneous files removed. Returns a structured result — never claim success without it.
 - restore_files — restore ONLY specific files (paths: [...]) from a snapshot into the current workspace — nothing else is touched.
+- search — search EVERY snapshot by file name (exact/partial), FOLDER name, or file CONTENT (keyword / code snippet): returns matching snapshots (id + NAME), matched paths and content previews; inaccessible snapshots are reported with the reason. (Also available as the dedicated search_snapshots tool.)
 
-Use restore/restore_files when the workspace is unexpectedly empty or stale, files are missing, or the user asks; use list/details/manifest/browse/read_file(s)/diff to investigate and pick the right recovery point first. After a sandbox reset: list FIRST, read the reports (details/diff), THEN restore the correct snapshot — never rebuild from scratch what a snapshot already holds.`,
+Use restore/restore_files when the workspace is unexpectedly empty or stale, files are missing, or the user asks; use search to FIND which snapshot holds a file or code; use list/details/manifest/browse/read_file(s)/diff to investigate and pick the right recovery point first. After a sandbox reset: list FIRST, read the reports (details/diff), THEN restore the correct snapshot — never rebuild from scratch what a snapshot already holds.`,
   {
     type: "object",
     properties: {
@@ -403,13 +411,17 @@ Use restore/restore_files when the workspace is unexpectedly empty or stale, fil
           "manifest",
           "diff",
           "restore_files",
+          "search",
         ],
-        description: "What to do. Omit (or 'list') to list snapshots and decide first.",
+        description: "What to do. Omit (or 'list') to list snapshots and decide first. 'search' searches every snapshot by filename/folder/content.",
       },
       snapshot_id: { type: "string", description: "Target snapshot id (from list). Defaults to the active snapshot." },
       compare_snapshot_id: { type: "string", description: "Second snapshot for action 'diff' (snapshot_id is the first). Omit to diff snapshot_id against the CURRENT sandbox." },
       path: { type: "string", description: "Path for browse (directory) or read_file (file), workspace-relative." },
       paths: { type: "array", items: { type: "string" }, description: "Multiple paths for read_files / restore_files (max 10 / 40)." },
+      query: { type: "string", description: "action 'search': the filename / folder-name / content (keyword or code snippet) to find across snapshots." },
+      mode: { type: "string", enum: ["filename", "content", "all"], description: "action 'search': match filenames + folders only, file contents only, or both (default all)." },
+      snapshot_ids: { type: "array", items: { type: "string" }, description: "action 'search': restrict the search to these snapshot ids (default: all snapshots, newest 24)." },
     },
     // Deliberately LENIENT: unknown/legacy args are ignored by the handler
     // instead of rejecting the whole call (the narration-loop fix).
@@ -492,6 +504,56 @@ Use restore/restore_files when the workspace is unexpectedly empty or stale, fil
           filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
           metrics: {}, durationMs: 0,
           errors: [{ code: "KV_READ_FAILED", message: e instanceof Error ? e.message : "listing failed" }],
+        };
+      }
+    }
+
+    // ── SEARCH: find files across EVERY snapshot by name / folder / content.
+    //    (PRD 2026-12-22 "Search Snapshots subtool" — searches the REAL
+    //    snapshot data: manifests for name/folder matches, actual blob bytes
+    //    for content matches. Inaccessible snapshots are reported with the
+    //    real reason; nothing is silently skipped or hallucinated.)
+    if (action === "search") {
+      const query = String(args.query ?? "").trim();
+      if (!query) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "search",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "VALIDATION", message: "search needs a query — a filename, folder name, keyword, or code snippet." }],
+        };
+      }
+      try {
+        const { searchSnapshots } = await import("@/lib/hf/workspace-snapshots");
+        const result = await searchSnapshots(hf, {
+          query,
+          mode: args.mode,
+          snapshotIds: args.snapshot_ids?.length
+            ? args.snapshot_ids
+            : args.snapshot_id
+              ? [args.snapshot_id]
+              : undefined,
+        });
+        if (!result.ok) throw new Error("empty query");
+        const anyHit = result.hits.length > 0;
+        return {
+          ok: true, status: "success", tool: "retrieve_workspace", action: "search",
+          query: result.query, mode: result.mode,
+          hits: result.hits,
+          inaccessible: result.inaccessible.length ? result.inaccessible : undefined,
+          not_scanned: result.not_scanned.length ? result.not_scanned : undefined,
+          stats: result.stats,
+          guidance: anyHit
+            ? `Matches found in ${result.hits.length} snapshot(s). Read a file with read_snapshot_file (snapshot_id + path), or restore specific files with restore_snapshot_files — verify by reading, never assume.`
+            : `No matches in the ${result.stats.snapshots_scanned} snapshot(s) actually searched${result.not_scanned.length ? ` (${result.not_scanned.length} older snapshot(s) beyond the scan cap — restrict with snapshot_ids to search them too)` : ""}. The file does not exist in snapshot storage — do NOT claim otherwise; it may only exist in the current sandbox (check with run_terminal / list_folder).`,
+          durationMs: 0, errors: [],
+        };
+      } catch (e) {
+        return {
+          ok: false, status: "error", tool: "retrieve_workspace", action: "search",
+          filesTotal: 0, filesReused: 0, filesDownloaded: 0, filesDeleted: 0, filesVerified: 0,
+          metrics: {}, durationMs: 0,
+          errors: [{ code: "SEARCH_FAILED", message: e instanceof Error ? e.message : "snapshot search failed" }],
         };
       }
     }
@@ -1021,6 +1083,7 @@ Use it whenever the workspace looks empty/stale/reset, files are missing, or the
           "manifest",
           "diff",
           "restore_files",
+          "search",
         ],
         description: "What to do. Omit (or 'list') to list commits and decide first.",
       },
@@ -1028,6 +1091,8 @@ Use it whenever the workspace looks empty/stale/reset, files are missing, or the
       compare_snapshot_id: { type: "string", description: "Second snapshot for action 'diff'. Omit to diff against the CURRENT sandbox." },
       path: { type: "string", description: "Path for browse (directory) or read_file (file), workspace-relative." },
       paths: { type: "array", items: { type: "string" }, description: "Multiple paths for read_files / restore_files." },
+      query: { type: "string", description: "action 'search': the filename / folder / content keyword to find." },
+      mode: { type: "string", enum: ["filename", "content", "all"], description: "action 'search': filename, content, or both (default all)." },
     },
     additionalProperties: true,
   },
@@ -1130,6 +1195,54 @@ snapshotAlias(
   `A snapshot's complete file manifest: NAME, version, generation, parent, session, change report, total files/bytes, empty dirs, deletion records, and the per-file list (path, size, sha256 prefix, parts — 400-entry cap). Defaults to the active snapshot. Read-only.`,
   { action: "manifest" },
   ["snapshot_id"],
+);
+
+// SEARCH SNAPSHOTS (PRD 2026-12-22): a dedicated subtool — search EVERY
+// snapshot by filename / folder name / file CONTENT (keyword or code
+// snippet). Operates on the snapshots' REAL data (manifests + actual blob
+// bytes), reports each match with the snapshot's id + NAME + matched paths
+// + a content preview, and reports inaccessible/expired snapshots and
+// over-cap snapshots explicitly — nothing silently skipped, nothing
+// hallucinated.
+registerTool(
+  "search_snapshots",
+  `Search ALL workspace snapshots by file name (exact or partial), FOLDER name, or file CONTENT (text keyword / code snippet). Returns every matching snapshot (id + name) with its matched file paths, match type and a content preview. Searches the snapshots' real data, not metadata; inaccessible snapshots are reported with the reason (never silently skipped). Use this to find which snapshot holds a file or a piece of code before restoring.`,
+  {
+    type: "object",
+    properties: {
+      query: {
+        type: "string",
+        description: "What to find: a file name (e.g. 'parser.py'), a folder name (e.g. 'src/auth'), or a content keyword / code snippet (e.g. 'def normalize_token').",
+      },
+      mode: {
+        type: "string",
+        enum: ["filename", "content", "all"],
+        description: "Match file names + folders only ('filename'), file contents only ('content'), or both (default 'all').",
+      },
+      snapshot_ids: {
+        type: "array",
+        items: { type: "string" },
+        description: "Optional: restrict the search to these snapshot ids. Default: all snapshots (newest 24; older ones are reported as not scanned).",
+      },
+    },
+    required: ["query"],
+    additionalProperties: false,
+  },
+  async (args, ctx) => {
+    const { executeToolByName } = await import("./registry");
+    return executeToolByName(
+      "retrieve_workspace",
+      {
+        action: "search",
+        query: args.query,
+        mode: args.mode,
+        snapshot_ids: args.snapshot_ids,
+      },
+      ctx,
+    );
+  },
+  false,
+  "workspace",
 );
 
 // Keep the auto-persist module referenced so tree-shaking can never drop

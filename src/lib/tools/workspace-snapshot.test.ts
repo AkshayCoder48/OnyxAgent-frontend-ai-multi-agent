@@ -663,3 +663,29 @@ describe("analyze_workspace tool contract", () => {
     expect(out.output!.skills!.length).toBeGreaterThan(50);
   });
 });
+
+
+// ---------------------------------------------------------------------------
+// SNAPSHOT SUBTOOL REGISTRATION (PRD 2026-12-22) — source contracts.
+// ---------------------------------------------------------------------------
+describe("snapshot subtools are registered + bridged (search)", () => {
+  const read = (rel: string) =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("node:fs").readFileSync(require("node:path").join(process.cwd(), rel), "utf8") as string;
+
+  it("search_snapshots is a dedicated registered tool over retrieve_workspace's search action", () => {
+    const src = read("src/lib/tools/workspace_sync.ts");
+    expect(src).toContain('"search_snapshots"');
+    expect(src).toContain('action: "search"');
+    expect(src).toContain("searchSnapshots");
+    // Real-data contract spelled out in the tool description.
+    expect(src).toContain("inaccessible snapshots are reported with the reason");
+    // The retrieve_workspace action enum exposes search too.
+    expect(src).toMatch(/- search — search EVERY snapshot/);
+  });
+
+  it("the workspace umbrella ships search_snapshots to the sandbox tool list", () => {
+    const src = read("src/lib/agent/tool-umbrella.ts");
+    expect(src).toContain('"search_snapshots"');
+  });
+});

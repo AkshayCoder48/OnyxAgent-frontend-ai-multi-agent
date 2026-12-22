@@ -60,7 +60,7 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "push_workspace", "git_commit", "retrieve_workspace", "git_pull",
     "list_snapshots", "get_snapshot_details", "list_snapshot_files",
     "read_snapshot_file", "read_snapshot_files", "compare_snapshots",
-    "restore_snapshot_files", "get_snapshot_manifest",
+    "restore_snapshot_files", "get_snapshot_manifest", "search_snapshots",
   ],
   custom_tools: ["create_custom_tool", "manage_custom_tool"],
 };

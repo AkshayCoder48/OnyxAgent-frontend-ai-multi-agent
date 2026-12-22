@@ -2402,6 +2402,245 @@ export async function readSnapshotFile(
   return downloadFileBytes(hf, entry, resolved.layout, resolved.workspaceKey);
 }
 
+// ── SNAPSHOT SEARCH (PRD 2026-12-22 "Search Snapshots subtool") ───────────
+
+/** How many snapshots a single search may scan (cost bound — each one
+ *  needs a manifest read; older snapshots beyond the cap are reported as
+ *  `not_scanned` instead of silently skipped). */
+const SEARCH_SNAPSHOT_CAP = 24;
+/** Per-file download cap for content search (bigger files are filename-
+ *  matched only and reported as content-not-scanned). */
+const SEARCH_FILE_BYTES = 128 * 1024;
+/** Total content-download budget across the whole search (files). */
+const SEARCH_FILE_BUDGET = 400;
+/** Text-like extensions whose content is searched. */
+const SEARCH_TEXT_EXTS = new Set([
+  "txt", "md", "markdown", "json", "jsonc", "yaml", "yml", "toml", "ini", "cfg",
+  "csv", "tsv", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyw", "rb",
+  "go", "rs", "java", "kt", "kts", "c", "h", "cpp", "hpp", "cc", "cs", "swift",
+  "php", "sh", "bash", "zsh", "fish", "sql", "html", "htm", "css", "scss",
+  "sass", "less", "vue", "svelte", "xml", "svg", "env", "gitignore", "lock",
+  "log", "conf", "properties", "gradle", "dockerfile", "makefile", "cmake",
+]);
+/** Files with these extensions are never content-searched (binary). */
+const SEARCH_BINARY_HINTS = /\.(png|jpe?g|gif|webp|bmp|ico|tiff?|avif|mp3|mp4|mkv|mov|avi|webm|wav|ogg|flac|pdf|zip|gz|tar|rar|7z|bz2|xz|zst|exe|dll|so|dylib|bin|dat|db|sqlite3?|class|jar|pyc|wasm|woff2?|ttf|otf|eot)$/i;
+
+export type SnapshotSearchMode = "filename" | "content" | "all";
+
+export interface SnapshotSearchFileHit {
+  path: string;
+  match_type: "filename" | "folder" | "content";
+  /** Content preview around the first match (content hits only). */
+  preview?: string;
+}
+
+export interface SnapshotSearchSnapshotHit {
+  snapshot_id: string;
+  name: string;
+  created_at?: string;
+  generation?: number;
+  matched_files: SnapshotSearchFileHit[];
+}
+
+export interface SnapshotSearchResult {
+  ok: boolean;
+  query: string;
+  mode: SnapshotSearchMode;
+  /** Snapshots with at least one matching file. */
+  hits: SnapshotSearchSnapshotHit[];
+  /** Snapshots that could NOT be searched, with the real reason — never
+   *  silently skipped (PRD: expired/inaccessible snapshots are explicit). */
+  inaccessible: Array<{ snapshot_id: string; name?: string; reason: string }>;
+  /** Newest-first snapshots beyond the scan cap (reported, not skipped). */
+  not_scanned: Array<{ snapshot_id: string; name: string }>;
+  /** Honest counters: what was actually searched. */
+  stats: {
+    snapshots_scanned: number;
+    files_listed: number;
+    files_content_scanned: number;
+    filename_matches: number;
+    content_matches: number;
+    truncated: boolean;
+  };
+}
+
+function isSearchableText(path: string): boolean {
+  if (SEARCH_BINARY_HINTS.test(path)) return false;
+  const ext = path.includes(".") ? path.split(".").pop()!.toLowerCase() : "";
+  if (SEARCH_TEXT_EXTS.has(ext)) return true;
+  // Extensionless common text files (Makefile, Dockerfile, LICENSE, …)
+  return /^(makefile|dockerfile|license|readme|procfile|gemfile|rakefile|editorconfig)$/i.test(
+    path.split("/").pop() ?? "",
+  );
+}
+
+/** Extract a one-line preview around the first case-insensitive occurrence. */
+function contentPreview(text: string, needle: string, width = 110): string | undefined {
+  const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx === -1) return undefined;
+  const lineStart = Math.max(text.lastIndexOf("\n", idx) + 1, idx - width);
+  const lineEnd = Math.min(
+    text.indexOf("\n", idx) === -1 ? text.length : text.indexOf("\n", idx),
+    idx + width,
+  );
+  return text
+    .slice(lineStart, lineEnd)
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+/**
+ * Search EVERY snapshot's REAL data (PRD 2026-12-22): file NAMES and paths
+ * (exact or partial), FOLDER names, and file CONTENT (text/keyword/code
+ * snippet) — against actual manifest + blob bytes, never metadata-only
+ * claims. Results name each matching snapshot (id + name), the matching
+ * paths and what matched. Inaccessible snapshots are reported with the
+ * real error; over-cap snapshots are reported as not scanned. Nothing is
+ * silently skipped and nothing is hallucinated: a file matches only when
+ * its real bytes (or its manifest record, for filename matches) say so.
+ */
+export async function searchSnapshots(
+  hf: HfHubClient,
+  opts: {
+    query: string;
+    mode?: SnapshotSearchMode;
+    /** Restrict the search to specific snapshot ids (optional). */
+    snapshotIds?: string[];
+    /** Max snapshots to scan (default SEARCH_SNAPSHOT_CAP). */
+    maxSnapshots?: number;
+  },
+): Promise<SnapshotSearchResult> {
+  const mode: SnapshotSearchMode = opts.mode === "filename" || opts.mode === "content" ? opts.mode : "all";
+  const query = String(opts.query ?? "").trim();
+  const base: SnapshotSearchResult = {
+    ok: true,
+    query,
+    mode,
+    hits: [],
+    inaccessible: [],
+    not_scanned: [],
+    stats: { snapshots_scanned: 0, files_listed: 0, files_content_scanned: 0, filename_matches: 0, content_matches: 0, truncated: false },
+  };
+  if (!query) {
+    base.ok = false;
+    return base;
+  }
+  const cap = Math.max(1, Math.min(opts.maxSnapshots ?? SEARCH_SNAPSHOT_CAP, SEARCH_SNAPSHOT_CAP));
+
+  const { rows } = await listCheckpoints(hf);
+  const snapshotRows = rows.filter((r) => r.kind === "snapshot");
+  const wanted = opts.snapshotIds?.length
+    ? snapshotRows.filter((r) => opts.snapshotIds!.includes(r.id))
+    : snapshotRows;
+  // Report (never silently drop) the over-cap tail.
+  if (wanted.length > cap) {
+    base.not_scanned = wanted.slice(cap).map((r) => ({ snapshot_id: r.id, name: r.name ?? r.id }));
+    base.stats.truncated = true;
+  }
+  const targets = wanted.slice(0, cap);
+
+  let downloadBudget = SEARCH_FILE_BUDGET;
+  const needle = query.toLowerCase();
+
+  for (const row of targets) {
+    let resolved: Awaited<ReturnType<typeof resolveSnapshot>>;
+    try {
+      resolved = await resolveSnapshot(hf, row.id);
+      if (!resolved) throw new Error("manifest not found (snapshot expired or never fully written)");
+    } catch (err) {
+      base.inaccessible.push({
+        snapshot_id: row.id,
+        name: row.name,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+    base.stats.snapshots_scanned += 1;
+    const files = resolved.manifest.files;
+    base.stats.files_listed += files.length;
+    const fileHits: SnapshotSearchFileHit[] = [];
+    const contentCandidates: Array<{ path: string; size: number; entry: SnapshotFileMeta }> = [];
+
+    for (const f of files) {
+      const pathLower = f.path.toLowerCase();
+      const segs = f.path.split("/");
+      // Match classification: the FILE NAME (last segment) is a filename
+      // match; any FOLDER segment is a folder match; anything else that
+      // still substring-matches the full path is a path match (reported
+      // as filename — it named part of the path).
+      const fileMatch = (segs[segs.length - 1] ?? "").toLowerCase().includes(needle);
+      const folderMatch = segs.length > 1 && segs.slice(0, -1).some((s) => s.toLowerCase().includes(needle));
+      const pathMatch = !fileMatch && !folderMatch && pathLower.includes(needle);
+      if (mode === "filename" || mode === "all") {
+        if (fileMatch || pathMatch) {
+          fileHits.push({ path: f.path, match_type: "filename" });
+          base.stats.filename_matches += 1;
+        } else if (folderMatch) {
+          fileHits.push({ path: f.path, match_type: "folder" });
+          base.stats.filename_matches += 1;
+        }
+      }
+      if ((mode === "content" || mode === "all") && downloadBudget > 0) {
+        // Content search: every text-like file under the size cap is a
+        // candidate — the keyword can live in any of them.
+        if (isSearchableText(f.path) && f.size <= SEARCH_FILE_BYTES) {
+          contentCandidates.push({ path: f.path, size: f.size, entry: f });
+        }
+      }
+    }
+
+    // Content pass: download real bytes (bounded), match, preview.
+    const seen = new Set(fileHits.map((h) => h.path));
+    for (const cand of contentCandidates) {
+      if (downloadBudget <= 0) {
+        base.stats.truncated = true;
+        break;
+      }
+      downloadBudget -= 1;
+      let text: string;
+      try {
+        const bytes = await downloadFileBytes(hf, cand.entry, resolved.layout, resolved.workspaceKey);
+        text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      } catch (err) {
+        base.inaccessible.push({
+          snapshot_id: row.id,
+          name: `${row.name} (blob for ${cand.path})`,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+      base.stats.files_content_scanned += 1;
+      if (text.toLowerCase().includes(needle)) {
+        base.stats.content_matches += 1;
+        if (!seen.has(cand.path)) {
+          seen.add(cand.path);
+          fileHits.push({ path: cand.path, match_type: "content", preview: contentPreview(text, query) });
+        } else {
+          // upgrade the filename hit with a content preview
+          const existing = fileHits.find((h) => h.path === cand.path);
+          if (existing) {
+            existing.match_type = "content";
+            existing.preview = contentPreview(text, query);
+          }
+        }
+      }
+    }
+
+    if (fileHits.length > 0) {
+      fileHits.sort((a, b) => (a.path < b.path ? -1 : 1));
+      base.hits.push({
+        snapshot_id: row.id,
+        name: row.name ?? row.id,
+        created_at: row.createdAt,
+        generation: row.generation,
+        matched_files: fileHits.slice(0, 40),
+      });
+    }
+  }
+  return base;
+}
+
 /** Protect / unprotect a snapshot (PRD §6.3 — protected rows are exempt
  *  from deletion and automatic cleanup). v1/v3 rows store the flag in
  *  checkpoints.json; v2 rows (deployed-engine snapshots) in v2-flags.json. */

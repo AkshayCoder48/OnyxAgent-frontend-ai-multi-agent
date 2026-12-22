@@ -13,6 +13,7 @@ import {
   retrieveWorkspaceSnapshot,
   listCheckpoints,
   deriveSnapshotName,
+  searchSnapshots,
   deleteSnapshot,
   protectSnapshot,
   getSnapshotFileTree,
@@ -864,6 +865,128 @@ describe("snapshot naming — every snapshot has a meaningful name", () => {
     const { rows: rows2 } = await listCheckpoints(asHf(hf));
     const legacy = rows2.find((r) => r.id === legacyRow.id);
     expect(legacy?.name).toMatch(/^Imported snapshot /);
+  });
+});
+
+// ── SNAPSHOT SEARCH (PRD 2026-12-22 "Search Snapshots subtool") ────────────
+describe("searchSnapshots — real-data search across every snapshot", () => {
+  async function seedSearch(): Promise<FakeHfHub> {
+    const hf = new FakeHfHub();
+    let e2b = makeE2B({
+      "src/auth/parser.py": "def normalize_token(t):\n    return t.strip()\n",
+      "src/auth/routes.py": "from .parser import normalize_token\n",
+      "notes.md": "meeting notes: the deploy pipeline is green\n",
+      "logo.png": "PNGDATA",
+    });
+    await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient,
+      hf: asHf(hf),
+      source: "ai_tool",
+      reason: "auth module build",
+    });
+    e2b = makeE2B({
+      "src/auth/parser.py": "def normalize_token(t):\n    return t.strip().lower()\n",
+      "src/v2/dashboard.ts": "export const build = () => 42;\n",
+      "notes.md": "meeting notes: the deploy pipeline is green\n",
+    });
+    await pushWorkspaceSnapshot({
+      e2b: e2b as unknown as WorkspaceFsClient,
+      hf: asHf(hf),
+      source: "auto",
+    });
+    return hf;
+  }
+
+  it("finds files by exact and partial FILENAME across snapshots", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "parser.py", mode: "filename" });
+    expect(res.ok).toBe(true);
+    expect(res.hits.length).toBe(2); // present in BOTH snapshots
+    for (const hit of res.hits) {
+      expect(hit.matched_files.some((f) => f.path === "src/auth/parser.py" && f.match_type === "filename")).toBe(true);
+    }
+  });
+
+  it("finds files by FOLDER name (exact or partial)", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "auth", mode: "filename" });
+    expect(res.ok).toBe(true);
+    expect(res.hits.length).toBe(2);
+    for (const hit of res.hits) {
+      expect(hit.matched_files.every((f) => f.match_type === "filename" || f.match_type === "folder")).toBe(true);
+    }
+    // routes.py lives only in the FIRST snapshot ("auth module build").
+    const first = res.hits.find((h) => h.name === "auth module build")!;
+    expect(first.matched_files.some((f) => f.path === "src/auth/routes.py" && f.match_type === "folder")).toBe(true);
+  });
+
+  it("finds files by CONTENT (keyword / code snippet) with a preview, on real bytes", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "def normalize_token", mode: "content" });
+    expect(res.ok).toBe(true);
+    expect(res.hits.length).toBe(2);
+    expect(res.stats.content_matches).toBeGreaterThanOrEqual(2);
+    expect(res.stats.files_content_scanned).toBeGreaterThan(0);
+    for (const hit of res.hits) {
+      const f = hit.matched_files.find((m) => m.path === "src/auth/parser.py");
+      expect(f).toBeDefined();
+      expect(f?.match_type).toBe("content");
+      expect(f?.preview).toContain("def normalize_token");
+    }
+    // The name rides along — matches are attributable to a NAMED snapshot.
+    expect(res.hits.some((h) => h.name === "auth module build")).toBe(true);
+  });
+
+  it("filename-mode never downloads bytes; content-mode never matches on filename alone", async () => {
+    const hf = await seedSearch();
+    const byName = await searchSnapshots(asHf(hf), { query: "parser.py", mode: "filename" });
+    expect(byName.stats.files_content_scanned).toBe(0);
+    // content mode: query that is a filename but NOT in any file's text
+    const contentOnly = await searchSnapshots(asHf(hf), { query: "parser.py", mode: "content" });
+    expect(contentOnly.hits.length).toBe(0); // no file CONTAINS 'parser.py'
+  });
+
+  it("no matches is an honest empty result, not an error", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "definitely_not_anywhere_xyz" });
+    expect(res.ok).toBe(true);
+    expect(res.hits).toEqual([]);
+    expect(res.inaccessible).toEqual([]);
+    expect(res.stats.snapshots_scanned).toBe(2);
+  });
+
+  it("binary files are never content-searched (filename matches still work)", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "logo.png" });
+    expect(res.hits.length).toBe(1);
+    const hit = res.hits[0]!;
+    expect(hit.matched_files.some((f) => f.path === "logo.png" && f.match_type === "filename")).toBe(true);
+  });
+
+  it("an inaccessible snapshot is REPORTED, never silently skipped", async () => {
+    const hf = await seedSearch();
+    // Corrupt the FIRST snapshot's manifest (the blob dir name is its id).
+    const cp = "checkpoints.json";
+    const existing = JSON.parse(Buffer.from(hf.files.get(cp)!, "base64").toString("utf-8"));
+    existing.items.push({
+      id: "snap_g9_deadbeef00", kind: "snapshot", createdAt: "2026-12-20T00:00:00.000Z",
+      generation: 9, totalFiles: 1, totalBytes: 10, source: "ai_tool", name: "corrupt snapshot",
+    });
+    hf.files.set(cp, Buffer.from(JSON.stringify(existing), "utf-8").toString("base64"));
+    const res = await searchSnapshots(asHf(hf), { query: "parser.py" });
+    expect(res.inaccessible.length).toBe(1);
+    expect(res.inaccessible[0]!.snapshot_id).toBe("snap_g9_deadbeef00");
+    expect(res.inaccessible[0]!.reason).toBeTruthy();
+    // The healthy snapshots still matched.
+    expect(res.hits.length).toBe(2);
+  });
+
+  it("over-cap snapshots are reported as not_scanned, never silently dropped", async () => {
+    const hf = await seedSearch();
+    const res = await searchSnapshots(asHf(hf), { query: "parser.py", mode: "filename", maxSnapshots: 1 });
+    expect(res.stats.truncated).toBe(true);
+    expect(res.not_scanned.length).toBe(1);
+    expect(res.stats.snapshots_scanned).toBe(1);
   });
 });
 
