@@ -241,8 +241,16 @@ export function useConversations() {
           if (controller.signal.aborted || selectRequestIdRef.current !== myRequestId) {
             return;
           }
-          if (!exists) {
-            // Not accessible (deleted, no permission) — clear the stale id.
+          // HIDDEN-CHAT LEAK FIX (user report 2026-12-22: "hidden chats are
+          // still in /chats route"): `exists` alone happily verified a HIDDEN
+          // conversation — /chat?id=<hidden-id> hydrated it like a normal
+          // chat. The ?id= path is exclusive to the /chat route, so a hidden
+          // id must select nothing here. The /hiddens/<chatId> route never
+          // passes verifyInList, so hidden chats still open at their own URL.
+          const targetIsHidden = Boolean(targetRow?.is_hidden);
+          if (!exists || targetIsHidden) {
+            // Not accessible (deleted, no permission) or hidden — clear the
+            // stale id.
             useConversationStore.getState().setTemporaryMode(false);
             useConversationStore.getState().selectConversation(null, { loading: false });
             setUrlParam("id", null);

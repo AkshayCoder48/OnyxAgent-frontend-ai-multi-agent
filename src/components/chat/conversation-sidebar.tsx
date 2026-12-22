@@ -636,8 +636,9 @@ const ConversationList = memo(function ConversationList({
 
       <div className="px-3 pb-2">
         {/* HIDDEN CHATS live at the /hiddens route now (user directive
-            2026-12-17) — no eye button here, no row-menu option: hiding is
-            the /hide slash command, viewing is the route. */}
+            2026-12-17, updated 2026-12-22) — no eye button here, no row-menu
+            option: hiding is the picker on the /hiddens page, viewing is the
+            route. */}
         <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
           <ViewTab
             label="Active"

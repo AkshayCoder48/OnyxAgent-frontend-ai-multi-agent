@@ -6,10 +6,10 @@
  *
  * Lists every hidden conversation: search (private keyboard mode), open
  * (→ /hiddens/<chatId>), unhide (back to the regular list), delete.
- * Hiding is possible via the /hide slash command in the composer AND —
- * added 2026-12-20 (user directive: "in /hiddens add option to add a chat
- * into hiddens") — via the "Hide a chat" picker right here, which moves any
- * regular conversation into this list without leaving the page.
+ * Hiding is possible via the "Hide a chat" picker right here (user
+ * directive 2026-12-20: "in /hiddens add option to add a chat into
+ * hiddens") — the /hide slash command was removed 2026-12-22 by user
+ * directive, so the picker is the one deliberate hiding entry point.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -121,8 +121,8 @@ export default function HiddenChatsPage() {
           <div className="min-w-0 flex-1">
             <h1 className="font-display truncate text-lg font-semibold tracking-tight">Hidden Chats</h1>
             <p className="text-muted-foreground truncate text-xs">
-              Hidden from your regular chat list and search · still saved locally. To hide a chat, use{" "}
-              <span className="text-foreground/80 font-mono">/hide</span> or the picker below.
+              Hidden from your regular chat list and search · still saved locally. To hide a chat, use the{" "}
+              <span className="text-foreground/80 font-medium">Hide a chat</span> picker below.
             </p>
           </div>
           <Button
@@ -181,7 +181,7 @@ export default function HiddenChatsPage() {
             <p className="text-muted-foreground mt-1 max-w-xs text-xs">
               {query.trim()
                 ? "Try a different title search."
-                : "Hide a chat with the picker above or by typing /hide in it — it stays saved, just out of the regular list and search."}
+                : "Hide a chat with the picker above — it stays saved, just out of the regular list and search."}
             </p>
             {!query.trim() ? (
               <Button
@@ -265,9 +265,11 @@ export default function HiddenChatsPage() {
       </main>
 
       {/* HIDE-A-CHAT PICKER (user directive 2026-12-20: "in /hiddens add
-          option to add a chat into hiddens"): lists the REGULAR
-          conversations; picking one moves it here. Same hideConversation
-          path as /hide — preserves messages, attachments and ids. */}
+          option to add a chat into hiddens"; the /hide command was removed
+          2026-12-22, so this picker is the ONE hiding entry point): lists
+          the REGULAR conversations; picking one moves it here. Same
+          hideConversation path the row action used — preserves messages,
+          attachments and ids. */}
       <Dialog open={hidePickerOpen} onOpenChange={setHidePickerOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>

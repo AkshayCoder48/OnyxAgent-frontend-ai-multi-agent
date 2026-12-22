@@ -949,22 +949,9 @@ export const ChatContainer = memo(function ChatContainer(
     generateImage: (prompt: string) => {
       void sendMessage(`/image ${prompt}`);
     },
-    // `/hide` (user directive 2026-12-17): hiding is a deliberate typed
-    // action — the row-menu option is gone. Hides the CURRENT conversation
-    // and moves the URL to its hidden home (/hiddens/<chatId>) so the
-    // address reflects the privacy state.
-    hideChat: async () => {
-      const convId = currentConversationId;
-      if (!convId) return;
-      try {
-        const { conversationService } = await import("@/lib/services");
-        await conversationService.hide(convId, true);
-        window.dispatchEvent(new Event("onyx:conversations-changed"));
-        router.push(`/${locale}/hiddens/${convId}`);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to hide the chat");
-      }
-    },
+    // `/hide` REMOVED (user directive 2026-12-22): hiding a chat now lives
+    // ONLY in the hiddens page picker. The /unhide command stays because it
+    // must work inside /hiddens/<chatId>.
     // `/unhide` — only meaningful inside a hidden chat (/hiddens/<chatId>):
     // returns it to the regular list and moves back to the chat page.
     unhideChat: async () => {

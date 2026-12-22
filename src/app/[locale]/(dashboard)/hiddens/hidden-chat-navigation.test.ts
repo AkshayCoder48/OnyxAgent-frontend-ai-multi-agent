@@ -21,6 +21,7 @@ const read = (rel: string) =>
 
 const PAGE = "src/app/[locale]/(dashboard)/hiddens/[chatId]/page.tsx";
 const HOOK = "src/hooks/use-conversations.ts";
+const WORKSPACE = "src/components/chat/chat-workspace.tsx";
 
 describe("hidden chat opens through the guarded loader (Part 9)", () => {
   it("the /hiddens/[chatId] page uses useConversations' loader — not the raw store action", () => {
@@ -53,5 +54,28 @@ describe("hidden chat opens through the guarded loader (Part 9)", () => {
   it("unknown hidden ids still fall back to the /hiddens list", () => {
     const src = read(PAGE);
     expect(src).toMatch(/router\.replace\(`\/\$\{locale}\/hiddens`\)/);
+  });
+
+  // ── HIDDEN-CHAT LEAK FIX (user report 2026-12-22: "hidden chats are
+  // still in /chats route") ────────────────────────────────────────────
+  it("a hidden current selection never renders on the /chat route (route guard resets to a new chat)", () => {
+    const src = read(WORKSPACE);
+    // The guard exists, fires ONLY on /chat (never on /hiddens), and uses
+    // the canonical new-chat reset — not a redirect back into the hidden
+    // chat (which would trap the user who deliberately left it).
+    expect(src).toMatch(/HIDDEN-ROUTE GUARD/);
+    expect(src).toContain('onHiddenRoute = /\\/hiddens(\\/|$)/.test(path)');
+    expect(src).toContain('onChatRoute = /\\/chat\\/?$/.test(path)');
+    expect(src).toContain("if (onChatRoute && !onHiddenRoute) {");
+    expect(src).toContain("startNewChatSession();");
+  });
+
+  it("?id= auto-hydration refuses hidden conversations (verifyInList checks visibility)", () => {
+    const src = read(HOOK);
+    // The ?id= path is exclusive to /chat — a hidden id must select
+    // nothing there. Hidden chats still open via /hiddens/<chatId> (that
+    // route never passes verifyInList).
+    expect(src).toMatch(/targetIsHidden = Boolean\(targetRow\?\.is_hidden\)/);
+    expect(src).toMatch(/if \(!exists \|\| targetIsHidden\) \{/);
   });
 });

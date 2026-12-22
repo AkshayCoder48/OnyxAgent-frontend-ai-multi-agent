@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { usePathname } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { CHAT_IMPORT_ACCEPT, importChatFileToDb } from "@/lib/import/chat-import";
@@ -21,6 +22,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useChatSidebarStore, useConversationStore, useAuthStore, useChatStore } from "@/stores";
 import { useConversations } from "@/hooks";
+import { startNewChatSession } from "@/lib/chat/new-chat";
 import { useSettings } from "@/hooks/use-data";
 import { useLogStore } from "@/stores/log-store";
 // OnyxCode docked panels (audit fix 2026-12-20): the Database / Preview
@@ -180,7 +182,8 @@ export function ChatWorkspace() {
     startNewChat,
     // hideConversation / unhideConversation: NOT destructured here anymore —
     // the header menu's direct Hide/Unhide option was removed (user round
-    // 12); hiding happens via /hide and management via the Hidden page.
+    // 12); hiding happens via the picker on the /hiddens page and management
+    // lives there too (/hide command removed 2026-12-22).
     discardTemporaryConversation,
   } = useConversations();
   const projectActive = useProjectActivity(activeProject?.id ?? null);
@@ -191,6 +194,26 @@ export function ChatWorkspace() {
   const currentHiddenConversation = currentConversationId
     ? hiddenConversations.find((c) => c.id === currentConversationId) ?? null
     : null;
+
+  // HIDDEN-ROUTE GUARD (user report 2026-12-22: "the chat I've hidden is
+  // still in /chats route, not hiddens"): opening a hidden chat at
+  // /hiddens/<chatId> selects it in the SHARED conversation store; simply
+  // navigating back to /chat then rendered that hidden chat like a normal
+  // one. Hidden chats live ONLY under /hiddens — when the route is /chat
+  // but the current selection is hidden, fall back to the canonical
+  // new-chat reset (same as ⌘N: clear thread, select nothing, strip ?id=)
+  // instead of redirecting, so "Back to chats" never bounces the user
+  // straight back into the hidden chat they were reading.
+  const routeGuardPathname = usePathname();
+  useEffect(() => {
+    if (!currentHiddenConversation) return;
+    const path = routeGuardPathname ?? "";
+    const onHiddenRoute = /\/hiddens(\/|$)/.test(path);
+    const onChatRoute = /\/chat\/?$/.test(path);
+    if (onChatRoute && !onHiddenRoute) {
+      startNewChatSession();
+    }
+  }, [currentHiddenConversation, routeGuardPathname]);
   const conversationTitle = isTemporaryMode
     ? "Temporary Chat"
     : (currentConversation?.title ??
@@ -593,10 +616,10 @@ export function ChatWorkspace() {
                   </DropdownMenuItem>
                 )}
                 {/* HIDE/UNHIDE CHAT — NO direct menu option (user round 12:
-                    "Don't give direct option to hide chat"). Hiding stays a
-                    DELIBERATE typed action: the /hide slash command in the
-                    composer, and hidden chats remain managed on the Hidden
-                    page (/hiddens) with its Unhide control. */}
+                    "Don't give direct option to hide chat"). Hiding is a
+                    deliberate action on the Hidden page's picker (/hiddens),
+                    and hidden chats remain managed there with its Unhide
+                    control and the /unhide command inside a hidden chat. */}
                 {/* Close / discard Temporary Chat from the header menu. */}
                 {isTemporaryMode && (
                   <DropdownMenuItem

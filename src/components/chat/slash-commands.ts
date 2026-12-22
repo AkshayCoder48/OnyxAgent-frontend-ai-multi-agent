@@ -49,13 +49,10 @@ export interface SlashCommandContext {
    *  to the Pollinations image endpoint — NO text-model round-trip, no agent
    *  runtime. Wired from <ChatContainer> to use-chat's /image intercept. */
   generateImage?: (prompt: string) => void;
-  /** HIDE PRIVACY (`/hide`, user directive 2026-12-17: hiding a chat is a
-   *  deliberate, typed action — the row-menu "Hide Chat" option was removed).
-   *  Hides the CURRENT conversation out of the regular chat list and search;
-   *  it stays saved and reachable at /hiddens/<chatId>. */
-  hideChat?: () => void;
   /** `/unhide` — returns the CURRENT hidden chat (opened at /hiddens/<id>)
-   *  to the regular chat list. */
+   *  to the regular chat list. (`/hide` was removed by user directive
+   *  2026-12-22 — hiding now lives ONLY in the hiddens page picker; unhiding
+   *  stays a typed command because it must work INSIDE /hiddens/<chatId>.) */
   unhideChat?: () => void;
 }
 
@@ -96,13 +93,6 @@ export const BUILTIN_COMMANDS: SlashCommand[] = [
     name: "settings",
     description: "Open chat settings (model, temperature, thinking).",
     action: { kind: "client", run: (ctx) => ctx.openSettings() },
-    source: "builtin",
-  },
-  {
-    name: "hide",
-    description:
-      "Hide THIS chat from the regular list and search (stays saved — reopen it at /hiddens). The only way to hide a chat.",
-    action: { kind: "client", run: (ctx) => ctx.hideChat?.() },
     source: "builtin",
   },
   {
