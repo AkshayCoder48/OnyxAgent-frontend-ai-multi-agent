@@ -3963,7 +3963,7 @@ def _looks_like_action_narration(text):
         return False  # the body reports completed work — not narration
     tail = t[-260:]
     if _re.search(
-        r"(?:i(?:'ll| will) (?:now )?(?:continue|proceed|do|run|check|verify|search|open|read|write|create|edit|fetch|install|build|inspect|test|execute|call|use|start|begin|retry|launch)|let me (?:now )?(?:check|run|search|open|read|write|create|edit|try|inspect|test|execute|call|use|start|verify)|next step[:\s]|one moment\b)",
+        r"(?:i(?:'ll| will) (?:now )?(?:continue|proceed|do|run|check|verify|search|open|read|write|create|edit|fetch|install|build|inspect|test|execute|call|use|start|begin|retry|launch|type|ask|send|fill|enter|click|submit|press|scroll|interact|input|select|apply|generate)|let me (?:now )?(?:check|run|search|open|read|write|create|edit|try|inspect|test|execute|call|use|start|verify|type|ask|send|fill|enter|click|submit|press|scroll|interact|input|select|apply|attempt|generate)|next step[:\s]|one moment\b)",
         tail,
         _re.IGNORECASE,
     ):
