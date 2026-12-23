@@ -72,6 +72,7 @@
 
 import { gzipSync, zipSync } from "fflate";
 import { isExcludedPath, exclusionReason } from "@/lib/onyxbase/ignore";
+import { classifyWorkspaceState } from "./local-state";
 import type { HfHubClient } from "./hub-client";
 
 // ── Types ────────────────────────────────────────────────────────────────
@@ -1104,6 +1105,10 @@ export interface PushSnapshotOptions {
   sessionId?: string;
   /** User/AI-stated reason for an explicit checkpoint (shown in metadata). */
   reason?: string;
+  /** INTERNAL — the sandbox-reset auto-recovery (below) already re-ran this
+   *  push once; a second mass-delete trip falls through to the honest
+   *  error instead of recursing. Never set by callers. */
+  _resetRecoveryAttempted?: boolean;
   /** Structured change report for an INTENTIONAL agent push (PRD §3.2).
  *  Sanitized upstream via sanitizeChangeReport; only attached to
  *  source:"ai_tool" pushes. */
@@ -1224,7 +1229,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     return fail(
       "error",
       "SERIALIZATION_FAILED",
-      `Workspace is ${(totalBytes / 1048576).toFixed(1)} MB — above the 200 MB snapshot ceiling.`,
+      `Workspace is ${(totalBytes / 1048576).toFixed(1)} MB — above the 200 MB snapshot ceiling. Your files are SAFE in the sandbox — nothing was lost and the task can continue. To checkpoint: delete or slim heavy artifacts you no longer need (large binaries, build outputs, model files), then re-run push_workspace; auto-save also retries automatically on later runs.`,
     );
   }
 
@@ -1372,6 +1377,48 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     deletedPaths.length >= MASS_DELETE_MIN &&
     deletedPaths.length > parentManifest.files.length * MASS_DELETE_SHARE
   ) {
+    // SANDBOX-RESET AUTO-RECOVERY (2026-12-23, "AI can't survive sandbox
+    // resets"): a mid-run E2B reclaim replaces the sandbox with a FRESH,
+    // EMPTY one — the next push then looks like it deletes everything
+    // ("652 of 656 previously-synced files") and the guard used to just
+    // refuse, stranding the run. When the LOCAL workspace classifies as
+    // empty/default (bootstrap-only — i.e. a reset, NOT real edits),
+    // restore the active snapshot back into the sandbox and re-run the
+    // push ONCE; the re-diff then sees the files again and commits
+    // normally. Real mass-deletes (a workspace that still has work)
+    // still hit the honest refusal below.
+    if (!opts._resetRecoveryAttempted) {
+      const localState = classifyWorkspaceState(files.map((f) => f.path));
+      if (localState === "empty" || localState === "default") {
+        stage("checking", "Sandbox appears freshly reset — restoring the last workspace snapshot before diffing…");
+        try {
+          const restore = await retrieveWorkspaceSnapshot({
+            e2b,
+            hf,
+            onStage,
+            signal,
+            ...(pointer ? { snapshotId: pointer.snapshotId } : {}),
+          });
+          if (restore.ok) {
+            stage("checking", `Restored ${restore.filesDownloaded + restore.filesReused} files — re-running the push diff.`);
+            return pushWorkspaceSnapshot({
+              ...opts,
+              _resetRecoveryAttempted: true,
+              deadlineMs: opts.deadlineMs,
+            });
+          }
+          base.errors.push({
+            code: "RESET_RECOVERY_FAILED",
+            message: `Auto-restore after a sandbox reset failed: ${restore.errors[0]?.message ?? "unknown error"}`,
+          });
+        } catch (e) {
+          base.errors.push({
+            code: "RESET_RECOVERY_FAILED",
+            message: `Auto-restore after a sandbox reset threw: ${e instanceof Error ? e.message : String(e)}`,
+          });
+        }
+      }
+    }
     return fail(
       "partial",
       "MASS_DELETE_BLOCKED",

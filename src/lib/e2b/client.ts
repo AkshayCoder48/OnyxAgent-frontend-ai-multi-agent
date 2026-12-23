@@ -469,6 +469,24 @@ export class E2BClient {
             window.localStorage.setItem(this.sandboxIdKey(), sid);
           }
         }
+        // MID-RUN SANDBOX-RESET RECOVERY (2026-12-23): the replacement
+        // sandbox is FRESH AND EMPTY — every workspace file the agent had
+        // created is gone from its point of view. Fire the workspace
+        // restore (latest HF snapshot) best-effort so the run continues
+        // on a rehydrated workspace instead of a wiped one. Dynamic
+        // import: the recovery module imports this client (cycle-safe).
+        void import("@/lib/hf/midrun-recovery")
+          .then(({ maybeRestoreAfterSandboxReset }) =>
+            maybeRestoreAfterSandboxReset({
+              apiKey: this.apiKey,
+              conversationId: this.conversationId,
+              mode: this.mode,
+              reason: "dead-sandbox retry",
+            }),
+          )
+          .catch(() => {
+            /* best-effort — the tool call proceeds regardless */
+          });
       }
     }
 
