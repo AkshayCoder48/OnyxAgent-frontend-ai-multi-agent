@@ -167,10 +167,17 @@ export function SheetContent({ children, className, side = "left" }: SheetConten
   return (
     <div
       className={cn(
-        "bg-background fixed inset-y-0 z-50 flex w-72 flex-col shadow-lg transform-gpu will-change-transform [contain:layout_paint_style]",
+        "bg-background/85 fixed inset-y-0 z-50 flex w-72 flex-col shadow-lg transform-gpu will-change-transform [contain:layout_paint_style]",
+        // PRESS-GLASS drawers: the open ride is the app's drawer easing
+        // (0.32, 0.72, 0, 1) with a scale+deblur settle onto a translucent
+        // blurred glass surface (press-glass.css); the exit keeps the
+        // plain tw-animate slide (fast, no settle needed on the way out).
+        // The side anchor (left-0 / right-0) MUST stay on BOTH branches —
+        // the open branch once dropped it and the drawer lost its fixed
+        // anchor (the half-size / wrong-side / close-flash bug, 2026-12-23).
         closing
           ? `animate-out duration-[var(--dur-sidebar)] ${side === "left" ? "slide-out-to-left left-0" : "slide-out-to-right right-0"}`
-          : `animate-in duration-[var(--dur-sidebar)] ${side === "left" ? "slide-in-from-left left-0" : "slide-in-from-right right-0"}`,
+          : `sheet-glass sheet-glass-in-${side === "left" ? "left" : "right"} ${side === "left" ? "left-0" : "right-0"}`,
         className,
       )}
     >

@@ -706,7 +706,7 @@ const ConversationList = memo(function ConversationList({
             )}
           </div>
         ) : (
-          <div>
+          <div className="sheet-stagger">
             {GROUP_ORDER.map((label) => {
               const rows = groups.get(label);
               if (!rows || rows.length === 0) return null;

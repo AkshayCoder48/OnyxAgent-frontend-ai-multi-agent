@@ -158,8 +158,8 @@ function slimMemory(raw: Record<string, unknown>): { name: string; created_at?: 
 
 registerTool(
   "analyze_workspace",
-  `Scan the workspace before starting any task — a COMPACT overview (PRD §3): structure, key project files, technologies, execution environment, subagents, memories, and pointers. The output ALWAYS begins with two mandatory notes about skill discovery ("list_skill") and reading only ".md" skill documentation.
-This tool does NOT list skills directly — use the "list_skill" tool for that. Marketplace details live in manage_skill / manage_mcp.
+  `THE workspace-wide analysis tool — build a real understanding of the project AS A WHOLE: structure and architecture, important files and directories, technologies and dependencies, relationships between components, and potential issues or inconsistencies. Use it whenever the task needs WORKSPACE-LEVEL understanding: "understand this project", "analyse the architecture", "what does this codebase do", or BEFORE planning any non-trivial work. Returns a compact picture: file tree + key project files (README, package.json, configs), detected technologies, tool/skill/MCP pointers, env vars, subagents, and memories — always led by two mandatory notes (skill discovery via the "list_skill" tool; read only ".md" skill docs).
+ROUTING — do NOT substitute: one SPECIFIC folder → files (action "list_folder"); one SPECIFIC file → files (action "read_file"); exact filename/content lookup → files (action "search_documents"). A folder listing — especially list_folder "." — is NEVER a workspace analysis: call THIS tool for workspace-level understanding.
 CRITICAL: Call this BEFORE modifying files or spawning subagents. Use the output to: detect project type and languages, pick specialist roles, decide disposable vs persistent agents, avoid duplicating subagents, and match observed coding style.`,
   {
     type: "object",

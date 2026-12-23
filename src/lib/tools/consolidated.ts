@@ -35,7 +35,7 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
   files: {
     category: "files",
     description: `Read and manage files in the user's workspace (E2B sandbox /home/user) plus the uploads registry. ONE tool, ONE \`action\` parameter — the action is the exact operation; pass only the fields that action needs:
-- "list_folder" (path?) — what's in a directory (default: workspace root).
+- "list_folder" (path) — inspect ONE SPECIFIC folder's contents (names, types, sizes). NOT a workspace-wide analysis — for project structure, architecture or dependencies call the analyze_workspace tool (direct, no umbrella).
 - "read_file" (path) — full contents of a UTF-8 text file.
 - "read_file_section" (path, start, end) — a 0-based line range (verify chunks, resume writes).
 - "create_file" (path, content, overwrite?) — create; refuses to overwrite unless overwrite:true.
@@ -125,7 +125,7 @@ Shorthand: \`save\`, \`search\`, \`list\`, \`delete\`, \`update\`, or \`pin\` ma
   workspace: {
     category: "system",
     description: `Workspace-level operations. ONE tool, ONE \`action\` parameter:
-- "analyze_workspace" () — full workspace scan (files, skills, MCPs, env vars, subagents, memories). Run it FIRST on a new task.
+- "analyze_workspace" — legacy alias for the DIRECT analyze_workspace tool (which the model sees as its own definition — prefer calling it directly). Workspace-wide analysis: structure, architecture, dependencies.
 - "security_audit" () — scan the workspace for vulnerabilities and risky patterns.
 - "manage_env_var" (action: "list"|"get"|"add"|"set"|"edit"|"delete", …) — sandbox env vars; list shows names only.`,
   },
@@ -142,6 +142,16 @@ Shorthand: \`save\`, \`search\`, \`list\`, \`delete\`, \`update\`, or \`pin\` ma
 // ---------------------------------------------------------------------------
 
 const MEMORY_SHORTHAND_VERBS = new Set(["save", "search", "list", "delete", "update", "pin"]);
+
+// DIRECT KEEPER ACTIONS (workspace-analysis PRD §2.1, 2026-12-23): granular
+// tools that stay MODEL-VISIBLE instead of umbrella-hidden. The agent kept
+// substituting files/list_folder "." for workspace analysis because
+// analyze_workspace was buried as one of 16 workspace-umbrella actions —
+// undiscoverable behind a generic "Workspace-level operations" description.
+// The umbrella still dispatches the action (legacy calls keep working),
+// but the direct tool with its full description is what the model sees.
+// (Same precedent as run_python / run_terminal — Agent-Honesty PRD §8.)
+const DIRECT_KEEPER_ACTIONS = new Set(["analyze_workspace"]);
 
 for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
   const spec = SPECS[umbrella];
@@ -256,6 +266,11 @@ for (const [umbrella, actions] of Object.entries(UMBRELLA_TOOLS)) {
   );
 
   // Hide the granular tools this umbrella absorbed (by name — covers
-  // late-registering tools too, e.g. the per-turn MCP meta-tools).
-  for (const granular of actions) hideTool(granular);
+  // late-registering tools too, e.g. the per-turn MCP meta-tools) — EXCEPT
+  // the direct keeper actions, which stay model-visible (see the comment
+  // at DIRECT_KEEPER_ACTIONS above: hiding analyze_workspace is what broke
+  // workspace-level tool selection in the first place).
+  for (const granular of actions) {
+    if (!DIRECT_KEEPER_ACTIONS.has(granular)) hideTool(granular);
+  }
 }

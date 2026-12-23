@@ -90,6 +90,11 @@ export const DISCOVERY_TOOLS: ReadonlySet<string> = new Set([
   // (both surfaces): it is HOW the agent discovers connected capabilities.
   "integrations", // MCP servers + Composio (250+ platforms)
   "manage_skill", // list/read installed + library skills
+  // Progressive skill retrieval over the unified registry (master + user +
+  // imported REA skills): classify → ranked candidates → load selected →
+  // record executed. Ships every turn so the agent can DISCOVER from
+  // 500+ skills without any of them riding the prompt (PRD §8.4).
+  "skill_intelligence",
   "manage_mcp", // MCP server configuration (list/market)
 ]);
 
@@ -113,8 +118,12 @@ export const ESSENTIAL_TOOLS: ReadonlySet<string> = new Set([
   // Knowledge
   // Media (umbrella: media_generation / create_chart / preview_image)
   "media",
-  // Workspace ops (umbrella: analyze_workspace / security_audit / manage_env_var)
-  // — analyze_workspace is the "run FIRST on every task" meta-tool.
+  // Workspace ops (umbrella: security_audit / manage_env_var / snapshots)
+  // AND the DIRECT workspace-analysis tool (workspace-analysis PRD §2.1,
+  // 2026-12-23): analyze_workspace ships on EVERY turn, both surfaces — the
+  // model previously couldn't see it at all (umbrella-hidden) and silently
+  // substituted files/list_folder "." for workspace understanding.
+  "analyze_workspace",
   "workspace",
   // Capability discovery (always on — see DISCOVERY_TOOLS)
   ...DISCOVERY_TOOLS,
@@ -129,6 +138,12 @@ export const CORE_EXTRA_TOOLS: ReadonlySet<string> = new Set([
   "custom_tools", // custom-tool authoring
   "workflow", // multi-step pipelines
   "cloud_toolbox", // environment check / tool installs / browser engine / tunnels
+  // Autonomous-development loop (PRD rounds): plan the work → route the
+  // tools → verify the claims with evidence. Small models reach them via
+  // intent rules below.
+  "plan_task", // task classification + project inspection + deployment states
+  "route_tool", // universal capability router with fallbacks
+  "verify_evidence", // evidence-based completion reporting
 ]);
 
 /** The full CORE surface (ESSENTIAL + extras). (Exported for tests +
@@ -155,6 +170,13 @@ const INTENT_RULES: ReadonlyArray<{ re: RegExp; tools: readonly string[] }> = [
     // MCP configuration.
     re: /\bmcp\b|model context protocol|tool server/i,
     tools: ["manage_mcp", "integrations"],
+  },
+  {
+    // Workspace-wide understanding → the dedicated analysis tool
+    // (workspace-analysis PRD §2.3: the model used to reach for a flat
+    // root listing instead of the real workspace analysis).
+    re: /\b(?:understand|analy[sz]e|analy[sz]ing|review|examine|study)\b[^.]{0,30}\b(?:workspace|project|codebase|repo(?:sitory)?)\b|\b(?:project|codebase|workspace|repo)\s+(?:structure|architecture|overview)\b|\bwhat (?:does|is) (?:this|the) (?:project|workspace|repo|codebase) (?:do|about)\b|\b(?:overview|picture) of (?:the|this) (?:project|workspace|repo|codebase)\b/i,
+    tools: ["analyze_workspace", "workspace"],
   },
   {
     // Environment variables / secrets.
@@ -225,6 +247,36 @@ const INTENT_RULES: ReadonlyArray<{ re: RegExp; tools: readonly string[] }> = [
     // Scheduled tasks (sandbox cron).
     re: /\bschedul(e|ed|ing)\b|\bcron\b|recurring|run (it |this )?(later|tonight|overnight|every)|(nightly|hourly|daily|weekly|monthly)\b|every (day|hour|minute|week|morning|evening|night)|at midnight|in the (morning|evening)|background job/i,
     tools: ["schedule"],
+  },
+  {
+    // Visual intelligence (PRD §2) — screenshot/design work.
+    re: /screenshot|mockup|design reference|recreate (the |this )?(page|site|website|ui)|clone (the |this )?(site|website|page)|visual (hierarchy|diff|comparison|regression)|landing page|dashboard ui/i,
+    tools: ["visual_intelligence"],
+  },
+  {
+    // JavaScript bundle inspection (PRD bundle intelligence).
+    re: /bundle|webpack|vite|sourcemap|source map|minified|obfuscat|decompil|reverse[- ]engineer/i,
+    tools: ["analyze_js_bundle", "skill_intelligence"],
+  },
+  {
+    // Workspace snapshots / time machine (PRD §5).
+    re: /snapshot|time machine|restore (the )?(workspace|file|version)|rollback|roll back|previous version|recover (a |the )?(deleted )?file|checkpoint/i,
+    tools: ["workspace_time_machine"],
+  },
+  {
+    // Autonomous QA (PRD §4).
+    re: /\btests?\b|\bqa\b|regression|e2e|end[- ]to[- ]end|bug|broken|failing|unit test|integration test|accessib|responsive/i,
+    tools: ["autonomous_qa"],
+  },
+  {
+    // Browser diagnostics / performance / network (PRD §7).
+    re: /console error|page error|network (request|failure|error)|har\b|performance (report|of the page)|load time|cls\b|layout shift|debug (the )?report/i,
+    tools: ["browser_intelligence"],
+  },
+  {
+    // Planning large work (PRD §6.1) on small models.
+    re: /plan (this |the )?(task|work)|break (this |it )?down|step[- ]by[- ]step|full[- ]stack|complete (app|application|website|feature)/i,
+    tools: ["plan_task"],
   },
 ];
 

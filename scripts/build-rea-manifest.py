@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Build the Onyx REA skill manifest seed from an actual REA_Skill clone.
+
+Walks every SKILL.md under skills/, parses front-matter (name, description),
+records category + repo path + git blob SHA, and indexes the prompt vault
+(docs/assets/prompts-data.js). Emits:
+
+  src/lib/skills/rea-manifest-data.ts   (skill seed records)
+  src/lib/skills/rea-prompts-data.ts    (prompt vault index)
+
+The seed is a starting snapshot; runtime synchronization (rea-sync.ts)
+updates it against the upstream GitHub API so discovery never goes stale.
+
+Usage: python3 scripts/build-rea-manifest.py [path-to-REA_Skill-clone]
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+CLONE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "REA_Skill")
+OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "lib", "skills")
+
+MAX_DESC = 160
+
+def git_blob_sha(path: str) -> str | None:
+    """git blob SHA-1 — the same id the GitHub trees API reports, so the
+    sync can diff without fetching file contents."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        h = hashlib.sha1(b"blob %d\x00" % len(data) + data)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+def imported_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=CLONE, text=True).strip()
+    except Exception:
+        return "unknown"
+
+def parse_frontmatter(text: str) -> dict:
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
+    if not m:
+        return {}
+    out = {}
+    for line in m.group(1).splitlines():
+        km = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if km:
+            out[km.group(1).lower()] = km.group(2).strip().strip('"').strip("'")
+    return out
+
+def esc(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+def collect_skills() -> list[dict]:
+    skills_root = os.path.join(CLONE, "skills")
+    records = []
+    for dirpath, _dirs, files in os.walk(skills_root):
+        if "SKILL.md" not in files:
+            continue
+        full = os.path.join(dirpath, "SKILL.md")
+        rel = os.path.relpath(full, CLONE).replace(os.sep, "/")
+        parts = rel.split("/")
+        # rel = skills/<category>/<skill>/SKILL.md  OR  skills/<category>/SKILL.md
+        category = parts[1] if len(parts) >= 3 else "misc"
+        skill_dir = parts[2] if len(parts) >= 4 else category
+        try:
+            text = open(full, encoding="utf-8", errors="replace").read(20000)
+        except OSError:
+            continue
+        fm = parse_frontmatter(text)
+        name = fm.get("name") or skill_dir
+        desc = fm.get("description") or ""
+        records.append({
+            "id": f"{category}/{name}",
+            "name": name,
+            "description": desc[:MAX_DESC],
+            "category": category,
+            "path": rel,
+            "sha": git_blob_sha(full) or "",
+        })
+    records.sort(key=lambda r: (r["category"], r["name"]))
+    return records
+
+def collect_prompts() -> list[dict]:
+    """Index the prompt vault (titles + categories only — prompts are never
+    injected wholesale, PRD §8.8)."""
+    path = os.path.join(CLONE, "docs", "assets", "prompts-data.js")
+    if not os.path.exists(path):
+        return []
+    text = open(path, encoding="utf-8", errors="replace").read()
+    start = text.find("window.REA_PROMPTS")
+    if start < 0:
+        return []
+    lbr = text.find("[", start)
+    rbr = text.rfind("]")
+    if lbr < 0 or rbr <= lbr:
+        return []
+    try:
+        arr = json.loads(text[lbr:rbr + 1])
+        out = []
+        for e in arr:
+            if isinstance(e, dict) and e.get("id") and e.get("title"):
+                out.append({
+                    "id": str(e["id"]),
+                    "title": str(e["title"])[:140],
+                    "category": str(e.get("category", "uncategorized")),
+                })
+        out.sort(key=lambda e: e["id"])
+        return out
+    except json.JSONDecodeError:
+        # Fallback: regex scan for the three keys per object.
+        objs = re.findall(r"\{\s*\"id\":\s*\"([^\"]+)\"\s*,\s*\"title\":\s*\"([^\"]*(?:\\.[^\"]*)*)\"\s*,\s*\"category\":\s*\"([^\"]+)\"", text)
+        return [{"id": i, "title": t[:140], "category": c} for i, t, c in objs]
+
+def write_ts(path: str, header: str, body: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(header + body)
+    print(f"wrote {path}")
+
+def main() -> None:
+    sha = imported_sha()
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    skills = collect_skills()
+    prompts = collect_prompts()
+    cats = sorted({r["category"] for r in skills})
+
+    hdr = (
+        "// AUTO-GENERATED by scripts/build-rea-manifest.py from the actual\n"
+        f"// REA_Skill clone (upstream smartworldarafath/REA_Skill @ {sha[:12]}).\n"
+        "// DO NOT EDIT BY HAND — regenerate or run the in-app synchronizer\n"
+        "// (skill_intelligence action `sync_rea`) to refresh.\n\n"
+    )
+    body = (
+        "/** Upstream provenance — preserved verbatim for attribution. */\n"
+        "export const REA_UPSTREAM = {\n"
+        "  repo: \"smartworldarafath/REA_Skill\",\n"
+        "  url: \"https://github.com/smartworldarafath/REA_Skill\",\n"
+        f"  maintainedUrl: \"https://github.com/AkshayCoder48/REA_Skill\",\n"
+        f"  importedSha: {esc(sha)},\n"
+        "  license: \"MIT\",\n"
+        f"  seedVersion: {esc(stamp)},\n"
+        "} as const;\n\n"
+        "/** One discovered skill (from an actual SKILL.md file). */\n"
+        "export interface ReaSkillSeed {\n"
+        "  id: string;         // \"<category>/<name>\" — stable across syncs\n"
+        "  name: string;\n"
+        "  description: string;\n"
+        "  category: string;\n"
+        "  path: string;       // repo-relative SKILL.md path\n"
+        "  sha: string;        // git blob SHA (trees-API comparable)\n"
+        "}\n\n"
+        f"export const REA_SKILL_SEED: readonly ReaSkillSeed[] = [\n"
+    )
+    for r in skills:
+        body += (
+            f"  {{ id: {esc(r['id'])}, name: {esc(r['name'])}, "
+            f"description: {esc(r['description'])}, category: {esc(r['category'])}, "
+            f"path: {esc(r['path'])}, sha: {esc(r['sha'])} }},\n"
+        )
+    body += "];\n"
+    write_ts(os.path.join(OUT_DIR, "rea-manifest-data.ts"), hdr, body)
+
+    phdr = (
+        "// AUTO-GENERATED by scripts/build-rea-manifest.py — prompt vault INDEX\n"
+        "// (titles + categories only). Prompts are optional task templates and\n"
+        "// are NEVER injected wholesale into agent context (PRD §8.8).\n"
+        "// DO NOT EDIT BY HAND.\n\n"
+    )
+    pbody = (
+        "export interface ReaPromptSeed {\n  id: string;\n  title: string;\n  category: string;\n}\n\n"
+        f"export const REA_PROMPT_SEED: readonly ReaPromptSeed[] = [\n"
+    )
+    for p in prompts:
+        pbody += f"  {{ id: {esc(p['id'])}, title: {esc(p['title'])}, category: {esc(p['category'])} }},\n"
+    pbody += "];\n"
+    write_ts(os.path.join(OUT_DIR, "rea-prompts-data.ts"), phdr, pbody)
+
+    print(f"skills: {len(skills)} in {len(cats)} categories; prompts: {len(prompts)}")
+
+if __name__ == "__main__":
+    main()

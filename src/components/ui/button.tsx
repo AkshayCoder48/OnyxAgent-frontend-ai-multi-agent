@@ -18,9 +18,14 @@ import { cn } from "@/lib/utils";
  * src/app/shiny-buttons.css (see that file for the stand-down rules that
  * keep the experimental glass skin and the gleam-edge component in charge
  * of their own buttons).
+ *
+ * TAP FEEL (press-glass, 2026-12-22): the press dips to 95.5% with a
+ * brightness read of depth, and the RELEASE springs home with a slight
+ * overshoot (cubic-bezier(0.34, 1.56, 0.64, 1) — the "glass snaps home"
+ * curve shared with the raw-button layer in press-glass.css).
  */
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium active:scale-95 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 [transition:color_.25s,background-color_.25s,border-color_.25s,box-shadow_.25s,transform_var(--dur-button-feedback)_ease-out,background-position_.6s_cubic-bezier(0.25,1,0.5,1)]",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium active:scale-[0.955] active:brightness-[0.96] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 [transition:color_.25s,background-color_.25s,border-color_.25s,box-shadow_.25s,transform_.3s_cubic-bezier(0.34,1.56,0.64,1),filter_.15s_ease-out,background-position_.6s_cubic-bezier(0.25,1,0.5,1)]",
   {
     variants: {
       variant: {

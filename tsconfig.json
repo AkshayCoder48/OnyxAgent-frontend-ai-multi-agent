@@ -52,6 +52,7 @@
     "trigger-worker/**",
     "mock-llm",
     "build-inputs",
-    "public/master-skill"
+    "public/master-skill",
+    "public/skill-repos"
   ]
 }

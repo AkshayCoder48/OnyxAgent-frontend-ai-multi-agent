@@ -1,0 +1,257 @@
+/* =========================================================================
+   PRESS-GLASS — the glassy tactile layer (user directive 2026-12-22:
+   "nicer animation of button tapping and sidebar opening, prompt box
+   opening and etc, glassy themed").
+   =========================================================================
+   Three coordinated systems, all built on the app's existing glass
+   material tokens (glass.css) and easing vocabulary:
+
+   1. BUTTON TAPPING — a springy press for EVERY raw <button> (the shiny
+      sweep covers hover; the old touch press-flash was removed with the
+      glint layer, so taps had no feel at all). Press-in is quick (90ms,
+      ease-out); RELEASE springs back with a slight overshoot
+      (cubic-bezier(0.34, 1.56, 0.64, 1) — the "glass snaps home" curve).
+      A brightness dip reads as depth without any extra pseudo-layer.
+
+   2. DRAWER OPENING — sheets (the conversation sidebar, settings, tool
+      panels) slide in on the app's drawer easing (0.32, 0.72, 0, 1 — same
+      curve as the desktop rail's width transition, so every surface in
+      the app now moves as one family), gaining a tiny scale+deblur
+      settle and a glass surface (translucent fill + backdrop blur +
+      inner highlight edge). Children of `.sheet-stagger` cascade in.
+
+   3. PROMPT BOX OPENING — the composer rises in on first paint
+      (translateY + micro-scale + fade) and, on focus, the dock lifts 1px
+      into a soft glow bloom — the "glass pane floats up to meet you".
+
+   All three respect `prefers-reduced-motion` (press becomes an opacity
+   dim; entrances become plain fades) and `hover: hover` is NOT required —
+   taps work on touch. Stand-down chain mirrors shiny-buttons.css:
+   .exp-glass, .no-glass, gleam-edge, before: owners, .dot-nav, .cite-chip
+   and role=tab keep their own layers.
+   ========================================================================= */
+
+/* --------------------------------------------------------------------------
+   1. BUTTON TAPPING — springy press for raw buttons
+   -------------------------------------------------------------------------- */
+:root:not(.exp-glass)
+  button:not([role="tab"]):not(.no-glass):not(.gleam-edge):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):not(:disabled) {
+  /* Press-in: near-instant dip. Release: the glass snaps home with a
+     spring overshoot. transform + filter only — no layout, no repaints
+     outside the element's own paint layer (buttons are transform-gpu'd
+     by the cva; raw ones gain it via will-change on :active only). */
+  transition:
+    transform 90ms ease-out,
+    filter 90ms ease-out;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+:root:not(.exp-glass)
+  button:not([role="tab"]):not(.no-glass):not(.gleam-edge):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):not(:disabled):active {
+  transform: scale(0.96);
+  filter: brightness(0.92) saturate(1.04);
+  transition:
+    transform 70ms cubic-bezier(0.4, 0, 1, 1),
+    filter 70ms ease-out;
+  will-change: transform;
+}
+
+/* Raw buttons NOT going through the cva (which animates its own
+   transform) get their release spring here — the cva keeps its class-based
+   transition. Only while the pointer just released (animation, not
+   transition, so it never affects the initial mount). */
+@keyframes press-glass-release {
+  0% {
+    transform: scale(0.96);
+    filter: brightness(0.92) saturate(1.04);
+  }
+  60% {
+    transform: scale(1.012);
+    filter: brightness(1.03);
+  }
+  100% {
+    transform: scale(1);
+    filter: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   2. DRAWER OPENING — glassy spring slide for sheets
+   -------------------------------------------------------------------------- */
+@keyframes sheet-glass-in-left {
+  from {
+    transform: translateX(-28px) scale(0.986);
+    opacity: 0;
+    filter: blur(6px);
+  }
+  60% {
+    filter: blur(0);
+  }
+  to {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+@keyframes sheet-glass-in-right {
+  from {
+    transform: translateX(28px) scale(0.986);
+    opacity: 0;
+    filter: blur(6px);
+  }
+  60% {
+    filter: blur(0);
+  }
+  to {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+/* The glass surface every drawer gains while press-glass is active.
+   CASCADE TRAP (the half-size / right-side drawer bug, 2026-12-23): this
+   file is UNLAYERED, so its declarations BEAT Tailwind's layered
+   utilities — a `position: relative` here silently overrode the drawer's
+   `.fixed`, and the sheet rendered in-flow at half size on the wrong
+   side; the close-time class switch then re-anchored it full-size for the
+   exit (the "appears one more time and fades" flash). NEVER set
+   position / background / size / spacing here — the translucent fill is
+   the bg-background/85 utility in sheet.tsx; this class only adds what
+   no utility expresses: backdrop blur + saturation and the lit rim. */
+.sheet-glass {
+  backdrop-filter: blur(22px) saturate(1.35);
+  -webkit-backdrop-filter: blur(22px) saturate(1.35);
+}
+
+.sheet-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  /* 1px inner edge: bright on the leading side, fading out — reads as a
+     lit glass rim without a hard border. */
+  background:
+    linear-gradient(to right, rgba(255, 255, 255, 0.14), transparent 18%),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.1), transparent 22%);
+  opacity: 0.9;
+}
+
+.sheet-glass-in-left {
+  animation: sheet-glass-in-left var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.sheet-glass-in-right {
+  animation: sheet-glass-in-right var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+/* Staggered children — every direct child of .sheet-stagger slides up
+   into place, each a little later (capped at 14; the rest arrive with the
+   last delay). The items keep their own soft fade; this only adds delay
+   timing, so it composes with mb-fade-in-soft. */
+@keyframes sheet-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sheet-stagger > * {
+  animation: sheet-item-in 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: 40ms;
+}
+
+.sheet-stagger > *:nth-child(1) { animation-delay: 20ms; }
+.sheet-stagger > *:nth-child(2) { animation-delay: 55ms; }
+.sheet-stagger > *:nth-child(3) { animation-delay: 90ms; }
+.sheet-stagger > *:nth-child(4) { animation-delay: 125ms; }
+.sheet-stagger > *:nth-child(5) { animation-delay: 160ms; }
+.sheet-stagger > *:nth-child(6) { animation-delay: 195ms; }
+.sheet-stagger > *:nth-child(7) { animation-delay: 230ms; }
+.sheet-stagger > *:nth-child(8) { animation-delay: 265ms; }
+.sheet-stagger > *:nth-child(n + 9) { animation-delay: 300ms; }
+
+/* --------------------------------------------------------------------------
+   3. PROMPT BOX OPENING — rise-in + focus glass lift
+   -------------------------------------------------------------------------- */
+@keyframes prompt-glass-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.prompt-rise-in {
+  animation: prompt-glass-rise 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Focus: the dock floats up 1px and blooms a soft glass glow (the dock
+   owns the border; we deepen its elevation rather than adding rings). */
+@keyframes prompt-glass-lift {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-1px);
+  }
+}
+
+.prompt-rise-in:focus-within .composer-dock {
+  animation: prompt-glass-lift 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  /* Elevation bloom — layered soft shadows, glass-tinted. */
+  box-shadow:
+    0 2px 6px rgb(var(--glass-ink, 24 24 27) / 0.05),
+    0 8px 28px rgb(var(--glass-ink, 24 24 27) / 0.1),
+    0 0 0 1px color-mix(in oklab, var(--color-brand, #22d3ee) 26%, transparent),
+    0 0 34px color-mix(in oklab, var(--color-brand, #22d3ee) 12%, transparent);
+}
+
+.prompt-rise-in:not(:focus-within) .composer-dock {
+  transition: box-shadow 260ms ease-out;
+}
+
+/* --------------------------------------------------------------------------
+   Reduced motion — presses become opacity dims, entrances plain fades,
+   no transforms/filters anywhere.
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  :root:not(.exp-glass)
+    button:not([role="tab"]):not(.no-glass):not(.gleam-edge):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):not(:disabled),
+  :root:not(.exp-glass)
+    button:not([role="tab"]):not(.no-glass):not(.gleam-edge):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):not(:disabled):active {
+    transform: none;
+    filter: none;
+    transition: opacity 90ms ease-out;
+  }
+
+  :root:not(.exp-glass)
+    button:not([role="tab"]):not(.no-glass):not(.gleam-edge):not([class*="gleam-edge"]):not([class*="before:"]):not(.dot-nav):not(.cite-chip):not(:disabled):active {
+    opacity: 0.7;
+  }
+
+  .sheet-glass-in-left,
+  .sheet-glass-in-right {
+    animation-duration: 1ms;
+  }
+
+  .sheet-stagger > *,
+  .prompt-rise-in {
+    animation-duration: 1ms;
+    animation-delay: 0ms;
+  }
+
+  .prompt-rise-in:focus-within .composer-dock {
+    animation: none;
+  }
+}

@@ -87,15 +87,28 @@ const NO_KEY_ERROR =
 // Tool: list_folder.
 // ---------------------------------------------------------------------------
 
+/** True for a workspace-root listing ("." / "" / "/") — the flat folder
+ *  view that models kept substituting for a real workspace analysis
+ *  (workspace-analysis PRD §2.4, 2026-12-23). */
+export function isRootListing(path: string | undefined | null): boolean {
+  const p = (path ?? "").trim().replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return p === "" || p === ".";
+}
+
+/** Attached to every root listing so the model cannot mistake a flat
+ *  folder view for workspace understanding (PRD §2.4). */
+export const ROOT_LISTING_HINT =
+  "This is a flat listing of the workspace root — NOT a workspace analysis. To understand the project as a whole (structure, architecture, dependencies) call the analyze_workspace tool.";
+
 registerTool(
   "list_folder",
-  "List the contents of a directory in the user's workspace. Returns file/folder names, types, and sizes. Defaults to the workspace root.",
+  "List the contents of ONE SPECIFIC directory — names, types, sizes. This is targeted folder inspection, NOT a workspace-wide analysis: for understanding the project's structure, architecture or dependencies call the analyze_workspace tool.",
   {
     type: "object",
     properties: {
       path: {
         type: "string",
-        description: "Directory path (relative to workspace root). Defaults to '.'.",
+        description: "Directory path (relative to workspace root).",
       },
     },
     additionalProperties: false,
@@ -107,7 +120,7 @@ registerTool(
     try {
       const client = sbx.client;
       const entries = await client.listFiles(path);
-      return {
+      const result: Record<string, unknown> = {
         entries: entries.map((e) => ({
           name: e.path.split("/").pop() ?? e.path,
           path: e.path,
@@ -116,6 +129,11 @@ registerTool(
         })),
         path,
       };
+      // PRD §2.4 (2026-12-23): a root listing is a flat folder view — never
+      // a workspace analysis. Nudge the model to the right tool instead of
+      // letting it treat this listing as project understanding.
+      if (isRootListing(path)) result.hint = ROOT_LISTING_HINT;
+      return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { error: `Failed to list ${path}: ${msg}` };

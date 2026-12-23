@@ -1,345 +1,533 @@
-/* Beta V1.2 — Cursor-style To-do List (AICSS "To-do List" recipe, Terra tokens)
+/* TodoListBeta — the GLASS to-do panel (2026-12-23 redesign, recreated
+ * from the user's "OnyxAgent Glass Todos" reference design).
  *
- * States: idle (list icon) → running (dashed pie ring) → all done (filled check).
- * Rows roll between dashed / arrow / check glyphs; the count rolls per digit.
- * Every colour comes from the app's theme tokens (light / dark / custom brand).
- */
+ * Pure glass language: layered translucent gradients + backdrop blur +
+ * saturated glass, lit inner rims, a top reflection line, glass cards per
+ * task, and a collapse that shrinks the whole panel to a compact pill
+ * while the drawer blurs + folds away on a grid-rows animation.
+ *
+ * THEME-AWARE: dark mode uses white-alpha glass (the reference); light
+ * mode swaps the vars to white surfaces + dark-alpha edges — both built
+ * from the --td-* custom properties below.
+ *
+ * EXTRA GLASS (beyond the reference): staggered card entrance (each card
+ * rises + deblurs in, 45ms apart), hover lift + glow on cards, a
+ * breathing amber border on the DOING card, focus-visible ring, rolling
+ * done/total counter (kept from the previous Beta), reduced-motion
+ * support. */
 
 .todo {
-  --todo-accent: var(--color-primary);
-  --todo-fg: var(--color-foreground);
-  --todo-mut: var(--color-muted-foreground);
-  --todo-line: color-mix(in oklab, var(--color-foreground) 12%, transparent);
-  --todo-card: color-mix(in oklab, var(--color-foreground) 2.5%, var(--color-background));
-  --todo-ok: var(--color-primary);
-  display: flex;
+  /* Glass layers — dark theme (the reference design). */
+  --td-glass: rgba(255, 255, 255, 0.085);
+  --td-glass-2: rgba(255, 255, 255, 0.025);
+  --td-glass-3: rgba(255, 255, 255, 0.055);
+  --td-edge: rgba(255, 255, 255, 0.13);
+  --td-edge-strong: rgba(255, 255, 255, 0.17);
+  --td-edge-soft: rgba(255, 255, 255, 0.105);
+  --td-rim: rgba(255, 255, 255, 0.23);
+  --td-rim-soft: rgba(255, 255, 255, 0.085);
+  --td-text: #eee7e2;
+  --td-text-muted: #aaa09a;
+  --td-doing: #e9bd72;
+  --td-doing-text: #f5dfbd;
+  --td-doing-border: rgba(233, 189, 114, 0.23);
+  --td-done: #77b995;
+  --td-failed: #e2726e;
+  --td-accent: #d8c39e;
+  --td-shadow: 0 10px 35px rgba(0, 0, 0, 0.22);
+
   width: 100%;
-  min-width: 0;
-  max-width: 42rem;
-  flex-direction: column;
+  max-width: 680px;
   overflow: hidden;
-  border: 1px solid var(--todo-line);
-  border-radius: 0.75rem;
-  background: var(--todo-card);
+  position: relative;
+
+  border: 1px solid var(--td-edge);
+  border-radius: 16px;
+
+  background:
+    linear-gradient(135deg, var(--td-glass), var(--td-glass-2) 50%, var(--td-glass-3)),
+    color-mix(in srgb, var(--background, #100805) 72%, transparent);
+
+  backdrop-filter: blur(25px) saturate(160%);
+  -webkit-backdrop-filter: blur(25px) saturate(160%);
+
+  box-shadow:
+    inset 0 1px 0 var(--td-rim-soft),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.025),
+    var(--td-shadow);
+
+  transition:
+    width 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 0.35s ease,
+    border-color 0.3s ease,
+    box-shadow 0.35s ease;
+}
+
+/* Light theme — white glass + dark-alpha edges (same geometry). */
+:global(.light) .todo {
+  --td-glass: rgba(255, 255, 255, 0.55);
+  --td-glass-2: rgba(255, 255, 255, 0.28);
+  --td-glass-3: rgba(255, 255, 255, 0.45);
+  --td-edge: rgba(28, 25, 23, 0.14);
+  --td-edge-strong: rgba(28, 25, 23, 0.2);
+  --td-edge-soft: rgba(28, 25, 23, 0.09);
+  --td-rim: rgba(28, 25, 23, 0.16);
+  --td-rim-soft: rgba(255, 255, 255, 0.65);
+  --td-text: #2a2320;
+  --td-text-muted: #7a716a;
+  --td-doing: #a06f1d;
+  --td-doing-text: #7a5417;
+  --td-doing-border: rgba(160, 111, 29, 0.35);
+  --td-done: #3f8a63;
+  --td-failed: #c2504c;
+  --td-accent: #8a6d3f;
+  --td-shadow: 0 10px 35px rgba(28, 25, 23, 0.12);
+}
+
+/* Glass reflection line across the top edge. */
+.todo::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--td-rim), transparent);
+  pointer-events: none;
+  z-index: 2;
 }
 
 /* ── Header ─────────────────────────────────────────────────────────── */
 
-.todoHead {
-  display: flex;
+.todoHeader {
   width: 100%;
-  min-width: 0;
-  cursor: pointer;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.45rem 0.7rem;
-  border: 0;
-  background: transparent;
-  color: var(--todo-fg);
-  font: inherit;
-  text-align: left;
-  transition: background-color 0.15s ease;
-}
-
-.todoHead:hover {
-  background: color-mix(in oklab, var(--color-foreground) 4%, transparent);
-}
-
-.todoHead:focus-visible {
-  outline: 2px solid var(--todo-accent);
-  outline-offset: -2px;
-  border-radius: 0.75rem;
-}
-
-.todoHeadIcon {
-  position: relative;
-  display: inline-flex;
-  height: 1.25rem;
-  width: 1.25rem;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  color: var(--todo-mut);
-}
-
-.todoListIcon {
-  transition: opacity 0.2s ease, transform 0.2s ease;
-}
-
-.todoChevron {
-  position: absolute;
-  right: -0.35rem;
-  bottom: -0.3rem;
-  height: 0.65rem;
-  width: 0.65rem;
-  color: var(--todo-mut);
-  opacity: 0.75;
-  transform: rotate(0deg);
-  transition: transform 0.22s ease, opacity 0.2s ease;
-}
-
-.todo.isCollapsed .todoChevron {
-  transform: rotate(-90deg);
-}
-
-/* Dashed pie ring — the "running" header icon. --todo-pie drives the inner
- * conic fill (percent of steps finished). */
-.todoHeadPie {
-  position: relative;
-  display: inline-flex;
-  height: 1.05rem;
-  width: 1.05rem;
-  align-items: center;
-  justify-content: center;
-  color: var(--todo-accent);
-}
-
-.todoHeadPieRing {
-  height: 1.05rem;
-  width: 1.05rem;
-  animation: todoSpin 9s linear infinite;
-}
-
-.todoHeadPie::after {
-  content: "";
-  position: absolute;
-  inset: 0.28rem;
-  border-radius: 999px;
-  background: conic-gradient(var(--todo-accent) var(--todo-pie, 0%), transparent 0%);
-  transition: background 0.3s ease;
-}
-
-@keyframes todoSpin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.todoHeadCheck {
-  color: var(--todo-accent);
-  animation: todoPop 0.35s cubic-bezier(0.2, 1.4, 0.4, 1) both;
-}
-
-@keyframes todoPop {
-  from {
-    transform: scale(0.5);
-    opacity: 0;
-  }
-  to {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-
-.todoTitle {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--todo-fg);
-}
-
-.todoCount {
-  flex: none;
-  font-size: 0.7rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--todo-mut);
-}
-
-/* ── Rolling count digits ──────────────────────────────────────────── */
-
-.rollCount {
-  display: inline-flex;
-}
-
-.rollDigit {
-  position: relative;
-  display: inline-block;
-  overflow: hidden;
-  height: 1em;
-  line-height: 1;
-  vertical-align: bottom;
-}
-
-.rollInner {
+  min-height: 53px;
+  padding: 10px 13px;
   display: flex;
-  flex-direction: column;
-  transition: transform 0.34s cubic-bezier(0.3, 0.9, 0.3, 1);
-  will-change: transform;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  transition: min-height 0.35s ease, padding 0.35s ease, gap 0.35s ease;
 }
 
-.rollInner.on {
-  transform: translateY(-50%);
+.todoHeader:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--td-accent) 70%, transparent);
+  outline-offset: 2px;
+  border-radius: 12px;
 }
 
-.rollInner span {
-  height: 1em;
-  display: block;
+.headerLeft {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
 }
 
-/* ── Collapsible body ──────────────────────────────────────────────── */
+.headerIcon {
+  width: 27px;
+  height: 27px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: var(--td-accent);
+  transition: color 0.3s ease, width 0.3s ease, height 0.3s ease;
+}
 
-.todoCollapsible {
+.headerIcon svg {
+  width: 21px;
+  height: 21px;
+}
+
+/* State tints (extra glass feature): amber while running, green when the
+ * plan is complete. */
+.headerIconRunning {
+  color: var(--td-doing);
+}
+
+.headerIconDone {
+  color: var(--td-done);
+}
+
+.headerTitle {
+  font-size: 14px;
+  font-weight: 650;
+  white-space: nowrap;
+  color: var(--td-text);
+  transition: font-size 0.3s ease, opacity 0.2s ease;
+}
+
+.headerRight {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+}
+
+.progressText {
+  font-size: 12px;
+  color: var(--td-text-muted);
+  white-space: nowrap;
+}
+
+/* Chevron — glass pill that rotates closed. */
+.chevron {
+  width: 27px;
+  height: 27px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--td-text) 7%, transparent);
+  border: 1px solid var(--td-edge-soft);
+  color: var(--td-text-muted);
+  transition:
+    transform 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.3s ease,
+    height 0.3s ease;
+}
+
+.chevron svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* ── Drawer (grid-rows fold + blur) ────────────────────────────────── */
+
+.contentShell {
   display: grid;
   grid-template-rows: 1fr;
-  transition: grid-template-rows 0.3s ease;
+  opacity: 1;
+  filter: blur(0);
+  transform: translateY(0) scaleY(1);
+  transform-origin: top;
+  transition:
+    grid-template-rows 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.3s ease,
+    filter 0.4s ease,
+    transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.todo.isCollapsed .todoCollapsible {
-  grid-template-rows: 0fr;
-}
-
-.todoInner {
+.contentInner {
   overflow: hidden;
   min-height: 0;
 }
 
-.todoList {
-  margin: 0;
-  padding: 0.15rem 0.55rem 0.55rem 0.55rem;
-  list-style: none;
+.todoContent {
+  padding: 0 12px 12px;
   display: flex;
   flex-direction: column;
-  gap: 0.1rem;
+  gap: 8px;
+  list-style: none;
 }
 
-/* ── Rows ──────────────────────────────────────────────────────────── */
+/* ── Collapsed state — the pill ────────────────────────────────────── */
+
+.collapsed {
+  width: 145px;
+  max-width: 100%;
+  border-radius: 11px;
+  border-color: var(--td-edge-strong);
+  box-shadow:
+    inset 0 1px 0 var(--td-rim-soft),
+    0 5px 20px rgba(0, 0, 0, 0.2);
+}
+
+.collapsed .todoHeader {
+  min-height: 33px;
+  padding: 4px 8px;
+  gap: 5px;
+}
+
+.collapsed .headerLeft {
+  gap: 5px;
+}
+
+.collapsed .headerIcon {
+  width: 19px;
+  height: 19px;
+}
+
+.collapsed .headerIcon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.collapsed .headerTitle {
+  font-size: 11px;
+}
+
+.collapsed .headerRight {
+  gap: 5px;
+}
+
+.collapsed .progressText {
+  font-size: 10px;
+}
+
+.collapsed .chevron {
+  width: 19px;
+  height: 19px;
+}
+
+.collapsed .chevron svg {
+  width: 11px;
+  height: 11px;
+}
+
+.collapsed .contentShell {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  filter: blur(9px);
+  transform: translateY(-13px) scaleY(0.94);
+  pointer-events: none;
+}
+
+.collapsed .chevron {
+  transform: rotate(-90deg);
+}
+
+/* ── Task cards ────────────────────────────────────────────────────── */
 
 .todoItem {
-  --todo-item-delay: calc(var(--i, 0) * 45ms);
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.28rem 0.3rem;
-  border-radius: 0.4rem;
-  animation: todoItemIn 0.28s ease both;
-  animation-delay: var(--todo-item-delay);
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--td-edge-soft);
+  background: linear-gradient(120deg, var(--td-glass), var(--td-glass-2) 55%, var(--td-glass-3));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    inset 0 1px 0 var(--td-rim-soft),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.025),
+    0 3px 10px rgba(0, 0, 0, 0.1);
+
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    transform 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.25s ease;
+
+  /* Staggered entrance: each card rises + deblurs in, 45ms apart (capped
+   * at 12 slots). `backwards` (NOT both) — a filled animation would pin
+   * transform forever and kill the hover lift below. */
+  animation: todoItemIn 0.5s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation-delay: calc(min(var(--i, 0), 12) * 45ms);
+}
+
+/* Reflection edge on each card. */
+.todoItem::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--td-rim), transparent);
+  pointer-events: none;
+}
+
+/* Extra glass: hover lift + brightened edge. */
+.todoItem:hover {
+  transform: translateY(-1px);
+  border-color: var(--td-edge);
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--td-glass) 72%, var(--td-rim-soft)),
+    var(--td-glass-2) 55%,
+    var(--td-glass-3)
+  );
+  box-shadow:
+    inset 0 1px 0 var(--td-rim-soft),
+    0 6px 18px rgba(0, 0, 0, 0.14);
 }
 
 @keyframes todoItemIn {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(10px);
+    filter: blur(4px);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+    filter: blur(0);
   }
 }
 
-/* The glyph box — three icons stacked; state classes cross-fade them. */
-.todoIconWrap {
-  position: relative;
-  display: inline-flex;
-  height: 1rem;
-  width: 1rem;
-  flex: none;
-  align-items: center;
-  justify-content: center;
+/* ── Status: icon + tint per state ─────────────────────────────────── */
+
+.itemIcon {
+  width: 19px;
+  height: 19px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
 }
 
-.todoIcon {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--todo-mut);
-  opacity: 0;
-  transform: scale(0.6);
-  transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.2, 1.2, 0.4, 1), color 0.22s ease;
+.itemIcon svg {
+  width: 19px;
+  height: 19px;
 }
 
-.todoIcon.on {
-  opacity: 1;
-  transform: scale(1);
+.itemText {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  color: var(--td-text);
 }
 
-.todoIcon.strong {
-  color: var(--todo-accent);
+/* DOING — amber, breathing border (extra glass), rolling spinner. */
+.doingItem {
+  border-color: var(--td-doing-border);
+  background: linear-gradient(
+    115deg,
+    color-mix(in srgb, var(--td-doing) 12%, transparent),
+    var(--td-glass-2)
+  );
+  animation:
+    todoItemIn 0.5s cubic-bezier(0.22, 1, 0.36, 1) backwards,
+    doingGlow 2.6s ease-in-out infinite;
+  animation-delay: calc(min(var(--i, 0), 12) * 45ms), 0.6s;
 }
 
-/* Active arrow bobs gently while the step works. */
-.todoIcon.strong.on {
-  animation: todoNudge 1.6s ease-in-out infinite;
+.doingItem .itemIcon {
+  color: var(--td-doing);
 }
 
-@keyframes todoNudge {
+.doingItem .itemText {
+  color: var(--td-doing-text);
+}
+
+@keyframes doingGlow {
   0%,
   100% {
-    transform: scale(1) translateX(0);
+    border-color: var(--td-doing-border);
   }
   50% {
-    transform: scale(1) translateX(1.5px);
+    border-color: color-mix(in srgb, var(--td-doing) 45%, transparent);
   }
 }
 
-.todoFailed .todoIcon.strong.on {
-  color: var(--color-destructive);
-  animation: none;
+.spinner {
+  transform-origin: center;
+  animation: spinnerRotate 2s linear infinite;
 }
 
-.todoLabel {
-  position: relative;
-  min-width: 0;
-  flex: 1;
-  font-size: 0.78rem;
-  line-height: 1.35;
-  color: var(--todo-fg);
-  overflow-wrap: anywhere;
+@keyframes spinnerRotate {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-/* The strike line grows across done labels. */
-.todoLabel::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 55%;
-  height: 1px;
-  width: 0;
-  background: color-mix(in oklab, var(--todo-fg) 45%, transparent);
-  transition: width 0.32s ease 0.05s;
+/* PENDING — quiet. */
+.pendingItem .itemIcon {
+  color: var(--td-text-muted);
 }
 
-.done .todoLabel {
-  color: var(--todo-mut);
+/* COMPLETED — green + multiline-safe strikethrough. */
+.completedItem {
+  background: linear-gradient(
+    115deg,
+    color-mix(in srgb, var(--td-done) 7%, transparent),
+    var(--td-glass-2)
+  );
 }
 
-.done .todoLabel::after {
-  width: 100%;
+.completedItem .itemIcon {
+  color: var(--td-done);
 }
 
-.active .todoLabel {
-  color: var(--todo-fg);
-  font-weight: 500;
+.completedItem .itemText {
+  color: var(--td-text-muted);
+  text-decoration-line: line-through;
+  text-decoration-color: color-mix(in srgb, var(--td-text-muted) 85%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-decoration-skip-ink: none;
 }
 
-.todoFailed .todoLabel {
-  color: var(--todo-mut);
+/* FAILED — the app-specific 4th state (kept from the previous Beta). */
+.failedItem {
+  border-color: color-mix(in srgb, var(--td-failed) 30%, transparent);
+  background: linear-gradient(
+    115deg,
+    color-mix(in srgb, var(--td-failed) 8%, transparent),
+    var(--td-glass-2)
+  );
 }
 
-/* ── Reduced motion ────────────────────────────────────────────────── */
+.failedItem .itemIcon {
+  color: var(--td-failed);
+}
+
+/* ── Rolling done/total counter (kept from the previous Beta) ──────── */
+
+.rollCount {
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+}
+
+.rollDigit {
+  display: inline-block;
+  height: 1.2em;
+  overflow: hidden;
+  vertical-align: bottom;
+}
+
+.rollInner {
+  display: block;
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rollInner > span {
+  display: block;
+  height: 1.2em;
+  line-height: 1.2em;
+}
+
+.rollInner.on {
+  transform: translateY(-1.2em);
+}
+
+/* ── Mobile ────────────────────────────────────────────────────────── */
+
+@media (max-width: 420px) {
+  .todoItem {
+    padding: 12px 10px;
+    gap: 10px;
+  }
+
+  .itemText {
+    font-size: 13.5px;
+  }
+
+  .todoContent {
+    padding: 0 8px 10px;
+  }
+}
+
+/* ── Accessibility ─────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
-  .todoHeadPieRing {
-    animation: none;
-  }
-  .todoIcon.strong.on,
-  .todoHeadCheck {
-    animation: none;
-  }
-  .todoItem {
-    animation: none;
-  }
-  .rollInner {
-    transition: none;
-  }
-  .todoCollapsible {
-    transition: none;
+  .todo,
+  .todo *,
+  .todo *::before,
+  .todo *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

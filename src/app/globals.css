@@ -25,6 +25,10 @@
    <Button> cva carries its own sweep in button.tsx. Stands down while the
    experimental glass skin is active. */
 @import "./shiny-buttons.css";
+/* Press-glass — the tactile layer (user directive 2026-12-22): springy
+   button taps, glassy spring drawer opening + staggered children, and
+   the prompt box rise-in + focus glass lift. */
+@import "./press-glass.css";
 @import "tw-shimmer";
 
 /* =========================================================================

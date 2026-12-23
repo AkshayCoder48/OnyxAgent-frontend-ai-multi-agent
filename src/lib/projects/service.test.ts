@@ -260,11 +260,12 @@ describe("Dexie v3 → v4 upgrade", () => {
     // migrations, so a legacy v3 database upgrades straight through to the
     // current version. v12 prunes the retired chat-branch rows
     // (message-simplification: the DB IS the active conversation); v11
-    // added interrupted_turns. v11 adds interrupted_turns (background-execution
-    // PRD — the interrupted-turn handoff store). v13 adds the
-    // [conversation_id+created_at] compound index on messages (windowed
-    // hydration — the large-conversation perf fix).
-    expect(app.verno).toBe(13);
+    // added interrupted_turns (background-execution PRD — the interrupted-
+    // turn handoff store); v13 adds the [conversation_id+created_at]
+    // compound index on messages (windowed hydration — the large-
+    // conversation perf fix); v14 adds skill_registry (unified skill
+    // registry) and v15 adds workspace_snapshots (Workspace Time Machine).
+    expect(app.verno).toBe(15);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");
@@ -273,6 +274,18 @@ describe("Dexie v3 → v4 upgrade", () => {
     // New v4 tables are present and writable.
     await app.projects.add(makeProject("p-upgrade"));
     await app.project_memories.add(makeMemory("m-upgrade", "p-upgrade", "note"));
+    // v10/v11 tables (skill registry + workspace snapshots) are writable.
+    await app.skill_registry.add({
+      id: "rea:test/skill", user_id: "global", name: "skill", description: "d",
+      category: "test", path: "skills/test/skill/SKILL.md", sha: "abc", updated_at: "2026-12-22T00:00:00Z",
+    });
+    await app.workspace_snapshots.add({
+      id: "wsnap_upgrade", user_id: "u1", conversation_id: null, name: "upgrade probe",
+      description: "", kind: "manual", created_at: Date.now(), file_count: 0, total_bytes: 0,
+      partial: false, manifest: [], integrity: { status: "unverified", verifiedAt: null, filesChecked: 0, mismatches: [] },
+    });
+    expect(await app.skill_registry.get("rea:test/skill")).toBeDefined();
+    expect(await app.workspace_snapshots.get("wsnap_upgrade")).toBeDefined();
     await app.approval_requests.add({
       id: "apr_upgrade",
       project_id: "p-upgrade",

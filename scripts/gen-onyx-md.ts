@@ -141,15 +141,21 @@ const UMBRELLAS: ReadonlyArray<{ name: string; actions: readonly string[]; blurb
   },
   {
     name: "workspace",
+    // analyze_workspace is a DIRECT KEEPER (workspace-analysis PRD §2.1,
+    // 2026-12-23): it stays model-visible as its own tool and its compendium
+    // row feeds a STANDALONE digest line. The umbrella keeps the action as a
+    // legacy alias for old calls (runtime dispatch in
+    // src/lib/tools/consolidated.ts) but the digest documents the tool
+    // directly — removing it here is what keeps registry⇄digest parity.
     actions: [
-      "analyze_workspace", "security_audit", "manage_env_var",
+      "security_audit", "manage_env_var",
       "push_workspace", "git_commit", "retrieve_workspace", "git_pull",
       "list_snapshots", "get_snapshot_details", "list_snapshot_files",
       "read_snapshot_file", "read_snapshot_files", "compare_snapshots",
       "restore_snapshot_files", "get_snapshot_manifest", "search_snapshots",
       "fuse_snapshots",
     ],
-    blurb: "Workspace scan (run FIRST on every task), security scan, env vars AND the full snapshot suite: push/commit (MANDATORY SAVE RULE — checkpoint after ANY file work), pull/restore, snapshot search and fusing.",
+    blurb: "Security scan, env vars AND the full snapshot suite: push/commit (MANDATORY SAVE RULE — checkpoint after ANY file work), pull/restore, snapshot search and fusing.",
   },
   {
     name: "custom_tools",

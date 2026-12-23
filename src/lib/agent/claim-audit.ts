@@ -25,7 +25,16 @@
  * Detection stays conservative: future promises, negations, and code
  * blocks never flag; failure claims are not flagged when matching real
  * executions exist; a failed execution never supports a success claim.
+ *
+ * v3 (workspace-analysis PRD §2.4, 2026-12-23): workspace-analysis
+ * claims ("I analyzed the workspace", "workspace analysis complete") are
+ * only supported by a REAL analyze_workspace execution — a flat
+ * files/list_folder "." listing is never one. Umbrella calls
+ * (workspace + action "analyze_workspace") resolve to their effective
+ * granular name before family mapping.
  */
+import { effectiveToolName } from "./tool-umbrella";
+
 export type ClaimCategory =
   | "read"
   | "write"
@@ -36,6 +45,7 @@ export type ClaimCategory =
   | "upload"
   | "workspace_push"
   | "workspace_retrieve"
+  | "workspace_analysis"
   | "deployment"
   | "state"
   | "history"
@@ -109,9 +119,22 @@ const ID_PATTERNS: RegExp[] = [
   /\b[0-9a-f]{24,64}\b/gi,
 ];
 
+/** Workspace-analysis claims (workspace-analysis PRD §2.4): claiming the
+ *  workspace was analyzed requires a REAL analyze_workspace execution —
+ *  a flat root listing (files/list_folder ".") never counts. History
+ *  counts: a genuinely-run analysis earlier in the conversation is still
+ *  real evidence. */
+const ANALYSIS_CLAIMS: RegExp[] = [
+  /\b(?:i|we)\s+(?:have\s+)?analy[sz]ed\s+the\s+(?:entire\s+|whole\s+|full\s+)?workspace\b/i,
+  /\bworkspace\s+analy[sz]is\b[^.]{0,60}\b(?:is\s+)?(?:complete[d]?|done|finished|successful)\b/i,
+  /\b(?:my|our|the)\s+analy[sz]is\s+of\s+the\s+(?:entire\s+|whole\s+)?workspace\b/i,
+  /\b(?:i|we)\s+(?:have\s+)?(?:fully\s+)?understood\s+the\s+(?:entire\s+|whole\s+)?(?:workspace|project|codebase)\b/i,
+];
+
 /** Tool name → execution family (null = no family mapping). */
 export function familyOf(toolName: string): ClaimCategory | null {
   const n = toolName.toLowerCase();
+  if (/(^|_)analy[sz]e_workspace$/.test(n)) return "workspace_analysis";
   if (/run_(terminal|python|command)/.test(n)) return "command";
   if (/browser|navigate|click_|screenshot|web_vision/.test(n)) return "browser";
   if (/web_fetch|fetch_url|http_|api_test/.test(n)) return "http";
@@ -166,6 +189,7 @@ const CATEGORY_LABELS: Record<ClaimCategory, string> = {
   upload: "uploading artifacts",
   workspace_push: "pushing the workspace",
   workspace_retrieve: "retrieving the workspace",
+  workspace_analysis: "analyzing the workspace",
   deployment: "deploying",
   state: "describing current workspace state",
   history: "reporting past operations",
@@ -185,11 +209,18 @@ export function auditExecutionClaims(
   const clean = stripCode(String(text || ""));
   if (!clean.trim()) return { unsupported: [], notice: null };
 
-  // The completed execution families this turn.
+  // The completed execution families this turn. Umbrella calls (e.g.
+  // workspace + action "analyze_workspace") resolve to their EFFECTIVE
+  // granular name first, so an umbrella-routed analysis still counts as a
+  // real analysis (workspace-analysis PRD §2.4).
   const completedFamilies = new Set<ClaimCategory>();
   for (const ex of executions) {
     if (ex && ex.status === "completed") {
-      const fam = familyOf(ex.name);
+      const effective = effectiveToolName(
+        ex.name,
+        (ex as { args?: unknown }).args,
+      );
+      const fam = familyOf(effective);
       if (fam) completedFamilies.add(fam);
     }
   }
@@ -237,6 +268,11 @@ export function auditExecutionClaims(
     }
     for (const hc of HISTORY_CLAIMS) {
       if (hc.re.test(s) && !anywhereSupports(hc.families)) flag(s, "history");
+    }
+    // Workspace-analysis claims: only a real analyze_workspace execution
+    // (this turn or in the conversation corpus) supports them (PRD §2.4).
+    for (const ac of ANALYSIS_CLAIMS) {
+      if (ac.test(s) && !anywhereSupports(["workspace_analysis"])) flag(s, "workspace_analysis");
     }
     // Identifier provenance: cited IDs must exist in real execution output.
     for (const re of ID_PATTERNS) {

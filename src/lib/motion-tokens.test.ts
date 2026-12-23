@@ -153,7 +153,34 @@ describe("key surfaces consume the tokens (not ad-hoc durations)", () => {
     expect(sheet).toContain("duration-[var(--dur-sidebar)]");
     expect(sheet).toContain("duration-[var(--dur-modal)]");
     expect(read("src/components/chat/chat-workspace.tsx")).toContain("duration-[var(--dur-sidebar)]");
-    expect(read("src/components/ui/button.tsx")).toContain("transform_var(--dur-button-feedback)_ease-out");
+    expect(read("src/components/ui/button.tsx")).toContain(
+      // Press-glass spring press (2026-12-22): the press dips and the
+      // release springs home with the shared overshoot curve — a FIXED
+      // curve, not an ad-hoc duration (press-glass.css documents it as the
+      // "glass snaps home" easing, shared with the raw-button layer).
+      "transform_.3s_cubic-bezier(0.34,1.56,0.64,1)",
+    );
+    expect(read("src/components/ui/button.tsx")).toContain("active:scale-[0.955]");
+    // Sheet opening rides the press-glass spring slide (the drawer easing
+    // 0.32,0.72,0,1 lives in press-glass.css with --dur-sidebar); the
+    // EXIT still pins the scenario token inline.
+    expect(read("src/components/ui/sheet.tsx")).toContain("sheet-glass-in-");
+    expect(read("src/app/press-glass.css")).toContain("var(--dur-sidebar, 260ms)");
+    // REGRESSION (half-size / right-side / double-appear drawer bug,
+    // 2026-12-23): the open branch MUST keep the side anchor utilities —
+    // without left-0/right-0 the fixed drawer lost its anchor and the
+    // class switch on close made it re-appear full-size before the exit
+    // fade. And .sheet-glass must NEVER declare position or background:
+    // press-glass.css is unlayered, so those beat Tailwind's layered
+    // .fixed / bg-* utilities (the drawer rendered in-flow at half size
+    // on the wrong side until the close-time switch).
+    expect(read("src/components/ui/sheet.tsx")).toContain(
+      '`sheet-glass sheet-glass-in-${side === "left" ? "left" : "right"} ${side === "left" ? "left-0" : "right-0"}`',
+    );
+    const pressGlass = read("src/app/press-glass.css");
+    expect(pressGlass).not.toMatch(/\.sheet-glass\s*\{[^}]*\bposition\b/s);
+    expect(pressGlass).not.toMatch(/\.sheet-glass\s*\{[^}]*\bbackground\b/s);
+    expect(read("src/components/ui/sheet.tsx")).toContain("bg-background/85");
     expect(read("src/app/globals.css")).toContain("transition: width var(--dur-sidebar, 260ms)");
   });
 });

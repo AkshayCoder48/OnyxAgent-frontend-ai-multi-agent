@@ -209,3 +209,67 @@ describe("git alias families (round 9)", () => {
     expect(fake.unsupported.map((u) => u.category)).toContain("workspace_retrieve");
   });
 });
+
+// ── v3 — the fake workspace analysis (PRD 2026-12-23 §2.4) ──────────────
+// The model kept listing the workspace root with files/list_folder "." and
+// then claiming the workspace was analyzed. A flat folder listing is NEVER
+// a workspace analysis — only a real analyze_workspace execution (direct or
+// umbrella-dispatched) supports the claim.
+describe("claim-audit v3 — workspace-analysis claims (workspace-analysis PRD §2.4)", () => {
+  it("familyOf maps the analysis tool (both spellings), not the bare umbrella", () => {
+    expect(familyOf("analyze_workspace")).toBe("workspace_analysis");
+    expect(familyOf("analyse_workspace")).toBe("workspace_analysis");
+    // The umbrella name alone covers many actions — it must NOT blanket-
+    // support an analysis claim (only the resolved action does).
+    expect(familyOf("workspace")).toBeNull();
+  });
+
+  it("'I analyzed the workspace' with no execution is flagged", () => {
+    const v = auditExecutionClaims("I analyzed the workspace and understood the project.", []);
+    expect(v.notice).toBeTruthy();
+    expect(v.unsupported.map((u) => u.category)).toContain("workspace_analysis");
+  });
+
+  it("a real DIRECT analyze_workspace execution supports the claim", () => {
+    const v = auditExecutionClaims("I analyzed the workspace.", [
+      { name: "analyze_workspace", status: "completed" },
+    ]);
+    expect(v.unsupported).toHaveLength(0);
+  });
+
+  it("an UMBRELLA call (workspace + action) resolves to the analysis and supports the claim", () => {
+    const v = auditExecutionClaims("I analyzed the workspace.", [
+      { name: "workspace", args: { action: "analyze_workspace" }, status: "completed" },
+    ]);
+    expect(v.unsupported).toHaveLength(0);
+  });
+
+  it("a flat ROOT LISTING (files/list_folder '.') never supports an analysis claim", () => {
+    const v = auditExecutionClaims("I analyzed the workspace.", [
+      { name: "files", args: { action: "list_folder", path: "." }, status: "completed" },
+      { name: "list_folder", args: { path: "." }, status: "completed" },
+    ]);
+    expect(v.notice).toBeTruthy();
+    expect(v.unsupported.map((u) => u.category)).toContain("workspace_analysis");
+  });
+
+  it("'workspace analysis is complete' and 'fully understood the project' forms are covered", () => {
+    for (const text of [
+      "The workspace analysis is complete.",
+      "Based on my analysis of the workspace, this is a Next.js app.",
+      "I have fully understood the entire project.",
+    ]) {
+      const v = auditExecutionClaims(text, []);
+      expect(v.unsupported.map((u) => u.category), text).toContain("workspace_analysis");
+    }
+  });
+
+  it("a real analysis in the conversation HISTORY still supports the claim", () => {
+    const v = auditExecutionClaims(
+      "I analyzed the workspace earlier — here is the summary.",
+      [],
+      { knownIds: new Set(), knownTools: new Set(["analyze_workspace"]) },
+    );
+    expect(v.unsupported).toHaveLength(0);
+  });
+});

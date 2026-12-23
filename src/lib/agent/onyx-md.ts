@@ -28,7 +28,7 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 
 ---
 
-## Tool Compendium (70 tools)
+## Tool Compendium (92 tools)
 
 > This compendium is the source for the TOOL DIGEST injected into every
 > system prompt (\`scripts/gen-onyx-md.ts\` derives it automatically). Keep
@@ -59,7 +59,7 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 
 | Tool | Use |
 |---|---|
-| **list_folder** | Discover what exists in a directory. |
+| **list_folder** | List ONE SPECIFIC folder (names/types/sizes) — targeted inspection, not workspace analysis. |
 | **read_file** | Read a UTF-8 text file — full content, no truncation. |
 | **read_uploaded_file** | Read a user-uploaded file by \`name\`/\`file_id\` (text → contents; binary → base64 preview). |
 | **list_uploaded_files** | List the uploads registry (stable \`file_id\`s, sizes). |
@@ -73,7 +73,7 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 | **send_folder** | Deliver a folder as a ZIP download. |
 | **verify_path** | Pre-create/verify dirs + empty files before writing. |
 | **create_file_chunk** | Write/append large files in chunks — for files >200 lines (see Writing Policy). |
-| **analyze_workspace** | Full workspace scan (files, skills, master library index, MCPs, env vars, subagents, memories). Run FIRST on every task. |
+| **analyze_workspace** | Workspace-wide analysis — structure, architecture, key files, dependencies. Run FIRST on new tasks; NEVER list_folder "." instead. |
 | **poll_subagent** | Poll a background sub-agent's latest status and output. |
 | **list_skill** | List available skills by name (manage_skill's list action). |
 | **local_ocr** | Extract text from images/PDFs locally in the sandbox. |
@@ -125,6 +125,8 @@ Scheduled scripts that append \`sched-…\`-id todos to \`/home/user/todos.json\
 | **web_search** | Text web search (LangSearch if configured, else Miklium, with DuckDuckGo fallback). Titles, URLs, snippets. \`safeSearch\`: true = filter adult content, false = unfiltered, omit = deployment default. |
 | **image_search** / **video_search** | Find pictures / videos (DuckDuckGo first; auto-rescue engine when DDG blocks the host IP): URLs, thumbnails, sources. DuckDuckGo calls execute INSIDE your acquired E2B sandbox — the handshake leaves from the sandbox's IP, so DDG serves results on cloud deployments (no E2B key → the Miklium rescue answers; a \`DDG_PROXY_BASE\` relay is the operator-controlled alternative). Same \`safeSearch\` parameter (true filters, false unfiltered, omitted = deployment default). |
 | **web_fetch** | Read a URL's full text — the DEFAULT way to read pages; deep-read AFTER \`web_search\`. |
+| **start_web_session** | Boot a real headless Chromium (Playwright) inside the sandbox and navigate to a URL — the session other Code tools share. Use http://localhost:PORT to inspect your own previews. |
+| **manage_web_session** | Drive an active web session: navigate, click, type, press, screenshot, extract, title, content, eval (run JavaScript in the page), els (interactive-element inventory), console (captured errors/warnings), network (failed 4xx/5xx + blocked requests), status, close. Selectors are CSS. |
 
 **Tool selection (CRITICAL — user directive 2026-12-20):** pick the tool that substantively improves the answer — NEVER answer from memory when a tool applies. Images, photos, visual references, "show me / find pictures / what does X look like" → \`image_search\` (never a text-only answer for a visual ask). Videos, tutorials, "find a video" → \`video_search\`. Current facts you are unsure of, anything time-sensitive, "search / look up / latest" → \`web_search\`. The contents of a specific page → \`web_fetch\` (deep-read the best hits after a search). Files → the file tools; browsing sites → \`use_browser\`; math and code execution → \`run_python\`. A visual research task may chain \`web_search\` → \`image_search\` → \`video_search\` → \`web_fetch\` — orchestrate MULTIPLE tools in one turn and use their REAL results in the answer. The goal is intelligent utilization, not call volume: pure conversation needs no tools.
 
@@ -170,6 +172,22 @@ When the user connects Composio (Settings → Integrations), you can use externa
 | **composio_search_tools** | FIRST STEP for external-app tasks: describe the use case plainly; returns matching tool slugs + platforms. |
 | **composio_connect_platform** | Get the OAuth link for a platform (slug like \`slack\`). Share it and WAIT — you cannot authorize yourself. |
 | **composio_execute_tool** | Execute a discovered tool: \`toolName\` + \`args\` per its schema. \`CONNECTION_REQUIRED\` → share a connect link and wait. |
+
+### Autonomous development & verification (the reliability loop)
+
+The plan → build → verify loop for non-trivial work, plus the advanced engines. Discovery of the 500+ skill registry NEVER loads the whole library — discover ranks, load fetches only the selected.
+
+| Tool | Use |
+|---|---|
+| **skill_intelligence** | Progressive skill discovery over the unified registry (master + user + imported REA skills): \`discover\` (classify task → ranked candidates → selected), \`load\` (selected skills' instructions, safety-wrapped as UNTRUSTED), \`record\` (log an EXECUTED workflow + verification — reading ≠ executing), \`registry\`, \`sync_rea\` (refresh from upstream), \`set_enabled\`, \`prompts\` (prompt-vault search). |
+| **plan_task** | Classify a task BEFORE executing (category, required tools, expected outputs, verification criteria; complex tasks get a step-by-step execution plan + specialist roles) · \`inspect_project\` (real project scan: frameworks, boundaries, API contracts, DB schemas, env NAMES only, build/test commands) · \`deployment_checklist\` (local success / build / deployment / verified production — never interchangeable). |
+| **visual_intelligence** | Screenshot-to-website engine: \`analyze_reference\` (computed design facts — palette, layout bands, density, theme — + a spec skeleton you complete BEFORE writing code) · \`compare\` (documented pixel diff: changed-pixel share, clustered regions ranked by impact — never an invented score) · \`reconstruct_start\` / \`reconstruct_record\` / \`reconstruct_status\` / \`reconstruct_report\` (the visual self-improvement loop with an iteration cap and an honest Visual Quality Report). |
+| **analyze_js_bundle** | Inspect an authorized bundle in the workspace: inventory, frameworks, source-map detection/parsing, module boundaries, routes, API endpoints, assets, styling, redacted secret detection. Original source is claimed recovered ONLY when a source map carried sourcesContent. |
+| **workspace_time_machine** | Workspace snapshots: \`create\` (manual/pre_change/post_change/checkpoint) · \`list\` / \`get\` / \`verify\` (re-hash stored files — only then "verified") · \`diff\` (added/modified/deleted/renamed + line diffs) · \`search\` (filename/folder/extension/exact/content/semantic) · \`fuse\` (merge snapshots; conflicts detected, NEVER silently overwritten) · \`list_files\` / \`read_file\` / \`compare_file\` (historical, from the snapshot) · \`restore\` (workspace/files/dirs — ALWAYS preceded by an automatic recovery point) · \`delete\`. Create a \`pre_change\` snapshot before risky edits. |
+| **autonomous_qa** | QA engine: \`plan_checks\` (which checks APPLY) · \`record_check\` (REAL results only — passed/failed/not_tested/blocked/partially_verified + evidence) · \`bug_report\` (with reproduction evidence) · \`repair_step\` (Detect→Reproduce→Diagnose→Plan→Fix→Test→Verify; identical repeated fixes refused) · \`final_gate\` (honest verdict — never "fully verified" while a critical applicable check failed or was not run) · \`visual_baseline\` / \`visual_compare\` / \`visual_baselines\` (visual regression). |
+| **browser_intelligence** | Browser inspection: \`debug_report\` (console + page errors + failed network, redacted) · \`performance_report\` (REAL in-page measurements: timing, CLS, largest assets) · \`network_report\` · \`har_export\` (partial HAR, redacted) · \`sessions\` / \`recover_session\` (restart → re-open → verify — never pretend state survived). |
+| **verify_evidence** | Evidence-based completion: \`claim\` (record a completion claim — starts UNVERIFIED) · \`verify\` / \`verify_file\` (attach the OBSERVED evidence: exit codes, listings) · \`report\` (verified/unverified/contradicted + verdict) · \`reset\`. Call \`report\` before declaring any task complete. |
+| **route_tool** | Universal capability router: name the capability (web_search, file_write, visual_compare…), pass the arguments — picks the best available tool, falls back on failure, reports honestly. Use when a direct tool call failed or several tools could do the job. |
 
 ---
 

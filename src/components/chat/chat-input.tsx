@@ -362,7 +362,7 @@ export const ChatInput = memo(function ChatInput({
       ref={formRef}
       onSubmit={handleSubmit}
       autoComplete={privateKeyboard ? "off" : undefined}
-      className={cn("relative", sendPulse && "mb-send-pulse")}
+      className={cn("prompt-rise-in relative", sendPulse && "mb-send-pulse")}
     >
       <input
         ref={fileInputRef}
