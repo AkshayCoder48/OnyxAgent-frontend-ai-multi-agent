@@ -113,6 +113,7 @@ import {
   IconFolderPlus,
   IconFolderShare,
   IconForbid,
+  IconGitMerge,
   IconGripVertical,
   IconHash,
   IconHeart,
@@ -329,6 +330,7 @@ export const FolderOpen = IconFolderOpen;
 export const FolderPlus = IconFolderPlus;
 export const Github = IconBrandGithub;
 export const Globe = IconWorld;
+export const GitMerge = IconGitMerge;
 export const GripVertical = IconGripVertical;
 export const GripVerticalIcon = IconGripVertical;
 export const HardDriveDownload = IconDownload;

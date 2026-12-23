@@ -27,7 +27,7 @@ import { effectiveToolName } from "@/lib/agent/tool-umbrella";
 export type ToolIconCategory =
   | "code_exec" // Code Execution — brackets + execution indicator
   | "terminal" // Terminal — minimal command prompt
-  | "python" // Python — geometric python-inspired symbol
+  | "python" // Python — the official two-snake Python logo mark
   | "file_read" // File Read — document + reading indicator
   | "file_edit" // File Write/Edit — document + editing indicator
   | "file_create" // File Creation — document + creation sparkle
@@ -358,17 +358,19 @@ const CATEGORY_DRAWINGS: Record<
       <RunningDot cx={14} cy={8.5} running={r} />
     </>
   ),
-  // Python — geometric python-inspired symbol (two interlocked rounded forms)
+  // Python — the actual Python logo mark: two interlocked snakes (180°
+  // rotationally symmetric L-shapes: top bar + left tail / bottom bar +
+  // right tail), each with its eye dot. Recognizable at 16px.
   python: (r) => (
     <>
-      {/* SIZE NORMALIZATION (§7): the interlocked mark scaled 1.15× about
-          the icon center — same geometry, comparable visual weight to the
-          thinking glyph (hand-tuned path left untouched). */}
-      <g transform="translate(-1.5 -1.28) scale(1.15)">
-        <path d="M10 3.5c-2.5 0-3.5 1-3.5 2.9V8h5.2v1.2H5.6c-1.4 0-2.1 1.2-2.1 2.8s.7 2.8 2.1 2.8H7v-2.5c0-1.6 1.4-2.7 3-2.7h3.2c1.6 0 2.8-1.1 2.8-2.7V6.4c0-1.9-1.5-2.9-4-2.9Z" />
-        <circle cx={8.4} cy={5.9} r={0.01} fill="currentColor" stroke="none" />
-      </g>
-      <RunningDot cx={9.7} cy={5.5} running={r} />
+      {/* Top snake: full-width top bar + tail down the left column. */}
+      <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" />
+      {/* Bottom snake: exact 180° rotation of the top snake about (10,10). */}
+      <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" transform="rotate(180 10 10)" />
+      {/* Eyes — filled dots, one per snake head (diagonal placement). */}
+      <circle cx={13} cy={5.35} r={0.95} fill="currentColor" stroke="none" />
+      <circle cx={7} cy={14.65} r={0.95} fill="currentColor" stroke="none" />
+      <RunningDot cx={13} cy={5.35} running={r} />
     </>
   ),
   // File Read — document with reading indicator (dot sweeping the lines)

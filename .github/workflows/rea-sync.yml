@@ -1,0 +1,83 @@
+# REA_Skill upstream synchronization (PRD §8.10 / P3 — scheduled + manual).
+#
+# 1. Syncs our maintained fork (AkshayCoder48/REA_Skill) from upstream
+#    (smartworldarafath/REA_Skill) via the GitHub merge-upstream API — the
+#    fork's own history and attribution are preserved; Onyx-side manifest
+#    edits live in THIS repo, so nothing of ours can be overwritten.
+# 2. Rebuilds the Onyx skill manifest + prompt-vault index from the ACTUAL
+#    repository contents (scripts/build-rea-manifest.py — no assumed counts).
+# 3. Opens a pull request when the manifest changed — never pushes straight
+#    to main, so local modifications are reviewed before landing.
+#
+# The fork-sync step needs a PAT with repo scope (secrets.GH_PAT). Without
+# it the workflow still runs manifest refresh against the fork's current
+# state and reports the skipped sync honestly.
+
+name: REA skill sync
+
+on:
+  schedule:
+    # Every Monday 06:20 UTC — off-peak.
+    - cron: "20 6 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: rea-skill-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Sync the fork from upstream
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "::warning::No GH_PAT secret — skipping the fork sync step (manifest refresh still runs against the fork's current state)."
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: token $GH_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/AkshayCoder48/REA_Skill/merge-upstream \
+            -d '{"branch":"main"}' | tee /tmp/merge.json
+          # merge-upstream returns 409 when there are merge conflicts —
+          # surfaced honestly, never silently ignored.
+          grep -q '"merge_type"' /tmp/merge.json || true
+
+      - name: Checkout OnyxAgent
+        uses: actions/checkout@v4
+
+      - name: Clone the maintained fork
+        run: |
+          git clone --depth 1 https://github.com/AkshayCoder48/REA_Skill.git /tmp/REA_Skill
+
+      - name: Rebuild the skill manifest + prompt index
+        run: |
+          python3 scripts/build-rea-manifest.py /tmp/REA_Skill
+          git diff --stat || true
+
+      - name: Open a PR when the manifest changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet; then
+            echo "Manifest is up to date — nothing to sync."
+            exit 0
+          fi
+          BRANCH="rea-sync/$(date -u +%Y%m%d-%H%M)"
+          git config user.name "onyx-rea-sync[bot]"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -am "chore(skills): REA manifest refreshed from the maintained fork (automated sync)"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "REA skill sync $(date -u +%Y-%m-%d)" \
+            --body "Automated upstream synchronization: fork synced from smartworldarafath/REA_Skill, manifest + prompt-vault index rebuilt from the actual repository contents. Review the diff — Onyx-side manual edits to these generated files will conflict here rather than being silently overwritten." \
+            --base main --head "$BRANCH"

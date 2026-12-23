@@ -6,6 +6,7 @@ import {
   Braces,
   Flower2,
   KeyRound,
+  Layers,
   Palette,
   Plug,
   Settings,
@@ -60,6 +61,10 @@ const SETTINGS_GROUPS: { id: string; label: string; tabs: PageTab[] }[] = [
       // Keys tab can own the KeyRound glyph without the two reading as one.
       { label: "Environment", href: ROUTES.SETTINGS_ENV, icon: Braces },
       { label: "API Keys", href: ROUTES.SETTINGS_API_KEYS, icon: KeyRound },
+      // Snapshots & blobs (2026-12-23, user directive): the workspace
+      // time-machine control room — list/verify/restore/merge/delete
+      // snapshots, clean orphan blobs, stop auto-push.
+      { label: "Snapshots & blobs", href: ROUTES.SETTINGS_SNAPSHOTS, icon: Layers },
       { label: "Integrations", href: ROUTES.SETTINGS_INTEGRATIONS, icon: Plug },
       { label: "Appearance", href: ROUTES.SETTINGS_APPEARANCE, icon: Palette },
       // Security & Privacy Center (2026-12-21): protection posture,

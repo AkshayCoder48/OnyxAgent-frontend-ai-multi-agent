@@ -304,3 +304,173 @@ export async function restoreSingleFile(
   const result = await restoreSnapshot({ userId, snapshotId, mode: "files", paths: [path] }, ctx);
   return { restored: result.restored.includes(path), error: result.restored.includes(path) ? undefined : "file not in snapshot" };
 }
+
+// ---------------------------------------------------------------------------
+// Settings-page surface (Snapshots & Blobs tab, 2026-12-23): fusion at the
+// service level + orphan-blob GC + blob stats. Mirrors the agent tool's
+// materialization path exactly (same manifest shape, same OPFS layout).
+// ---------------------------------------------------------------------------
+
+import { planFusion, type ConflictPolicy, type FusionPlan } from "./fusion";
+import { readFile, ensurePath, listDir } from "@/lib/storage/opfs";
+
+export interface FuseServiceResult {
+  ok: boolean;
+  error?: string;
+  conflicts?: FusionPlan["conflicts"];
+  unresolved?: string[];
+  row?: WorkspaceSnapshotRow;
+  mergedFiles?: number;
+  identicalDuplicates?: number;
+}
+
+/** Fuse 2+ snapshots into a NEW "fusion" snapshot (PRD §5.4). Originals are
+ *  always preserved; conflicting paths NEVER silently overwrite — they are
+ *  returned for explicit resolution (policy "identical") or resolved by the
+ *  chosen policy ("latest" / "manual" via resolutions). */
+export async function fuseSnapshots(
+  input: {
+    userId: string;
+    snapshotIds: string[];
+    policy?: ConflictPolicy;
+    resolutions?: Record<string, string>;
+    name?: string;
+    conversationId?: string | null;
+  },
+): Promise<FuseServiceResult> {
+  const ids = [...new Set(input.snapshotIds)];
+  if (ids.length < 2) return { ok: false, error: "Select at least 2 snapshots to fuse." };
+  const sources: Array<{
+    snapshotId: string;
+    name: string;
+    createdAt: number;
+    manifest: WorkspaceSnapshotRow["manifest"];
+  }> = [];
+  for (const id of ids) {
+    const row = await getSnapshot(input.userId, id);
+    if (!row) return { ok: false, error: `snapshot not found: ${id}` };
+    sources.push({
+      snapshotId: row.id,
+      name: row.name,
+      createdAt: row.created_at,
+      manifest: row.manifest,
+    });
+  }
+  const plan = planFusion({
+    sources,
+    policy: input.policy ?? "identical",
+    resolutions: input.resolutions,
+  });
+  if (plan.aborted) return { ok: false, error: plan.abortReason ?? "fusion aborted" };
+  if (plan.unresolved.length > 0) {
+    return {
+      ok: false,
+      error: `${plan.unresolved.length} conflicting file(s) were NOT merged silently. Re-run with policy "latest" (newest source wins) or resolve per path.`,
+      conflicts: plan.conflicts,
+      unresolved: plan.unresolved,
+    };
+  }
+  // Materialize: copy each merged file's blob from its winning source.
+  const newId = `wsnap_fuse_${Date.now().toString(36)}`;
+  const fusedManifest: WorkspaceSnapshotRow["manifest"] = [];
+  let totalBytes = 0;
+  const sourceById = new Map(sources.map((s) => [s.snapshotId, s]));
+  const winnerOf = new Map<string, string>();
+  for (const [path, cand] of plan.merged) {
+    const src = sources.find((s) => s.manifest.some((m) => m.path === path && m.sha256 === cand.sha256));
+    if (src) winnerOf.set(path, src.snapshotId);
+  }
+  for (const [path, cand] of plan.merged) {
+    const src = sourceById.get(winnerOf.get(path) ?? sources[0]!.snapshotId);
+    if (!src) continue;
+    try {
+      const blob = await readFile(`${snapshotOpfsDir(input.userId, src.snapshotId)}/${path}`);
+      const parts = path.split("/");
+      const base = parts.pop()!;
+      const dir = parts.join("/");
+      await ensurePath(input.userId, `snapshots/${newId}${dir ? "/" + dir : ""}`);
+      await writeFile(input.userId, `snapshots/${newId}${dir ? "/" + dir : ""}`, base, blob);
+      fusedManifest.push({ path, size: blob.size, sha256: cand.sha256, binary: cand.binary });
+      totalBytes += blob.size;
+    } catch {
+      // unreadable source blob — reported via partial flag below
+    }
+  }
+  const fusedRow: WorkspaceSnapshotRow = {
+    id: newId,
+    user_id: input.userId,
+    conversation_id: input.conversationId ?? null,
+    name: input.name?.trim() || `fusion of ${sources.length} snapshots`,
+    description: `Fused from: ${sources.map((s) => s.name).join(", ")}`,
+    kind: "fusion",
+    created_at: Date.now(),
+    file_count: fusedManifest.length,
+    total_bytes: totalBytes,
+    partial: fusedManifest.length < plan.merged.size,
+    partial_reason:
+      fusedManifest.length < plan.merged.size
+        ? `${plan.merged.size - fusedManifest.length} merged file(s) could not be copied from source snapshots`
+        : undefined,
+    manifest: fusedManifest,
+    integrity: { status: "unverified", verifiedAt: null, filesChecked: 0, mismatches: [] },
+  };
+  await db.workspace_snapshots.put(fusedRow);
+  return {
+    ok: true,
+    row: fusedRow,
+    mergedFiles: fusedManifest.length,
+    identicalDuplicates: plan.identicalDuplicates,
+  };
+}
+
+/** Blob storage stats for the settings tab — snapshot count, total files,
+ *  total bytes, and how many OPFS snapshot dirs exist (the raw blob
+ *  footprint, including not-yet-GC'd orphans). */
+export async function snapshotBlobStats(userId: string): Promise<{
+  snapshots: number;
+  files: number;
+  bytes: number;
+  blobDirs: number;
+}> {
+  const rows = await listSnapshots(userId);
+  let dirs: string[] = [];
+  try {
+    dirs = (await listDir(userId, "snapshots"))
+      .filter((e) => e.kind === "directory")
+      .map((e) => e.name);
+  } catch {
+    dirs = [];
+  }
+  return {
+    snapshots: rows.length,
+    files: rows.reduce((n, r) => n + r.file_count, 0),
+    bytes: rows.reduce((n, r) => n + r.total_bytes, 0),
+    blobDirs: dirs.length,
+  };
+}
+
+/** Delete snapshot dirs in OPFS that have no database row (left behind by
+ *  interrupted creates / failed pushes). Returns the removed dir names. */
+export async function cleanOrphanBlobs(userId: string): Promise<string[]> {
+  const rows = await listSnapshots(userId);
+  const live = new Set(rows.map((r) => r.id));
+  let dirs: string[] = [];
+  try {
+    dirs = (await listDir(userId, "snapshots"))
+      .filter((e) => e.kind === "directory")
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const d of dirs) {
+    if (live.has(d)) continue;
+    try {
+      await removeDir(userId, `snapshots/${d}`);
+      removed.push(d);
+    } catch {
+      /* best-effort per dir */
+    }
+  }
+  return removed;
+}

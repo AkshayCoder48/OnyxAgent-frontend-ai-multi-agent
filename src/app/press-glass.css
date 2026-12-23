@@ -77,50 +77,41 @@
 }
 
 /* --------------------------------------------------------------------------
-   2. DRAWER OPENING — glassy spring slide for sheets
+   2. DRAWER OPENING — single-transition glass drawers (v2, 2026-12-23)
+   --------------------------------------------------------------------------
+   sheet.tsx drives the drawer with ONE inline style object that flips
+   between two fully-specified states (open / closed). This file only
+   defines the transition curve and duration — the VALUES (anchor, side,
+   transform, opacity, filter) are inline, so they always win the cascade
+   and the drawer can never lose its fixed edge or re-anchor mid-flight.
+   Open and exit are the same transition played forward / reversed, which
+   also makes the close-flash ghost structurally impossible.
    -------------------------------------------------------------------------- */
-@keyframes sheet-glass-in-left {
-  from {
-    transform: translateX(-28px) scale(0.986);
-    opacity: 0;
-    filter: blur(6px);
-  }
-  60% {
-    filter: blur(0);
-  }
-  to {
-    transform: translateX(0) scale(1);
-    opacity: 1;
-    filter: blur(0);
-  }
+
+/* The ride: drawer easing on the transform, slightly faster fades, a
+   touch slower deblur (the glass "settles" last). Compositor-only —
+   transform/opacity/filter, no layout, no repaint outside the layer. */
+.sheet-pane {
+  transition:
+    transform var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1),
+    opacity calc(var(--dur-sidebar, 260ms) * 0.72) ease-out,
+    filter calc(var(--dur-sidebar, 260ms) * 0.88) ease-out;
+  will-change: transform, opacity, filter;
 }
 
-@keyframes sheet-glass-in-right {
-  from {
-    transform: translateX(28px) scale(0.986);
-    opacity: 0;
-    filter: blur(6px);
-  }
-  60% {
-    filter: blur(0);
-  }
-  to {
-    transform: translateX(0) scale(1);
-    opacity: 1;
-    filter: blur(0);
-  }
+/* The scrim rides the modal token; it also stops taking pointer events
+   the moment the exit begins (inline pointerEvents in sheet.tsx). */
+.sheet-scrim {
+  transition: opacity var(--dur-modal, 210ms) ease-out;
+  will-change: opacity;
 }
 
 /* The glass surface every drawer gains while press-glass is active.
-   CASCADE TRAP (the half-size / right-side drawer bug, 2026-12-23): this
-   file is UNLAYERED, so its declarations BEAT Tailwind's layered
-   utilities — a `position: relative` here silently overrode the drawer's
-   `.fixed`, and the sheet rendered in-flow at half size on the wrong
-   side; the close-time class switch then re-anchored it full-size for the
-   exit (the "appears one more time and fades" flash). NEVER set
-   position / background / size / spacing here — the translucent fill is
-   the bg-background/85 utility in sheet.tsx; this class only adds what
-   no utility expresses: backdrop blur + saturation and the lit rim. */
+   CASCADE TRAP: this file is UNLAYERED, so its declarations BEAT
+   Tailwind's layered utilities. NEVER set position / background / size /
+   spacing / transform / opacity here — those belong to sheet.tsx inline
+   styles and Tailwind utilities. This class only adds what no utility
+   expresses: backdrop blur + saturation and the lit rim. */
 .sheet-glass {
   backdrop-filter: blur(22px) saturate(1.35);
   -webkit-backdrop-filter: blur(22px) saturate(1.35);
@@ -138,14 +129,6 @@
     linear-gradient(to right, rgba(255, 255, 255, 0.14), transparent 18%),
     linear-gradient(to bottom, rgba(255, 255, 255, 0.1), transparent 22%);
   opacity: 0.9;
-}
-
-.sheet-glass-in-left {
-  animation: sheet-glass-in-left var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1) both;
-}
-
-.sheet-glass-in-right {
-  animation: sheet-glass-in-right var(--dur-sidebar, 260ms) cubic-bezier(0.32, 0.72, 0, 1) both;
 }
 
 /* Staggered children — every direct child of .sheet-stagger slides up
@@ -240,9 +223,9 @@
     opacity: 0.7;
   }
 
-  .sheet-glass-in-left,
-  .sheet-glass-in-right {
-    animation-duration: 1ms;
+  .sheet-pane,
+  .sheet-scrim {
+    transition-duration: 1ms;
   }
 
   .sheet-stagger > *,
