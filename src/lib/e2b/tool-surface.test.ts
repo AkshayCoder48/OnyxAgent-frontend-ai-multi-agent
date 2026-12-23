@@ -151,7 +151,7 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
     // model kept calling it and failing; run_python / run_terminal are now
     // DIRECT native keepers, asserted below.)
     for (const umbrella of [
-      "files", "web", "subagents", "schedule",
+      "files", "web", "subagents",
       "integrations", "chats", "memory", "todos", "media",
       "workspace", "custom_tools",
     ]) {

@@ -38,22 +38,15 @@ export const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   // ── Merged multi-function families → plain nouns ──────────────────────
   manage_skill: "Skills",
   list_skill: "Skills",
-  manage_mcp: "MCP Servers",
   manage_memory: "Memory",
   manage_env_var: "Environment Variables",
   manage_chats: "Past Chats",
   manage_subagent_chat: "Subagent Chats",
-  manage_web_session: "Web Session",
-  start_web_session: "Web Session",
   manage_todo: "Todos",
   manage_todos: "Todos",
   show_todo: "Todos",
 
-  // ── Scheduling / workspace / background ───────────────────────────────
-  schedule_agent_task: "Scheduled Task",
-  list_scheduled_tasks: "Scheduled Tasks",
-  control_scheduled_task: "Scheduled Tasks",
-  remove_scheduled_task: "Scheduled Tasks",
+  // ── Workspace / background ────────────────────────────────────────────
   analyze_workspace: "Workspace Scan",
   security_audit: "Security Audit",
   ocr_document: "Document Reader",
@@ -74,7 +67,6 @@ export const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   read_skill: "Skill",
   search_documents: "Documents",
   project_memory: "Project Memory",
-  workflow: "Workflow",
 };
 
 /**

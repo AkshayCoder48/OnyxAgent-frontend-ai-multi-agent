@@ -105,11 +105,8 @@ const UMBRELLAS: ReadonlyArray<{ name: string; actions: readonly string[]; blurb
     ],
     blurb: "Delegate work to subagents. query_subagent delivers fire-and-forget; poll_subagent checks progress non-blockingly.",
   },
-  {
-    name: "schedule",
-    actions: ["schedule_agent_task", "list_scheduled_tasks", "remove_scheduled_task"],
-    blurb: "Cron-schedule sandbox scripts; output lands in /home/user/cron_output.log.",
-  },
+  // "schedule" umbrella REMOVED (Tool-Consolidation PRD, 2026-12-23): the
+  // scheduled-task AI tools are gone from the model-visible surface.
   {
     name: "integrations",
     actions: [

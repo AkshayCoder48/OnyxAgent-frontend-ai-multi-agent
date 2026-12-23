@@ -14,8 +14,9 @@
  *                  MERGE (fusion) with conflict-safe resolution.
  *   · Blobs       — storage stats + orphan-blob garbage collection.
  *
- * All operations run against the REAL time-machine service (same code the
- * agent's workspace_time_machine tool uses) — no UI-only placeholders.
+ * All operations run against the REAL time-machine service (the snapshot
+ * engine behind the workspace umbrella's persistence suite) — no UI-only
+ * placeholders.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";

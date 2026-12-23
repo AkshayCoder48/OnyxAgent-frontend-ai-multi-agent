@@ -21,7 +21,6 @@ import { GenericToolResult, RawToolView } from "./tool-results/generic";
 import { RunPythonResult } from "./tool-results/run-python";
 import { parseFileDownloadResult } from "./tool-results/file-download";
 import { MemoryResult } from "./tool-results/memory";
-import { parseWebSessionResult } from "./tool-results/web-session";
 import { mediaOperationLabel } from "./tool-results/media-generation";
 import { GenerativeToolPayload, hasGenerativePayload, useGenerativeToolPayload } from "./generative-tool-payload";
 import { deriveEditDiff } from "@/lib/agent-tool-steps";
@@ -845,18 +844,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     [isEditFile, toolCall],
   );
   const isEditDiff = editDiffSpec !== null;
-  // Web-session tools (start_web_session / manage_web_session — exposed to
-  // background agent jobs) get a rich card. Same memoized-parse pattern as
-  // the chart/fileDownload specs above.
-  const webSessionResultSpec = useMemo(
-    () =>
-      (toolCall.name === "start_web_session" || toolCall.name === "manage_web_session") &&
-      toolCall.status === "completed"
-        ? parseWebSessionResult(toolCall.result)
-        : null,
-    [toolCall.name, toolCall.status, toolCall.result],
-  );
-  const isWebSessionResult = webSessionResultSpec !== null;
 
   const friendlyName = isComposio
     ? // The REAL platform name once branding resolves (GitHub, Slack…);
@@ -868,8 +855,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
           ? (toolCall.args.operation as string)
           : undefined,
       )
-    : isWebSessionResult
-    ? "Web Session"
     : isDateTime
     ? "Current Date & Time"
     : isRAGSearch

@@ -9,9 +9,18 @@
  * `registerTool` from) doesn't form a circular dependency with them.
  *
  * ORDER MATTERS at the tail:
- *   - "./consolidated" registers the 12 UMBRELLA tools and hides the ~55
- *     granular tools they absorb — it MUST come after every granular
- *     registration above so the umbrellas can dispatch to them.
+ *   - "./consolidated" registers the UMBRELLA tools and hides the granular
+ *     tools they absorb — it MUST come after every granular registration
+ *     above so the umbrellas can dispatch to them.
+ *
+ * TOOL CONSOLIDATION (2026-12-23): the redundant standalone intelligence
+ * tools (workspace_time_machine, visual_intelligence, skill_intelligence,
+ * browser_intelligence, analyze_js_bundle, autonomous_qa, verify_evidence,
+ * video_to_frames, cloud_toolbox, manage_mcp, workflow, the scheduled-task
+ * tools, start/manage_web_session, local_ocr, video_tools, image_tools,
+ * route_tool, plan_task and clear_todo) are REMOVED — the agent performs
+ * those operations directly through run_terminal / run_python and the
+ * remaining file/web/snapshot/skill infrastructure. Do not re-import them.
  *
  * NOTE: MCP tools are registered per-turn by `loadMCPTools()` (called from
  * `runtime.ts` before each agent turn) — they're NOT side-effect-imported
@@ -33,35 +42,21 @@ import "./dynamic_tools";
 import "./mcp_tools";
 import "./env_vars";
 import "./skill_tools";
-import "./skill_intelligence";
-import "./visual_intelligence";
-import "./analyze_bundle";
-import "./plan_task";
-import "./workspace_time_machine";
-import "./autonomous_qa";
-import "./browser_intelligence";
-import "./verify_evidence";
-import "./route_tool";
-import "./mcp_management";
 import "./search";
 import "./web_fetch";
 import "./security_audit";
-import "./workflow";
 import "./memory";
 import "./project_memory";
 import "./subagents";
 import "./chat_inspect";
 import "./workspace_analysis";
 import "./workspace_sync";
-import "./media_tools";
 import "./image_preview";
 import "./ocr";
 import "./composio_tools";
 import "./uploaded_files";
 import "./media_generation";
-import "./sandbox_schedule";
 import "./workspace_sync";
-import "./cloud_toolbox";
 import "./consolidated";
 
 export {};

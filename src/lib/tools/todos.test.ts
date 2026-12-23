@@ -161,20 +161,39 @@ describe("manage_todo · simplified calling (action inferred from the payload)",
   });
 });
 
-describe("clear_todo · the one-shot wipe sub-tool", () => {
-  it("clears every todo with no arguments", async () => {
+describe("manage_todo · the clear subtool (Tool-Consolidation PRD)", () => {
+  it("action clear wipes the whole conversation list", async () => {
     await run("manage_todo", { action: "clear" }, "clear-tool-conv");
     await run("manage_todo", { title: "One" }, "clear-tool-conv");
     await run("manage_todo", { title: "Two" }, "clear-tool-conv");
-    const res = await run("clear_todo", {}, "clear-tool-conv");
+    const res = await run("manage_todo", { action: "clear" }, "clear-tool-conv");
     expect(res.success).toBe(true);
     expect(res.output).toMatchObject({ cleared: true });
     const list = await run("manage_todo", { action: "list" }, "clear-tool-conv");
     expect((list.output as { todos: unknown[] }).todos.length).toBe(0);
   });
 
-  it("is registered next to manage_todo", () => {
-    expect(getTool("clear_todo")).toBeDefined();
+  it("clears ONLY the current conversation's list", async () => {
+    await run("manage_todo", { action: "clear" }, "conv-a");
+    await run("manage_todo", { action: "clear" }, "conv-b");
+    await run("manage_todo", { title: "Belongs to A" }, "conv-a");
+    await run("manage_todo", { action: "clear" }, "conv-b");
+    const a = await run("manage_todo", { action: "list" }, "conv-a");
+    const b = await run("manage_todo", { action: "list" }, "conv-b");
+    expect((a.output as { todos: unknown[] }).todos.length).toBe(1);
+    expect((b.output as { todos: unknown[] }).todos.length).toBe(0);
+  });
+
+  it("verb aliases (reset / clear_all / wipe) map to clear", async () => {
+    await run("manage_todo", { title: "Doomed" }, "alias-conv");
+    const res = await run("manage_todo", { action: "reset" }, "alias-conv");
+    expect(res.success).toBe(true);
+    expect(res.output).toMatchObject({ cleared: true });
+  });
+
+  it("the standalone clear_todo tool no longer exists (folded into manage_todo)", () => {
+    expect(getTool("clear_todo")).toBeUndefined();
+    expect(getTool("manage_todo")).toBeDefined();
   });
 });
 

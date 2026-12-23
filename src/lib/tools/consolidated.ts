@@ -3,8 +3,10 @@
 // UMBRELLA CONSOLIDATION — one action-based tool per family (user directive:
 // "sort other tools into single tools for smaller and low tool counts").
 //
-// The model-visible surface collapses from ~64 granular definitions to 12
-// umbrellas + 10 keepers (22 total). Each umbrella takes ONE required
+// The model-visible surface collapses from ~64 granular definitions to 10
+// umbrellas + keepers. TOOL CONSOLIDATION (2026-12-23): the schedule umbrella
+// and every redundant standalone intelligence tool are REMOVED entirely —
+// see tools/index.ts and the Tool-Consolidation PRD. Each umbrella takes ONE required
 // `action` argument — the EXACT granular tool name — and every other
 // argument passes through to that tool's own handler, which validates them
 // with its own schema. The granular tools stay REGISTERED (umbrella dispatch
@@ -80,13 +82,8 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
 - "cancel_subagent" (…) — cancel a task.
 - "manage_subagent_chat" (action, …) — persistent subagent chat sessions.`,
   },
-  schedule: {
-    category: "automation",
-    description: `Scheduled AGENT tasks — full agent runs (tools + workspace + reasoning) on a durable schedule that keeps firing while the app is closed. ONE tool, ONE \`action\` parameter:
-- "schedule_agent_task" (name, instructions, schedule_type, time/weekdays/day_of_month/interval_minutes/at/cron_expression, timezone, misfire_policy) — create a real scheduled agent task with its own dedicated chat; results land there with an execution-history record.
-- "list_scheduled_tasks" () — the tasks + schedule, timezone, next run, last state.
-- "remove_scheduled_task" (task_id) — cancel/remove a scheduled task.`,
-  },
+  // "schedule" umbrella REMOVED (Tool-Consolidation PRD 2026-12-23) —
+  // scheduled-task tools are no longer model-visible.
   integrations: {
     category: "integrations",
     description: `External integrations — MCP servers + Composio (250+ platforms). ONE tool, ONE \`action\` parameter:
@@ -112,7 +109,7 @@ Shorthand: \`save\`, \`search\`, \`list\`, \`delete\`, \`update\`, or \`pin\` ma
   todos: {
     category: "planning",
     description: `Plan multi-step work. ONE tool, ONE \`action\` parameter:
-- "manage_todo" (action: "create"|"update"|"delete"|"list"|"clear", …) — create returns a stable ID like todo_8f42 — quote it later.
+- "manage_todo" (action: "create"|"update"|"delete"|"list"|"clear", …) — create returns a stable ID like todo_8f42 — quote it later. action "clear" wipes the whole list for this chat.
 - "show_todo" (ids | all:true) — render the todo table for the user (after creating/updating).`,
   },
   media: {

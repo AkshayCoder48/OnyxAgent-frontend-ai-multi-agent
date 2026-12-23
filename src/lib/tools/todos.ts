@@ -177,7 +177,7 @@ const MANAGE_DESCRIPTION = `Manage the todo list for the current task. SIMPLEST 
 - {"id": "todo_8f42", "status": "..."} → UPDATE that todo's status (or title). status: not_planned | in_progress | done | not_done (plain words like "pending"/"completed" are auto-mapped).
 - {"id": "todo_8f42"} → DELETE that todo.
 - {} → LIST all todos with their IDs.
-- {"action":"clear"} (or the clear_todo tool) → remove ALL todos.
+- {"action":"clear"} → remove ALL todos (clears this conversation's list only).
 After creating or updating the FULL todo list, ALWAYS call show_todo with all: true so the user sees the live todo panel.`;
 
 const MANAGE_SCHEMA = {
@@ -397,28 +397,13 @@ async function manageTodoLocked(
 // an exact alias of manage_todo (same schema + handler) — a duplicate entry
 // in Settings → Tools AND a wasted tool slot against the model's tool-count
 // cap. Removed; `manage_todo` is the one true name.
+//
+// CLEAR SUBTOOL (2026-12-23 directive: "remove clear todo tool and add a
+// subtool in manage todo to clear"): the dedicated clear_todo registration
+// was REMOVED — action "clear" on manage_todo is the one path. The `cleared`
+// todo_event it emits still drives the vanish-with-motion-blur exit of the
+// composer todo panel.
 registerTool("manage_todo", MANAGE_DESCRIPTION, MANAGE_SCHEMA, manageTodoHandler);
-
-// ---------------------------------------------------------------------------
-// clear_todo — the dedicated one-shot "wipe the list" sub-tool of the
-// manage_todo family (2026-11-14 directive: "add a sub tool inside manage
-// todo called clear todo to clear from ui with a vanish animation"). It
-// needs NO arguments at all — the model can't get it wrong — and the
-// `cleared` todo_event it emits drives the vanish-with-motion-blur exit of
-// the composer todo panel.
-// ---------------------------------------------------------------------------
-
-registerTool(
-  "clear_todo",
-  `Clear the ENTIRE todo list for this conversation in one shot — every todo vanishes from the user's todo panel with a dismiss animation. Takes NO arguments; just call it. Use it when the user says "clear the todos", when a plan is finished and the panel should be dismissed, or when starting fresh. (Equivalent to manage_todo action "clear".)`,
-  {
-    type: "object",
-    properties: {},
-    additionalProperties: false,
-  } as const,
-  async (_args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> =>
-    manageTodoHandler({ action: "clear" }, ctx),
-);
 
 // ---------------------------------------------------------------------------
 // show_todo — display todos to the user. Accepts specific todo IDs (the

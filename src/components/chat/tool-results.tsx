@@ -875,7 +875,6 @@ export function ToolResultRenderer({ toolName, ...props }: ResultProps & { toolN
     case "manage_chats":
     case "manage_env_var":
     case "manage_skill":
-    case "manage_mcp":
     case "manage_memory":
     case "manage_custom_tool":
     case "manage_subagent_chat":

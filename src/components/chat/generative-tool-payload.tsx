@@ -18,7 +18,6 @@ import {
   VideoSearchResults as DDGVideoResults,
 } from "./tool-results";
 import { WebSearchResults, parseWebSearch } from "./tool-results/web-search";
-import { WebSessionResult, parseWebSessionResult } from "./tool-results/web-session";
 import { ImageGenerationBlock } from "./tool-results/image-generation";
 import { DatabaseToolResult, parseDatabaseResult } from "./tool-results/database";
 import { WorkspaceSyncResult, isWorkspaceSyncTool } from "./tool-results/workspace-sync";
@@ -246,10 +245,9 @@ function isSearchResultShape(result: unknown): boolean {
 // ---------------------------------------------------------------------------
 // OCR CARD (user round 12: "test all tool call output and add parsing to
 // nice … create them the ones that look addable kinda"). ocr_document
-// returns {success, output:{text, char_count}} and local_ocr returns
-// {success, output:{results:[{image,page,text…}], total_chars}} — the
-// extracted text is CONTENT the user wants to read, so both get a glass
-// reading card inside the expanded tool row.
+// returns {success, output:{text, char_count}} — the extracted text is
+// CONTENT the user wants to read, so it gets a glass reading card inside
+// the expanded tool row.
 // ---------------------------------------------------------------------------
 
 function parseOcrOutput(result: unknown): { blocks: { label: string; text: string }[]; totalChars: number } | null {
@@ -273,26 +271,6 @@ function parseOcrOutput(result: unknown): { blocks: { label: string; text: strin
       blocks: [{ label: "Extracted text", text: output.text.trim() }],
       totalChars: typeof output.char_count === "number" ? output.char_count : output.text.length,
     };
-  }
-  // local_ocr: per-image results.
-  if (Array.isArray(output.results)) {
-    const blocks: { label: string; text: string }[] = [];
-    for (const r of output.results) {
-      if (!r || typeof r !== "object") continue;
-      const rr = r as Record<string, unknown>;
-      const text = typeof rr.text === "string" ? rr.text.trim() : "";
-      if (!text) continue;
-      const image = typeof rr.image === "string" ? rr.image : "";
-      const page = typeof rr.page === "number" ? rr.page : null;
-      const short = image.split("/").pop() ?? image;
-      blocks.push({ label: short ? `${short}${page ? ` · p${page}` : ""}` : "Extracted text", text });
-    }
-    if (blocks.length === 0) return null;
-    const total =
-      typeof output.total_chars === "number"
-        ? output.total_chars
-        : blocks.reduce((n, b) => n + b.text.length, 0);
-    return { blocks, totalChars: total };
   }
   return null;
 }
@@ -456,8 +434,7 @@ export function useGenerativeToolPayload(toolCall: ToolCall): React.ReactNode {
       }
 
       // ── Data & workspace ──────────────────────────────────────────────
-      case "ocr_document":
-      case "local_ocr": {
+      case "ocr_document": {
         // The extracted text is content — a reading card (user round 12:
         // "add parsing to nice … the ones that look addable").
         const ocr = parseOcrOutput(toolCall.result);
@@ -484,11 +461,6 @@ export function useGenerativeToolPayload(toolCall: ToolCall): React.ReactNode {
         return typeof toolCall.result === "string" ? (
           <RAGSearchResults result={toolCall.result} />
         ) : null;
-      case "start_web_session":
-      case "manage_web_session": {
-        const spec = parseWebSessionResult(toolCall.result);
-        return spec ? <WebSessionResult data={spec} /> : null;
-      }
       default: {
         // SHAPE-DRIVEN FALLBACK (user round 12): ANY tool whose result
         // carries the search-family envelope
@@ -564,10 +536,7 @@ export function hasGenerativePayload(toolCall: ToolCall): boolean {
     case "get_current_datetime":
     case "current_datetime":
     case "search_documents":
-    case "start_web_session":
-    case "manage_web_session":
     case "ocr_document":
-    case "local_ocr":
       return toolCall.status === "completed";
     default:
       return (

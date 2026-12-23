@@ -8,8 +8,8 @@
  *    SAME inputs as the main runtime's: context-window awareness (small
  *    model → ESSENTIAL + intent; normal → full CORE) and the used-tools
  *    latch. The old behavior handed filterToolsForRequest ONLY the
- *    subagent's brief, so subagents silently lost CORE extras (schedule /
- *    workflow / chats / custom_tools / subagents) whenever their brief
+ *    subagent's brief, so subagents silently lost CORE extras (chats /
+ *    custom_tools / subagents) whenever their brief
  *    didn't keyword-match them.
  * 2. PERMISSION PARITY — the subagent's approval gate receives the
  *    ORIGINATING main-chat conversation (project rules resolve for
@@ -49,9 +49,11 @@ describe("wire-surface parity — same inputs, same surface", () => {
   const registeredNames = new Set(registered.map((t) => t.name));
 
   it("the registry surface is non-empty and umbrella-shaped", () => {
-    // Task 65 retired use_browser (19 umbrellas + keepers now — the
-    // browser runs through the cloak-browser skill + code_exec).
-    expect(registered.length).toBeGreaterThanOrEqual(19);
+    // Task 65 retired use_browser; the Tool-Consolidation PRD (2026-12-23)
+    // removed the redundant standalone intelligence tools — 17 umbrellas +
+    // keepers now, with run_terminal / run_python delivering the removed
+    // capabilities.
+    expect(registered.length).toBeGreaterThanOrEqual(17);
   });
 
   it("EVERY tool the main agent sees is reachable by a subagent (full parity)", () => {
@@ -59,14 +61,14 @@ describe("wire-surface parity — same inputs, same surface", () => {
     // tool-laden user turn is the full CORE surface + intent + dynamic.
     const mainSurface = filterToolsForRequest(registered, {
       lastUserText: "research everything and write the report",
-      usedToolNames: new Set(["subagents", "schedule", "workflow", "chats", "custom_tools"]),
+      usedToolNames: new Set(["subagents", "chats", "custom_tools"]),
       modelContextWindow: 200_000,
     });
     // A subagent with the SAME latch + its own brief gets the same shape:
     // the previously-lost CORE extras must ALL be present.
     const subSurface = filterToolsForRequest(registered, {
       lastUserText: "Researcher: research the topic and write findings",
-      usedToolNames: new Set(["subagents", "schedule", "workflow", "chats", "custom_tools"]),
+      usedToolNames: new Set(["subagents", "chats", "custom_tools"]),
       modelContextWindow: 200_000,
     });
     const mainNames = new Set(mainSurface.map((t) => t.name));
@@ -79,7 +81,7 @@ describe("wire-surface parity — same inputs, same surface", () => {
 
   it("CORE extras are on the subagent wire even with a NARROW brief (the old bug)", () => {
     // Old behavior: brief-only matching — a "write a summary" brief dropped
-    // schedule/workflow/chats/custom_tools/subagents from the wire.
+    // chats/custom_tools/subagents from the wire.
     const subSurface = filterToolsForRequest(registered, {
       lastUserText: "Writer: write a summary of the document",
       modelContextWindow: 200_000,
@@ -102,8 +104,11 @@ describe("wire-surface parity — same inputs, same surface", () => {
     for (const t of ESSENTIAL_TOOLS) {
       if (registeredNames.has(t)) expect(names.has(t)).toBe(true);
     }
-    // …and the intent rule latches the matched extra (schedule) in.
-    expect(names.has("schedule")).toBe(true);
+    // …and the execution tools are ESSENTIAL (always present) — the
+    // scheduled-tasks intent rule now resolves to run_terminal (in scope
+    // regardless), so no schedule tool is expected (Tool-Consolidation).
+    expect(names.has("run_terminal")).toBe(true);
+    expect(names.has("schedule")).toBe(false);
   });
 
   it("the used-tools latch survives (a tool used earlier is never scoped out)", () => {

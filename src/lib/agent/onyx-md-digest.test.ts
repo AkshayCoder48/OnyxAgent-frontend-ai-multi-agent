@@ -66,12 +66,13 @@ describe("tool digest ⇄ registry parity (PRD §13/§14)", () => {
   it("every REGISTERED tool appears in the digest (no invisible tools)", () => {
     const registered = registryNames();
     // Sanity: the side-effect imports registered the toolset. The UMBRELLA
-    // consolidation folded ~60 granular tools into 12 action-based umbrellas
+    // consolidation folded ~60 granular tools into action-based umbrellas
     // + standalone keepers (hidden granulars never appear in listTools()),
-    // so the model-visible surface is 19 (Task 65 retired use_browser —
-    // the browser now runs through the cloak-browser skill + code_exec) —
-    // not the pre-consolidation 50+.
-    expect(registered.length).toBeGreaterThanOrEqual(19);
+    // and the Tool-Consolidation PRD (2026-12-23) removed the redundant
+    // standalone intelligence tools — the model-visible surface is 17
+    // (10 umbrellas + 7 keepers; run_terminal / run_python deliver the
+    // removed tools' capabilities) — not the pre-consolidation 50+.
+    expect(registered.length).toBeGreaterThanOrEqual(17);
     const listed = new Set(digestListedNames());
     const missing = registered.filter((n) => !listed.has(n));
     expect(missing, `tools registered but absent from the digest: ${missing.join(", ")}. Update Onyx.md's Tool Compendium and re-run scripts/gen-onyx-md.ts`).toEqual([]);

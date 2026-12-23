@@ -153,7 +153,7 @@ describe("ComposerTodoPanel (connected plan dock)", () => {
       const { container } = render(<ComposerTodoPanel />);
       expect(container.firstElementChild).not.toBeNull();
 
-      // The agent clears the list (clear_todo / manage_todo clear).
+      // The agent clears the list (manage_todo action "clear").
       act(() => {
         seed([]);
       });

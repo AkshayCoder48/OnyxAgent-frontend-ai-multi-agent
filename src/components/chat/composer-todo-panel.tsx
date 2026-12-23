@@ -37,9 +37,9 @@ import type { Todo } from "@/types";
  * spinner · in_progress → accent striped spinner · done → accent tick ·
  * not_done → destructive cross.
  *
- * VANISH ON CLEAR (2026-11-14 directive: clear_todo "clears from the ui
+ * VANISH ON CLEAR (2026-11-14 directive: manage_todo clear "clears from the ui
  * with a vanish animation, motion blur"): when the list transitions
- * non-empty → empty (clear_todo, manage_todo clear, or every todo
+ * non-empty → empty (manage_todo action clear, or every todo
  * deleted), the panel plays `.mb-object-out` — the motion-blur vanish —
  * on a frozen snapshot of the last state, then unmounts.
  *
@@ -142,7 +142,7 @@ export function ComposerTodoPanel() {
   );
 
   // ── VANISH SNAPSHOT — freeze the last non-empty state when the visible
-  // list empties (clear_todo / manage_todo clear / every todo completed
+  // list empties (manage_todo clear / every todo completed
   // and exited), play .mb-object-out on it, then unmount (render-time
   // adjust pattern; one timeout effect settles the snapshot).
   const [vanishing, setVanishing] = useState<Todo[] | null>(null);

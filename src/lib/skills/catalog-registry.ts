@@ -7,7 +7,7 @@
  * with REAL connection configs bundled as local files under
  * `public/mcp-market/index.json` (extracted from each server's marketplace
  * page + GitHub README): remote HTTP endpoints are registered directly via
- * manage_mcp create; stdio/npx/uvx servers run inside the E2B sandbox via
+ * Settings → MCPs (Add server); stdio/npx/uvx servers run inside the E2B sandbox via
  * an MCP client script.
  *
  * SKILL REPOSITORIES (restored 2026-12-20): the repository registry was
@@ -358,7 +358,7 @@ export const MCP_MARKET_SERVERS: readonly McpMarketServer[] = [
     name: "2ools",
     url: "https://mcpmarket.com/server/2ools",
     description: "Build, version, review and export websites/web apps/games from chat. Free tool: create_public_preview. 43 tools.",
-    hint: "REMOTE streamable-HTTP — https://2ools.app/mcp (register via manage_mcp create; OAuth sign-in once in the browser).",
+    hint: "REMOTE streamable-HTTP — https://2ools.app/mcp (register it in Settings → MCPs; OAuth sign-in once in the browser).",
   },
   {
     id: "superpowers",
@@ -379,7 +379,7 @@ export const MCP_MARKET_SERVERS: readonly McpMarketServer[] = [
     name: "ChatGPT Redis",
     url: "https://mcpmarket.com/server/chatgpt-redis",
     description: "Redis-backed memory/context store for conversational agents (memory_query, memory_store, …).",
-    hint: "REMOTE streamable-HTTP — https://freebase.cloud/api/mcp/<TOKEN> (free signup → token in the URL path; register via manage_mcp create).",
+    hint: "REMOTE streamable-HTTP — https://freebase.cloud/api/mcp/<TOKEN> (free signup → token in the URL path; register it in Settings → MCPs).",
   },
   {
     id: "youtube-search-download",
@@ -400,7 +400,7 @@ export const MCP_MARKET_SERVERS: readonly McpMarketServer[] = [
     name: "Free Proxy List",
     url: "https://mcpmarket.com/server/free-proxy-list",
     description: "Fetch rotating lists of free proxy servers.",
-    hint: "REMOTE streamable-HTTP — https://mcp.hproxy.com/mcp, no auth (register via manage_mcp create).",
+    hint: "REMOTE streamable-HTTP — https://mcp.hproxy.com/mcp, no auth (register it in Settings → MCPs).",
   },
   {
     id: "site-shot",

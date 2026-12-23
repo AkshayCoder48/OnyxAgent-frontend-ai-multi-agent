@@ -279,7 +279,7 @@ export default function McpsSettingsPage() {
 
       <SettingsSectionCard
         title="MCP Market catalog"
-        description="Curated MCPMarket servers with BUNDLED CONNECTION CONFIGS (extracted from each server's marketplace page + GitHub README — no live fetch needed). Remote HTTP servers can be registered directly; stdio servers run inside the E2B sandbox. The agent gets the same data via manage_mcp 'market'."
+        description="Curated MCPMarket servers with BUNDLED CONNECTION CONFIGS (extracted from each server's marketplace page + GitHub README — no live fetch needed). Remote HTTP servers can be registered directly; stdio servers run inside the E2B sandbox. The agent reaches configured servers through its MCP tool search."
       >
         <ul className="max-h-96 divide-y divide-border overflow-y-auto scrollbar-thin rounded-xl border border-border">
           {(market ?? []).map((s) => {
@@ -341,7 +341,7 @@ export default function McpsSettingsPage() {
         </ul>
         <p className="mt-3 text-[11px] text-muted-foreground">
           Configs are bundled as local files (public/mcp-market/index.json). Remote HTTP/SSE
-          servers become first-class agent tools via manage_mcp &apos;create&apos;; stdio/npx/uvx
+          servers become first-class agent tools once registered here; stdio/npx/uvx
           servers run inside the E2B sandbox via an MCP client script.
         </p>
       </SettingsSectionCard>

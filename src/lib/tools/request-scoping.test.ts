@@ -54,10 +54,10 @@ describe("filterToolsForRequest — surfaces", () => {
     // ride on EVERY turn — the agent must be able to look for connected
     // integrations without the user naming them.
     for (const n of DISCOVERY_TOOLS) expect(got.has(n)).toBe(true);
-    // CORE extras (chats / schedule / subagents / custom_tools /
-    // workflow) ship on every NORMAL-context turn — they are only
-    // intent-gated on small models.
-    expect(got.has("workflow")).toBe(true);
+    // CORE extras (chats / subagents / custom_tools) ship on every
+    // NORMAL-context turn — they are only intent-gated on small models.
+    // (Tool-Consolidation PRD: schedule + workflow are gone as tools.)
+    expect(got.has("subagents")).toBe(true);
     // Hidden granular names never leak into the wire list — they dispatch
     // through their umbrella (manage_env_var → workspace).
     expect(got.has("manage_env_var")).toBe(false);
@@ -77,7 +77,7 @@ describe("filterToolsForRequest — surfaces", () => {
     expect(got.has("spawn_subagent")).toBe(false); // hidden granular (subagents umbrella action)
     expect(got.has("delete_file")).toBe(false); // hidden granular (files umbrella action)
     expect(got.has("subagents")).toBe(false); // CORE EXTRA umbrella — no intent in "hello there"
-    expect(got.has("workflow")).toBe(false); // CORE EXTRA — intent-gated on small models
+    expect(got.has("chats")).toBe(false); // CORE EXTRA — intent-gated on small models
     // …while ESSENTIAL tools stay (granular names stay hidden behind
     // their umbrellas — use_browser's retirement changed none of that).
     expect(got.has("web")).toBe(true); // the umbrella carrying web_search/image_search/video_search/web_fetch
@@ -134,12 +134,12 @@ describe("filterToolsForRequest — latches & dynamic pass-through", () => {
   it("tools used earlier in the conversation are never scoped out", () => {
     const got = new Set(nameOf(filterToolsForRequest(listTools(), {
       lastUserText: "hello",
-      usedToolNames: ["workflow", "subagents"],
+      usedToolNames: ["chats", "subagents"],
       modelContextWindow: 32_000,
     })));
     // Both are CORE EXTRAS with no intent signal in "hello" — they ride
     // ONLY because the conversation already used them (the latch).
-    expect(got.has("workflow")).toBe(true);
+    expect(got.has("chats")).toBe(true);
     expect(got.has("subagents")).toBe(true);
   });
 

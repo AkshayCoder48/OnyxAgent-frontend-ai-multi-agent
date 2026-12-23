@@ -333,9 +333,9 @@ registerTool(
           warning: `Directory listing unavailable (${e instanceof Error ? e.message : String(e)}) — browse it live with action 'search_marketplace'.`,
         };
       }
-      // (c) MCP Market index (bundled configs — manage_mcp action "market"
+      // (c) MCP Market index (bundled configs — Settings → MCPs
       //     returns the full connection details).
-      let mcp_market: unknown = { note: 'Run manage_mcp action "market" for the bundled MCP Market connection configs.' };
+      let mcp_market: unknown = { note: 'Open Settings → MCPs for the bundled MCP Market connection configs.' };
       try {
         const { summarizeMcpMarket } = await import("@/lib/skills/catalog-registry");
         mcp_market = summarizeMcpMarket();

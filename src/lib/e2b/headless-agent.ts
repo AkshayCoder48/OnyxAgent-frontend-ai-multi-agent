@@ -1534,7 +1534,6 @@ _TODO_ACTION_ALIASES = {
     "all": "list",
     "reset": "clear",
     "clear_all": "clear",
-    "clear_todos": "clear",
     "delete_all": "clear",
     "wipe": "clear",
 }

@@ -620,7 +620,7 @@ describe("analyze_workspace tool contract", () => {
     expect(sm.browse_via).toContain("search_marketplace");
     const mm = result.mcp_market as { count: number; list_via: string };
     expect(mm.count).toBeGreaterThan(0);
-    expect(mm.list_via).toContain("market");
+    expect(mm.list_via).toContain("MCP Market");
 
     // Tools are names + categories — descriptions were the biggest bloat.
     const tools = result.available_tools as Array<Record<string, unknown>>;

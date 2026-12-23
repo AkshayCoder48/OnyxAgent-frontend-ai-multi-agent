@@ -71,8 +71,6 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   inspect_elements: rule("Inspected", "Page"),
   bypass_cloudflare: rule("Bypassed", "Cloudflare Check"),
   solve_captcha: rule("Solved", "Captcha"),
-  manage_web_session: rule("Managed", "Web Session"),
-  start_web_session: rule("Started", "Web Session"),
   code_web_session: rule("Ran", "Web Session"),
 
   // Code exec & app building
@@ -97,7 +95,6 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
 
   // Todos
   show_todo: rule("Showed", "Todo List", "Todo Lists"),
-  clear_todo: rule("Cleared", "Todo List", "Todo Lists"),
 
   // Subagents
   spawn_subagent: rule("Spawned", "Subagent"),
@@ -109,15 +106,9 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   cancel_subagent: rule("Cancelled", "Subagent"),
   manage_subagent_chat: rule("Managed", "Subagent Chat", "Subagent Chats"),
 
-  // Schedules
-  schedule_agent_task: rule("Scheduled", "Task"),
-  list_scheduled_tasks: rule("Listed", "Schedule"),
-  remove_scheduled_task: rule("Removed", "Scheduled Task", "Scheduled Tasks"),
-
   // Integrations & MCP
   mcp_search_tools: rule("Searched", "MCP Tool", "MCP Tools"),
   mcp_call_tool: rule("Called", "MCP Tool", "MCP Tools"),
-  manage_mcp: rule("Managed", "MCP Server", "MCP Servers"),
   composio_search_tools: rule("Searched", "Integration"),
   composio_connect_platform: rule("Connected", "Platform"),
   composio_execute_tool: rule("Ran", "Integration Tool", "Integration Tools"),
@@ -161,7 +152,6 @@ export const TOOL_SUMMARY_RULES: Readonly<Record<string, SummaryRule>> = {
   // Custom tools management (the tools that CREATE custom tools)
   create_custom_tool: rule("Created", "Custom Tool", "Custom Tools"),
   manage_custom_tool: rule("Managed", "Custom Tool", "Custom Tools"),
-  workflow: rule("Ran", "Workflow"),
 };
 
 /** Action-aware overrides for multi-function tools whose `action` changes

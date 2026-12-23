@@ -22,9 +22,9 @@ const ALL_CATEGORIES: ToolIconCategory[] = [
   "web_fetch", "screenshot", "image_gen", "image_analyze", "video", "ocr",
   "workspace_push", "workspace_retrieve", "subagent", "task_plan",
   "api_request", "checkpoint", "upload", "download", "chart", "map", "todo",
-  "memory", "skill", "mcp", "composio", "schedule", "clock", "question",
+  "memory", "skill", "mcp", "composio", "clock", "question",
   "security", "database", "media", "search_docs", "chats", "env", "kv",
-  "workflow", "custom",
+  "custom",
 ];
 
 describe("ToolIcon — the premium SVG collection (PRD Part D)", () => {
@@ -108,7 +108,6 @@ describe("resolveToolIconCategory — name → concept mapping (§8 table)", () 
     ["take_screenshot", "screenshot"],
     ["generate_image", "image_gen"],
     ["inspect_image", "image_analyze"],
-    ["video_tools", "video"],
     ["ocr_document", "ocr"],
     ["push_workspace", "workspace_push"],
     ["retrieve_workspace", "workspace_retrieve"],
@@ -123,7 +122,6 @@ describe("resolveToolIconCategory — name → concept mapping (§8 table)", () 
     ["load_skill", "skill"],
     ["mcp_call_tool", "mcp"],
     ["composio_execute_tool", "composio"],
-    ["schedule_agent_task", "schedule"],
     ["current_datetime", "clock"],
     ["ask_user", "question"],
     ["security_audit", "security"],
@@ -133,7 +131,6 @@ describe("resolveToolIconCategory — name → concept mapping (§8 table)", () 
     ["manage_chats", "chats"],
     ["env_set", "env"],
     ["kv_get", "kv"],
-    ["workflow", "workflow"],
   ];
 
   it("maps the PRD's suggested assignments", () => {

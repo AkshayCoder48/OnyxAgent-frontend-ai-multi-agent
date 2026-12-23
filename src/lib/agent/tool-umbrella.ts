@@ -45,7 +45,10 @@ export const UMBRELLA_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "poll_subagent", "steer_subagent", "complete_subagent", "cancel_subagent",
     "manage_subagent_chat",
   ],
-  schedule: ["schedule_agent_task", "list_scheduled_tasks", "remove_scheduled_task"],
+  // "schedule" umbrella REMOVED (Tool-Consolidation PRD 2026-12-23): the
+  // scheduled-task AI tools are gone from the model-visible surface — the
+  // agent schedules work directly (run_terminal cron in the sandbox); the
+  // app-side scheduler infrastructure (panel, daemon, service) is untouched.
   integrations: [
     "mcp_search_tools", "mcp_call_tool",
     "composio_search_tools", "composio_connect_platform", "composio_execute_tool",

@@ -58,7 +58,6 @@ export type ToolIconCategory =
   | "skill" // Skills
   | "mcp" // MCP servers / integrations
   | "composio" // External app integrations
-  | "schedule" // Scheduled tasks
   | "clock" // Date & time
   | "question" // Ask the user
   | "security" // Security audit
@@ -68,7 +67,6 @@ export type ToolIconCategory =
   | "chats" // Past chats
   | "env" // Environment variables
   | "kv" // KV entries
-  | "workflow" // Workflow
   | "custom"; // User-created custom tools — composed fallback
 
 /**
@@ -139,8 +137,6 @@ export function resolveToolIconCategory(
       return "web_fetch";
     case "use_browser":
     case "browser_navigate":
-    case "manage_web_session":
-    case "start_web_session":
     case "code_web_session":
     case "inspect_elements":
       return "browser";
@@ -157,11 +153,6 @@ export function resolveToolIconCategory(
       return "image_analyze";
     case "media_generation":
       return "media";
-    case "media_tools":
-    case "video_tools":
-    case "video_to_frames":
-      return "video";
-    case "local_ocr":
     case "ocr_document":
       return "ocr";
 
@@ -193,16 +184,8 @@ export function resolveToolIconCategory(
     case "manage_todos":
     case "show_todo":
       return "task_plan";
-    case "workflow":
-      return "workflow";
-    case "schedule_agent_task":
-    case "list_scheduled_tasks":
-    case "control_scheduled_task":
-    case "remove_scheduled_task":
-      return "schedule";
     case "mcp_call_tool":
     case "mcp_search_tools":
-    case "manage_mcp":
       return "mcp";
     case "composio_search_tools":
     case "composio_connect_platform":
@@ -644,15 +627,6 @@ const CATEGORY_DRAWINGS: Record<
       <RunningDot cx={10} cy={10} running={r} />
     </>
   ),
-  // Schedule — clock with calendar pin
-  schedule: (r) => (
-    <>
-      <circle cx="10" cy="11" r="6" />
-      <path d="M10 7.8V11l2.4 1.6" />
-      <path d="M7.6 3.2 12.4 3.2" />
-      <RunningDot cx={15.4} cy={5.6} running={r} />
-    </>
-  ),
   // Clock — date & time
   clock: (r) => (
     <>
@@ -738,17 +712,6 @@ const CATEGORY_DRAWINGS: Record<
       <RunningDot cx={14.4} cy={7.5} running={r} />
     </>
   ),
-  // Workflow — branching flow
-  workflow: (r) => (
-    <>
-      <circle cx="4.2" cy="10" r="1.8" />
-      <path d="M6 10h2.2" />
-      <rect x="8.2" y="6.6" width="4.2" height="3.2" rx="1.1" />
-      <path d="M12.4 8.2h1.4a1.4 1.4 0 0 1 1.4 1.4v0a1.4 1.4 0 0 1-1.4 1.4h-1.4" />
-      <rect x="8.2" y="10.8" width="4.2" height="3.2" rx="1.1" />
-      <RunningDot cx={15.2} cy={13.6} running={r} />
-    </>
-  ),
   // Custom tools — composed fallback (sun-burst gear, NEVER a bare wrench)
   custom: (r) => (
     <>
@@ -808,7 +771,6 @@ const CATEGORY_LABELS: Record<ToolIconCategory, string> = {
   skill: "Skills",
   mcp: "MCP servers",
   composio: "App integrations",
-  schedule: "Scheduled tasks",
   clock: "Date and time",
   question: "Question",
   security: "Security audit",
@@ -818,7 +780,6 @@ const CATEGORY_LABELS: Record<ToolIconCategory, string> = {
   chats: "Past chats",
   env: "Environment variables",
   kv: "Key-value store",
-  workflow: "Workflow",
   custom: "Custom tool",
 };
 

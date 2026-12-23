@@ -64,13 +64,20 @@ describe("toolDisplayName — the called-out custom-tools family", () => {
 describe("toolDisplayName — merged manage_* families get plain nouns", () => {
   it("maps the multi-function families", () => {
     expect(toolDisplayName("manage_skill")).toBe("Skills");
-    expect(toolDisplayName("manage_mcp")).toBe("MCP Servers");
     expect(toolDisplayName("manage_memory")).toBe("Memory");
     expect(toolDisplayName("manage_env_var")).toBe("Environment Variables");
     expect(toolDisplayName("manage_chats")).toBe("Past Chats");
     expect(toolDisplayName("manage_subagent_chat")).toBe("Subagent Chats");
     expect(toolDisplayName("show_todo")).toBe("Todos");
     expect(toolDisplayName("manage_todo")).toBe("Todos");
+  });
+
+  it("removed tools no longer carry exact overrides (Tool-Consolidation PRD)", () => {
+    // The removed standalone tools fall back to the humanizer like any
+    // legacy name — no exact entries remain in the map.
+    for (const gone of ["manage_mcp", "workflow", "manage_web_session", "start_web_session", "schedule_agent_task"]) {
+      expect(TOOL_DISPLAY_NAMES[gone]).toBeUndefined();
+    }
   });
 });
 

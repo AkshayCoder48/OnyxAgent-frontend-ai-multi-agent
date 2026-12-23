@@ -163,7 +163,6 @@ const RULES: Record<string, TenseRule> = {
     icon: Wrench,
   },
   manage_skill: { past: "Managed skills", present: "Managing skills", icon: Wrench },
-  manage_mcp: { past: "Managed MCP servers", present: "Managing MCP servers", icon: Globe },
   manage_custom_tool: { past: "Built a custom tool", present: "Building a custom tool", icon: Wrench },
   manage_subagent_chat: {
     past: "Managed a subagent chat",

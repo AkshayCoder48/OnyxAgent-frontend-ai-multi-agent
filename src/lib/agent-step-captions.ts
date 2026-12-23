@@ -60,14 +60,11 @@ const EXACT_CAPTIONS: Record<string, string> = {
   manage_memory: "Working with memories",
   manage_env_var: "Managing environment variables",
   manage_skill: "Managing skills",
-  manage_mcp: "Managing MCP servers",
   manage_custom_tool: "Managing custom tools",
   manage_subagent_chat: "Managing a subagent chat",
   manage_chats: "Looking up past chats",
   ocr_document: "Reading text from a document",
   // Background-agent web sessions (native sandbox tools).
-  start_web_session: "Opening a web session",
-  manage_web_session: "Using the web session",
   // Composio external-app integrations (session meta-tools) — present tense
   // mirrors agent-friendly-steps, so the running caption matches the settled
   // sentence ("Searched app integrations" / "Searching app integrations").

@@ -1,8 +1,6 @@
 "use client";
 
-import { registerTool } from "./registry";
-import { codeSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
-import { bumpWorkspaceVersion, getWorkspaceFsVersion } from "./workspace-snapshot";
+import { getWorkspaceFsVersion } from "./workspace-snapshot";
 import { WEB_SESSION_DRIVER_SOURCE } from "./web-session-driver";
 import type { E2BClient } from "@/lib/e2b/client";
 
@@ -26,6 +24,14 @@ import type { E2BClient } from "@/lib/e2b/client";
  * The DRIVER SOURCE lives in web-session-driver.ts and is shared verbatim
  * with the background runner (bg-agent-script.ts) so the SAME tools run
  * NATIVELY inside the sandbox on background turns — no browser tab needed.
+ *
+ * TOOL CONSOLIDATION (2026-12-23): the standalone AI tools
+ * `start_web_session` / `manage_web_session` are REMOVED from the agent
+ * registry — this module now exports ONLY the shared `webSession` driver
+ * helpers (ensureDriver / sendCommand / page-freshness gate) that
+ * code_diagnostics.ts and the code-agent surface use. Browser capability is
+ * preserved; the model drives the browser through the remaining execution
+ * tools and the code-agent session infra.
  */
 
 const NO_KEY_ERROR =
@@ -218,126 +224,3 @@ async function ensureDriver(
       (tail ? ` Driver log: ${tail.slice(0, 250)}` : ""),
   };
 }
-
-/* ------------------------------------------------------------------ */
-/* Tool: start_web_session                                             */
-/* ------------------------------------------------------------------ */
-
-registerTool(
-  "start_web_session",
-  "Start a headless Chromium (Playwright) web session INSIDE the sandbox for testing and interacting with web pages — including the agent's own live previews (use http://localhost:PORT, e.g. http://localhost:3000, to test apps you just started with start_preview). Installs Chromium on first use (can take a couple of minutes; consider skip-wait). Returns a session id; drive it with manage_web_session (navigate, click, type, screenshot, extract…).",
-  {
-    type: "object",
-    properties: {
-      url: {
-        type: "string",
-        description:
-          "URL to open first (public https:// URL, or http://localhost:PORT to test a preview running in the sandbox).",
-      },
-    },
-    required: ["url"],
-    additionalProperties: false,
-  },
-  async (args, ctx) => {
-    const url = String(args.url ?? "");
-    if (!url) return { ok: false, error: "url is required." };
-    // THIS chat's own sandbox — the web session tests the app preview that
-    // runs in the same per-chat filesystem (one chat = one app).
-    const sbx = await codeSandboxForCtx(ctx);
-    if (!sbx) return { ok: false, error: NO_KEY_ERROR };
-    const client = sbx.client;
-    const progress = (line: string) => ctx.onToolOutput?.("", line, "stdout");
-
-    const booted = await ensureDriver(client, progress);
-    if (!booted.ok) return { ok: false, error: booted.error };
-
-    const nav = await sendCommand(client, { action: "navigate", url }, { timeoutMs: 60_000 });
-    bumpWorkspaceVersion();
-    if (!nav.ok) return { ok: false, error: String(nav.error ?? "Navigation failed.") };
-    markPageLoaded();
-    return {
-      kind: "web_session",
-      ok: true,
-      action: "start",
-      sessionId: "ws_default",
-      url: nav.url ?? url,
-      title: nav.title ?? null,
-      status: typeof nav.status === "number" ? nav.status : null,
-      message:
-        "Web session ready. Drive it with manage_web_session actions: navigate, click, type, press, screenshot, extract, title, content, status, close.",
-    };
-  },
-  false,
-  "code",
-);
-
-/* ------------------------------------------------------------------ */
-/* Tool: manage_web_session                                            */
-/* ------------------------------------------------------------------ */
-
-registerTool(
-  "manage_web_session",
-  "Drive an active OnyxCode web session (headless Chromium in the sandbox, started by start_web_session). Actions: `navigate` (url), `click` (selector), `type` (selector, text), `press` (key), `screenshot` (returns the image), `extract` (visible text, optional selector), `title`, `content` (HTML), `eval` (run JavaScript in the page — see browser_eval), `els` (interactive-element inventory with selectors + a11y info), `console` (captured console errors/warnings + page errors, deduplicated), `network` (failed 4xx/5xx + failed requests), `status`, `close`. Selectors are CSS. Use http://localhost:PORT to interact with your own previews.",
-  {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        enum: [
-          "navigate",
-          "click",
-          "type",
-          "press",
-          "screenshot",
-          "extract",
-          "title",
-          "content",
-          "eval",
-          "els",
-          "console",
-          "network",
-          "status",
-          "close",
-        ],
-        description: "The interaction to perform.",
-      },
-      url: { type: "string", description: "For navigate." },
-      selector: { type: "string", description: "CSS selector (click/type/press/extract)." },
-      text: { type: "string", description: "Text to type (type action)." },
-      key: { type: "string", description: "Key to press (press action), e.g. Enter." },
-      fullPage: { type: "boolean", description: "Screenshot the full page (optional)." },
-      code: { type: "string", description: "JavaScript to evaluate (eval action)." },
-      limit: { type: "number", description: "Max entries (console/network) or elements (els)." },
-      clear: { type: "boolean", description: "Clear the captured console/network log after reading." },
-    },
-    required: ["action"],
-    additionalProperties: false,
-  },
-  async (args, ctx) => {
-    const action = String(args.action ?? "");
-    const sbx = await codeSandboxForCtx(ctx);
-    if (!sbx) return { ok: false, error: NO_KEY_ERROR };
-    const client = sbx.client;
-
-    const booted = await ensureDriver(client);
-    if (!booted.ok) return { ok: false, error: booted.error };
-
-    const cmd: Record<string, unknown> = { action };
-    if (args.url !== undefined) cmd.url = String(args.url);
-    if (args.selector !== undefined) cmd.selector = String(args.selector);
-    if (args.text !== undefined) cmd.text = String(args.text);
-    if (args.key !== undefined) cmd.key = String(args.key);
-    if (args.fullPage !== undefined) cmd.fullPage = !!args.fullPage;
-    if (args.code !== undefined) cmd.code = String(args.code);
-    if (args.limit !== undefined) cmd.limit = Number(args.limit) || 0;
-    if (args.clear !== undefined) cmd.clear = !!args.clear;
-
-    const result = await sendCommand(client, cmd, { timeoutMs: 60_000 });
-    // A successful navigate loaded a FRESH page — record its fsVersion so
-    // the diagnostics freshness gate knows the page is current.
-    if (action === "navigate" && result.ok !== false) markPageLoaded();
-    return { kind: "web_session", ok: result.ok !== false, action, ...result };
-  },
-  false,
-  "code",
-);

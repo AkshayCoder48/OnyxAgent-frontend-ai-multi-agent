@@ -87,7 +87,6 @@ export const VERB_RULES: Record<string, VerbRule> = {
   manage_memory: { verb: "Remembered", icon: Brain },
   manage_env_var: { verb: "Set", icon: Wrench },
   manage_skill: { verb: "Managed", icon: Wrench },
-  manage_mcp: { verb: "Managed", icon: Globe },
   manage_custom_tool: { verb: "Built", icon: Wrench },
   manage_subagent_chat: { verb: "Managed", icon: MessageCircleQuestion },
   manage_chats: { verb: "Read", icon: FileSearch },

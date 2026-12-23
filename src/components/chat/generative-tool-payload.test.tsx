@@ -327,24 +327,20 @@ describe("GenerativeToolPayload (centralized mapping, expanded-only rendering)",
     expect(container.textContent).toContain("Invoice #2041");
   });
 
-  it("local_ocr → per-image text blocks render", () => {
+  it("removed media tools (local_ocr) no longer render name-gated cards (Tool-Consolidation PRD)", () => {
+    // local_ocr was removed as a standalone AI tool — its name-gated card
+    // is gone; a legacy call result falls through to the shape-driven
+    // fallbacks (no OCR reading card, no crash).
     const ocrResult = JSON.stringify({
       success: true,
-      output: {
-        results: [
-          { image: "workspace/scan1.png", page: 1, text: "First page text" },
-          { image: "workspace/scan2.png", page: 2, text: "Second page text" },
-        ],
-        total_chars: 30,
-      },
+      output: { results: [{ image: "workspace/scan1.png", page: 1, text: "First page text" }] },
     });
     const { container } = render(
       React.createElement(GenerativeToolPayload, {
         toolCall: completed("local_ocr", ocrResult, { images: ["scan1.png"] }),
       }),
     );
-    expect(container.textContent).toContain("scan1.png · p1");
-    expect(container.textContent).toContain("Second page text");
+    expect(container.textContent).not.toContain("Extracted text");
   });
 
   it("send_file → the file delivery card renders", () => {

@@ -100,7 +100,7 @@ interface WorkspaceSummary {
   };
   /** LIVE skill directory pointer (metadata only — browse via manage_skill). */
   skill_marketplace: { url: string; browse_via: string };
-  /** MCP Market pointer (count only — details via manage_mcp "market"). */
+  /** MCP Market pointer (count only — details in Settings → MCPs). */
   mcp_market: { count: number; list_via: string };
   summary: string;
   errors: string[];
@@ -280,7 +280,7 @@ CRITICAL: Call this BEFORE modifying files or spawning subagents. Use the output
       },
       mcp_market: {
         count: (local.mcp_market?.length ?? (summarizeMcpMarket() as unknown as Array<Record<string, unknown>>).length),
-        list_via: 'manage_mcp action "market"',
+        list_via: 'Settings → MCPs (MCP Market)',
       },
       summary,
       errors,
