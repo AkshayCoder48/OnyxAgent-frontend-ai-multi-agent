@@ -73,7 +73,8 @@
 import { gzipSync, zipSync } from "fflate";
 import { isExcludedPath, exclusionReason } from "@/lib/onyxbase/ignore";
 import { classifyWorkspaceState } from "./local-state";
-import type { HfHubClient } from "./hub-client";
+import type { HfHubClient, HfCommitRecord, PreuploadResult } from "./hub-client";
+import { HfCommitError, describeHfCommitError } from "./hub-client";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -480,12 +481,14 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
  *  against pathological pushes. */
 const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 /**
- * v3 blob part size — 10 MB raw. Files up to 10 MB are stored as ONE blob
- * (no parts); larger files are split into p-N parts of ≤10 MB. The old
- * engine split EVERY file into 2 MB parts (needed for the old browser-read
- * transport, not for Hub commits).
+ * v3 blob part boundary — see the sizing note with the COMMIT_MAX_*
+ * constants below: 8 MB for NEW pushes (safely under the Hub's 10 MB
+ * git-path file limit — bigger inline parts are the "HTTP 400 binary
+ * blob" failure family), 10 MB legacy for resumed staging. Files up to
+ * the boundary are stored as ONE blob (no parts); larger files are split
+ * into p-N parts. The old engine split EVERY file into 2 MB parts
+ * (needed for the old browser-read transport, not for Hub commits).
  */
-const V3_PART_BYTES = 10 * 1024 * 1024;
 /** read_files_batch batching: cumulative raw bytes per call. */
 const READ_BATCH_BYTES = 3 * 1024 * 1024;
 const READ_BATCH_FILES = 100;
@@ -512,6 +515,25 @@ const COMMIT_MAX_B64_BYTES = 40 * 1024 * 1024;
 const COMMIT_CONCURRENCY = 3;
 const COMMIT_RETRY_ATTEMPTS = 3;
 const COMMIT_RETRY_BASE_MS = 900;
+/**
+ * Blob part size for NEW pushes (PRD-B "binary blob 400" fix, 2026-12-23).
+ *
+ * The Hub's NDJSON commit API only accepts files up to 10 MB on the plain
+ * git path — a bigger part is rejected with HTTP 400 (the reported
+ * "blobs/37/37f672a7a57" failure family). New pushes slice at 8 MB so every
+ * part — text OR binary — stays safely under that threshold (base64
+ * expansion ~33% included), and the preupload probe below confirms the
+ * mechanism per path before anything is committed.
+ */
+const V3_PART_BYTES = 8 * 1024 * 1024;
+/**
+ * LEGACY part size (parts written before 2026-12-23). A push RESUMING a
+ * snapshot folder that already has staged parts must keep the ORIGINAL
+ * boundaries — part paths and sizes are layout facts of that snapshot id
+ * (see planOwnParts: the staged part-0's size tells us which boundary the
+ * interrupted push used).
+ */
+const V3_PART_BYTES_LEGACY = 10 * 1024 * 1024;
 /** Hard wall-clock budget for one push (safe-abort, nothing committed). */
 export const PUSH_DEADLINE_MS = 10 * 60_000;
 /** Engineering target (PRD §2) — pushes slower than this get a diagnostic
@@ -765,9 +787,19 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
  *  commit). Transient Hub hiccups (429/5xx/network races between
  *  concurrent commits) must never restart the whole push. Generic so it
  *  can also retry VALUE-returning calls (downloadFileBytes). */
+interface WithRetryOpts {
+  attempts: number;
+  baseMs: number;
+  onRetry?: () => void;
+  /** PRD-B (400 fix): a PERMANENT error (structured Hub 4xx) must not be
+   *  blindly retried — the same payload fails the same way every time.
+   *  Return false to rethrow immediately. */
+  shouldRetry?: (err: unknown) => boolean;
+}
+
 async function withRetry<T>(
   fn: () => Promise<T>,
-  opts: { attempts: number; baseMs: number; onRetry?: () => void },
+  opts: WithRetryOpts,
 ): Promise<T> {
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < opts.attempts; attempt++) {
@@ -775,6 +807,7 @@ async function withRetry<T>(
       return await fn();
     } catch (e) {
       lastErr = e;
+      if (opts.shouldRetry && !opts.shouldRetry(e)) throw e;
       if (attempt < opts.attempts - 1) {
         opts.onRetry?.();
         const jitter = Math.random() * 250;
@@ -783,6 +816,21 @@ async function withRetry<T>(
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("operation failed after retries");
+}
+
+/** A structured Hub 4xx (not 401/403/429) is PERMANENT — retrying the SAME
+ *  payload only burns the commit budget. Auth and rate-limit states stay
+ *  retryable (the HTTP layer already backs off on 429/5xx). */
+function isPermanentHubError(err: unknown): boolean {
+  return (
+    err instanceof HfCommitError &&
+    typeof err.status === "number" &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 401 &&
+    err.status !== 403 &&
+    err.status !== 429
+  );
 }
 
 // ── Remote record readers ────────────────────────────────────────────────
@@ -1122,6 +1170,24 @@ interface PendingPart {
   sizeBytes: number;
 }
 
+/**
+ * STRUCTURED COMMIT-FAILURE SUMMARY (PRD-B §5/§6): the error text the AI
+ * receives for a failed commit carries the Hub's ACTUAL parsed response —
+ * status, errorType, rejected path, raw body — so the failure is diagnosed
+ * from data. An unknown error stays honest ("cause undetermined") instead
+ * of being dressed up as a platform constraint.
+ */
+function structuredCommitFailure(plain: string | null, structured: HfCommitError | null): string {
+  const lead =
+    plain === "deadline"
+      ? "The push budget elapsed."
+      : `The snapshot commit failed${plain ? `: ${plain}` : ""}.`;
+  if (!structured) {
+    return `${lead} The Hub's structured response was not available (network-level failure) — the exact cause remains undetermined; do not guess one.`;
+  }
+  return `${lead} STRUCTURED HUB RESPONSE — ${describeHfCommitError(structured)}.`;
+}
+
 export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<HfPushResult> {
   const t0 = Date.now();
   const { e2b, hf, onStage, signal } = opts;
@@ -1426,6 +1492,70 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
     );
   }
 
+  // ── 6.5 INHERITED-BLOB INTEGRITY (PRD-B §3.6/§7: "Verify blob integrity
+  //        before referencing it" + "blobs that exist locally but are
+  //        missing remotely"). Entries that inherit a parent/donor blob are
+  //        trusted when that snapshot's own push verified them — but a repo
+  //        GC, a partial delete, or a legacy migration can leave a
+  //        referenced blob absent. ONE tree listing per referenced blob
+  //        FOLDER (grouped by prefix — typically just the parent's) catches
+  //        it cheaply; a missing blob is re-owned by THIS snapshot and
+  //        re-uploaded from the local bytes (self-healing chain: the next
+  //        push inherits from THIS snapshot's verified blobs). Runs BEFORE
+  //        the no-op shortcut — an "unchanged" workspace whose parent blobs
+  //        vanished is NOT up to date.
+  let repairedBlobCount = 0;
+  const inheritedRefEntries = newEntries.filter((e) => Boolean(e.blob));
+  if (inheritedRefEntries.length > 0 && parentManifest) {
+    /** blob folder prefix (…/blobs, root blobs, workspaces/…/blobs) → the
+     *  entries referencing files under it. */
+    const folderOf = (blob: string): string => {
+      const idx = blob.lastIndexOf("/blobs");
+      return idx > 0 ? blob.slice(0, idx + "/blobs".length) : "blobs";
+    };
+    const byFolder = new Map<string, SnapshotFileMeta[]>();
+    for (const e of inheritedRefEntries) {
+      const folder = folderOf(e.blob as string);
+      if (!byFolder.has(folder)) byFolder.set(folder, []);
+      byFolder.get(folder)!.push(e);
+    }
+    const missingEntries: SnapshotFileMeta[] = [];
+    await pool([...byFolder.entries()], 3, async ([folder, entries]) => {
+      if (timedOut()) return;
+      try {
+        const tree = await hf.listTree(folder, { recursive: true });
+        const files = new Set(tree.filter((t) => t.type === "file").map((t) => t.path));
+        for (const e of entries) {
+          const paths =
+            e.parts > 1
+              ? Array.from({ length: e.parts }, (_, i) => `${e.blob}/part-${i}`)
+              : [e.blob as string];
+          if (!paths.every((p) => files.has(p))) missingEntries.push(e);
+        }
+      } catch {
+        /* listing failure — trust the parent's verified state (the verify
+         * step still covers this snapshot's OWN parts) */
+      }
+    });
+    if (missingEntries.length > 0) {
+      // De-dup and re-own: this snapshot stores its own copy, read +
+      // uploaded below. The repair marker joins the identity key (below)
+      // so the repaired push gets a FRESH snapshot id instead of colliding
+      // with the (degraded) active one.
+      const reowned = new Set(missingEntries);
+      for (const e of reowned) {
+        e.blob = undefined;
+        changedEntries.push(e);
+      }
+      repairedBlobCount = reowned.size;
+      metrics.blobsInherited = Math.max(0, metrics.blobsInherited - reowned.size);
+      metrics.filesChanged += reowned.size;
+      base.filesChanged = metrics.filesChanged;
+      base.blobsReused = Math.max(0, base.blobsReused - reowned.size);
+      stage("checking", `${reowned.size} inherited blob(s) missing remotely — re-uploading as this snapshot's own`);
+    }
+  }
+
   // ── 7. No-op push: nothing changed → no duplicate snapshot. Empty-dir
   //       changes count as REAL changes (a folder created empty must not
   //       be dropped by an "unchanged" shortcut).
@@ -1472,7 +1602,8 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       .map((f) => `${f.path}\0${f.sha256}`)
       .join("\n") +
     `\ndel\n${[...deletedPaths].sort().join("\n")}` +
-    `\ndirs\n${emptyDirs.join("\n")}`;
+    `\ndirs\n${emptyDirs.join("\n")}` +
+    (repairedBlobCount > 0 ? `\nrepair\n${repairedBlobCount}` : "");
   const idempotencyKey = await sha256Hex(new TextEncoder().encode(keySource));
   const snapshotId = `snap_g${generation}_${idempotencyKey.slice(0, 10)}`;
   if (pointer?.snapshotId === snapshotId) {
@@ -1512,11 +1643,53 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   //        sandbox would be wasted work.
   stage("uploading", `Staging ${changedEntries.length} changed file(s)…`);
   let stagedPaths = new Set<string>();
+  /** Staged file path → REAL byte size (lfs?.size ?? size — LFS pointers
+   *  report pointer size in `size`, content size in `lfs.size`). The sizes
+   *  drive the resume-layout detection below. */
+  const stagedFiles = new Map<string, number>();
   try {
     const staged = await hf.listTree(`snapshots/${snapshotId}/blobs`, { recursive: true });
-    stagedPaths = new Set(staged.filter((e) => e.type === "file").map((e) => e.path));
+    for (const e of staged) {
+      if (e.type !== "file") continue;
+      stagedPaths.add(e.path);
+      const realSize = e.lfs?.size ?? e.size;
+      if (typeof realSize === "number") stagedFiles.set(e.path, realSize);
+    }
   } catch {
     /* absent folder — nothing staged yet */
+  }
+  // RESUME-LAYOUT DETECTION (PRD-B binary-blob fix, 2026-12-23): an
+  // interrupted push staged this snapshot's parts with EITHER the legacy
+  // 10 MB boundary (pre-fix) or the new 8 MB boundary. Part paths and
+  // sizes are layout facts of this exact snapshot id — resuming must keep
+  // the ORIGINAL boundaries, or the re-slice would re-read everything,
+  // write part files that don't match the staged set, and (worse) collide
+  // with a staged single FILE vs folder layout. The staged part-0's size
+  // tells us which boundary the interrupted push used.
+  const partBytesByEntry = new Map<SnapshotFileMeta, number>();
+  for (const entry of changedEntries) {
+    const blob = entry.blob as string;
+    let partBytes = V3_PART_BYTES;
+    let parts = Math.max(1, Math.ceil(entry.size / V3_PART_BYTES));
+    if (stagedFiles.has(blob) && !stagedFiles.has(`${blob}/part-0`)) {
+      // The blob path itself is a staged FILE → single-part layout (whole
+      // content-addressed blob in one file, whatever its size).
+      parts = 1;
+      partBytes = entry.size;
+    } else {
+      const part0Size = stagedFiles.get(`${blob}/part-0`);
+      if (typeof part0Size === "number") {
+        partBytes = part0Size > V3_PART_BYTES ? V3_PART_BYTES_LEGACY : V3_PART_BYTES;
+        parts = Math.max(1, Math.ceil(entry.size / partBytes));
+        // Never FEWER parts than are already staged (a stale deeper part
+        // stays as inert junk; the manifest only counts its own layout).
+        let stagedCount = 0;
+        while (stagedFiles.has(`${blob}/part-${stagedCount}`)) stagedCount++;
+        parts = Math.max(parts, stagedCount);
+      }
+    }
+    entry.parts = parts;
+    partBytesByEntry.set(entry, partBytes);
   }
   /** A changed entry's own blob file paths (its parts inside the folder). */
   const ownPartPaths = (entry: SnapshotFileMeta): string[] =>
@@ -1546,12 +1719,14 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   }
 
   // Dedup within the push: identical content (same sha) stages ONE blob.
+  // Part slicing uses the entry's OWN boundary (resume-layout aware).
   const pendingByPath = new Map<string, PendingPart>();
   for (const entry of changedEntries) {
     const fileBytes = changedBytes.get(entry.path);
     if (!fileBytes) continue; // fully staged in a previous attempt
+    const entryPartBytes = partBytesByEntry.get(entry) ?? V3_PART_BYTES;
     for (let i = 0; i < entry.parts; i++) {
-      const part = fileBytes.subarray(i * V3_PART_BYTES, Math.min((i + 1) * V3_PART_BYTES, fileBytes.length));
+      const part = fileBytes.subarray(i * entryPartBytes, Math.min((i + 1) * entryPartBytes, fileBytes.length));
       const path = entry.parts > 1 ? `${entry.blob}/part-${i}` : (entry.blob as string);
       if (stagedPaths.has(path)) continue; // resumed — already stored
       pendingByPath.set(path, {
@@ -1566,10 +1741,11 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
    *  expected byte size (computable from the entry size). */
   const plannedSizes = new Map<string, number>();
   for (const entry of changedEntries) {
+    const entryPartBytes = partBytesByEntry.get(entry) ?? V3_PART_BYTES;
     for (let i = 0; i < entry.parts; i++) {
       const p = entry.parts > 1 ? `${entry.blob}/part-${i}` : (entry.blob as string);
       if (!plannedSizes.has(p)) {
-        plannedSizes.set(p, Math.min(V3_PART_BYTES, entry.size - i * V3_PART_BYTES));
+        plannedSizes.set(p, Math.min(entryPartBytes, entry.size - i * entryPartBytes));
       }
     }
   }
@@ -1580,6 +1756,148 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   base.blobsExpected = plannedTotal;
   base.uploadedBytes = uploadParts.reduce((s, p) => s + p.sizeBytes, 0);
   metrics.bytesUploaded = base.uploadedBytes;
+
+  // ── 9.5 MECHANISM DETECTION — the Hub's own preupload probe (PRD-B §4,
+  //       "Detect the appropriate upload mechanism"). For every part we are
+  //       about to commit, the Hub answers with the path's upload mode:
+  //       "regular" (inline NDJSON content — the default for our ≤8 MB
+  //       parts) or "lfs" (the large-file/XET bridge — e.g. a
+  //       .gitattributes pattern that tracks the path, or an
+  //       over-the-git-limit size). Routing "lfs" parts through the
+  //       `lfsFile` commit entry (oid + size) instead of inline content is
+  //       what makes BINARY and deduplicated blobs work: we never force
+  //       non-LFS content onto a path the Hub tracks as LFS (the reported
+  //       HTTP 400 family), and we never blindly disable anything — the
+  //       Hub itself decides, per path, per push.
+  /** path → routed commit record (inline file OR lfsFile reference). */
+  const partRecords = new Map<string, HfCommitRecord>();
+  let lfsRoutedCount = 0;
+  let lfsUploadedCount = 0;
+  if (uploadParts.length > 0 && !timedOut()) {
+    stage("uploading", "Probing the Hub's expected upload mode for each blob…");
+    let probe: PreuploadResult[] = [];
+    try {
+      probe = await hf.preupload(
+        uploadParts.map((p) => ({
+          path: p.path,
+          size: p.sizeBytes,
+          // sample = first ~512 bytes, base64 (the Hub uses it for
+          // text/binary detection; content never leaves this call's body).
+          sample: p.b64.slice(0, 684),
+        })),
+        { signal },
+      );
+    } catch (e) {
+      if (e instanceof HfCommitError) {
+        // STRUCTURED preupload failure — report it verbatim (PRD-B §5),
+        // never paraphrased into a "platform constraint" guess.
+        return fail(
+          "partial",
+          "PREUPLOAD_FAILED",
+          `The Hub rejected the pre-upload probe for this push: ${describeHfCommitError(e)}. ` +
+            "NO snapshot was activated — the previous snapshot stays active and nothing was committed. " +
+            "Re-run push_workspace; already-staged blobs are reused.",
+        );
+      }
+      // Non-structured (network) probe failure → proceed with the regular
+      // inline path; if the Hub truly requires another mechanism for some
+      // path, the COMMIT's structured error will say so with evidence.
+    }
+    const probeByPath = new Map(probe.map((r) => [r.path, r]));
+    const lfsPending: Array<{ part: PendingPart; row: PreuploadResult }> = [];
+    for (const p of uploadParts) {
+      const row = probeByPath.get(p.path);
+      if (row && (row.uploadMode === "lfs" || row.uploadMode === "xet")) {
+        lfsRoutedCount++;
+        lfsPending.push({ part: p, row });
+      } else {
+        partRecords.set(p.path, {
+          path: p.path,
+          content: p.b64,
+          encoding: "base64" as const,
+        });
+      }
+    }
+    if (lfsPending.length > 0) {
+      // Satisfy each LFS-mode path: upload the raw bytes to the Hub's
+      // presigned URL when it provides one; otherwise the object must
+      // already exist remotely (dedup/resume) — verified with a HEAD.
+      // With neither, fail HONESTLY with the probe's own fields (we do
+      // not implement the XET chunk protocol browser-side and will not
+      // pretend a forced non-LFS write would work).
+      await pool(lfsPending, 3, async ({ part, row }) => {
+        if (timedOut()) return;
+        const bytes = base64ToBytes(part.b64);
+        const oid = row.oid && /^[0-9a-f]{64}$/i.test(row.oid)
+          ? row.oid
+          : await sha256Hex(bytes);
+        let satisfied = false;
+        if (row.presignedUploadUrl) {
+          try {
+            const method = row.presignedUploadMode === "POST" ? "POST" : "PUT";
+            const res = await fetch(row.presignedUploadUrl, {
+              method,
+              body: bytes as unknown as BodyInit,
+            });
+            if (res.ok) {
+              satisfied = true;
+              lfsUploadedCount++;
+            } else {
+              base.errors.push({
+                code: "LFS_UPLOAD_FAILED",
+                path: part.path,
+                message: `Presigned ${method} for ${part.path} returned HTTP ${res.status}.`,
+              });
+            }
+          } catch (err) {
+            base.errors.push({
+              code: "LFS_UPLOAD_FAILED",
+              path: part.path,
+              message: `Presigned upload for ${part.path} failed: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+        }
+        if (!satisfied) {
+          // Object already stored? (content-addressed paths make this the
+          // dedup/resume case — reference it, do not re-upload.)
+          try {
+            if (await hf.exists(part.path, { signal })) satisfied = true;
+          } catch {
+            /* probe failure is not fatal — the commit validates references */
+          }
+        }
+        if (satisfied) {
+          partRecords.set(part.path, {
+            kind: "lfsFile" as const,
+            path: part.path,
+            oid,
+            size: part.sizeBytes,
+          });
+        } else if (!base.errors.some((e) => e.code === "LFS_UPLOAD_FAILED" && e.path === part.path)) {
+          base.errors.push({
+            code: "LFS_ROUTE_UNAVAILABLE",
+            path: part.path,
+            message:
+              `The Hub requires the ${row.uploadMode ?? "lfs"} upload path for ${part.path} but provided no ` +
+              `presigned URL and the object is not stored remotely (probe oid: ${oid.slice(0, 16)}…). ` +
+              "This push will not force the file through the regular git path — re-run push_workspace after " +
+              "checking the repo's LFS/.gitattributes configuration.",
+          });
+        }
+      });
+      const unrouted = lfsPending.filter(({ part }) => !partRecords.has(part.path));
+      if (unrouted.length > 0) {
+        return fail(
+          "partial",
+          "LFS_ROUTE_UNAVAILABLE",
+          `${unrouted.length} blob part(s) require the Hub's LFS/XET path but could not be routed ` +
+            `(${unrouted.slice(0, 3).map((u) => u.part.path).join(", ")}${unrouted.length > 3 ? ", …" : ""}). ` +
+            "NO snapshot was activated — the previous snapshot stays active and staged blobs are reused. " +
+            "See the per-path errors above for the probe's actual response.",
+        );
+      }
+    }
+  }
 
   // ── 10. PUBLICATION RECORDS — built up-front (both commit paths use them).
   //        Manifest + metadata + pointer + checkpoints are always published
@@ -1698,9 +2016,17 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   const tUpload = Date.now();
   let uploadedCount = 0;
   let uploadFailed: string | null = null;
+  // Holder (not a bare let) so assignments inside the pool's callbacks
+  // keep the declared type at the read sites (TS narrowing quirk).
+  const uploadFailure: { structured: HfCommitError | null } = { structured: null };
+  /** A part's routed commit record: preupload-routed (lfsFile) when the
+   *  Hub said so, inline base64 otherwise — never a blind git-path write
+   *  onto an LFS-tracked path (the PRD-B 400 family). */
+  const recordFor = (p: PendingPart): HfCommitRecord =>
+    partRecords.get(p.path) ?? { path: p.path, content: p.b64, encoding: "base64" as const };
   const commitPart = (parts: PendingPart[]) =>
     hf.commit(
-      parts.map((p) => ({ path: p.path, content: p.b64, encoding: "base64" as const })),
+      parts.map(recordFor),
       { summary: `OnyxAgent snapshot ${snapshotId} blobs (${parts.length} files)` },
     );
 
@@ -1714,7 +2040,7 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
           if (timedOut()) throw new Error("deadline");
           await hf.commit(
             [
-              ...uploadParts.map((p) => ({ path: p.path, content: p.b64, encoding: "base64" as const })),
+              ...uploadParts.map(recordFor),
               ...publicationRecords,
             ],
             { summary: publicationSummary },
@@ -1723,6 +2049,8 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
         {
           attempts: COMMIT_RETRY_ATTEMPTS,
           baseMs: COMMIT_RETRY_BASE_MS,
+          // A structured Hub 4xx is permanent — fail fast with the evidence.
+          shouldRetry: (e) => !isPermanentHubError(e),
           onRetry: () => {
             metrics.retries++;
           },
@@ -1732,15 +2060,21 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
       uploadedCount = uploadParts.length;
     } catch (e) {
       uploadFailed = e instanceof Error ? e.message : "publication commit failed";
+      if (e instanceof HfCommitError) uploadFailure.structured = e;
     }
     metrics.uploadMs = Date.now() - tUpload;
     metrics.activationMs = metrics.uploadMs;
     base.blobsUploaded = uploadedCount;
     if (uploadFailed) {
+      const structured = uploadFailure.structured;
       base.status = "partial";
       base.errors.push({
         code: "COMMIT_FAILED",
-        message: `The snapshot commit failed${uploadFailed ? `: ${uploadFailed}` : ""}. NO snapshot was activated — the previous snapshot stays active. Re-run push_workspace; it resumes cheaply.`,
+        message: `${structuredCommitFailure(uploadFailed, structured)} NO snapshot was activated — the previous snapshot stays active. Re-run push_workspace; it resumes cheaply. Report the structured fields above VERBATIM — do not speculate about the cause (e.g. "the Hub rejects this blob") beyond what the Hub itself stated.`,
+        ...(structured?.rejectedPath ? { path: structured.rejectedPath } : {}),
+        ...(structured?.errorType ? { errorType: structured.errorType } : {}),
+        ...(structured?.stage ? { uploadStage: structured.stage } : {}),
+        ...(structured?.rawBody ? { hubResponseBody: structured.rawBody } : {}),
       });
       base.durationMs = metrics.totalMs = Date.now() - t0;
       return base;
@@ -1764,22 +2098,30 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
         {
           attempts: COMMIT_RETRY_ATTEMPTS,
           baseMs: COMMIT_RETRY_BASE_MS,
+          // A structured Hub 4xx is permanent — fail fast with the evidence.
+          shouldRetry: (e) => !isPermanentHubError(e),
           onRetry: () => {
             metrics.retries++;
           },
         },
       ).catch((e) => {
         uploadFailed = e instanceof Error ? e.message : "blob upload failed";
+        if (e instanceof HfCommitError) uploadFailure.structured = e;
       });
     });
     metrics.uploadMs = Date.now() - tUpload;
     base.blobsUploaded = uploadedCount;
     if (uploadFailed || uploadedCount < uploadParts.length) {
       if (timedOut() && !uploadFailed) uploadFailed = "deadline";
+      const structured = uploadFailure.structured;
       base.status = "partial";
       base.errors.push({
         code: "DEADLINE_OR_UPLOAD_FAILED",
-        message: `Blob upload stopped after ${uploadedCount}/${uploadParts.length} file(s)${uploadFailed ? `: ${uploadFailed}` : ""}. NO snapshot was activated — the previous snapshot stays active and staged blobs are reused automatically. Re-run push_workspace.`,
+        message: `Blob upload stopped after ${uploadedCount}/${uploadParts.length} file(s): ${structuredCommitFailure(uploadFailed, structured)} NO snapshot was activated — the previous snapshot stays active and staged blobs are reused automatically. Re-run push_workspace. Report the structured fields above VERBATIM — never invent a cause the Hub did not state.`,
+        ...(structured?.rejectedPath ? { path: structured.rejectedPath } : {}),
+        ...(structured?.errorType ? { errorType: structured.errorType } : {}),
+        ...(structured?.stage ? { uploadStage: structured.stage } : {}),
+        ...(structured?.rawBody ? { hubResponseBody: structured.rawBody } : {}),
       });
       base.durationMs = metrics.totalMs = Date.now() - t0;
       return base;

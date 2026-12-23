@@ -23,6 +23,7 @@ import {
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { normalizeToolCall, unknownToolResult } from "@/lib/agent/tool-call-normalize";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
+import { maybeAskUserGate, withAskUserField } from "@/lib/agent/ask-before-exec";
 import { waitForAskUser, SUBAGENT_ASK_USER_TIMEOUT_MS } from "@/lib/agent/ask-user-wait";
 import type { WSEvent } from "@/types";
 import { listUsableProviders, resolveProviderForModel, chatCompletionsUrl } from "@/lib/agent/provider-resolution";
@@ -456,10 +457,18 @@ async function runSubagentLoop(
       return scoped;
     };
     const allTools = buildSubagentTools();
+    // UNIVERSAL ask_user FIELD (PRD "Universal Ask User Field for All
+    // Tools"): every subagent tool definition also advertises the boolean
+    // `ask_user` argument — same injection as the main runtime's wire
+    // builder, so subagents can request user review of their tool calls.
     const buildToolsSchema = (tools: typeof allTools) =>
       tools.map((t) => ({
         type: "function" as const,
-        function: { name: t.name, description: t.description, parameters: t.parameters },
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: withAskUserField(t.parameters as Record<string, unknown>),
+        },
       }));
     let toolsSchema = buildToolsSchema(allTools);
     const subagentSystemPrompt = ensureToolDigest(
@@ -1353,30 +1362,56 @@ async function runSubagentLoop(
                 envVars: subagentEnvVars,
                 onToolOutput: () => {},
               };
-              // HITL APPROVAL GATE (Task 2-d / PRD §13) — SAME GATE, SAME
-              // GRANTS as the foreground runtime: the gate resolves the
-              // ORIGINATING main-chat conversation's PROJECT rules through
-              // originConversationId (a project-granted tool is granted to
-              // that project's subagents too — main-agent parity); the
-              // interactive approval surfaces through the pending-approvals
-              // store (Settings → Tools queue + chat cards).
-              const gate = await maybeGateToolCall({
+              // UNIVERSAL ASK-BEFORE-EXECUTE GATE (PRD "Universal Ask User
+              // Field for All Tools") — same middleware as the main runtime,
+              // BEFORE the permission gate. ask_user:true on this call OR
+              // the user's ask-before-execute mode → the subagent's tool
+              // call suspends for user review (the confirm card surfaces in
+              // the MAIN chat through subagentEmit); the APPROVED arguments
+              // execute. Bounded wait: an unwatched subagent lane must not
+              // hang (same posture as SUBAGENT_ASK_USER_TIMEOUT_MS).
+              const askGate = await maybeAskUserGate({
                 toolName: nc.name,
                 args: nc.args,
+                toolCallId: ptc.id,
                 conversationId: originConversationId ?? subagentId,
-                emit: () => {},
+                emit: subagentEmit,
+                schema: tool.parameters as Record<string, unknown> | undefined,
+                description: tool.description,
                 source: "subagent",
+                timeoutMs: SUBAGENT_ASK_USER_TIMEOUT_MS,
               });
-              if (gate.verdict === "denied") {
-                toolResult = gate.reason;
+              if (askGate.verdict !== "allowed") {
+                toolResult = askGate.reason;
                 toolStatus = "error";
-              } else if (gate.verdict === "executed") {
-                toolResult = gate.result;
-                toolStatus = gate.status;
               } else {
-                toolResult = await tool.handler(nc.args, ctx);
-                if (gate.approvalId) {
-                  void recordApprovalOutcome(gate.approvalId, toolResult);
+                // HITL APPROVAL GATE (Task 2-d / PRD §13) — SAME GATE, SAME
+                // GRANTS as the foreground runtime: the gate resolves the
+                // ORIGINATING main-chat conversation's PROJECT rules through
+                // originConversationId (a project-granted tool is granted to
+                // that project's subagents too — main-agent parity); the
+                // interactive approval surfaces through the pending-approvals
+                // store (Settings → Tools queue + chat cards). The
+                // USER-APPROVED arguments (possibly edited) are what gets
+                // permission-checked and executed.
+                const gate = await maybeGateToolCall({
+                  toolName: nc.name,
+                  args: askGate.args,
+                  conversationId: originConversationId ?? subagentId,
+                  emit: () => {},
+                  source: "subagent",
+                });
+                if (gate.verdict === "denied") {
+                  toolResult = gate.reason;
+                  toolStatus = "error";
+                } else if (gate.verdict === "executed") {
+                  toolResult = gate.result;
+                  toolStatus = gate.status;
+                } else {
+                  toolResult = await tool.handler(askGate.args, ctx);
+                  if (gate.approvalId) {
+                    void recordApprovalOutcome(gate.approvalId, toolResult);
+                  }
                 }
               }
             } else {
@@ -1554,14 +1589,34 @@ async function executeToolCallsParallel(
           envVars,
           onToolOutput: () => {},
         };
+        // UNIVERSAL ASK-BEFORE-EXECUTE GATE (same middleware as the main
+        // runtime; see the streaming site's note) — ask_user:true OR the
+        // user's ask-before-execute mode suspends this call for user review
+        // in the MAIN chat; the APPROVED arguments then execute.
+        const askGate = await maybeAskUserGate({
+          toolName: nc.name,
+          args: nc.args,
+          toolCallId: tc.id,
+          conversationId: originConversationId ?? _subagentId,
+          emit: subagentEmit ?? (() => {}),
+          schema: tool.parameters as Record<string, unknown> | undefined,
+          description: tool.description,
+          source: "subagent",
+          timeoutMs: SUBAGENT_ASK_USER_TIMEOUT_MS,
+        });
+        if (askGate.verdict !== "allowed") {
+          toolResult = askGate.reason;
+          toolStatus = "error";
+        } else {
         // HITL APPROVAL GATE (Task 2-d / PRD §13) — same gate as the other
         // dispatch sites (see the note in the streaming site above): the
         // ORIGINATING main-chat conversation resolves PROJECT rules
         // (main-agent parity); falls back to the subagent id (global
-        // policy) when the origin is unknown.
+        // policy) when the origin is unknown. The USER-APPROVED arguments
+        // (possibly edited) are what gets permission-checked and executed.
         const gate = await maybeGateToolCall({
           toolName: nc.name,
-          args: nc.args,
+          args: askGate.args,
           conversationId: originConversationId ?? _subagentId,
           emit: subagentEmit ?? (() => {}),
           source: "subagent",
@@ -1573,10 +1628,11 @@ async function executeToolCallsParallel(
           toolResult = gate.result;
           toolStatus = gate.status;
         } else {
-          toolResult = await tool.handler(nc.args, ctx);
+          toolResult = await tool.handler(askGate.args, ctx);
           if (gate.approvalId) {
             void recordApprovalOutcome(gate.approvalId, toolResult);
           }
+        }
         }
       } else {
         // Corrective payload: suggestions + how-to-call + the never-invent

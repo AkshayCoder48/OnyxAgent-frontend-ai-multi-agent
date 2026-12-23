@@ -121,7 +121,9 @@ Results (structured, trustworthy):
 - status "empty_blocked" — the sandbox has no syncable files; retrieve first (force=true needs the user's explicit confirmation).
 - status "not_configured" — no HF token saved. Tell the user plainly: their files are NOT being saved until they add a write-enabled Hugging Face token in Settings → API Keys.
 
-Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date — if it returned not_configured or an error, SAY SO; files that were never checkpointed WILL be lost when the sandbox resets.`,
+Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date — if it returned not_configured or an error, SAY SO; files that were never checkpointed WILL be lost when the sandbox resets.
+
+FAILURE DIAGNOSIS RULES (hard honesty): on a failed push the errors carry the Hub's STRUCTURED response (HTTP status, errorType, rejected path, raw body). Relay those fields verbatim. NEVER invent or extrapolate a cause the Hub did not state — no "this blob is unsupported", no "platform-side constraint", no "XET limitation", and NEVER claim "the previous snapshot stays active" unless the result says so explicitly. If the structured fields do not identify a cause, report that the cause is undetermined and include the raw detail. Binary and deduplicated blobs are fully supported — a failure means something specific the result will name.`,
   {
     type: "object",
     properties: {

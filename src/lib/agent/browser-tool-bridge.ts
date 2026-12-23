@@ -29,6 +29,7 @@ import { getTool, listTools, type ToolContext } from "@/lib/tools/registry";
 import { filterToolsForRequest } from "@/lib/tools/request-scoping";
 import "@/lib/tools"; // Side-effect: registers all built-in tools with the registry.
 import { waitForAskUser } from "@/lib/agent/ask-user-wait";
+import { maybeAskUserGate } from "@/lib/agent/ask-before-exec";
 import {
   maybeGateToolCall,
   recordApprovalOutcome,
@@ -461,13 +462,46 @@ export async function handleBrowserToolCall(call: BrowserToolCall): Promise<void
     return;
   }
 
+  // UNIVERSAL ASK-BEFORE-EXECUTE GATE (PRD "Universal Ask User Field for All
+  // Tools") — bridged calls get the SAME argument-review card: ask_user:true
+  // OR the user's ask-before-execute mode suspends the call in THIS browser
+  // (the LLM loop waits inside the sandbox), the user edits/approves, and
+  // the APPROVED arguments execute. Bounded by the bridge budget so the
+  // sandbox's runner never waits past its own deadline.
+  const askTimeoutMs = BRIDGE_TIMEOUT_MS[call.name] ?? BRIDGE_DEFAULT_TIMEOUT_MS;
+  const askHorizonMs = Math.max(30_000, askTimeoutMs - BRIDGE_GATE_SAFETY_MS);
+  const askGate = await maybeAskUserGate({
+    toolName: call.name,
+    args: call.args ?? {},
+    toolCallId: call.callId,
+    conversationId: call.conversationId,
+    emit: call.emit,
+    signal: call.signal,
+    schema: tool.parameters as Record<string, unknown> | undefined,
+    description: tool.description,
+    source: "bridge",
+    timeoutMs: askHorizonMs,
+  });
+  if (askGate.verdict !== "allowed") {
+    const payload = { ok: false as const, error: askGate.reason };
+    try {
+      await writeBack(payload);
+      markBridgeDone(dedupKey, payload);
+    } catch {
+      // write-back failed — do NOT mark done (a replay may re-deliver)
+    }
+    return;
+  }
+  // The APPROVED (possibly user-edited, always ask_user-stripped) arguments.
+  const approvedBridgeArgs = askGate.args;
+
   // HITL APPROVAL GATE (Task 2-d / PRD §8.2 + §13): bridged tools execute in
   // THIS browser, so the FULL interactive gate applies — the card + queue
   // surface the request, the decision is params-hash-verified, and the wait
   // is capped at the bridge budget (see runBridgeApprovalGate). A blocked
   // verdict never runs the handler: the honest gate message rides the
   // normal write-back protocol.
-  const gate = await runBridgeApprovalGate(call);
+  const gate = await runBridgeApprovalGate({ ...call, args: approvedBridgeArgs });
   if (gate.verdict !== "allowed") {
     const message = gate.verdict === "denied" ? gate.reason : gate.result;
     const payload = { ok: false as const, error: message };
@@ -509,7 +543,7 @@ export async function handleBrowserToolCall(call: BrowserToolCall): Promise<void
     // the runner's late-bridge-reap can consume on a later round.
     const timeoutMs = bridgeHandlerTimeoutMs(call.name);
     const guarded = withHandlerTimeout(
-      tool.handler(call.args ?? {}, ctx),
+      tool.handler(approvedBridgeArgs, ctx),
       timeoutMs,
       "Browser tool '" + call.name + "'",
     );

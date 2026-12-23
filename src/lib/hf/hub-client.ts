@@ -45,12 +45,123 @@ export class HfHubError extends Error {
   }
 }
 
+/**
+ * STRUCTURED COMMIT/PREUPLOAD FAILURE (PRD "Fix Hugging Face Snapshot Push
+ * Failures", 2026-12-23): the Hub's ACTUAL error payload, parsed — never a
+ * speculative paraphrase. The push result (and through it the AI) receives
+ * status + body + code + the rejected object, so a 400 is diagnosed from
+ * data, not vibes.
+ */
+export class HfCommitError extends HfHubError {
+  /** The Hub's `error` field (or the first parseable message in the body). */
+  hubError?: string;
+  /** The Hub's `errorType` / `type` field, when present. */
+  errorType?: string;
+  /** The path the Hub named as rejected (parsed from Entry '…' messages). */
+  rejectedPath?: string;
+  /** Which upload stage failed. */
+  stage: "preupload" | "commit";
+  /** Raw response body, truncated (evidence — "uploadStage" context). */
+  rawBody?: string;
+  constructor(message: string, status: number | undefined, detail: {
+    hubError?: string;
+    errorType?: string;
+    rejectedPath?: string;
+    stage: "preupload" | "commit";
+    rawBody?: string;
+  }) {
+    super(message, status);
+    this.name = "HfCommitError";
+    this.stage = detail.stage;
+    this.hubError = detail.hubError;
+    this.errorType = detail.errorType;
+    this.rejectedPath = detail.rejectedPath;
+    this.rawBody = detail.rawBody;
+  }
+}
+
+/** Parse a Hub error response body into structured fields. Tolerates JSON,
+ * NDJSON error lines, and plain text — every field is best-effort. */
+export function parseHfErrorBody(
+  body: string,
+  status?: number,
+): { hubError?: string; errorType?: string; rejectedPath?: string; rawBody?: string } {
+  const truncated = body.length > 2048 ? `${body.slice(0, 2048)}…` : body;
+  const out: { hubError?: string; errorType?: string; rejectedPath?: string; rawBody?: string } = {
+    rawBody: truncated || undefined,
+  };
+  if (!body) return out;
+  // Try JSON first — {"error": "…", "errorType": "…"}
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.error === "string") out.hubError = parsed.error;
+      const et = parsed.errorType ?? parsed.type;
+      if (typeof et === "string") out.errorType = et;
+      if (typeof parsed.path === "string") out.rejectedPath = parsed.path;
+    }
+  } catch {
+    // NDJSON error line? Take the first parseable line.
+    for (const line of body.split("\n").slice(0, 8)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const parsed = JSON.parse(t) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          const err = parsed.error ?? (parsed as { message?: unknown }).message;
+          if (typeof err === "string" && !out.hubError) out.hubError = err;
+          const et = parsed.errorType ?? parsed.type;
+          if (typeof et === "string" && !out.errorType) out.errorType = et;
+        }
+      } catch {
+        /* not JSON — keep scanning */
+      }
+    }
+  }
+  // Path extraction from common Hub message shapes ("Entry 'blobs/37/…' …").
+  if (!out.rejectedPath) {
+    const m = /Entry\s+'([^']+)'/i.exec(out.hubError ?? body);
+    if (m?.[1]) out.rejectedPath = m[1];
+  }
+  return out;
+}
+
+/** Human-readable one-liner with ALL parsed structure (PRD §5 — the agent
+ * sees the actual response data, never a flattened guess). */
+export function describeHfCommitError(err: HfCommitError): string {
+  const parts: string[] = [`HTTP ${err.status ?? "?"} ${err.stage} failure`];
+  if (err.errorType) parts.push(`errorType=${err.errorType}`);
+  if (err.rejectedPath) parts.push(`rejected=${err.rejectedPath}`);
+  if (err.hubError) parts.push(`hub message: ${err.hubError.slice(0, 300)}`);
+  if (!err.hubError && err.rawBody) parts.push(`raw body: ${err.rawBody.slice(0, 200)}`);
+  return parts.join(" · ");
+}
+
 export type HfCommitEncoding = "base64" | "utf-8";
 
-export interface HfCommitFileRecord {
+/** One record in a commit: an inline file (git path), OR an LFS/XET
+ * reference for a blob that was uploaded out-of-band (or already exists
+ * remotely) — the Hub's `lfsFile` entry shape (path + oid + size).
+ * (PRD-B §3/§4: binary blobs committed through the mechanism the Hub
+ * itself selected for that path.) */
+export type HfCommitRecord =
+  | { kind?: "file"; path: string; content: string; encoding: HfCommitEncoding }
+  | { kind: "lfsFile"; path: string; oid: string; size: number; algo?: "sha256" };
+
+/** One row of the preupload probe's answer: the Hub's chosen mechanism for
+ *  that path. Fields are best-effort (the Hub may add/remove some). */
+export interface PreuploadResult {
   path: string;
-  content: string;
-  encoding: HfCommitEncoding;
+  /** "regular" = inline git-path content · "lfs" = the LFS/XET bridge. */
+  uploadMode?: "regular" | "lfs" | "xet" | string;
+  /** The content hash the Hub expects (sha256 of the bytes). */
+  oid?: string;
+  size?: number;
+  /** Presigned upload URL for LFS-mode files that need out-of-band upload. */
+  presignedUploadUrl?: string;
+  /** How to send bytes to the presigned URL ("PUT" | "POST"). */
+  presignedUploadMode?: string;
+  [k: string]: unknown;
 }
 
 export interface HfCommitResult {
@@ -195,13 +306,56 @@ export class HfHubClient {
   // ── Commits ──────────────────────────────────────────────────────────
 
   /**
+   * MECHANISM DETECTION (PRD-B §4): the Hub's own preupload probe. For a
+   * list of {path, size, sample} it answers per file with the upload mode
+   * the Hub will accept — "regular" (inline NDJSON commit content) or
+   * "lfs" (the large-file / binary bridge, including XET-backed repos).
+   * We do NOT set supportsXetUploadMode (the XET chunk protocol is not
+   * implemented browser-side); XET repos answer "lfs" + a sha256 oid we
+   * can satisfy by referencing an existing remote object (or uploading to
+   * a presigned URL when the Hub provides one).
+   */
+  async preupload(
+    files: Array<{ path: string; size: number; sample: string }>,
+    opts?: HfRequestOptions,
+  ): Promise<Array<PreuploadResult>> {
+    const out: PreuploadResult[] = [];
+    // 500 files per probe (API cap is 1000 — stay well under).
+    for (let i = 0; i < files.length; i += 500) {
+      const batch = files.slice(i, i + 500);
+      const res = await this.request(
+        "POST",
+        `${HF_API_BASE}/api/datasets/${this.repoId}/preupload/main`,
+        JSON.stringify({ files: batch }),
+        { timeoutMs: REQUEST_TIMEOUT_MS, signal: opts?.signal },
+      );
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        const parsed = parseHfErrorBody(text, res.status);
+        throw new HfCommitError(
+          `Preupload probe failed (${res.status})${parsed.hubError ? `: ${parsed.hubError.slice(0, 200)}` : ""}`,
+          res.status,
+          { ...parsed, stage: "preupload" },
+        );
+      }
+      const rows = (await res.json().catch(() => [])) as PreuploadResult[];
+      if (Array.isArray(rows)) out.push(...rows);
+    }
+    return out;
+  }
+
+  /**
    * Multi-file commit via the Hub NDJSON API. The Hub processes the whole
    * commit atomically: either every record lands or none do — this is what
    * makes the final (manifest + pointer + checkpoints) commit an atomic
-   * snapshot activation.
+   * snapshot activation. `lfsFile` records reference blobs the Hub told us
+   * (via preupload) belong on the LFS/XET path — committed by oid+size.
+   * A non-OK response throws HfCommitError carrying the STRUCTURED body
+   * (status, error, errorType, rejected path) so failures are diagnosed
+   * from the actual response, never guessed.
    */
   async commit(
-    files: HfCommitFileRecord[],
+    files: HfCommitRecord[],
     opts: { summary: string; description?: string } & HfRequestOptions,
   ): Promise<HfCommitResult> {
     const lines: string[] = [
@@ -211,7 +365,21 @@ export class HfHubClient {
       }),
     ];
     for (const f of files) {
-      lines.push(JSON.stringify({ key: "file", value: { path: f.path, content: f.content, encoding: f.encoding } }));
+      if (f.kind === "lfsFile") {
+        lines.push(
+          JSON.stringify({
+            key: "lfsFile",
+            value: { path: f.path, oid: f.oid, algo: f.algo ?? "sha256", size: f.size },
+          }),
+        );
+      } else {
+        lines.push(
+          JSON.stringify({
+            key: "file",
+            value: { path: f.path, content: f.content, encoding: f.encoding },
+          }),
+        );
+      }
     }
     const res = await this.request(
       "POST",
@@ -221,9 +389,15 @@ export class HfHubClient {
     );
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new HfHubError(
-        `Commit failed (${res.status})${text ? `: ${text.slice(0, 300)}` : ""} — uploaded blobs are reusable, re-running push resumes cheaply`,
+      const parsed = parseHfErrorBody(text, res.status);
+      const hint =
+        res.status === 400
+          ? " A 400 means the Hub rejected the commit payload itself (bad reference, size over the git-path limit, or an LFS/XET-path conflict for a listed path) — the parsed fields above name the actual cause."
+          : "";
+      throw new HfCommitError(
+        `Commit failed (HTTP ${res.status})${parsed.hubError ? `: ${parsed.hubError.slice(0, 300)}` : parsed.rawBody ? `: ${parsed.rawBody.slice(0, 200)}` : ""}${hint}`,
         res.status,
+        { ...parsed, stage: "commit" },
       );
     }
     const data = (await res.json().catch(() => ({}))) as { oid?: string };

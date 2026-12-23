@@ -91,5 +91,7 @@ export { Checkbox } from "./checkbox";
 export { Spinner } from "./spinner";
 export { QuestionPrompt } from "./question-prompt";
 export type { QuestionPromptProps } from "./question-prompt";
+export { ToolConfirmCard, ToolConfirmStack } from "./tool-args-confirm";
+export type { ToolConfirmCardProps } from "./tool-args-confirm";
 
 export { DataTable, type Column } from "./data-table";

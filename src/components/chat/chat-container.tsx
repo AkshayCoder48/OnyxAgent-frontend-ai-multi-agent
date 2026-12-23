@@ -14,7 +14,7 @@ import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
 import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
 import { PollinationsConfirmDialog } from "./pollinations-confirm";
-import { QuestionPrompt } from "@/components/ui";
+import { QuestionPrompt, ToolConfirmStack } from "@/components/ui";
 import type { ChatMessage, AskUserQuestion, AskUserAnswer } from "@/types";
 import { useConversationStore, useChatStore, useAuthStore } from "@/stores";
 import { reconcilePersisted, setPersistedConversationId } from "@/stores/chat-store";
@@ -1585,6 +1585,15 @@ function ChatUI({
               />
             </div>
           )}
+          {/* UNIVERSAL ASK-BEFORE-EXECUTE GATE (PRD "Universal Ask User Field
+              for All Tools"): every pending tool confirm renders its own
+              glass argument-editor card here (parallel gated calls stack
+              independently). The card self-subscribes to the
+              pending-tool-confirms store — same mount slot pattern as
+              QuestionPrompt / PollinationsConfirmDialog. */}
+          <div className="pb-2">
+            <ToolConfirmStack />
+          </div>
           {/* Queued messages live next to the composer. */}
           {queuedMessages && queuedMessages.length > 0 && onCancelQueued && (
             <PendingMessages messages={queuedMessages} onCancel={onCancelQueued} />

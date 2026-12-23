@@ -82,6 +82,7 @@ import {
 import { manageContext } from "@/lib/agent/context/context-manager";
 import { resolveModelContext } from "@/lib/agent/context/model-context";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
+import { maybeAskUserGate, withAskUserField } from "@/lib/agent/ask-before-exec";
 import { chatCompletionsUrl } from "@/lib/agent/provider-resolution";
 import { useChatStore, type ManagedContextSnapshot } from "@/stores/chat-store";
 import {
@@ -2334,13 +2335,18 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // is the safety net for pathological cases (a rogue source registering
   // hundreds of tools). Truncation is logged loudly.
   const MAX_LLM_TOOLS = 96;
+  // UNIVERSAL ask_user FIELD (PRD "Universal Ask User Field for All Tools"):
+  // every wire tool definition advertises the boolean `ask_user` argument —
+  // injected here (one place) so existing AND future tools carry it
+  // automatically; the execution middleware strips it before any handler
+  // runs, so no tool implementation ever sees the field.
   const toWireTools = (defs: typeof registeredTools): ChatCompletionTool[] =>
     defs.map((t) => ({
       type: "function",
       function: {
         name: t.name,
         description: t.description,
-        parameters: t.parameters as Record<string, unknown>,
+        parameters: withAskUserField(t.parameters as Record<string, unknown>),
       },
     }));
   // SINGLE SOURCE OF TRUTH (the "I don't have access to use_browser this
@@ -2432,6 +2438,8 @@ MANDATORY SAVE RULE: ANY turn where you created, modified, or deleted files MUST
 
 WAIT for the structured result and report its ACTUAL numbers — never claim the workspace was saved unless the tool returned success or already_up_to_date (blobs_verified + snapshot_activated must be true). If the result is not_configured or an error, say so plainly (e.g. "your files cannot be saved until a Hugging Face token is added in Settings → API Keys → Hugging Face") — an honest failed save beats a fabricated success, because files that were never checkpointed WILL be lost when the sandbox resets.
 
+SNAPSHOT-PUSH FAILURE DIAGNOSIS (hard honesty rules): when push_workspace fails, the result carries the Hub's STRUCTURED response (HTTP status, errorType, the rejected path, the raw body). Report THOSE fields verbatim. NEVER invent a cause the Hub did not state — do not claim a blob "is not supported", a "platform-side constraint", an "XET limitation", or "the previous snapshot stays active" unless the tool result actually says so; if the fields do not identify a cause, say the cause remains undetermined and include the raw detail. Never report a push as successful without the tool's success result, and never re-diagnose a failure from your own theory — read the tool output, relay it, and re-run or ask as appropriate.
+
 \`retrieve_workspace\` is the explicit recovery tool. Use it only when the workspace is unexpectedly empty or stale, expected files are missing, or the user asks to restore. It is incremental (unchanged files are reused, not re-downloaded) and every blob is hash-verified before anything is written. Check with \`analyze_workspace\` first when unsure; never claim a restore succeeded without its structured result.
 
 ## FULL-STACK DELIVERY — the universal execution loop
@@ -2449,6 +2457,13 @@ Every non-trivial task follows PLAN → EXECUTE → VERIFY → REPAIR → PERSIS
 
 ## ANTI-HALLUCINATION EXECUTION RULES (hard rules)
 NEVER claim: a file exists without having read/listed it · a package was installed without its install output · a server is running without its log/health check · a deployment succeeded without verifying the endpoint · the workspace was pushed without the tool's success result · a skill was used without having read AND applied it · a test passed without running it. Tool output is the only source of truth — "it should work" is not a result. If you did not verify something, say so plainly.
+
+## ASK-BEFORE-EXECUTE (universal ask_user field — give the user the controls)
+EVERY tool accepts one extra boolean argument: \`ask_user\`. When you set \`ask_user: true\`, the tool call PAUSES and the user gets an interactive card showing every argument you generated — they can edit values, add or remove optional arguments, then Execute or Cancel. The tool then runs with the APPROVED arguments (you receive the actual result and can continue). The user's edit is authoritative: if they changed a value, work with what they approved, not what you originally proposed.
+- Use it when the user wants a say in the parameters: "ask me before executing tools", "let me edit the arguments before running", "show me the parameters first", "let me customise the search query before execution", "confirm every tool call with me", "do this with ask user true", "ask before running this particular command", "search the web, but ask me to edit the query first". Translate ANY such phrasing into the matching \`ask_user\` behaviour — a single call ("ask me to edit the query first" → that one call) or every call ("confirm every tool call" → set it on all of them for the rest of the task) — do not make the user repeat themselves.
+- The user can also turn on a global ask-before-execute mode (\`/askbeforeexec\`): while it is active EVERY tool call is reviewed no matter what you do — you CANNOT bypass it by omitting \`ask_user\`, so do not try; just proceed normally and let the reviews happen.
+- If the user cancels a review, the tool did NOT run — the result you receive says so explicitly. Do not silently retry the same call; ask what they would like changed.
+- Cheap, read-only, idempotent calls generally do not need review; calls with arguments the user would care about (queries they asked to shape, file paths, commands, send/publish/delete actions) do. When in doubt and the user is clearly in a "let me approve things" mood, ask.
 
 ## Dynamic Sub-Agent Decision
 - **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.
@@ -4115,6 +4130,82 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           return;
         }
 
+        // ── UNIVERSAL ASK-BEFORE-EXECUTE GATE (PRD "Universal Ask User Field
+        // for All Tools", 2026-12-23) ────────────────────────────────────
+        // ask_user:true on THIS call OR the user's ask-before-execute mode
+        // active (/askbeforeexec or a natural-language request) → suspend
+        // execution and render the interactive argument-editor card. The
+        // user edits/approves (or cancels); the APPROVED, ask_user-stripped
+        // arguments flow into EVERYTHING below (permission gate, handler,
+        // cards, history). A cancelled/invalid review settles honestly as a
+        // failed call — the handler NEVER runs. Runs BEFORE the permission
+        // gate so the user's edits are what gets permission-checked.
+        const askGate = await maybeAskUserGate({
+          toolName: execName,
+          args: effectiveArgs,
+          toolCallId: tc.id,
+          conversationId,
+          emit,
+          signal,
+          schema: toolDef.parameters as Record<string, unknown> | undefined,
+          description: toolDef.description,
+          source: "chat",
+        });
+        if (askGate.verdict !== "allowed") {
+          const askResult = askGate.reason;
+          const askStatus: ToolCall["status"] = "error";
+          // Registry: a cancelled/invalid review never executed — settle
+          // honestly (failed), never "completed" (PRD §9 parity).
+          executionRegistry.settleExecution(tc.id, "failed", askResult);
+          // Same persistence backfill the other error paths use.
+          for (const part of assistantParts) {
+            if (part.type === "tool" && part.toolCall && part.toolCall.id === tc.id) {
+              part.toolCall.result = askResult;
+              part.toolCall.status = askStatus;
+              if (nc?.correctedFrom) part.toolCall.name = execName;
+            }
+          }
+          emit({
+            type: "tool_result",
+            data: { tool_call_id: tc.id, content: askResult, status: "error" },
+            timestamp: nowISO(),
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: askResult,
+          });
+          allToolCalls.push({
+            id: tc.id,
+            name: execName,
+            args: execArgs,
+            result: askResult,
+            status: askStatus,
+          });
+          logWarn("agent", `Tool '${execName}' ended at the ask-user gate (${askGate.verdict}) — returned the review outcome as the tool result (not executed)`, {
+            context: { tool: execName, tool_call_id: tc.id },
+          });
+          return;
+        }
+        // The APPROVED (possibly user-edited) arguments — always ask_user-free.
+        const finalArgs = askGate.args;
+        if (askGate.confirmId) {
+          // Reviewed: refresh the card with the approved arguments (the
+          // timeline normalizer updates the existing part in place) and
+          // return it to the running state.
+          emit({
+            type: "tool_call",
+            data: {
+              tool_name: execName,
+              args: finalArgs,
+              tool_call_id: tc.id,
+              status: "running",
+            },
+            timestamp: nowISO(),
+          });
+        }
+
         // ── HITL APPROVAL GATE (Task 2-d / PRD §8.2 + §13) ───────────────
         // Resolve the effective permission (global policy + the
         // conversation's project rules) BEFORE the handler runs. denied →
@@ -4124,7 +4215,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         // on approve). allowed → fall through to the normal execution path.
         const gate = await maybeGateToolCall({
           toolName: execName,
-          args: effectiveArgs,
+          // The USER-APPROVED arguments (possibly edited at the ask gate) —
+          // the permission check sees exactly what will execute.
+          args: finalArgs,
           toolCallId: tc.id,
           conversationId,
           emit,
@@ -4162,7 +4255,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           allToolCalls.push({
             id: tc.id,
             name: execName,
-            args: effectiveArgs,
+            args: finalArgs,
             result: gateResult,
             status: gateStatus,
           });
@@ -4207,7 +4300,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           status: ToolCall["status"];
         }> => {
           try {
-            const r = await toolDef.handler(effectiveArgs, streamingToolCtx);
+            const r = await toolDef.handler(finalArgs, streamingToolCtx);
             return { result: r, status: "completed" };
           } catch (err) {
             return {
@@ -4297,7 +4390,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               const entry = {
                 id: tc.id,
                 name: execName,
-                args: effectiveArgs,
+                args: finalArgs,
                 result: real.result,
                 status: real.status,
               };
@@ -4407,7 +4500,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         allToolCalls.push({
           id: tc.id,
           name: execName,
-          args: effectiveArgs,
+          args: finalArgs,
           result,
           status,
         });

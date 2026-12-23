@@ -22,6 +22,7 @@ import { useConversationStore, useResearchStore } from "@/stores";
 import { logError } from "@/lib/client-logger";
 import type { ExecutionChatStore } from "@/stores/chat-store";
 import { usePendingApprovals } from "@/lib/agent/approval-gate";
+import { usePendingToolConfirms } from "@/lib/agent/ask-before-exec";
 
 /** SEMANTIC SEARCH INDEX (Task 2-b) — turn-end hook. Dynamic import keeps
  *  the indexer out of the streaming hot path's module graph; every failure
@@ -1500,6 +1501,44 @@ export class AgentEventProcessor {
               project_id: null,
               conversation_id: this.opts.getConversationId() ?? "",
               source: "chat",
+              opened_at: Date.now(),
+            });
+          }
+        }
+        break;
+      }
+
+      case "tool_confirm_request": {
+        // UNIVERSAL ASK-BEFORE-EXECUTE GATE (PRD "Universal Ask User Field
+        // for All Tools"): a gate opened somewhere in THIS execution. Route
+        // the payload into the live pending-tool-confirms store so the
+        // argument-editor cards can render. NOT generation-guarded
+        // (subagent + bridge confirms legitimately carry no generation id,
+        // and the store upsert is idempotent with the gate's own publish).
+        {
+          const data = wsEvent.data as {
+            confirm_id?: string;
+            tool_call_id?: string | null;
+            tool_name?: string;
+            description?: string;
+            original_args?: Record<string, unknown>;
+            args_schema?: Record<string, unknown> | null;
+            reason?: "ai_flag" | "user_mode";
+            source?: "chat" | "subagent" | "bridge";
+          };
+          if (data && typeof data.confirm_id === "string" && data.confirm_id) {
+            usePendingToolConfirms.getState().upsert({
+              confirm_id: data.confirm_id,
+              tool_call_id: data.tool_call_id ?? null,
+              tool_name: typeof data.tool_name === "string" ? data.tool_name : "unknown",
+              description: typeof data.description === "string" ? data.description : "",
+              original_args:
+                data.original_args && typeof data.original_args === "object" ? data.original_args : {},
+              args_schema:
+                data.args_schema && typeof data.args_schema === "object" ? data.args_schema : null,
+              conversation_id: this.opts.getConversationId() ?? "",
+              source: data.source === "subagent" || data.source === "bridge" ? data.source : "chat",
+              reason: data.reason === "user_mode" ? "user_mode" : "ai_flag",
               opened_at: Date.now(),
             });
           }

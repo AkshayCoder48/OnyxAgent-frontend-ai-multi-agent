@@ -58,6 +58,41 @@ export interface SlashCommandContext {
 
 export const BUILTIN_COMMANDS: SlashCommand[] = [
   {
+    name: "askbeforeexec",
+    description:
+      "Review & edit tool arguments before they run: /askbeforeexec (on) · /askbeforeexec off. The AI generates arguments, you approve each tool call.",
+    aliases: ["askfirst", "confirmtools"],
+    takesArgs: true,
+    action: {
+      kind: "client",
+      run: (ctx) => {
+        const arg = (ctx.args ?? "").trim().toLowerCase();
+        void (async () => {
+          const { useAskBeforeExecMode } = await import("@/lib/agent/ask-before-exec");
+          const off = arg === "off" || arg === "disable" || arg === "false" || arg === "stop";
+          const on = arg === "" || arg === "on" || arg === "enable" || arg === "true";
+          if (off) {
+            useAskBeforeExecMode.getState().disable();
+            const { toast } = await import("sonner");
+            toast.success("Ask-before-execute OFF — tools run without review again.");
+            return;
+          }
+          if (!on) {
+            const { toast } = await import("sonner");
+            toast.info("Usage: /askbeforeexec [on | off]");
+            return;
+          }
+          useAskBeforeExecMode.getState().enable("slash_command");
+          const { toast } = await import("sonner");
+          toast.success(
+            "Ask-before-execute ON — every tool call now shows its arguments for you to review, edit and approve before running. Use /askbeforeexec off to disable.",
+          );
+        })();
+      },
+    },
+    source: "builtin",
+  },
+  {
     name: "image",
     description:
       "Generate an image directly from a prompt (no text-model call): /image a red dragon on a cliff",

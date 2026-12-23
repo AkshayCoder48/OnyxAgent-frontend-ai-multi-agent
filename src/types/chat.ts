@@ -237,6 +237,7 @@ export interface ChartSpec {
 
 export type WSEventType =
   | "approval_request"
+  | "tool_confirm_request"
   | "project_update"
   | "user_prompt"
   | "user_prompt_processed"
@@ -405,6 +406,32 @@ export interface ApprovalRequestEvent {
     operation_parameters: Record<string, unknown>;
     risk_note: string | null;
     expires_at: string | null;
+  };
+}
+
+/** Universal ask-before-execute gate (PRD "Universal Ask User Field for All
+ *  Tools"). Emitted by the execution layer when a tool call carries
+ *  ask_user:true OR the user's ask-before-execute mode is active: the
+ *  runtime suspends the call, emits this event, and WAITS for the user's
+ *  decision on the interactive argument-editor card. The card answers with
+ *  the (possibly edited) approved arguments or a cancellation. */
+export interface ToolConfirmRequestEvent {
+  type: "tool_confirm_request";
+  data: {
+    /** The confirm id the response references. */
+    confirm_id: string;
+    tool_call_id: string | null;
+    tool_name: string;
+    /** First sentence of the tool description (card subtitle). */
+    description: string;
+    /** The AI's original generated arguments (Reset target). */
+    original_args: Record<string, unknown>;
+    /** The tool's JSON schema — the editor derives inputs from it. */
+    args_schema: Record<string, unknown> | null;
+    /** "ai_flag" = the model set ask_user:true; "user_mode" = the user's
+     *  ask-before-execute mode forced the review (no-bypass rule). */
+    reason: "ai_flag" | "user_mode";
+    source: "chat" | "subagent" | "bridge";
   };
 }
 
