@@ -46,6 +46,7 @@ import {
 import { SectionCard } from "@/components/settings/settings-section";
 import { useAuth } from "@/hooks";
 import { useConversationStore } from "@/stores";
+import { useAskBeforeExecMode } from "@/lib/agent/ask-before-exec";
 // Side-effect: registers every built-in tool with the central registry.
 import "@/lib/tools";
 import { listTools, type ToolDefinition } from "@/lib/tools/registry";
@@ -594,25 +595,83 @@ function ApprovalQueue() {
 }
 
 // ---------------------------------------------------------------------------
+// Ask Before Execution — the GLOBAL mode (PRD 2026-12-23 §2)
+// ---------------------------------------------------------------------------
+
+/** One switch for the app-wide execution-confirmation mode. Writes the
+ *  persisted useAskBeforeExecStore — the same store `/askbeforeexec on|off`
+ *  writes and the approval gate reads, so every surface stays synchronized.
+ *  Works signed-out (enforcement is client-side middleware). */
+function AskBeforeExecCard() {
+  const active = useAskBeforeExecMode((s) => s.active);
+  const enable = useAskBeforeExecMode((s) => s.enable);
+  const disable = useAskBeforeExecMode((s) => s.disable);
+
+  return (
+    <SectionCard
+      title="Ask Before Execution"
+      description={'Every tool call shows its arguments on an interactive card for you to review, edit and approve before it runs — in every chat. The mode is the same one /askbeforeexec controls: on | off | <task> (turns it on and runs the task).'}
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 space-y-1">
+          <p className="text-sm font-medium">
+            {active ? "Every tool call asks for your approval" : "Tools run without asking"}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {active
+              ? "Applies globally — persisted across refreshes and synchronized with the /askbeforeexec command."
+              : "Turn it on to review and edit each tool call's arguments (Execute / Cancel / Reset) before anything runs."}
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline">
+            /askbeforeexec {active ? "off" : "on"}
+          </code>
+          <Switch
+            checked={active}
+            onCheckedChange={(next) => {
+              if (next) enable("slash_command");
+              else disable();
+              toast.success(
+                next
+                  ? "Ask-before-execute ON — every tool call will show its arguments for review."
+                  : "Ask-before-execute OFF — tools run without review again.",
+              );
+            }}
+            aria-label="Ask Before Execution"
+          />
+        </div>
+      </div>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // The section (mounted by the Settings → Tools page)
 // ---------------------------------------------------------------------------
 
 export function SectionApprovals() {
   const { user } = useAuth();
+  // The global mode is a local, persisted switch — it applies (and is
+  // tunable) even when signed out, so its card renders above the sign-in gate.
   if (!user) {
     return (
-      <SectionCard
-        title="Approvals"
-        description="Sign in to manage approval policies and the approval queue."
-      >
-        <p className="py-4 text-center text-sm text-muted-foreground">
-          Not signed in.
-        </p>
-      </SectionCard>
+      <div className="space-y-6">
+        <AskBeforeExecCard />
+        <SectionCard
+          title="Approvals"
+          description="Sign in to manage approval policies and the approval queue."
+        >
+          <p className="py-4 text-center text-sm text-muted-foreground">
+            Not signed in.
+          </p>
+        </SectionCard>
+      </div>
     );
   }
   return (
     <div className="space-y-6">
+      <AskBeforeExecCard />
       <ApprovalModeCard userId={user.id} />
       <PolicyEditor userId={user.id} />
       <ApprovalQueue />

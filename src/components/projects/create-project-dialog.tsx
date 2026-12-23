@@ -1,6 +1,7 @@
 "use client";
 
-import { RainbowButton } from "@/components/ui/rainbow-button";
+import { AiButton } from "@/components/ui/ai-button";
+import { MoreOptions } from "@/components/settings/more-options";
 
 /**
  * CreateProjectDialog (Task 1-b, PRD §4 + §8 + §9.2/§9.8) — the single,
@@ -39,7 +40,6 @@ import { RainbowButton } from "@/components/ui/rainbow-button";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Blocks,
   Check,
   History,
   Loader2,
@@ -47,9 +47,7 @@ import {
   Server,
   Sparkles,
   TerminalSquare,
-  Globe,
   Wrench,
-  FolderCog,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -66,7 +64,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toolDisplayName } from "@/lib/tool-display-names";
 import { Textarea } from "@/components/ui/textarea";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Select,
   SelectContent,
@@ -195,7 +192,10 @@ export function CreateProjectDialog({
   const updateProject = useProjectsStore((s) => s.updateProject);
 
   // ── form state (re-initialized whenever the dialog opens) ───────────────
-  const [tab, setTab] = useState(initialTab);
+  // MINIMAL FLOW (PRD 2026-12-23 §4): no tabs — one compact form with an
+  // "More options" disclosure. initialTab="resources"/"memory" (the old
+  // Manage-access entry) auto-expands that disclosure.
+  const [advancedOpen, setAdvancedOpen] = useState(initialTab !== "basics");
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [instructions, setInstructions] = useState("");
@@ -211,7 +211,7 @@ export function CreateProjectDialog({
 
   useEffect(() => {
     if (!open) return;
-    setTab(initialTab);
+    setAdvancedOpen(initialTab !== "basics");
     setTouched(false);
     setBusy(false);
     setHistoryOpen(false);
@@ -224,11 +224,12 @@ export function CreateProjectDialog({
     setPreferredModel(project?.model_preferences?.preferred_model ?? "none");
     // Existing explicit rules become the override map (default rows load below).
     setResources({ rows: [], overrides: {} });
-  }, [open, project, initialTab]);
+  }, [open, project, initialTab, advancedOpen]);
 
-  // ── resources tab: enumerate the REAL installed resources (once per open) ──
+  // ── resources: enumerate the REAL installed resources (once per open,
+  //    and only when the advanced disclosure is actually expanded) ─────────
   useEffect(() => {
-    if (!open) return;
+    if (!open || !advancedOpen) return;
     let alive = true;
     setResourcesLoading(true);
     void (async () => {
@@ -500,10 +501,10 @@ export function CreateProjectDialog({
           // EVERY viewport (mobile included — no bottom sheet), visual-
           // viewport max-height (keyboard + browser-chrome aware) with
           // safe-area clearance, keyboard-shift re-centering while typing.
-          // Here: 600px width un-capped from the base 512px, gap-0 + p-0
-          // because the header / tabs / scroll body / footer own their own
-          // spacing — the Basics / Memory / Resources tabs stay reachable,
-          // the footer actions never leave the visible area.
+          // Here: 440px width (PRD 2026-12-23 §4: a COMPACT glass dialog —
+          // no tabs, one minimal form), gap-0 + p-0 because the header /
+          // scroll body / footer own their own spacing and the footer
+          // actions never leave the visible area.
           // NO overflow-hidden override: the base keeps overflow-y-auto as
           // the clip safety net — the internal scroll area handles the
           // designed scrolling, the outer box only scrolls if that chain
@@ -520,9 +521,7 @@ export function CreateProjectDialog({
                 {isEdit ? `Edit “${project?.name}”` : "Create a project"}
               </DialogTitle>
               <DialogDescription className="mt-0.5 text-xs">
-                {isEdit
-                  ? "A dedicated workspace with its own instructions, memory and resources."
-                  : "A persistent workspace with its own chats, instructions, memory and resources."}
+                {isEdit ? "Update this workspace." : "A focused workspace with its own chats and memory."}
               </DialogDescription>
             </div>
             {isEdit && history.length > 0 && (
@@ -565,7 +564,6 @@ export function CreateProjectDialog({
                             onClick={() => {
                               setInstructions(entry.content);
                               setHistoryOpen(false);
-                              setTab("basics");
                               toast.success("Instructions restored into the editor");
                             }}
                           >
@@ -581,391 +579,385 @@ export function CreateProjectDialog({
           </div>
         </DialogHeader>
 
-        <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)} className="flex min-h-0 flex-1 flex-col">
-          <div className="border-b px-4 pt-2">
-            <TabsList className="h-9 w-full justify-start rounded-lg bg-muted/60 p-0.5">
-              <TabsTrigger value="basics" className="flex-1 rounded-md text-xs sm:flex-none sm:px-4">
-                Basics
-              </TabsTrigger>
-              <TabsTrigger value="memory" className="flex-1 rounded-md text-xs sm:flex-none sm:px-4">
-                Memory
-              </TabsTrigger>
-              <TabsTrigger value="resources" className="flex-1 rounded-md text-xs sm:flex-none sm:px-4">
-                Resources
-              </TabsTrigger>
-            </TabsList>
-          </div>
+        {/* ── MINIMAL CREATION FLOW (PRD 2026-12-23 §4) ───────────────────────────
+    No tabs, no setup wizard: Name + Goal + Look in ONE compact glass
+    dialog. Every advanced control (instructions, preferred model, memory,
+    per-project resource access) hides behind a single "More options"
+    disclosure — present for edit mode too, so no capability is lost. */}
+<div className="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
+  <div className="space-y-1.5">
+    <Label htmlFor="project-name" className="text-xs font-medium">
+      Name <span className="text-destructive">*</span>
+    </Label>
+    <Input
+      id="project-name"
+      value={name}
+      maxLength={80}
+      autoFocus
+      onChange={(e) => setName(e.target.value)}
+      placeholder="e.g. Website Redesign"
+      aria-invalid={!!nameError}
+      aria-describedby={nameError ? "project-name-error" : undefined}
+    />
+    {nameError && (
+      <p id="project-name-error" className="text-xs text-destructive" role="alert">
+        {nameError}
+      </p>
+    )}
+  </div>
 
-          {/* Single scroll area — every tab stays compact (PRD §4). */}
-          <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-5 py-4 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
-            <TabsContent value="basics" className="mt-0 space-y-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="project-name" className="text-xs font-medium">
-                  Name <span className="text-destructive">*</span>
-                </Label>
-                <Input
-                  id="project-name"
-                  value={name}
-                  maxLength={80}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Website Redesign"
-                  aria-invalid={!!nameError}
-                  aria-describedby={nameError ? "project-name-error" : undefined}
-                />
-                {nameError && (
-                  <p id="project-name-error" className="text-xs text-destructive" role="alert">
-                    {nameError}
-                  </p>
-                )}
-              </div>
+  <div className="space-y-1.5">
+    <Label htmlFor="project-goal" className="text-xs font-medium">
+      Goal <span className="text-destructive">*</span>
+    </Label>
+    <Textarea
+      id="project-goal"
+      value={goal}
+      maxLength={600}
+      onChange={(e) => setGoal(e.target.value)}
+      placeholder="What is this project for?"
+      className="min-h-[56px] resize-y text-sm"
+      aria-invalid={!!goalError}
+      aria-describedby={goalError ? "project-goal-error" : undefined}
+    />
+    {goalError && (
+      <p id="project-goal-error" className="text-xs text-destructive" role="alert">
+        {goalError}
+      </p>
+    )}
+  </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="project-goal" className="text-xs font-medium">
-                  Goal <span className="text-destructive">*</span>
-                </Label>
-                <Textarea
-                  id="project-goal"
-                  value={goal}
-                  maxLength={600}
-                  onChange={(e) => setGoal(e.target.value)}
-                  placeholder="What is this project intended to accomplish? This stays available to the AI as persistent context."
-                  className="min-h-[64px] resize-y text-sm"
-                  aria-invalid={!!goalError}
-                  aria-describedby={goalError ? "project-goal-error" : undefined}
-                />
-                {goalError && (
-                  <p id="project-goal-error" className="text-xs text-destructive" role="alert">
-                    {goalError}
-                  </p>
-                )}
-                <p className="text-[11px] text-muted-foreground">{goal.length}/600</p>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="project-instructions" className="text-xs font-medium">
-                  Instructions
-                </Label>
-                <Textarea
-                  id="project-instructions"
-                  value={instructions}
-                  onChange={(e) => setInstructions(e.target.value)}
-                  placeholder={"Project-specific rules, e.g.\n- Inspect relevant files before making changes.\n- Never claim a feature is done without verifying it."}
-                  className="min-h-[96px] resize-y text-sm"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  {isEdit
-                    ? "Changes are versioned — restore earlier versions from History."
-                    : "Editable after creation; changes are versioned."}
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <Label className="text-xs font-medium">Icon</Label>
-                <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-12">
-                  {PROJECT_ICON_KEYS.map((key) => {
-                    const Ico = PROJECT_ICONS[key]!;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => setIcon(key)}
-                        aria-pressed={icon === key}
-                        aria-label={`Icon: ${key}`}
-                        className={cn(
-                          "flex h-9 items-center justify-center rounded-lg border transition-colors",
-                          icon === key
-                            ? "border-primary bg-primary/10 text-primary"
-                            : "border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-                        )}
-                      >
-                        <Ico className="h-4 w-4" aria-hidden />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <Label className="text-xs font-medium">Accent color</Label>
-                <div className="flex flex-wrap items-center gap-2">
-                  {PROJECT_ACCENTS.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => setAccent(hex)}
-                      aria-pressed={accent === hex}
-                      aria-label={`Accent ${hex}`}
-                      className={cn(
-                        "flex h-8 w-8 items-center justify-center rounded-full border-2 transition-transform",
-                        accent === hex ? "scale-110" : "hover:scale-105",
-                      )}
-                      style={{ backgroundColor: hex, borderColor: accent === hex ? hex : accentAlpha(hex, 0.35) }}
-                    >
-                      {accent === hex && <Check className="h-3.5 w-3.5 text-white" aria-hidden />}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="project-model" className="text-xs font-medium">
-                  Preferred model <span className="font-normal text-muted-foreground">(optional)</span>
-                </Label>
-                <Select value={preferredModel} onValueChange={setPreferredModel}>
-                  <SelectTrigger id="project-model" className="h-9 rounded-lg text-sm">
-                    <SelectValue placeholder="No preference" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none" className="text-sm">
-                      No preference (use chat default)
-                    </SelectItem>
-                    {modelOptions.length === 0 && (
-                      <p className="px-3 py-2 text-xs text-muted-foreground">
-                        No models configured — add an AI provider in Settings.
-                      </p>
-                    )}
-                    {modelOptions.map((m) => (
-                      <SelectItem key={`${m.provider}-${m.value}`} value={m.value} className="text-sm">
-                        {m.label} · {m.provider}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </TabsContent>
-
-            <TabsContent value="memory" className="mt-0 space-y-4">
-              <div className="flex items-start justify-between gap-3 rounded-xl border border-border p-3">
-                <div className="min-w-0">
-                  <p className="text-[13px] font-medium">Project memory</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    Let the project keep durable notes (decisions, preferences, references).
-                  </p>
-                </div>
-                <Switch
-                  checked={memory.enabled}
-                  onCheckedChange={(v) => setMemory((m) => ({ ...m, enabled: v }))}
-                  aria-label="Project memory"
-                />
-              </div>
-              <div className="flex items-start justify-between gap-3 rounded-xl border border-border p-3">
-                <div className="min-w-0">
-                  <p className="text-[13px] font-medium">Cross-chat retrieval</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    Retrieve relevant excerpts from this project&apos;s earlier chats when needed.
-                  </p>
-                </div>
-                <Switch
-                  checked={memory.cross_chat_retrieval}
-                  disabled={!memory.enabled}
-                  onCheckedChange={(v) => setMemory((m) => ({ ...m, cross_chat_retrieval: v }))}
-                  aria-label="Cross-chat retrieval"
-                />
-              </div>
-              <div className="flex items-start justify-between gap-3 rounded-xl border border-border p-3">
-                <div className="min-w-0">
-                  <p className="text-[13px] font-medium">Automatic memory updates</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    Allow the agent to save and supersede project memories on its own.
-                  </p>
-                </div>
-                <Switch
-                  checked={memory.automatic_updates}
-                  disabled={!memory.enabled}
-                  onCheckedChange={(v) => setMemory((m) => ({ ...m, automatic_updates: v }))}
-                  aria-label="Automatic memory updates"
-                />
-              </div>
-              <div className="space-y-1.5 rounded-xl border border-border p-3">
-                <div className="flex items-center justify-between gap-3">
-                  <Label htmlFor="project-budget" className="text-[13px] font-medium">
-                    Context budget
-                  </Label>
-                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    {memory.context_budget_chars.toLocaleString()} chars
-                  </span>
-                </div>
-                <input
-                  id="project-budget"
-                  type="range"
-                  min={500}
-                  max={16000}
-                  step={500}
-                  value={memory.context_budget_chars}
-                  disabled={!memory.enabled}
-                  onChange={(e) =>
-                    setMemory((m) => ({ ...m, context_budget_chars: Number(e.target.value) }))
-                  }
-                  className="accent-primary w-full"
-                  aria-label="Context budget characters"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  How much retrieved project context a single turn may include.
-                </p>
-              </div>
-            </TabsContent>
-
-            <TabsContent value="resources" className="mt-0 space-y-4">
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                Access applies to this project only. A project can restrict further, but can never
-                loosen a stricter global rule. Unchanged rows follow your global defaults.
-              </p>
-
-              {resourcesLoading ? (
-                <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading installed
-                  resources…
-                </div>
-              ) : (
-                <>
-                  {/* Terminal + browser capabilities */}
-                  <section className="space-y-1.5">
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      <TerminalSquare className="h-3.5 w-3.5" aria-hidden /> Capabilities
-                    </h4>
-                    {rowCountFor((r) => r.resource_type === "terminal" || r.resource_type === "browser") === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                        None available.
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-border rounded-xl border border-border">
-                        {resources.rows
-                          .filter((r) => r.resource_type === "terminal" || r.resource_type === "browser")
-                          .map((row) => (
-                            <div key={row.key} className="flex items-center gap-2 px-3 py-2">
-                              <PermissionSelect
-                                label={row.label}
-                                value={resources.overrides[row.key] ?? row.defaultPermission}
-                                onChange={(next) => setPermission(row.key, next)}
-                              />
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Built-in tools */}
-                  <section className="space-y-1.5">
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      <Wrench className="h-3.5 w-3.5" aria-hidden /> Built-in tools
-                      <span className="font-mono normal-case tracking-normal">
-                        ({rowCountFor((r) => r.resource_type === "tool")})
-                      </span>
-                    </h4>
-                    {rowCountFor((r) => r.resource_type === "tool") === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                        No tools registered.
-                      </p>
-                    ) : (
-                      <div className="max-h-64 overflow-y-auto rounded-xl border border-border [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
-                        <div className="divide-y divide-border">
-                          {resources.rows
-                            .filter((r) => r.resource_type === "tool")
-                            .map((row) => (
-                              <div key={row.key} className="px-3 py-2">
-                                <PermissionSelect
-                                  label={row.label}
-                                  value={resources.overrides[row.key] ?? row.defaultPermission}
-                                  onChange={(next) => setPermission(row.key, next)}
-                                />
-                              </div>
-                            ))}
-                        </div>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* MCP servers */}
-                  <section className="space-y-1.5">
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      <Server className="h-3.5 w-3.5" aria-hidden /> MCP servers
-                    </h4>
-                    {rowCountFor((r) => r.resource_type === "mcp_server") === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                        None installed — add servers in Settings → MCP.
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-border rounded-xl border border-border">
-                        {resources.rows
-                          .filter((r) => r.resource_type === "mcp_server")
-                          .map((row) => (
-                            <div key={row.key} className="px-3 py-2">
-                              <PermissionSelect
-                                label={row.label}
-                                value={resources.overrides[row.key] ?? row.defaultPermission}
-                                onChange={(next) => setPermission(row.key, next)}
-                              />
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Skills — the full skills directory (master library + installed) */}
-                  <section className="space-y-1.5">
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      <Sparkles className="h-3.5 w-3.5" aria-hidden /> Skills directory
-                      <span className="font-mono normal-case tracking-normal">
-                        ({rowCountFor((r) => r.resource_type === "skill")})
-                      </span>
-                    </h4>
-                    <p className="text-[11px] leading-relaxed text-muted-foreground">
-                      The master skill library that ships with every sandbox, plus skills you
-                      installed yourself.
-                    </p>
-                    {rowCountFor((r) => r.resource_type === "skill") === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                        No skills available.
-                      </p>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto rounded-xl border border-border [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
-                        <div className="divide-y divide-border">
-                          {resources.rows
-                            .filter((r) => r.resource_type === "skill")
-                            .map((row) => (
-                              <div key={row.key} className="px-3 py-2">
-                                <PermissionSelect
-                                  label={row.label}
-                                  value={resources.overrides[row.key] ?? row.defaultPermission}
-                                  onChange={(next) => setPermission(row.key, next)}
-                                />
-                              </div>
-                            ))}
-                        </div>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Connectors */}
-                  <section className="space-y-1.5">
-                    <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                      <Plug className="h-3.5 w-3.5" aria-hidden /> Connectors
-                    </h4>
-                    {rowCountFor((r) => r.resource_type === "connector") === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                        None installed — connect apps with Composio in Settings → Integrations.
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-border rounded-xl border border-border">
-                        {resources.rows
-                          .filter((r) => r.resource_type === "connector")
-                          .map((row) => (
-                            <div key={row.key} className="px-3 py-2">
-                              <PermissionSelect
-                                label={row.label}
-                                value={resources.overrides[row.key] ?? row.defaultPermission}
-                                onChange={(next) => setPermission(row.key, next)}
-                              />
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                  </section>
-                </>
+  {/* Look — icon + accent on ONE compact row (the old 12-wide grid + two
+      labelled blocks compressed into a single glanceable strip). */}
+  <div className="space-y-2">
+    <Label className="text-xs font-medium">Look</Label>
+    <div className="flex items-center gap-3">
+      <div className="scrollbar-thin flex flex-1 gap-1.5 overflow-x-auto pb-1 [&::-webkit-scrollbar]:h-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border">
+        {PROJECT_ICON_KEYS.map((key) => {
+          const Ico = PROJECT_ICONS[key]!;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setIcon(key)}
+              aria-pressed={icon === key}
+              aria-label={`Icon: ${key}`}
+              className={cn(
+                "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors",
+                icon === key
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
               )}
-            </TabsContent>
+            >
+              <Ico className="h-4 w-4" aria-hidden />
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {PROJECT_ACCENTS.map((hex) => (
+          <button
+            key={hex}
+            type="button"
+            onClick={() => setAccent(hex)}
+            aria-pressed={accent === hex}
+            aria-label={`Accent ${hex}`}
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded-full border-2 transition-transform",
+              accent === hex ? "scale-110" : "hover:scale-105",
+            )}
+            style={{ backgroundColor: hex, borderColor: accent === hex ? hex : accentAlpha(hex, 0.35) }}
+          >
+            {accent === hex && <Check className="h-3 w-3 text-white" aria-hidden />}
+          </button>
+        ))}
+      </div>
+    </div>
+  </div>
+
+  {/* ── Advanced — ONE disclosure owns everything beyond the essentials ── */}
+  <MoreOptions
+    open={advancedOpen}
+    onOpenChange={setAdvancedOpen}
+    label="More options"
+    className="pt-1"
+  >
+    <div className="space-y-4 rounded-xl border border-border p-3">
+      <div className="space-y-1.5">
+        <Label htmlFor="project-instructions" className="text-xs font-medium">
+          Instructions
+        </Label>
+        <Textarea
+          id="project-instructions"
+          value={instructions}
+          onChange={(e) => setInstructions(e.target.value)}
+          placeholder={"Project-specific rules, e.g.\n- Inspect relevant files before making changes.\n- Never claim a feature is done without verifying it."}
+          className="min-h-[88px] resize-y text-sm"
+        />
+        <p className="text-[11px] text-muted-foreground">
+          {isEdit
+            ? "Changes are versioned — restore earlier versions from History."
+            : "Editable after creation; changes are versioned."}
+        </p>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="project-model" className="text-xs font-medium">
+          Preferred model <span className="font-normal text-muted-foreground">(optional)</span>
+        </Label>
+        <Select value={preferredModel} onValueChange={setPreferredModel}>
+          <SelectTrigger id="project-model" className="h-9 rounded-lg text-sm">
+            <SelectValue placeholder="No preference" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="none" className="text-sm">
+              No preference (use chat default)
+            </SelectItem>
+            {modelOptions.length === 0 && (
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                No models configured — add an AI provider in Settings.
+              </p>
+            )}
+            {modelOptions.map((m) => (
+              <SelectItem key={`${m.provider}-${m.value}`} value={m.value} className="text-sm">
+                {m.label} · {m.provider}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      {/* Memory (was the "Memory" tab) */}
+      <div className="flex items-start justify-between gap-3 rounded-lg bg-foreground/[0.03] p-2.5">
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium">Project memory</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Let the project keep durable notes (decisions, preferences, references).
+          </p>
+        </div>
+        <Switch
+          checked={memory.enabled}
+          onCheckedChange={(v) => setMemory((m) => ({ ...m, enabled: v }))}
+          aria-label="Project memory"
+        />
+      </div>
+      <div className="flex items-start justify-between gap-3 rounded-lg bg-foreground/[0.03] p-2.5">
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium">Cross-chat retrieval</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Retrieve relevant excerpts from this project&apos;s earlier chats when needed.
+          </p>
+        </div>
+        <Switch
+          checked={memory.cross_chat_retrieval}
+          disabled={!memory.enabled}
+          onCheckedChange={(v) => setMemory((m) => ({ ...m, cross_chat_retrieval: v }))}
+          aria-label="Cross-chat retrieval"
+        />
+      </div>
+      <div className="flex items-start justify-between gap-3 rounded-lg bg-foreground/[0.03] p-2.5">
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium">Automatic memory updates</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Allow the agent to save and supersede project memories on its own.
+          </p>
+        </div>
+        <Switch
+          checked={memory.automatic_updates}
+          disabled={!memory.enabled}
+          onCheckedChange={(v) => setMemory((m) => ({ ...m, automatic_updates: v }))}
+          aria-label="Automatic memory updates"
+        />
+      </div>
+      <div className="space-y-1.5 rounded-lg bg-foreground/[0.03] p-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <Label htmlFor="project-budget" className="text-[13px] font-medium">
+            Context budget
+          </Label>
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">
+            {memory.context_budget_chars.toLocaleString()} chars
+          </span>
+        </div>
+        <input
+          id="project-budget"
+          type="range"
+          min={500}
+          max={16000}
+          step={500}
+          value={memory.context_budget_chars}
+          disabled={!memory.enabled}
+          onChange={(e) =>
+            setMemory((m) => ({ ...m, context_budget_chars: Number(e.target.value) }))
+          }
+          className="accent-primary w-full"
+          aria-label="Context budget characters"
+        />
+        <p className="text-[11px] text-muted-foreground">
+          How much retrieved project context a single turn may include.
+        </p>
+      </div>
+
+      {/* Resource access (was the "Resources" tab) */}
+      <div className="space-y-3 border-t border-border pt-3">
+        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Resource access
+        </p>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Access applies to this project only. A project can restrict further, but can never
+          loosen a stricter global rule. Unchanged rows follow your global defaults.
+        </p>
+
+        {resourcesLoading ? (
+          <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading installed
+            resources…
           </div>
-        </Tabs>
+        ) : (
+          <>
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <TerminalSquare className="h-3.5 w-3.5" aria-hidden /> Capabilities
+              </h4>
+              {rowCountFor((r) => r.resource_type === "terminal" || r.resource_type === "browser") === 0 ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  None available.
+                </p>
+              ) : (
+                <div className="divide-y divide-border rounded-xl border border-border">
+                  {resources.rows
+                    .filter((r) => r.resource_type === "terminal" || r.resource_type === "browser")
+                    .map((row) => (
+                      <div key={row.key} className="flex items-center gap-2 px-3 py-2">
+                        <PermissionSelect
+                          label={row.label}
+                          value={resources.overrides[row.key] ?? row.defaultPermission}
+                          onChange={(next) => setPermission(row.key, next)}
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <Wrench className="h-3.5 w-3.5" aria-hidden /> Built-in tools
+                <span className="font-mono normal-case tracking-normal">
+                  ({rowCountFor((r) => r.resource_type === "tool")})
+                </span>
+              </h4>
+              {rowCountFor((r) => r.resource_type === "tool") === 0 ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  No tools registered.
+                </p>
+              ) : (
+                <div className="max-h-64 overflow-y-auto rounded-xl border border-border [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
+                  <div className="divide-y divide-border">
+                    {resources.rows
+                      .filter((r) => r.resource_type === "tool")
+                      .map((row) => (
+                        <div key={row.key} className="px-3 py-2">
+                          <PermissionSelect
+                            label={row.label}
+                            value={resources.overrides[row.key] ?? row.defaultPermission}
+                            onChange={(next) => setPermission(row.key, next)}
+                          />
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <Server className="h-3.5 w-3.5" aria-hidden /> MCP servers
+              </h4>
+              {rowCountFor((r) => r.resource_type === "mcp_server") === 0 ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  None installed — add servers in Settings → MCP.
+                </p>
+              ) : (
+                <div className="divide-y divide-border rounded-xl border border-border">
+                  {resources.rows
+                    .filter((r) => r.resource_type === "mcp_server")
+                    .map((row) => (
+                      <div key={row.key} className="px-3 py-2">
+                        <PermissionSelect
+                          label={row.label}
+                          value={resources.overrides[row.key] ?? row.defaultPermission}
+                          onChange={(next) => setPermission(row.key, next)}
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <Sparkles className="h-3.5 w-3.5" aria-hidden /> Skills directory
+                <span className="font-mono normal-case tracking-normal">
+                  ({rowCountFor((r) => r.resource_type === "skill")})
+                </span>
+              </h4>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                The master skill library that ships with every sandbox, plus skills you
+                installed yourself.
+              </p>
+              {rowCountFor((r) => r.resource_type === "skill") === 0 ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  No skills available.
+                </p>
+              ) : (
+                <div className="max-h-56 overflow-y-auto rounded-xl border border-border [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border [&::-webkit-scrollbar-track]:transparent">
+                  <div className="divide-y divide-border">
+                    {resources.rows
+                      .filter((r) => r.resource_type === "skill")
+                      .map((row) => (
+                        <div key={row.key} className="px-3 py-2">
+                          <PermissionSelect
+                            label={row.label}
+                            value={resources.overrides[row.key] ?? row.defaultPermission}
+                            onChange={(next) => setPermission(row.key, next)}
+                          />
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-1.5">
+              <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <Plug className="h-3.5 w-3.5" aria-hidden /> Connectors
+              </h4>
+              {rowCountFor((r) => r.resource_type === "connector") === 0 ? (
+                <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  None installed — connect apps with Composio in Settings → Integrations.
+                </p>
+              ) : (
+                <div className="divide-y divide-border rounded-xl border border-border">
+                  {resources.rows
+                    .filter((r) => r.resource_type === "connector")
+                    .map((row) => (
+                      <div key={row.key} className="px-3 py-2">
+                        <PermissionSelect
+                          label={row.label}
+                          value={resources.overrides[row.key] ?? row.defaultPermission}
+                          onChange={(next) => setPermission(row.key, next)}
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+      </div>
+    </div>
+  </MoreOptions>
+</div>
 
         <DialogFooter className="flex-row items-center justify-end gap-2 border-t px-5 py-3">
           <Button
@@ -977,28 +969,19 @@ export function CreateProjectDialog({
           >
             Cancel
           </Button>
-          {/* RAINBOW BUTTON — the primary Create action (Magic UI PRD §4). */}
-          <RainbowButton
+          {/* AI BUTTON (Uiverse · Spacious74, PRD 2026-12-23 §6) — the
+              primary creation action: original gradient + conic glow + press
+              interaction; the sparkle glyph is the element's own. Loading
+              swaps to the spinner + shimmering halo. */}
+          <AiButton
             type="button"
             onClick={() => void handleSubmit()}
             disabled={!canSubmit}
-            className="h-9 min-w-28 rounded-lg"
+            loading={busy}
+            className="h-9! min-w-32! rounded-lg! text-sm!"
           >
-            {busy ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                {isEdit ? "Saving…" : "Creating…"}
-              </>
-            ) : isEdit ? (
-              <>
-                <FolderCog className="h-4 w-4" aria-hidden /> Save changes
-              </>
-            ) : (
-              <>
-                <Blocks className="h-4 w-4" aria-hidden /> Create project
-              </>
-            )}
-          </RainbowButton>
+            {busy ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save changes" : "Create project"}
+          </AiButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

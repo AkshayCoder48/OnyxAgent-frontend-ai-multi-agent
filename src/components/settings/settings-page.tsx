@@ -7,20 +7,18 @@ import {
   Bot,
   Flower2,
   KeyRound,
-  Moon,
   Palette,
   Plug,
   Server,
   Settings as SettingsIcon,
+  ShieldCheck,
   Sliders,
   Sparkles,
-  Sun,
   Terminal,
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { motion } from "@/components/motion";
-import { getResolvedTheme, useThemeStore } from "@/stores/theme-store";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
@@ -74,6 +72,10 @@ const SectionSandbox = dynamic(
   () => import("./section-sandbox").then((m) => m.SectionSandbox),
   { ssr: false, loading: SectionSkeleton },
 );
+const SectionApprovals = dynamic(
+  () => import("./section-approvals").then((m) => m.SectionApprovals),
+  { ssr: false, loading: SectionSkeleton },
+);
 
 // 2026-11-14: the Sandbox (E2B) / Cloud Workspace / Schedules sections are
 // GONE — their key + connection surfaces live in the ONE API Keys tab
@@ -89,6 +91,7 @@ export type SettingsSectionId =
   | "tools"
   | "skills"
   | "sandbox"
+  | "approvals"
   | "appearance";
 
 interface SettingsPageProps {
@@ -190,9 +193,15 @@ const NAV_GROUPS: NavGroup[] = [
         icon: Server,
       },
       {
+        id: "approvals",
+        label: "Approvals & Safety",
+        description: "Ask Before Execution, tool policies",
+        icon: ShieldCheck,
+      },
+      {
         id: "appearance",
         label: "Appearance",
-        description: "Theme, brand color, font size",
+        description: "Background, glow, font size",
         icon: Palette,
       },
     ],
@@ -201,25 +210,11 @@ const NAV_GROUPS: NavGroup[] = [
 
 const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
 
-function ThemeToggle() {
-  // Zustand theme store (the app's real theme system). next-themes' useTheme
-  // no-ops here — its provider is not mounted anywhere in the app.
-  const theme = useThemeStore((s) => s.theme);
-  const setTheme = useThemeStore((s) => s.setTheme);
-  const [mounted, setMounted] = React.useState(false);
-  React.useEffect(() => setMounted(true), []);
-  const isDark = mounted && getResolvedTheme(theme) === "dark";
-  return (
-    <Button
-      variant="outline"
-      size="icon"
-      aria-label="Toggle theme"
-      onClick={() => setTheme(isDark ? "light" : "dark")}
-    >
-      {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
-    </Button>
-  );
-}
+// (THEME SELECTION REMOVED — PRD 2026-12-23 §7: the .light/.dark pair is
+// now DERIVED from the background colour's luminance by the appearance
+// engine (applyBackground → syncThemeWithCanvas). There is no user-facing
+// theme picker anywhere: pick a light background in Appearance and the
+// whole app adapts — components, dark:-variants, native controls.)
 
 export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPageProps) {
   const [active, setActive] = React.useState<SettingsSectionId>(initialSection);
@@ -250,9 +245,6 @@ export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPa
         <div className="flex items-center gap-2">
           <SettingsIcon className="text-muted-foreground size-4" />
           <h1 className="text-base font-semibold">Settings</h1>
-        </div>
-        <div className="ml-auto flex items-center gap-2">
-          <ThemeToggle />
         </div>
       </header>
 
@@ -386,6 +378,7 @@ export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPa
             {active === "tools" && <SectionCustomTools />}
             {active === "skills" && <SectionSkills />}
             {active === "sandbox" && <SectionSandbox />}
+            {active === "approvals" && <SectionApprovals />}
             {active === "appearance" && <SectionAppearance />}
           </div>
         </main>

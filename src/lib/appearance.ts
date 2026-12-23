@@ -27,6 +27,7 @@
 /** Persistence keys. */
 export const BACKGROUND_KEY = "onyx.app-background";
 export const GLOW_KEY = "onyx.app-glow";
+export const ORB_GLOW_KEY = "onyx.orb-glow";
 export const FONT_KEY = "settings.font-size";
 /** Legacy keys from the removed preset pickers — cleared at boot + reset. */
 const LEGACY_KEYS = [
@@ -43,6 +44,11 @@ export const DEFAULT_BACKGROUND = "#0b0200";
  *  washes painted on the page (top + bottom) use this hue; the picker in
  *  Settings → Appearance can retint it (2026-11-14). */
 export const DEFAULT_GLOW = "#f07e12";
+
+/** Default ORB GLOW INTENSITY (0–100, PRD 2026-12-23 §8): scales the
+ *  background's ambient glow washes — 100 is the full Orange Glass bloom,
+ *  0 turns them off entirely. Persisted so it survives refreshes. */
+export const DEFAULT_ORB_GLOW = 100;
 
 /** Font-size map (Settings → Appearance → Advanced). */
 const FONT_SIZE_MAP: Record<string, string> = {
@@ -244,22 +250,24 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
   const shadow3 = `0 4px 12px rgb(${triplet(shadowInk)} / ${(a3 * 0.45).toFixed(3)}), 0 18px 48px rgb(${triplet(shadowInk)} / ${a3})`;
 
   // Fills. Dark canvases keep the identity's white-alpha translucency
-  // (frosted lift); light canvases lift toward white so glass reads as a
-  // clean warm/cool pane of the canvas hue (cream → warm cream glass,
-  // orange → soft warm glass, blue → cool glass — automatically).
+  // (frosted lift). Light canvases keep GENUINE translucency (PRD
+  // 2026-12-23 §5 "never automatically convert glass components into solid
+  // cards"): white-lifted fills at moderate alphas — the strong backdrop
+  // blur (not opacity) carries readability, so a cream/white canvas still
+  // reads as frosted glass with the glow washing through, never solid.
   const liftTint = (t: number) => mix(bg, "#ffffff", t);
-  const softFill = isDark ? "rgb(255 255 255 / 0.05)" : rgba(liftTint(0.42), 0.5);
-  const softFillHover = isDark ? "rgb(255 255 255 / 0.08)" : rgba(liftTint(0.46), 0.58);
-  const frostFill = isDark ? "rgb(255 255 255 / 0.09)" : rgba(liftTint(0.6), 0.8);
-  const frostFillHover = isDark ? "rgb(255 255 255 / 0.13)" : rgba(liftTint(0.64), 0.86);
+  const softFill = isDark ? "rgb(255 255 255 / 0.05)" : rgba(liftTint(0.42), 0.38);
+  const softFillHover = isDark ? "rgb(255 255 255 / 0.08)" : rgba(liftTint(0.48), 0.5);
+  const frostFill = isDark ? "rgb(255 255 255 / 0.09)" : rgba(liftTint(0.55), 0.55);
+  const frostFillHover = isDark ? "rgb(255 255 255 / 0.13)" : rgba(liftTint(0.6), 0.64);
   const dockFill = isDark
     ? rgba(mix(bg, "#000000", 0.28), 0.5)
-    : rgba(liftTint(0.52), 0.88);
+    : rgba(liftTint(0.52), 0.62);
   const dockFillHover = isDark
     ? rgba(mix(bg, "#000000", 0.22), 0.56)
-    : rgba(liftTint(0.56), 0.92);
-  const floatFill = isDark ? "rgb(255 255 255 / 0.12)" : rgba(liftTint(0.66), 0.86);
-  const floatFillHover = isDark ? "rgb(255 255 255 / 0.16)" : rgba(liftTint(0.7), 0.9);
+    : rgba(liftTint(0.56), 0.7);
+  const floatFill = isDark ? "rgb(255 255 255 / 0.12)" : rgba(liftTint(0.6), 0.58);
+  const floatFillHover = isDark ? "rgb(255 255 255 / 0.16)" : rgba(liftTint(0.65), 0.68);
   const solidFill = isDark
     ? rgba(mix(bg, "#ffffff", 0.05), 0.97)
     : rgba(liftTint(0.55), 0.97);
@@ -283,7 +291,11 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
   // deeper mix so typed text stays readable over any content.
   const composerFill = isDark
     ? rgba(mix(bg, "#000000", 0.35), 0.62)
-    : rgba(liftTint(0.58), 0.9);
+    : rgba(liftTint(0.58), 0.68);
+
+  // ORB GLOW INTENSITY (PRD §8): 0…1 scalar the CSS multiplies into the
+  // background's ambient glow washes (top + bottom radials). Default 1.
+  const orbGlow = readPersistedOrbGlow() / 100;
 
   return {
     isDark,
@@ -327,6 +339,8 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
       "--glass-shadow-2": shadow2,
       "--glass-shadow-3": shadow3,
       "--glass-scrim": scrim,
+      "--orb-glow": orbGlow.toFixed(3),
+      "--canvas-luminance": isDark ? "dark" : "light",
       // ── bridge onto the Tailwind v4 tokens the components already use ─
       "--color-background": bg,
       "--color-foreground": textPrimary,
@@ -372,7 +386,10 @@ const GLOW_VARS = ["--glow-color", "--color-primary-foreground", "--button-foreg
 // ── application ─────────────────────────────────────────────────────────────
 
 /** Apply a custom background: derive + write tokens, flag the canvas. The
- *  persisted glow (if any) rides along so the accent chain follows it. */
+ *  persisted glow (if any) rides along so the accent chain follows it.
+ *  ALSO drives the app theme (PRD 2026-12-23 §7): theme selection UI is
+ *  gone — the .light/.dark class pair now follows the background's
+ *  luminance so every dark:-variant component adapts automatically. */
 export function applyBackground(hex: string): void {
   if (typeof document === "undefined") return;
   const rgb = parseHex(hex);
@@ -380,9 +397,11 @@ export function applyBackground(hex: string): void {
   const bg = toHex(rgb);
   const root = document.documentElement;
   const glow = readPersistedGlow() ?? DEFAULT_GLOW;
-  const { vars } = deriveCanvasTokens(bg, glow);
+  const { vars, isDark } = deriveCanvasTokens(bg, glow);
   for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
   root.classList.add("custom-canvas");
+  root.dataset.canvasLuminance = isDark ? "dark" : "light";
+  syncThemeWithCanvas(isDark);
 }
 
 /** Remove the custom background (back to the default Orange Glass paint). */
@@ -393,6 +412,28 @@ export function clearBackground(): void {
   root.style.removeProperty("background-color");
   root.style.removeProperty("color");
   root.classList.remove("custom-canvas");
+  delete root.dataset.canvasLuminance;
+  // The default canvas is the warm-black identity → dark theme.
+  syncThemeWithCanvas(true);
+}
+
+/** THEME FOLLOWS THE CANVAS (PRD 2026-12-23 §7 — "remove theme selection,
+ *  keep background colour customization, automatically adapt component
+ *  styling based on the selected background colour"). The persisted theme
+ *  store becomes a DERIVED value written here; ThemeProvider keeps applying
+ *  the .light/.dark classes it always has. */
+function syncThemeWithCanvas(isDark: boolean): void {
+  try {
+    // Lazy import would race; the theme store imports nothing from this
+    // module so the static cycle-free import is safe — but appearance.ts
+    // is also imported by server components occasionally, so guard with a
+    // dynamic import that tolerates failure.
+    void import("@/stores/theme-store").then(({ useThemeStore }) => {
+      useThemeStore.getState().setTheme(isDark ? "dark" : "light");
+    });
+  } catch {
+    /* SSR or import failure — the class pair simply stays as-is. */
+  }
 }
 
 /** Apply a custom glow-source colour: retints the page's radial glow washes
@@ -475,6 +516,44 @@ export function readPersistedBackground(): string | null {
   return null;
 }
 
+// ── ORB GLOW INTENSITY (PRD 2026-12-23 §8) ─────────────────────────────────
+
+/** Clamp + validate a persisted orb-glow value (0–100). */
+function clampOrbGlow(raw: unknown): number | null {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+/** The persisted orb-glow intensity (0–100); DEFAULT_ORB_GLOW when unset. */
+export function readPersistedOrbGlow(): number {
+  try {
+    const raw = localStorage.getItem(ORB_GLOW_KEY);
+    const v = raw === null ? null : clampOrbGlow(JSON.parse(raw));
+    return v ?? DEFAULT_ORB_GLOW;
+  } catch {
+    return DEFAULT_ORB_GLOW;
+  }
+}
+
+/** Write the 0–1 scalar the CSS multiplies into the ambient washes. */
+export function applyOrbGlow(percent: number): void {
+  if (typeof document === "undefined") return;
+  const v = clampOrbGlow(percent);
+  if (v === null) return;
+  document.documentElement.style.setProperty("--orb-glow", (v / 100).toFixed(3));
+}
+
+/** Persist + apply the orb-glow intensity (0–100). */
+export function selectOrbGlow(percent: number): void {
+  applyOrbGlow(percent);
+  try {
+    localStorage.setItem(ORB_GLOW_KEY, String(clampOrbGlow(percent) ?? DEFAULT_ORB_GLOW));
+  } catch {
+    /* storage unavailable — session-only */
+  }
+}
+
 /** Remove legacy preset keys so old picks can't haunt the new system. */
 function clearLegacyKeys(): void {
   try {
@@ -513,28 +592,33 @@ export function applyPersistedAppearance(): void {
   clearLegacyKeys();
   const bg = readPersistedBackground();
   if (bg) applyBackground(bg);
+  else syncThemeWithCanvas(true); // default warm-black canvas → dark
   const glow = readPersistedGlow();
   if (glow) applyGlow(glow);
+  applyOrbGlow(readPersistedOrbGlow());
   applyPersistedFont();
 }
 
 /**
  * Reset Appearance (PRD §1.3): restore the default background + component
- * colours, wipe every customization (background, font size, legacy keys)
- * and update the live DOM immediately.
+ * colours, wipe every customization (background, glow, orb glow, font
+ * size, legacy keys) and update the live DOM immediately.
  */
 export function resetAppearance(): void {
   clearLegacyKeys();
   try {
     localStorage.removeItem(BACKGROUND_KEY);
     localStorage.removeItem(GLOW_KEY);
+    localStorage.removeItem(ORB_GLOW_KEY);
     localStorage.removeItem(FONT_KEY);
   } catch {
     /* ignore */
   }
   clearBackground();
   clearGlow();
+  applyOrbGlow(DEFAULT_ORB_GLOW);
   if (typeof document !== "undefined") {
     document.documentElement.style.removeProperty("font-size");
+    document.documentElement.style.removeProperty("--orb-glow");
   }
 }

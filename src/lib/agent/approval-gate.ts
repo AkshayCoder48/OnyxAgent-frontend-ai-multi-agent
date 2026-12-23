@@ -170,6 +170,7 @@ export function riskNoteFor(toolName: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Pure decision core// ---------------------------------------------------------------------------
 // Pure decision core (unit-tested without Dexie)
 // ---------------------------------------------------------------------------
 
@@ -296,6 +297,7 @@ export async function maybeGateToolCall(input: GateInput): Promise<GateOutcome> 
       status: "error",
     };
   }
+
 
   // 3. Create the ApprovalRequest row (params-hash bound, 15-min TTL).
   let approvalId: string;

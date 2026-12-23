@@ -23,6 +23,7 @@ import { parseFileDownloadResult } from "./tool-results/file-download";
 import { MemoryResult } from "./tool-results/memory";
 import { mediaOperationLabel } from "./tool-results/media-generation";
 import { GenerativeToolPayload, hasGenerativePayload, useGenerativeToolPayload } from "./generative-tool-payload";
+import { ToolResultBoundary, toSafeText } from "./safe-text";
 import { deriveEditDiff } from "@/lib/agent-tool-steps";
 import { useAuthStore } from "@/stores/auth-store";
 import { isComposioToolName, useComposioBranding } from "@/lib/composio/branding";
@@ -275,6 +276,32 @@ export const ToolCallCard = React.memo(function ToolCallCard({
 // ---------------------------------------------------------------------------
 // SIMPLE MODE — one non-expandable friendly line per tool call.
 // ---------------------------------------------------------------------------
+
+/** React #31 guard: ONE malformed structured tool response must never
+ *  crash the message section ("This section failed to load") — the
+ *  boundary swaps the crashed renderer for a clean notice + the raw
+ *  payload, still preserving every other tool call in the message. */
+function ToolResultSafety({
+  label,
+  toolCall,
+  children,
+}: {
+  label: string;
+  toolCall: ToolCall;
+  children: React.ReactNode;
+}) {
+  return (
+    <ToolResultBoundary label={label} detail={resultDetailOf(toolCall)}>
+      {children}
+    </ToolResultBoundary>
+  );
+}
+
+function resultDetailOf(toolCall: ToolCall): string {
+  const r = (toolCall as { result?: unknown }).result;
+  if (r === undefined || r === null) return "";
+  return typeof r === "string" ? r : toSafeText(r);
+}
 
 
 
@@ -583,6 +610,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
         unmountWhenClosed
         instant
         renderContent={() => (
+          <ToolResultSafety label="This tool result" toolCall={toolCall}>
           <div className="px-1.5 pb-2 sm:px-2">
             {isCompleted && hasCard && (
               <div className="pb-2">
@@ -642,6 +670,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
               />
             )}
           </div>
+          </ToolResultSafety>
         )}
       />
     </div>
@@ -1116,6 +1145,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
         unmountWhenClosed
         instant
         renderContent={() => (
+          <ToolResultSafety label="This tool result" toolCall={toolCall}>
           <div className="px-1.5 pt-0.5 pb-2 sm:px-2">
           {/* DETAILS HEADER (Task 24 spec: tool name · status · duration,
               with the raw/formatted toggle INSIDE the details — never on
@@ -1190,6 +1220,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             <GenericToolResult toolCall={toolCall} resultText={resultText} />
           )}
           </div>
+          </ToolResultSafety>
         )}
       />
     </div>

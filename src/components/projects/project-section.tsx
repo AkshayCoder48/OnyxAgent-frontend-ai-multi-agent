@@ -1,6 +1,6 @@
 "use client";
 
-import { RainbowButton } from "@/components/ui/rainbow-button";
+import { AiButton } from "@/components/ui/ai-button";
 
 /**
  * ProjectSection — the PROJECTS area of the chat sidebar (Task 1-b, PRD §3.2).
@@ -692,17 +692,17 @@ export function ProjectSection({ onNavigate }: ProjectSectionProps) {
           )}
 
           {hydrated && totalActive === 0 && archivedProjects.length === 0 && !q ? (
-            // RAINBOW BUTTON (outline) — the empty-state primary action
-            // (Magic UI PRD §4: "primary actions inside empty states").
-            <RainbowButton
+            // AI BUTTON (Uiverse · Spacious74, PRD 2026-12-23 §6) — the
+            // empty-state primary action, restyled to the compact gradient
+            // chip so the creation entry matches the dialog's primary.
+            <AiButton
               type="button"
-              variant="outline"
               onClick={openCreate}
-              className="text-muted-foreground hover:text-foreground mb-1 flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-[13px]"
+              icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden />}
+              className="mb-1 flex w-full! items-center gap-2! rounded-xl! px-3! py-2.5! text-left! text-[13px]! font-medium!"
             >
-              <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden />
               Create your first project
-            </RainbowButton>
+            </AiButton>
           ) : (
             <div
               className={cn(

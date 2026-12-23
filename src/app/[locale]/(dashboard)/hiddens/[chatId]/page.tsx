@@ -5,7 +5,7 @@
  * 2026-12-17: "chats should be /hiddens/chatid"). The page selects the
  * conversation in the shared store (same mechanism the sidebar rows use)
  * and renders the normal ChatWorkspace — the privacy strip shows the
- * Hidden Chat state, and /unhide returns the chat to /chat.
+ * Hidden Chat state; the privacy strip's Unhide button returns the chat to /chat.
  */
 
 import { useEffect } from "react";

@@ -2,7 +2,7 @@
 
 import { memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui";
-import { RainbowButton } from "@/components/ui/rainbow-button";
+import { AiButton } from "@/components/ui/ai-button";
 import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react";
 import { type FileUploadResponse, uploadFile } from "@/lib/file-api";
 import {
@@ -214,7 +214,7 @@ export const ChatInput = memo(function ChatInput({
             );
             return;
           }
-          cmd.action.run({ ...slashContext!, args });
+          cmd.action.run({ ...slashContext!, args: args ?? "" });
           setMessage("");
           return;
         }
@@ -589,23 +589,26 @@ export const ChatInput = memo(function ChatInput({
                 <Square className="h-3.5 w-3.5 fill-current" />
               </Button>
             ) : (
-              <RainbowButton
+              /* SEND — the Uiverse "Ai Button" (Spacious74, PRD 2026-12-23
+                 §6): the gradient + conic glow + press interaction carry the
+                 identity; the glyph is context-appropriate (ArrowUp for
+                 send). Sizing overrides keep the composer's 36px affordance
+                 and the mobile-keyboard "Send" expansion intact. */
+              <AiButton
                 key="send"
                 type="submit"
-                size="default"
                 onMouseDown={(e) => {
                   if (mobileKeyboardOpen) e.preventDefault();
                 }}
                 disabled={disabled || !canSend}
                 className={cn(
-                  "icon-swap-in h-9 min-w-9 gap-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                  mobileKeyboardOpen ? "rounded-xl px-3.5" : "rounded-full px-2.5",
-                  canSend && !disabled && "shadow-sm",
+                  "icon-swap-in h-9! min-w-9! py-0! gap-0! text-sm! font-semibold!",
+                  mobileKeyboardOpen ? "rounded-xl! px-3.5!" : "rounded-full! px-2.5!",
                 )}
                 title="Send message"
                 aria-label="Send message"
+                icon={<ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />}
               >
-                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />
                 <span
                   className={cn(
                     "overflow-hidden whitespace-nowrap text-xs font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
@@ -615,7 +618,7 @@ export const ChatInput = memo(function ChatInput({
                 >
                   Send
                 </span>
-              </RainbowButton>
+              </AiButton>
             )}
           </span>
         </div>

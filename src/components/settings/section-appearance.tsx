@@ -2,23 +2,26 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { Check, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { Check, RotateCcw, Sparkles } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { useThemeStore, type Theme as ThemeChoice } from "@/stores/theme-store";
 import {
   DEFAULT_BACKGROUND,
   DEFAULT_GLOW,
+  DEFAULT_ORB_GLOW,
   FONT_KEY,
   readPersistedBackground,
   readPersistedGlow,
+  readPersistedOrbGlow,
   resetAppearance,
   selectBackground,
   selectGlow,
+  selectOrbGlow,
   clearBackground,
   clearGlow,
   relativeLuminance,
 } from "@/lib/appearance";
+import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -39,18 +42,23 @@ import {
 } from "@/components/ui/select";
 
 /**
- * Appearance — the ONE appearance surface (Appearance PRD §1).
+ * Appearance — the ONE appearance surface (Appearance PRD §1 + 2026-12-23
+ * PRD §7/§8).
  *
- *  · Theme: light / dark / system (mode only — the palette is the single
- *    default Orange Glass identity on both).
  *  · Background: the canvas colour picker (§1.2) — default keeps the
  *    black + orange identity; every pick is contrast-validated by
- *    @/lib/appearance so text/icons/borders always read (§2).
+ *    @/lib/appearance so text/icons/borders always read (§2). The app
+ *    THEME now follows the background's luminance automatically (light
+ *    canvas → light components; dark canvas → dark) — there is no
+ *    separate theme picker anymore (2026-12-23 §7).
+ *  · Background glow: the accent/glow-source colour.
+ *  · Orb glow intensity (§8): 0–100% slider scaling the background's
+ *    ambient glow washes.
  *  · Reset appearance (§1.3): restores the default background, component
  *    colours and font size in place.
  *
- * The old brand-preset grid and the 50-scheme "color combinations" picker
- * are gone (§1.1 — one default theme, no competing accent presets).
+ * The old brand-preset grid, the 50-scheme picker AND the light/dark/system
+ * theme grid are gone.
  */
 
 type FontSize = "sm" | "base" | "lg";
@@ -114,14 +122,13 @@ export function SectionAppearance() {
   // Chat header visibility (PRD 2026-12-22) — persisted per browser.
   const chatHeaderHidden = useChatHeaderStore((st) => st.hidden);
   const setChatHeaderHidden = useChatHeaderStore((st) => st.setHidden);
-  const theme = useThemeStore((s) => s.theme);
-  const setTheme = useThemeStore((s) => s.setTheme);
-  const [mounted, setMounted] = React.useState(false);
+  const [, setMounted] = React.useState(false);
   const [background, setBackground] = React.useState<string | null>(null);
   const [hexDraft, setHexDraft] = React.useState("");
   const [glow, setGlow] = React.useState<string | null>(null);
   const [glowDraft, setGlowDraft] = React.useState("");
   const [fontSize, setFontSize] = React.useState<FontSize>("base");
+  const [orbGlow, setOrbGlow] = React.useState<number>(DEFAULT_ORB_GLOW);
   const [confirmReset, setConfirmReset] = React.useState(false);
 
   React.useEffect(() => {
@@ -134,15 +141,11 @@ export function SectionAppearance() {
     setGlowDraft(savedGlow ?? DEFAULT_GLOW);
     const savedFont = (localStorage.getItem(FONT_KEY) as FontSize | null) ?? "base";
     setFontSize(savedFont);
+    setOrbGlow(readPersistedOrbGlow());
     if (savedFont !== "base") {
       document.documentElement.style.fontSize = FONT_SIZE_MAP[savedFont];
     }
   }, []);
-
-  function handleTheme(value: string) {
-    setTheme(value as ThemeChoice);
-    toast.success(`Theme set to ${value}`);
-  }
 
   function handleBackground(hex: string) {
     const normalized = normalizeHex(hex);
@@ -211,6 +214,7 @@ export function SectionAppearance() {
     setGlow(null);
     setGlowDraft(DEFAULT_GLOW);
     setFontSize("base");
+    setOrbGlow(DEFAULT_ORB_GLOW);
     setConfirmReset(false);
     toast.success("Appearance reset to defaults");
   }
@@ -221,36 +225,6 @@ export function SectionAppearance() {
 
   return (
     <div className="space-y-8">
-      {/* ── Theme (mode only — the palette is the single default identity) ── */}
-      <section className="space-y-3">
-        <div>
-          <h3 className="text-sm font-semibold">Theme</h3>
-          <p className="text-muted-foreground text-xs">
-            Light, dark, or follow your system. The palette stays Onyx — warm black with orange accents.
-          </p>
-        </div>
-        <div className="grid grid-cols-3 gap-2 sm:max-w-md">
-          <ThemeOption
-            label="Light"
-            icon={Sun}
-            active={mounted && theme === "light"}
-            onClick={() => handleTheme("light")}
-          />
-          <ThemeOption
-            label="Dark"
-            icon={Moon}
-            active={mounted && theme === "dark"}
-            onClick={() => handleTheme("dark")}
-          />
-          <ThemeOption
-            label="System"
-            icon={Monitor}
-            active={mounted && (theme === "system" || !theme)}
-            onClick={() => handleTheme("system")}
-          />
-        </div>
-      </section>
-
       {/* ── Background customization (PRD §1.2) ── */}
       <section className="space-y-3">
         <div>
@@ -465,6 +439,63 @@ export function SectionAppearance() {
         </div>
       </section>
 
+      {/* ── Orb glow intensity (PRD 2026-12-23 §8) ─────────────────────────
+          Scales the BACKGROUND's ambient glow washes (the orb-like bloom
+          behind the whole UI) — NOT the status pill. 0% = off, 100% = the
+          full Orange Glass bloom. Applies instantly + persists. */}
+      <section className="space-y-3">
+        <div>
+          <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+            <Sparkles className="text-primary size-3.5" aria-hidden />
+            Orb glow intensity
+          </h3>
+          <p className="text-muted-foreground text-xs">
+            How strongly the background orb glows — its bloom, blur and ambient
+            light across the app canvas. Applies instantly, persists across
+            refreshes, works with every background colour.
+          </p>
+        </div>
+
+        <div className="sm:max-w-md space-y-3">
+          <Slider
+            value={[orbGlow]}
+            min={0}
+            max={100}
+            step={1}
+            onValueChange={(v) => {
+              const next = v[0] ?? DEFAULT_ORB_GLOW;
+              setOrbGlow(next);
+              selectOrbGlow(next);
+            }}
+            aria-label="Orb glow intensity"
+          />
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-muted-foreground">0% · off</span>
+            <span className="text-muted-foreground">50% · balanced</span>
+            <span className="text-foreground font-semibold tabular-nums">
+              {orbGlow}%{orbGlow === DEFAULT_ORB_GLOW ? " · default" : ""}
+            </span>
+            <span className="text-muted-foreground">100% · max</span>
+          </div>
+          {/* Live bloom preview — the wash at its true strength. */}
+          <div
+            aria-hidden
+            className="relative h-12 overflow-hidden rounded-xl border"
+            style={{
+              borderColor: "color-mix(in srgb, currentColor 14%, transparent)",
+              background:
+                `radial-gradient(70% 90% at 50% 110%, color-mix(in srgb, ${glow ?? DEFAULT_GLOW} ${(Math.round(0.34 * orbGlow)).toString().padStart(2, "0")}%, transparent), transparent 70%), ` +
+                (isDefaultBg ? DEFAULT_BACKGROUND : background ?? DEFAULT_BACKGROUND),
+              color: previewInk,
+            }}
+          >
+            <span className="absolute inset-x-0 bottom-1.5 text-center text-[10px] font-medium opacity-70">
+              background bloom preview
+            </span>
+          </div>
+        </div>
+      </section>
+
       {/* ── Streaming animation (the motion-lab picker, 2026-11-14) ── */}
       <StreamingAnimPicker />
 
@@ -547,32 +578,6 @@ export function SectionAppearance() {
           keeps its default reactions everywhere; the settings block and its
           persisted key (onyx-orb-personality, wiped at boot) are gone. */}
     </div>
-  );
-}
-
-interface ThemeOptionProps {
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  active: boolean;
-  onClick: () => void;
-}
-
-function ThemeOption({ label, icon: Icon, active, onClick }: ThemeOptionProps) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      className={cn(
-        "flex flex-col items-center justify-center gap-1.5 settings-nested border text-xs font-medium transition-colors",
-        active
-          ? "bg-accent text-accent-foreground border-foreground/30"
-          : "border-border hover:bg-accent/50",
-      )}
-    >
-      <Icon className="size-4" />
-      {label}
-    </button>
   );
 }
 

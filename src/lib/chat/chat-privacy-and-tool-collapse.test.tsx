@@ -117,10 +117,11 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(await conversationService.listHidden(USER_ID)).toEqual([]);
   });
 
-  it("exposes Hidden Chats ONLY through the /hiddens route + the hiddens page picker / /unhide command", async () => {
-    // (User directive 2026-12-22: the /hide slash command is REMOVED —
-    // hiding happens via the "Hide a chat" picker on the hiddens page;
-    // /unhide stays because it works inside /hiddens/<chatId>.)
+  it("exposes Hidden Chats ONLY through the /hiddens route + its picker/buttons — NO hide-family slash commands", async () => {
+    // (User directives stacked: 2026-12-22 removed the /hide slash command
+    // — hiding happens via the "Hide a chat" picker on the hiddens page;
+    // 2026-12-23 PRD §3 removed the /unhide command too — unhiding lives in
+    // the /hiddens page's "Unhide" button and the in-chat privacy strip.)
     const hiddensPageSrc = readFileSync(
       join(process.cwd(), "src/app/[locale]/(dashboard)/hiddens/page.tsx"),
       "utf8",
@@ -148,22 +149,20 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(hiddenChatPageSrc).toContain("<ChatWorkspace />");
     expect(hiddenChatPageSrc).toContain("router.replace(`/${locale}/hiddens`)");
 
-    // The commands: /hide is GONE; /unhide is the only hide-family command.
+    // The command surface: NO hide-family slash commands exist anymore —
+    // both directions are deliberate UI actions (hiddens page picker /
+    // Unhide button, in-chat privacy strip).
     expect(slashSrc).not.toContain('name: "hide"');
-    expect(slashSrc).toContain('name: "unhide"');
-    expect(slashSrc).toContain("ctx.unhideChat?.()");
+    expect(slashSrc).not.toContain('name: "unhide"');
     expect(slashSrc).not.toContain("ctx.hideChat?.()");
-
-    // ChatContainer wires only the unhide handler with the service primitive.
-    // (Precise pattern — "unhideChat: …" contains the substring "hideChat: …".)
+    expect(slashSrc).not.toContain("ctx.unhideChat?.()");
     const chatContainerSrc = readFileSync(
       join(process.cwd(), "src/components/chat/chat-container.tsx"),
       "utf8",
     );
     expect(chatContainerSrc).not.toMatch(/(?<![A-Za-z])hideChat/);
-    expect(chatContainerSrc).toContain("unhideChat: async () => {");
-    expect(chatContainerSrc).toContain("conversationService.hide(convId, false)");
-    expect(chatContainerSrc).not.toContain("conversationService.hide(convId, true)");
+    expect(chatContainerSrc).not.toMatch(/(?<![A-Za-z])unhideChat/);
+    expect(chatContainerSrc).toContain("handleUnhideCurrent");
   });
 
   it("saves a Temporary Chat to All Chats in place — full history intact, no duplicates, temp state cleared", async () => {
@@ -230,8 +229,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     // Idempotent: saving again does not create a duplicate and succeeds.
     const again = await conversationService.saveTemporaryToAllChats(tempConv.id);
     expect(again?.id).toBe(tempConv.id);
-    expect(await db.conversations.where("user_id").equals(USER_ID).count()).toBe(1);
-  });
+    expect(await db.conversations.where("user_id").equals(USER_ID).count()).toBe(1);  });
 
   it("isolates Temporary Chats from regular history, Hidden Chats, search, and cleans up safely", async () => {
     startTemporaryChatSession();

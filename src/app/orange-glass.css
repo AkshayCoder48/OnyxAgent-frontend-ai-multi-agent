@@ -48,13 +48,17 @@
 /* ---- page: orange fading to warm black (§2.2) ----
    The two radial GLOW WASHES use --glow-color (the user-tintable glow
    source, Settings → Appearance; falls back to the brand orange) —
-   retinting the glow never touches the warm-black gradient below it. */
+   retinting the glow never touches the warm-black gradient below it.
+   ORB GLOW INTENSITY (PRD 2026-12-23 §8): --orb-glow (0…1, written by the
+   appearance engine, persisted) multiplies every wash alpha — 0% kills the
+   ambient bloom entirely, 100% is the full Orange Glass glow. calc() in the
+   color-mix percentage keeps this a pure-CSS, zero-JS-per-frame control. */
 .og-page, body {
   background:
-    radial-gradient(70% 34% at 50% 6%, color-mix(in srgb, var(--glow-color, var(--acc)) 15%, transparent), transparent 70%),
+    radial-gradient(70% 34% at 50% 6%, color-mix(in srgb, var(--glow-color, var(--acc)) calc(15% * var(--orb-glow, 1)), transparent), transparent 70%),
     radial-gradient(100% 40% at 50% 100%,
-      color-mix(in srgb, var(--glow-color, var(--acc)) 34%, transparent),
-      color-mix(in srgb, var(--glow-color, var(--acc)) 12%, #140400) 45%, transparent 75%),
+      color-mix(in srgb, var(--glow-color, var(--acc)) calc(34% * var(--orb-glow, 1)), transparent),
+      color-mix(in srgb, var(--glow-color, var(--acc)) calc(12% * var(--orb-glow, 1)), #140400) 45%, transparent 75%),
     linear-gradient(180deg, #0b0200 0%,
       color-mix(in srgb, var(--acc) 10%, #000) 30%,
       color-mix(in srgb, var(--acc) 17%, #000) 60%,
@@ -65,13 +69,31 @@
   -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
 }
 
+/* 3D REFLECTIVE GLASS DEPTH KIT (PRD 2026-12-23 §5 "Glass Appearance") —
+   one reusable shadow sandwich that layers every glass grade with:
+     · a top specular edge (light from above),
+     · a fine inner hairline ring (the "pane thickness" read),
+     · a soft dark bottom edge (the 3D bevel),
+     · the ambient elevation shadow.
+   Consumed by the recipes below so cards/dialogs/docks/composer all share
+   ONE depth language instead of per-component hardcoding. */
+.og-3d {
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.035),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.14),
+    var(--glass-shadow-1);
+}
+
 /* ---- glass grade A · controls (§3.2) ---- */
 .og-ctl {
   background: var(--glass-soft-fill-hover);
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-ctl);
   backdrop-filter: var(--og-bf-ctl);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.12);
   color: rgba(255,255,255,.9);
 }
 .og-ctl:hover { background: var(--glass-frost-fill-hover); border-color: var(--glass-border-hover); }
@@ -83,14 +105,18 @@
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-ogcard);
   backdrop-filter: var(--og-bf-ogcard);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.035),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.14),
+    var(--glass-shadow-1);
   padding: 9px 10px;
 }
 .og-card::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: linear-gradient(115deg,
-    rgba(255,255,255,.12) 0%, rgba(255,255,255,0) 34%,
-    rgba(255,255,255,0) 70%, rgba(255,255,255,.05) 100%);
+    rgb(255 255 255 / 0.16) 0%, rgb(255 255 255 / 0.02) 30%,
+    rgb(255 255 255 / 0) 66%, rgb(255 255 255 / 0.07) 100%);
 }
 .og-card > * { position: relative; z-index: 1; }
 
@@ -324,20 +350,25 @@ div.fixed.inset-y-0.bg-background {
 
 /* Cards / panels / tiles — grade B card glass + sheen (§3.1 six layers).
    .glass-card is the composer dock AND the floating strips; .bg-card is
-   every Card surface and chip tile. */
+   every Card surface and chip tile. 3D REFLECTIVE DEPTH (PRD 2026-12-23
+   §5): top specular + fine inner ring + dark bottom bevel + ambient shadow. */
 .glass-card {
   position: relative; overflow: hidden;
   background: var(--glass-frost-fill);
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-ogcard);
   backdrop-filter: var(--og-bf-ogcard);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.035),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.14),
+    var(--glass-shadow-1);
 }
 .glass-card::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: linear-gradient(115deg,
-    rgba(255,255,255,.12) 0%, rgba(255,255,255,0) 34%,
-    rgba(255,255,255,0) 70%, rgba(255,255,255,.05) 100%);
+    rgb(255 255 255 / 0.16) 0%, rgb(255 255 255 / 0.02) 30%,
+    rgb(255 255 255 / 0) 66%, rgb(255 255 255 / 0.07) 100%);
 }
 .glass-card > * { position: relative; z-index: 1; }
 
@@ -349,26 +380,33 @@ div.fixed.inset-y-0.bg-background {
               var(--glass-shadow-1);
 }
 
-/* COMPOSER DOCK — TRUE GLASS over the live chat (Task 24): the composer
-   overlays the scroll area, so this pane blurs the REAL conversation
-   scrolling beneath it — not a prebuilt page gradient. Deep warm tint +
-   strong blur keeps the typed text readable over ANY content; the border
-   is a faint hairline (the old rgba(255,255,255,.24) read as a white
-   outline — gone). No ::after sheen: over live text it shimmers. */
+/* COMPOSER DOCK — TRUE PREMIUM GLASS over the live chat (Task 24 + PRD
+   2026-12-23 §9 "Prompt Box Glass Redesign"): the composer overlays the
+   scroll area, so this pane blurs the REAL conversation scrolling beneath
+   it — not a prebuilt page gradient. The 3D sandwich is at its richest
+   here: specular top edge, inner light well, fine pane ring, soft bottom
+   bevel, layered ambient shadow — a thick piece of glass catching light,
+   never a flat bar. Focus lights the ring from the glow colour. */
 .composer-dock {
   position: relative;
   background: var(--glass-composer-fill);
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-drawer);
   backdrop-filter: var(--og-bf-drawer);
-  box-shadow: var(--glass-shadow-2),
-              inset 0 1px 0 var(--glass-edge-highlight);
+  box-shadow:
+    var(--glass-shadow-2),
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.04),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.16),
+    inset 0 14px 28px -20px rgb(255 255 255 / 0.14);
 }
 .composer-dock:focus-within {
   border-color: color-mix(in srgb, var(--focus-ring, var(--acc)) 34%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus-ring, var(--acc)) 45%, transparent),
               var(--glass-shadow-2),
-              inset 0 1px 0 var(--glass-edge-highlight);
+              inset 0 1px 0 var(--glass-edge-highlight),
+              inset 0 0 0 1px rgb(255 255 255 / 0.04),
+              inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.16);
 }
 
 .bg-card {
@@ -377,7 +415,11 @@ div.fixed.inset-y-0.bg-background {
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-card);
   backdrop-filter: var(--og-bf-card);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.03),
+    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.12),
+    var(--glass-shadow-1);
 }
 
 /* Strong pane (unused today, kept mapped) — deep tinted glass. */
@@ -409,14 +451,17 @@ div.fixed.inset-y-0.bg-background {
   border: 1px solid var(--glass-border-strong);
   -webkit-backdrop-filter: var(--og-bf-hero);
   backdrop-filter: var(--og-bf-hero);
-  box-shadow: var(--glass-shadow-3),
-              inset 0 1.5px 0 var(--glass-edge-highlight);
+  box-shadow:
+    var(--glass-shadow-3),
+    inset 0 1.5px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(255 255 255 / 0.04),
+    inset 0 -1.5px 0 rgb(var(--glass-ink, 0 0 0) / 0.16);
 }
 [role="dialog"]::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: linear-gradient(115deg,
-    rgba(255,255,255,.13) 0%, rgba(255,255,255,0) 32%,
-    rgba(255,255,255,0) 68%, rgba(255,255,255,.06) 100%);
+    rgb(255 255 255 / 0.17) 0%, rgb(255 255 255 / 0.02) 30%,
+    rgb(255 255 255 / 0) 66%, rgb(255 255 255 / 0.08) 100%);
 }
 [role="dialog"] > * { position: relative; z-index: 1; }
 
@@ -674,8 +719,8 @@ html.custom-canvas { background: var(--app-background); }
 html.custom-canvas body,
 html.custom-canvas .og-page {
   background:
-    radial-gradient(70% 34% at 50% 6%, color-mix(in srgb, var(--glow-color, var(--acc)) 15%, transparent), transparent 70%),
-    radial-gradient(120% 45% at 50% 100%, color-mix(in srgb, var(--glow-color, var(--acc)) 26%, transparent), transparent 75%),
+    radial-gradient(70% 34% at 50% 6%, color-mix(in srgb, var(--glow-color, var(--acc)) calc(15% * var(--orb-glow, 1)), transparent), transparent 70%),
+    radial-gradient(120% 45% at 50% 100%, color-mix(in srgb, var(--glow-color, var(--acc)) calc(26% * var(--orb-glow, 1)), transparent), transparent 75%),
     var(--app-background);
   color: var(--text-primary);
 }
@@ -702,3 +747,43 @@ html.custom-canvas div.h-dvh.bg-background {
 /* Hairline rows + separators follow the derived ladder. */
 html.custom-canvas .conv-sidebar .group:hover,
 html.custom-canvas .conv-sidebar a:hover { border-color: var(--glass-border-hover); }
+
+/* =========================================================================
+   §16 LIGHT-CANVAS GLASS ADAPTATION (PRD 2026-12-23 §5 "Light Background
+   Compatibility") — html[data-canvas-luminance="light"] is written by the
+   appearance engine whenever the background's WCAG ink flips to black
+   (cream, paper, white or any bright canvas). The engine already derives
+   darker hairline borders + brighter top-edge whites for those canvases;
+   this block tunes the REFLECTIVE layers: a stronger specular sweep from
+   above and a dark-tinted inner pane ring so glass keeps its physical
+   "pane thickness" definition on white — glass stays GLASS, never a flat
+   solid card. (Dark canvases keep the §13 recipes untouched.)
+   ========================================================================= */
+html[data-canvas-luminance="light"] .glass-card::after,
+html[data-canvas-luminance="light"] .og-card::after,
+html[data-canvas-luminance="light"] [role="dialog"]::after,
+html[data-canvas-luminance="light"] .og-hero::after {
+  background: linear-gradient(115deg,
+    rgb(255 255 255 / 0.5) 0%, rgb(255 255 255 / 0.12) 26%,
+    rgb(255 255 255 / 0) 62%, rgb(255 255 255 / 0.2) 100%);
+}
+html[data-canvas-luminance="light"] .glass-card,
+html[data-canvas-luminance="light"] .og-card,
+html[data-canvas-luminance="light"] .bg-card,
+html[data-canvas-luminance="light"] [role="dialog"],
+html[data-canvas-luminance="light"] [data-radix-popper-content-wrapper] > *,
+html[data-canvas-luminance="light"] [role="tooltip"] {
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(var(--glass-ink, 40 30 20) / 0.05),
+    inset 0 -1px 0 rgb(var(--glass-ink, 40 30 20) / 0.18),
+    var(--glass-shadow-1);
+}
+html[data-canvas-luminance="light"] .composer-dock {
+  box-shadow:
+    var(--glass-shadow-2),
+    inset 0 1px 0 var(--glass-edge-highlight),
+    inset 0 0 0 1px rgb(var(--glass-ink, 40 30 20) / 0.06),
+    inset 0 -1px 0 rgb(var(--glass-ink, 40 30 20) / 0.2),
+    inset 0 14px 28px -20px rgb(255 255 255 / 0.22);
+}

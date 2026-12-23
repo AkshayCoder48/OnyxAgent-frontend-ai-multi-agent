@@ -11,6 +11,7 @@ import { LinkPreview } from "@/components/assistant-ui/elements";
 import { cn } from "@/lib/utils";
 import { parseLenientJson } from "@/lib/lenient-json";
 import { proxiedImageUrl } from "@/lib/media-proxy";
+import { SafeText, toSafeText } from "./safe-text";
 
 /** SAFE HREF (2026-12-21 bug-hunt, XSS): result- and model-derived URLs are
  *  attacker-controllable through a poisoned backend or prompt injection —
@@ -146,7 +147,10 @@ export function RunPythonResult({ result }: ResultProps) {
   const r = result as { output?: { stdout?: string; stderr?: string; exit_code?: number; duration_ms?: number }; error?: string } | undefined;
   if (!r) return <GenericToolResult result={result} />;
   const out = r.output;
-  if (!out) return <div className="text-xs text-rose-500">{r.error ?? "No output"}</div>;
+  if (!out)
+    return (
+      <div className="text-xs text-rose-500">{toSafeText(r.error, "No output")}</div>
+    );
 
   return (
     <div className="space-y-2">
@@ -202,7 +206,11 @@ export function RunTerminalResult({ args, result }: ResultProps) {
           )}
         </>
       )}
-      {r?.error && <div className="text-[11px] text-rose-500">{r.error}</div>}
+      {r?.error && (
+        <div className="text-xs text-rose-500">
+          <SafeText value={r.error} fallback="Execution failed." />
+        </div>
+      )}
     </div>
   );
 }
@@ -309,7 +317,7 @@ export function AskUserResult({ args, result, status }: ResultProps) {
       {status === "completed" && r?.output?.answer ? (
         <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2 text-xs">
           <div className="mb-0.5 text-[10px] font-medium uppercase text-emerald-600">Answer</div>
-          <div>{r.output.answer}</div>
+          <div>{toSafeText(r.output.answer)}</div>
         </div>
       ) : (
         <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -341,7 +349,7 @@ export function FileOpResult({ args, result, status }: ResultProps) {
       )}
       {status === "failed" && (
         <div className="flex items-center gap-1.5 text-[11px] text-rose-500">
-          <XCircle className="h-3 w-3" /> {r?.error ?? "Failed"}
+          <XCircle className="h-3 w-3" /> {toSafeText(r?.error, "Failed")}
         </div>
       )}
     </div>
@@ -388,11 +396,12 @@ function SearchOutcomeNotice({
   const parsed = parseResult<{ output?: { query?: string; message?: string }; error?: string }>(result);
 
   // Failed call — clean red line with the sanitized message.
+  // (React #31 hardening: `error` may be a structured OBJECT — normalize.)
   if (parsed?.error) {
     return (
       <p className="flex items-center gap-2 py-2 text-xs text-rose-500">
         <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {parsed.error}
+        {toSafeText(parsed.error, "The search call failed.")}
       </p>
     );
   }
@@ -404,7 +413,7 @@ function SearchOutcomeNotice({
     return (
       <p className="text-muted-foreground flex items-center gap-2 py-2 text-xs italic">
         <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {message ?? `No ${kindLabel} found${query ? ` for “${query}”` : ""}.`}
+        {toSafeText(message, `No ${kindLabel} found${query ? ` for “${query}”` : ""}.`)}
       </p>
     );
   }

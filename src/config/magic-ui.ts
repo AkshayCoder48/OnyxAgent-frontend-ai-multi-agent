@@ -7,9 +7,11 @@
  * it — the PRD explicitly allows that).
  *
  * Usage map (the "component selection rules" the PRD demands):
- *   RainbowButton  — IMPORTANT actions only: the composer Send, project
- *                    creation, primary confirmations. Never navigation,
- *                    dropdowns or ordinary controls.
+ *   RainbowButton  — retired from the composer Send and project creation
+ *                    (2026-12-23 PRD §6: both primary actions are now the
+ *                    Uiverse AI Button, src/components/ui/ai-button.tsx).
+ *                    Kept for any remaining primary confirmations; never
+ *                    navigation, dropdowns or ordinary controls.
  *   BorderBeam     — ACTIVE + interactive containers: the composer dock,
  *                    open selection popovers, question/todo/approval UIs.
  *   TypingAnimation— the EMPTY prompt composer's rotating suggestions.

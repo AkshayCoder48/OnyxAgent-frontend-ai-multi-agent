@@ -956,23 +956,10 @@ export const ChatContainer = memo(function ChatContainer(
     sendMessage: (message: string) => {
       void sendMessage(message);
     },
-    // `/hide` REMOVED (user directive 2026-12-22): hiding a chat now lives
-    // ONLY in the hiddens page picker. The /unhide command stays because it
-    // must work inside /hiddens/<chatId>.
-    // `/unhide` — only meaningful inside a hidden chat (/hiddens/<chatId>):
-    // returns it to the regular list and moves back to the chat page.
-    unhideChat: async () => {
-      const convId = currentConversationId;
-      if (!convId) return;
-      try {
-        const { conversationService } = await import("@/lib/services");
-        await conversationService.hide(convId, false);
-        window.dispatchEvent(new Event("onyx:conversations-changed"));
-        router.push(`/${locale}/chat`);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to unhide the chat");
-      }
-    },
+    // (The /unhide command was REMOVED by the 2026-12-23 PRD §3 —
+    // unhiding lives in the /hiddens page's Unhide button and the in-chat
+    // privacy strip, not in a typed command. /askbeforeexec's mode wiring
+    // lives in the command itself + the ask-before-exec middleware.)
   }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router, stopGeneration]);
 
   // BACKGROUND EXECUTION PHASE (the pause PRD): with a live detached run the
@@ -1043,7 +1030,8 @@ export const ChatContainer = memo(function ChatContainer(
         // (2026-12-21 hacker-audit) The privacy strip's Unhide button left
         // the user parked on the /hiddens/<chatId> URL for a now-VISIBLE
         // chat — the strip kept presenting it as hidden until manual
-        // navigation. /unhide already returned to /chat; this does too.
+        // navigation, so this returns to /chat. (The /unhide slash command
+        // was removed 2026-12-23 — this button is the unhide surface.)
         router.push(`/${locale}/chat`);
       } catch {
         // The conversations hook surfaces its own error toast.

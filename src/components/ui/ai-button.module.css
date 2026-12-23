@@ -1,0 +1,141 @@
+/*
+ * From Uiverse.io by Spacious74 - https://uiverse.io/Spacious74/lazy-dragonfly-64
+ * MIT License, Copyright (c) Spacious74 (VishalS)
+ *
+ * Adapted for OnyxAgent (PRD 2026-12-23 §6): plain HTML/CSS → React +
+ * CSS Module with scoped class names (aiBtn / aiBtnFlex / aiBtnSpark), a
+ * real <button> for keyboard accessibility, disabled + loading states, and
+ * automatic appearance adaptation — the colourful gradient glows on dark
+ * canvases; on light canvases (html[data-canvas-luminance="light"]) the
+ * gradient deepens and the text keeps WCAG contrast, staying consistent
+ * with the app's glass design system.
+ */
+
+.outer {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 12px 20px;
+  border: none;
+  font-size: 1rem;
+  cursor: pointer;
+  position: relative;
+  background: linear-gradient(90deg, #5bfcc4, #f593e4, #71a4f0);
+  border-radius: 12px;
+  color: #fff;
+  transition: all 0.3s ease;
+  box-shadow:
+    inset 0px 0px 5px #ffffffa9,
+    inset 0px 35px 30px #000,
+    0px 5px 10px #000000cc;
+  text-shadow: 1px 1px 1px #000;
+  /* keep the glow layer behind the button content */
+  z-index: 0;
+  isolation: isolate;
+}
+
+/* Scoped (was .outer-cont::before — the conic glow halo). */
+.outer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-radius: 12px;
+  filter: blur(0);
+  z-index: -1;
+  box-shadow: none;
+  background: conic-gradient(
+    #00000000 80deg,
+    #40baf7,
+    #f34ad7,
+    #5bfcc4,
+    #00000000 280deg
+  );
+  transition: all 0.3s ease;
+}
+
+.outer:hover::before {
+  filter: blur(15px);
+}
+
+.outer:active::before {
+  filter: blur(5px);
+  transform: translateY(1px);
+}
+
+.outer:active {
+  box-shadow:
+    inset 0px 0px 5px #ffffffa9,
+    inset 0px 35px 30px #000;
+  margin-top: 3px;
+}
+
+/* ── States: keyboard focus, disabled, loading ─────────────────────────── */
+.outer:focus-visible {
+  outline: 2px solid var(--focus-ring, #f07e12);
+  outline-offset: 2px;
+}
+
+.outer:disabled,
+.outer[aria-disabled="true"] {
+  cursor: not-allowed;
+  filter: saturate(0.55) brightness(0.75);
+  opacity: 0.7;
+}
+.outer:disabled::before,
+.outer:disabled:hover::before {
+  filter: blur(0);
+}
+.outer:disabled:active {
+  margin-top: 0;
+}
+
+/* Loading — the press state stays put and a gentle shimmer replaces the
+   hover halo (no spinner animation loop over the gradient text). */
+.loading {
+  cursor: progress;
+}
+.loading::before {
+  animation: aiBtnPulse 1.1s ease-in-out infinite;
+}
+@keyframes aiBtnPulse {
+  0%,
+  100% {
+    filter: blur(0);
+    opacity: 0.85;
+  }
+  50% {
+    filter: blur(12px);
+    opacity: 1;
+  }
+}
+
+/* ── Light-canvas adaptation (PRD §6 "Dynamic Appearance") ─────────────
+   On white/light backgrounds the pastel gradient + white text lose
+   contrast: the gradient deepens toward saturated mid-tones and the text
+   shadow strengthens, keeping the luminous identity readable. */
+:global(html[data-canvas-luminance="light"]) .outer {
+  background: linear-gradient(90deg, #14b8a6, #d946ef, #3b82f6);
+  box-shadow:
+    inset 0px 0px 5px #ffffffcc,
+    inset 0px 30px 26px rgb(10 10 20 / 0.35),
+    0px 5px 12px rgb(20 20 30 / 0.45);
+  text-shadow: 1px 1px 2px rgb(0 0 0 / 0.55);
+}
+:global(html[data-canvas-luminance="light"]) .outer:active {
+  box-shadow:
+    inset 0px 0px 5px #ffffffcc,
+    inset 0px 30px 26px rgb(10 10 20 / 0.35);
+}
+
+/* Reduced motion — the halo still lights on hover but nothing pulses. */
+@media (prefers-reduced-motion: reduce) {
+  .outer,
+  .outer::before {
+    transition-duration: 0.01ms;
+  }
+  .loading::before {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+  }
+}

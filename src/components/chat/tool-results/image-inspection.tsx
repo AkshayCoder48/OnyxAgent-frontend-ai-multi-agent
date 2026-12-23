@@ -1,6 +1,7 @@
 "use client";
 
 import { Eye } from "lucide-react";
+import { toSafeText } from "../safe-text";
 
 /**
  * inspect_image result payload (see src/lib/tools/inspect_image.ts) —
@@ -78,7 +79,7 @@ export function ImageInspectionResult({ result }: { result: unknown }) {
       {data.description ? (
         <div className="border-foreground/10 bg-foreground/[0.02] scrollbar-thin max-h-64 overflow-y-auto rounded-xl border p-2.5">
           <p className="text-foreground/80 whitespace-pre-wrap text-[11px] leading-relaxed">
-            {data.description}
+            {toSafeText(data.description)}
           </p>
         </div>
       ) : null}
