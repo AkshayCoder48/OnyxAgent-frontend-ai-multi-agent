@@ -50,6 +50,53 @@ import { validateToolArgs } from "@/lib/tools/arg-validator";
 /** The universal argument name. Reserved: never reaches a tool handler. */
 export const ASK_USER_FIELD = "ask_user";
 
+/**
+ * The ASK-BEFORE-EXECUTE section of the system prompt — SHARED by the
+ * foreground runtime (runtime.ts toolKnowledgeBase) and the detached sandbox
+ * lane (use-chat buildTurnOptions → run config) so the model gets the SAME
+ * contract no matter where the loop runs. Single source of truth.
+ */
+export const ASK_BEFORE_EXEC_PROMPT = `## ASK-BEFORE-EXECUTE (universal ask_user field — give the user the controls)
+EVERY tool accepts one extra boolean argument: \`ask_user\`. When you set \`ask_user: true\`, the tool call PAUSES and the user gets an interactive card showing every argument you generated — they can edit values, add or remove optional arguments, then Execute or Cancel. The tool then runs with the APPROVED arguments (you receive the actual result and can continue). The user's edit is authoritative: if they changed a value, work with what they approved, not what you originally proposed.
+- Use it when the user wants a say in the parameters: "ask me before executing tools", "let me edit the arguments before running", "show me the parameters first", "let me customise the search query before execution", "confirm every tool call with me", "do this with ask user true", "ask before running this particular command", "search the web, but ask me to edit the query first". Translate ANY such phrasing into the matching \`ask_user\` behaviour — a single call ("ask me to edit the query first" → that one call) or every call ("confirm every tool call" → set it on all of them for the rest of the task) — do not make the user repeat themselves.
+- The user can also turn on a global ask-before-execute mode (\`/askbeforeexec\`): while it is active EVERY tool call is reviewed no matter what you do — you CANNOT bypass it by omitting \`ask_user\`, so do not try; just proceed normally and let the reviews happen.
+- NEVER role-play the review in text. Do not print a table of the arguments and ask "approve?" in prose — that is NOT the feature. Instead ISSUE THE ACTUAL TOOL CALL (with \`ask_user: true\` when the user wants a say) and the platform pauses it and shows the review card automatically. A turn that ends with "here are the arguments, shall I proceed?" instead of a real tool call is a failed turn.
+- While the global mode is active, keep calling tools normally — every call is paused and reviewed automatically. Never stop calling tools in order to "ask first" in text.
+- If the user cancels a review, the tool did NOT run — the result you receive says so explicitly. Do not silently retry the same call; ask what they would like changed.
+- Cheap, read-only, idempotent calls generally do not need review; calls with arguments the user would care about (queries they asked to shape, file paths, commands, send/publish/delete actions) do. When in doubt and the user is clearly in a "let me approve things" mood, ask.`;
+
+/**
+ * Natural-language ask-first intent (PRD-A "natural language activation").
+ * Deterministic, client-side — never depends on the model noticing. When the
+ * outgoing user message matches, the ask-before-execute MODE switches on for
+ * the turn (source "nl_request") so every tool call in the turn is reviewed
+ * (no-bypass rule), even if the model never sets ask_user itself.
+ */
+const ASK_FIRST_INTENT_PATTERNS: RegExp[] = [
+  /\/askbeforeexec\b/i,
+  /\bask[_\s-]?user\b/i,
+  /\bask\s+me\s+before\b/i,
+  /\bask\s+before\b/i,
+  /\bask\s+first\b/i,
+  /\bask\s+me\s+to\s+(?:edit|review|confirm|approve)/i,
+  /\blet\s+me\s+(?:edit|review|confirm|approve|check)\b/i,
+  /\blet\s+me\s+see\s+the\s+(?:arguments?|args|parameters?|query|command)/i,
+  /\b(?:review|edit|show\s+me)\s+(?:the\s+)?(?:arguments?|args|parameters?|query)\b/i,
+  /\b(?:confirm|approve)(?:\s+(?:each|every|all))?\s+(?:tool|before)\b/i,
+  /\b(?:confirm|approve)\s+before\b/i,
+  /\bcheck\s+with\s+me\b/i,
+  /\brun\s+it\s+by\s+me\b/i,
+  /\bbefore\s+you\s+(?:run|execute|search)\b/i,
+  /\bbefore\s+executing\b/i,
+];
+
+/** True when the user's message asks for argument review/confirmation. */
+export function detectAskFirstIntent(text: string): boolean {
+  if (!text) return false;
+  const t = String(text).slice(0, 2000);
+  return ASK_FIRST_INTENT_PATTERNS.some((p) => p.test(t));
+}
+
 /** Window CustomEvent the confirm card dispatches with the user's decision. */
 export const TOOL_CONFIRM_RESPONSE_EVENT = "agent:tool-confirm-response";
 

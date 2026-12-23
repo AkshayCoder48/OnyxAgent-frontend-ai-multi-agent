@@ -14,7 +14,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ASK_USER_FIELD,
+  ASK_BEFORE_EXEC_PROMPT,
   TOOL_CONFIRM_RESPONSE_EVENT,
+  detectAskFirstIntent,
   extractAskUserFlag,
   stripAskUserField,
   withAskUserField,
@@ -298,5 +300,55 @@ describe("respondToToolConfirm", () => {
     }
     expect(seen[0]).toMatchObject({ confirm_id: "tconf_x", decision: "execute", args: { q: 1 } });
     expect(seen[1]).toMatchObject({ confirm_id: "tconf_y", decision: "cancel" });
+  });
+});
+
+// ── natural-language activation (user report 2026-12-23) ────────────────────
+
+describe("detectAskFirstIntent", () => {
+  // The user's EXACT reported phrasings — every one of these used to leave
+  // the mode OFF because nothing but the model's own noticing could turn it
+  // on (and the model never did).
+  it("matches the user's reported phrasings", () => {
+    expect(detectAskFirstIntent("search for dog images and let me edit query")).toBe(true);
+    expect(detectAskFirstIntent("/askbeforeexec search for dog images")).toBe(true);
+    expect(detectAskFirstIntent("ask_user: true")).toBe(true);
+    expect(detectAskFirstIntent('{"query": "Golden Retriever", "limit": 10, "ask_user": true}')).toBe(true);
+    expect(detectAskFirstIntent("search the web, but ask me to edit the query first")).toBe(true);
+    expect(detectAskFirstIntent("ask me before running anything")).toBe(true);
+    expect(detectAskFirstIntent("let me review the arguments first")).toBe(true);
+    expect(detectAskFirstIntent("let me confirm each tool call")).toBe(true);
+    expect(detectAskFirstIntent("confirm before you execute")).toBe(true);
+    expect(detectAskFirstIntent("review the args before running")).toBe(true);
+    expect(detectAskFirstIntent("show me the arguments before you run it")).toBe(true);
+    expect(detectAskFirstIntent("run it by me before deleting")).toBe(true);
+    expect(detectAskFirstIntent("check with me first")).toBe(true);
+  });
+
+  it("does not match ordinary work requests", () => {
+    expect(detectAskFirstIntent("search for dog images")).toBe(false);
+    expect(detectAskFirstIntent("build me a dashboard with charts")).toBe(false);
+    expect(detectAskFirstIntent("explain your last response again, in simpler terms")).toBe(false);
+    expect(detectAskFirstIntent("")).toBe(false);
+  });
+
+  it("is case-insensitive and bounded", () => {
+    expect(detectAskFirstIntent("Let Me EDIT the QUERY please")).toBe(true);
+    expect(detectAskFirstIntent("ASK ME BEFORE you run")).toBe(true);
+    expect(detectAskFirstIntent("x".repeat(5000) + " let me edit")).toBe(false);
+  });
+});
+
+// ── the shared system-prompt section (both lanes must carry it) ────────────
+
+describe("ASK_BEFORE_EXEC_PROMPT (shared section)", () => {
+  it("describes the universal field, the mode, and forbids role-playing the review", () => {
+    expect(ASK_BEFORE_EXEC_PROMPT).toContain("ask_user");
+    expect(ASK_BEFORE_EXEC_PROMPT).toContain("/askbeforeexec");
+    expect(ASK_BEFORE_EXEC_PROMPT).toContain("CANNOT bypass");
+    // The anti-role-play rule (the model printing argument tables and asking
+    // "approve?" in prose was the visible symptom of the user's report).
+    expect(ASK_BEFORE_EXEC_PROMPT).toContain("NEVER role-play");
+    expect(ASK_BEFORE_EXEC_PROMPT).toContain("ISSUE THE ACTUAL TOOL CALL");
   });
 });

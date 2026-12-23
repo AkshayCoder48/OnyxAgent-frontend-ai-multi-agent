@@ -82,7 +82,7 @@ import {
 import { manageContext } from "@/lib/agent/context/context-manager";
 import { resolveModelContext } from "@/lib/agent/context/model-context";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
-import { maybeAskUserGate, withAskUserField } from "@/lib/agent/ask-before-exec";
+import { maybeAskUserGate, withAskUserField, ASK_BEFORE_EXEC_PROMPT } from "@/lib/agent/ask-before-exec";
 import { chatCompletionsUrl } from "@/lib/agent/provider-resolution";
 import { useChatStore, type ManagedContextSnapshot } from "@/stores/chat-store";
 import {
@@ -2458,12 +2458,7 @@ Every non-trivial task follows PLAN → EXECUTE → VERIFY → REPAIR → PERSIS
 ## ANTI-HALLUCINATION EXECUTION RULES (hard rules)
 NEVER claim: a file exists without having read/listed it · a package was installed without its install output · a server is running without its log/health check · a deployment succeeded without verifying the endpoint · the workspace was pushed without the tool's success result · a skill was used without having read AND applied it · a test passed without running it. Tool output is the only source of truth — "it should work" is not a result. If you did not verify something, say so plainly.
 
-## ASK-BEFORE-EXECUTE (universal ask_user field — give the user the controls)
-EVERY tool accepts one extra boolean argument: \`ask_user\`. When you set \`ask_user: true\`, the tool call PAUSES and the user gets an interactive card showing every argument you generated — they can edit values, add or remove optional arguments, then Execute or Cancel. The tool then runs with the APPROVED arguments (you receive the actual result and can continue). The user's edit is authoritative: if they changed a value, work with what they approved, not what you originally proposed.
-- Use it when the user wants a say in the parameters: "ask me before executing tools", "let me edit the arguments before running", "show me the parameters first", "let me customise the search query before execution", "confirm every tool call with me", "do this with ask user true", "ask before running this particular command", "search the web, but ask me to edit the query first". Translate ANY such phrasing into the matching \`ask_user\` behaviour — a single call ("ask me to edit the query first" → that one call) or every call ("confirm every tool call" → set it on all of them for the rest of the task) — do not make the user repeat themselves.
-- The user can also turn on a global ask-before-execute mode (\`/askbeforeexec\`): while it is active EVERY tool call is reviewed no matter what you do — you CANNOT bypass it by omitting \`ask_user\`, so do not try; just proceed normally and let the reviews happen.
-- If the user cancels a review, the tool did NOT run — the result you receive says so explicitly. Do not silently retry the same call; ask what they would like changed.
-- Cheap, read-only, idempotent calls generally do not need review; calls with arguments the user would care about (queries they asked to shape, file paths, commands, send/publish/delete actions) do. When in doubt and the user is clearly in a "let me approve things" mood, ask.
+${ASK_BEFORE_EXEC_PROMPT}
 
 ## Dynamic Sub-Agent Decision
 - **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.

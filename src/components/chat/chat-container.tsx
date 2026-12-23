@@ -950,6 +950,12 @@ export const ChatContainer = memo(function ChatContainer(
     generateImage: (prompt: string) => {
       void sendMessage(`/image ${prompt}`);
     },
+    // `/askbeforeexec <task>` — the command enables the review mode AND the
+    // task text goes out as the user's message so the agent starts working
+    // with every tool call gated (user report 2026-12-23).
+    sendMessage: (message: string) => {
+      void sendMessage(message);
+    },
     // `/hide` REMOVED (user directive 2026-12-22): hiding a chat now lives
     // ONLY in the hiddens page picker. The /unhide command stays because it
     // must work inside /hiddens/<chatId>.

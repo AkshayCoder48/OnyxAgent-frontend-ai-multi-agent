@@ -104,6 +104,10 @@ export interface DetachedRunConfig {
     description: string;
     parameters: Record<string, unknown>;
   }>;
+  /** ASK-BEFORE-EXECUTE (PRD-A): the user's mode at dispatch time. True →
+   *  the runner gates EVERY tool call (no-bypass rule); native handlers
+   *  route through a browser confirm round-trip first. */
+  ask_mode?: boolean;
 }
 
 /** Hard limits for the seed (bounded history so the run config stays light
@@ -493,6 +497,13 @@ export interface StartDetachedRunInput {
     description: string;
     parameters: Record<string, unknown>;
   }>;
+  /** ASK-BEFORE-EXECUTE (PRD-A): the user's ask-before-execute mode at
+   *  dispatch time. When true the runner gates EVERY tool call (the
+   *  no-bypass rule) — sandbox-native calls route through a browser confirm
+   *  round-trip before their handler runs, bridged calls are gated by the
+   *  browser bridge itself. Turn scope: a mid-run /askbeforeexec toggle
+   * applies from the NEXT turn. */
+  askMode?: boolean;
 }
 
 export interface StartDetachedRunResult {
@@ -564,6 +575,9 @@ export async function startDetachedRun(
     hf_repo: input.hfRepo ?? "",
     // BRIDGED registry tools — execute in the user's open app session.
     bridge_tools: [...(input.bridgeTools ?? [])],
+    // ASK-BEFORE-EXECUTE mode flag (PRD-A) — gates every tool call in the
+    // runner (no-bypass), sandbox-native ones via a browser confirm trip.
+    ask_mode: Boolean(input.askMode),
   };
 
   // Same shared sandbox the chat's sandbox tools resolve to.

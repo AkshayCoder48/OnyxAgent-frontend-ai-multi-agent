@@ -37,6 +37,11 @@ import {
 } from "@/lib/agent/execution-proof";
 import { mergeRefreshedRows, RefreshSequence } from "@/lib/agent/chat-row-refresh";
 import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
+import {
+  ASK_BEFORE_EXEC_PROMPT,
+  detectAskFirstIntent,
+  useAskBeforeExecMode,
+} from "@/lib/agent/ask-before-exec";
 
 /** A message the user typed while the agent was busy. Held outside the chat
  *  history until the drainer ships it. */
@@ -952,7 +957,13 @@ export function useChat(options: UseChatOptions = {}) {
           userId,
           conversationId: convId,
           prompt: opts.userMessage,
-          systemPrompt: opts.systemPrompt ?? "",
+          // ASK-BEFORE-EXECUTE (detached lane): the runner's prompt is the
+          // SHORT framework prompt — it never carried the ask_user contract
+          // (only the fg runtime's toolKnowledgeBase did). Append the shared
+          // section so the model learns the SAME field in both lanes, and
+          // flag the user's mode so the runner-side gate applies the
+          // no-bypass rule to sandbox-native tools too.
+          systemPrompt: `${opts.systemPrompt ?? ""}${opts.systemPrompt ? "\n\n" : ""}${ASK_BEFORE_EXEC_PROMPT}`,
           chatUrl,
           apiKey: runApiKey,
           model: runModel,
@@ -967,6 +978,7 @@ export function useChat(options: UseChatOptions = {}) {
           hfToken,
           hfRepo,
           bridgeTools,
+          askMode: useAskBeforeExecMode.getState().active,
         });
       } catch (err) {
         await cleanupFailedPlaceholder();
@@ -1171,6 +1183,28 @@ export function useChat(options: UseChatOptions = {}) {
       // upload tags. Strip them up front — the fresh tags are appended below
       // exactly once, so a turn can never accumulate duplicate tags.
       content = stripUploadTags(content) || content.trim();
+
+      // ── NATURAL-LANGUAGE ASK-FIRST ACTIVATION (PRD-A; user report ──────
+      // 2026-12-23 "search for dog images and let me edit query" did
+      // nothing — the model never set ask_user and no gate fired). The
+      // detector is DETERMINISTIC and client-side: when the outgoing message
+      // itself asks for argument review/confirmation, the ask-before-execute
+      // MODE switches on before the turn is dispatched. The no-bypass rule
+      // then gates EVERY tool call in the turn (both lanes — the detached
+      // run config carries ask_mode, the fg gate reads the same store), so
+      // the feature no longer depends on the model noticing anything.
+      try {
+        const mode = useAskBeforeExecMode.getState();
+        if (!mode.active && detectAskFirstIntent(content)) {
+          mode.enable("nl_request");
+          const { toast } = await import("sonner");
+          toast.info(
+            "Ask-before-execute enabled for this chat — every tool call will show its arguments for you to review, edit and approve before running. Use /askbeforeexec off to disable.",
+          );
+        }
+      } catch {
+        // Non-fatal: the turn proceeds ungated (same posture as the gate).
+      }
 
       // ── CREATE THE EXECUTION FIRST ─────────────────────────────────────
       // The hub owns it from here on: its headless store carries the

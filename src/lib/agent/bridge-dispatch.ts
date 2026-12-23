@@ -93,6 +93,13 @@ export function makeBridgeDispatcher(
       args?: unknown;
       bridge_token?: unknown;
       sandbox_id?: unknown;
+      /** PRD-A confirm-only round-trip: the runner gated a sandbox-native
+       *  tool call and wants the user's review — this tab renders the card
+       *  and writes the decision back (never executes the tool). */
+      confirm_only?: unknown;
+      args_schema?: unknown;
+      description?: unknown;
+      called_name?: unknown;
     };
     const name = typeof data.name === "string" ? data.name : "";
     const callId = typeof data.call_id === "string" ? data.call_id : "";
@@ -129,6 +136,12 @@ export function makeBridgeDispatcher(
             data.args && typeof data.args === "object"
               ? (data.args as Record<string, unknown>)
               : {},
+          confirmOnly: data.confirm_only === true,
+          schema:
+            data.args_schema && typeof data.args_schema === "object" && !Array.isArray(data.args_schema)
+              ? (data.args_schema as Record<string, unknown>)
+              : null,
+          description: typeof data.description === "string" ? data.description : undefined,
           // The event seq — unique per run (gateways reuse call ids across
           // rounds), so the executor's dedup keys on it.
           eventSeq: typeof ev.i === "number" ? ev.i : undefined,

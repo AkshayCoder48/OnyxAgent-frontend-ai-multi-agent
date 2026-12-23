@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 23; // 23: unified `search` (Yandex-local-first chain) replaces the ddg-search proxy legs
+export const HEADLESS_RUNNER_VERSION = 24; // 24: universal ask_user field + runner-side confirm gate (PRD-A); 23: unified `search` (Yandex-local-first chain) replaces the ddg-search proxy legs
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -233,7 +233,7 @@ def configure_paths(cfg):
         pass
     return True
 
-RUNNER_VERSION = 23
+RUNNER_VERSION = 24
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -3796,6 +3796,31 @@ def _bridge_token(call_id, name, scope_seq=None):
 # can read app_url without plumbing cfg through every signature.
 RUN_CONFIG = {}
 
+# ASK-BEFORE-EXECUTE (PRD "Universal Ask User Field for All Tools"):
+# the user's mode, latched from the run config at launch. While True EVERY
+# tool call gates (no-bypass rule) — native handlers route through a browser
+# confirm round-trip before they run, bridged calls are gated by the browser
+# bridge itself. Turn-scoped: a mid-run /askbeforeexec toggle applies from
+# the next turn's config.
+ASK_MODE = False
+
+# The universal ask_user property advertised on EVERY tool schema the model
+# sees in this lane (mirrors ask-before-exec.ts withAskUserField).
+ASK_USER_PROP = {
+    "type": "boolean",
+    "description": (
+        "Set true to pause and show the user an interactive review of these arguments "
+        "BEFORE the tool runs - the user can edit any value, add or remove optional "
+        "arguments, then Execute or Cancel. Use it whenever the user asked to review, "
+        "confirm, customise or approve tool calls first (e.g. 'let me edit the query "
+        "first', 'ask me before running this'). Omit it (or false) to run without "
+        "interruption."
+    ),
+}
+
+# Per-tool descriptions (native + bridged) for the confirm cards.
+TOOL_DESCRIPTIONS = {}
+
 # The MERGED tool surface the model sees: the native TOOLS above + the
 # app-serialized bridge_tools (loaded by load_bridge_tools in main). The
 # browser-side registry excludes the native names, so a tool is never both.
@@ -3831,6 +3856,144 @@ def load_bridge_tools(cfg):
     if defs:
         log("bridge tools loaded: %d (%s...)"
             % (len(defs), ", ".join(sorted(BRIDGE_TOOL_NAMES))[:300]))
+
+def inject_ask_user_schemas():
+    """PRD-A: advertise the universal 'ask_user' boolean on EVERY tool the
+    model sees in this lane (native + bridged) and collect per-tool
+    descriptions for the confirm cards. Before this, the detached lane's
+    tool schemas never carried the field — the model could not even ask for
+    a review (user report 2026-12-23). Idempotent; ask_user never required.
+    Must run AFTER register_native_hf_tools + load_bridge_tools."""
+    global TOOL_DESCRIPTIONS
+    for d in ACTIVE_TOOLS:
+        fn = d.get("function") if isinstance(d, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        nm = str(fn.get("name") or "").strip()
+        if not nm:
+            continue
+        TOOL_DESCRIPTIONS[nm] = str(fn.get("description") or "")
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+            fn["parameters"] = params
+        props = params.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            params["properties"] = props
+        if "ask_user" not in props:
+            props["ask_user"] = ASK_USER_PROP
+        req = params.get("required")
+        if isinstance(req, list) and "ask_user" in req:
+            params["required"] = [r for r in req if r != "ask_user"]
+        _TOOL_SCHEMAS[nm] = params
+    if ACTIVE_TOOLS:
+        log("ask_user field advertised on %d tools (ask_mode=%s)"
+            % (len(ACTIVE_TOOLS), ASK_MODE))
+
+# CONFIRM ROUND-TRIP (PRD-A runner half): interactive review budget for a
+# native tool call gated by ask_user/ask_mode. Matches ask_user's bridge
+# budget (the user IS the responder) and stays inside the browser bridge's
+# own gate horizon (870s) so a late decision never executes unreported.
+CONFIRM_TIMEOUT_SECONDS = 900
+
+def tool_confirm_roundtrip(native_name, args, call_id, called_name):
+    """Ask the user to review/edit a SANDBOX-NATIVE tool call's arguments
+    BEFORE its handler runs. Rides the existing browser bridge: writes a
+    confirm_only request file + emits browser_tool_call(confirm_only) — the
+    open app session renders the SAME interactive argument-editor card the
+    in-browser runtime uses (ask-before-exec.ts maybeAskUserGate) and writes
+    the decision back through the bridge result file. The runner polls,
+    bounded by CONFIRM_TIMEOUT_SECONDS with the bridge ack fast-fail.
+
+    Returns {"ok": True, "args": approved_dict} (validated, ask_user-free)
+    or {"ok": False, "reason": why_not_executed}. NEVER executes the tool
+    itself — the caller dispatches with the approved args."""
+    os.makedirs(BRIDGE_DIR, exist_ok=True)
+    cleanup_stale_bridge_files(900)
+    token = _bridge_token(call_id, "confirm", EVENT_SEQ + 1)
+    req_path = os.path.join(BRIDGE_DIR, token + ".req.json")
+    res_path = os.path.join(BRIDGE_DIR, token + ".res.json")
+    ack_path = os.path.join(BRIDGE_DIR, token + ".ack.json")
+    started = now()
+    deadline = started + CONFIRM_TIMEOUT_SECONDS
+    schema = _TOOL_SCHEMAS.get(native_name) or _TOOL_SCHEMAS.get(called_name) or {}
+    description = TOOL_DESCRIPTIONS.get(native_name) or TOOL_DESCRIPTIONS.get(called_name) or ""
+    try:
+        write_json(req_path, {
+            "confirm_only": True,
+            "call_id": call_id,
+            "name": native_name,
+            "called_name": called_name,
+            "args": args,
+            "args_schema": schema,
+            "description": description,
+            "bridge_token": token,
+            "exec_id": EXEC_ID,
+            "run_id": RUN_ID,
+            "at": int(started * 1000),
+        })
+        emit_event("browser_tool_call", {
+            "confirm_only": True,
+            "call_id": call_id,
+            "name": native_name,
+            "called_name": called_name,
+            "args": args,
+            "args_schema": schema,
+            "description": description,
+            "bridge_token": token,
+        })
+        acked = os.path.exists(ack_path)
+        while True:
+            if cancel_requested():
+                return {"ok": False, "reason": (
+                    "The run was stopped while the user was reviewing the arguments — "
+                    "the tool was NOT executed.")}
+            if os.path.exists(res_path):
+                payload = read_json(res_path, None)
+                if isinstance(payload, dict) and isinstance(payload.get("ok"), bool):
+                    if payload.get("ok"):
+                        decision = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+                        if decision.get("decision") == "execute" and isinstance(decision.get("args"), dict):
+                            approved = {k: v for k, v in decision.get("args").items() if k != "ask_user"}
+                            ok2, issue = _validate_tool_args(native_name, approved)
+                            if not ok2:
+                                msg = (issue or {}).get("message") if isinstance(issue, dict) else None
+                                return {"ok": False, "reason": (
+                                    "The user-approved arguments failed validation (%s) and the "
+                                    "tool was NOT executed. The user saw the same error on the "
+                                    "review card; re-issue the call with corrected arguments." % (msg or "schema violation"))}
+                            return {"ok": True, "args": approved}
+                        return {"ok": False, "reason": (
+                            "The user's review response was malformed — the tool was NOT "
+                            "executed. Re-issue the tool call to try the review again.")}
+                    return {"ok": False, "reason": str(payload.get("error") or (
+                        "The user cancelled the review — the tool was NOT executed. Do not "
+                        "silently retry the same call; ask what they would like changed."))}
+                return {"ok": False, "reason": (
+                    "Unreadable review response — the tool was NOT executed.")}
+            t = now()
+            if t >= deadline:
+                return {"ok": False, "reason": (
+                    "The argument review timed out after %ds with no user decision — the "
+                    "tool was NOT executed. Re-issue the call (with ask_user:true) when the "
+                    "user is back, or adjust the arguments per their earlier feedback." % CONFIRM_TIMEOUT_SECONDS)}
+            if not acked:
+                acked = os.path.exists(ack_path)
+                if not acked and t - started >= BRIDGE_ACK_FASTFAIL:
+                    return {"ok": False, "reason": (
+                        "No connected app session answered the review request within %ds — "
+                        "the ask-before-execute mode needs an open app session to review "
+                        "tool arguments, so the tool was NOT executed. Ask the user to open "
+                        "the app (or turn the mode off with /askbeforeexec off), then "
+                        "re-issue the call." % BRIDGE_ACK_FASTFAIL)}
+            time.sleep(0.5 if (t - started) < 10 else 1.5)
+    finally:
+        for path in (req_path, res_path, ack_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 def tool_bridge(name, call_args, call_id):
     os.makedirs(BRIDGE_DIR, exist_ok=True)
@@ -5196,6 +5359,15 @@ def _execute_tool_batch(
             elif handler is None and name in SANDBOX_FILE_HANDLERS:
                 handler = SANDBOX_FILE_HANDLERS[name]
 
+        # UNIVERSAL ask_user FIELD (PRD-A): pull the model's review flag off
+        # the call and strip it from the args native handlers/validators see.
+        # The flag (OR the user's ask_mode) gates the call BEFORE dispatch:
+        # native handlers route through a browser confirm round-trip; bridged
+        # calls keep the flag in call_args so the browser-side gate reads it.
+        ask_flag = isinstance(call_args, dict) and call_args.get("ask_user") is True
+        if isinstance(effective_args, dict) and "ask_user" in effective_args:
+            effective_args = {k: v for k, v in effective_args.items() if k != "ask_user"}
+
         emit_event("tool.started", {
             "call_id": call_id,
             "name": name,
@@ -5208,6 +5380,9 @@ def _execute_tool_batch(
 
         args_ok = True
         args_issue = None
+        # A cancelled user review settles as a NOT-ok result even though the
+        # JSON envelope does not start with "error:" (PRD-A honesty rule).
+        forced_not_ok = False
         if name.strip() and call_args is not None and (handler is not None or name in BRIDGE_TOOL_NAMES):
             schema_target = native_name if (handler is not None and native_name in _TOOL_SCHEMAS) else name
             args_for_validation = effective_args if schema_target == native_name else call_args
@@ -5264,43 +5439,79 @@ def _execute_tool_batch(
                 dispatched = False
             else:
                 dispatched = True
-                # Boundary 3: checkpoint BEFORE tool dispatch
-                write_checkpoint(
-                    round_no,
-                    "tool_dispatched",
-                    messages,
-                    pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
-                    active_tool_call={
+                # ── ASK-BEFORE-EXECUTE GATE (PRD-A; user report 2026-12-23 ──
+                # "ask_user: true" did nothing in the detached lane — the
+                # sandbox-native handlers had NO gate). ask_user:true on this
+                # call OR the user's ask_mode → the arguments travel to the
+                # user's open app session, render on the interactive review
+                # card, and come back APPROVED (possibly edited) or refused.
+                # The handler NEVER runs unreviewed while a gate is due
+                # (no-bypass rule); a refusal settles honestly as a
+                # not-executed result.
+                if ask_flag or ASK_MODE:
+                    confirm_target = native_name if (native_name in _TOOL_SCHEMAS) else name
+                    confirm = tool_confirm_roundtrip(
+                        confirm_target,
+                        effective_args if isinstance(effective_args, dict) else {},
+                        call_id, name)
+                    if not confirm.get("ok"):
+                        result = {
+                            "success": False,
+                            "error": {
+                                "code": "USER_REVIEW_NOT_APPROVED",
+                                "type": "user_review_not_approved",
+                                "tool": name,
+                                "message": str(confirm.get("reason") or (
+                                    "The user did not approve this tool call — it was NOT executed.")),
+                                "executed": False,
+                            },
+                        }
+                        dispatched = False
+                        forced_not_ok = True
+                        retry_budget.record_failure(
+                            name, call_args if isinstance(call_args, dict) else {})
+                    else:
+                        # The APPROVED (user-edited, ask_user-free, validated)
+                        # arguments — the handler sees exactly these.
+                        effective_args = confirm.get("args") or {}
+                if dispatched:
+                    # Boundary 3: checkpoint BEFORE tool dispatch
+                    write_checkpoint(
+                        round_no,
+                        "tool_dispatched",
+                        messages,
+                        pending_tool_calls=_build_pending_tool_summary(tool_calls, done_in_batch),
+                        active_tool_call={
+                            "call_id": call_id,
+                            "name": name,
+                            "tool_execution_id": tool_execution_id,
+                            "idempotent": _is_idempotent_tool(name, call_args),
+                        },
+                    )
+                    emit_event("tool.dispatched", {
+                        "tool_execution_id": tool_execution_id,
                         "call_id": call_id,
                         "name": name,
-                        "tool_execution_id": tool_execution_id,
-                        "idempotent": _is_idempotent_tool(name, call_args),
-                    },
-                )
-                emit_event("tool.dispatched", {
-                    "tool_execution_id": tool_execution_id,
-                    "call_id": call_id,
-                    "name": name,
-                    "dispatch_confirmed": True,
-                })
-                try:
-                    deadline = _tool_deadline_seconds(effective_args)
-                    result = TOOL_DISPATCH_POOL.submit(
-                        handler, effective_args if isinstance(effective_args, dict) else {}).result(timeout=deadline)
-                except concurrent.futures.TimeoutError:
-                    result = "error: tool timed out after %ds" % (
-                        _tool_deadline_seconds(effective_args))
-                    mark_progress()
-                except Exception as exc:
-                    result = "error: " + str(exc)
-                if str(result).startswith("error:") or _result_is_error(result):
-                    retry_budget.record_failure(
-                        name, call_args if isinstance(call_args, dict) else {})
-                    if verdict == "advise" and budget_msg:
-                        result = str(result) + "\n\n" + budget_msg
-                else:
-                    retry_budget.record_success(
-                        name, call_args if isinstance(call_args, dict) else {})
+                        "dispatch_confirmed": True,
+                    })
+                    try:
+                        deadline = _tool_deadline_seconds(effective_args)
+                        result = TOOL_DISPATCH_POOL.submit(
+                            handler, effective_args if isinstance(effective_args, dict) else {}).result(timeout=deadline)
+                    except concurrent.futures.TimeoutError:
+                        result = "error: tool timed out after %ds" % (
+                            _tool_deadline_seconds(effective_args))
+                        mark_progress()
+                    except Exception as exc:
+                        result = "error: " + str(exc)
+                    if str(result).startswith("error:") or _result_is_error(result):
+                        retry_budget.record_failure(
+                            name, call_args if isinstance(call_args, dict) else {})
+                        if verdict == "advise" and budget_msg:
+                            result = str(result) + "\n\n" + budget_msg
+                    else:
+                        retry_budget.record_success(
+                            name, call_args if isinstance(call_args, dict) else {})
         elif name in BRIDGE_TOOL_NAMES:
             verdict, budget_msg = retry_budget.check(
                 name, call_args if isinstance(call_args, dict) else {})
@@ -5360,7 +5571,7 @@ def _execute_tool_batch(
             except Exception:
                 result = str(result)
         result = truncate(result, TOOL_RESULT_MAX_CHARS)
-        tool_ok = not str(result).startswith("error:")
+        tool_ok = (not forced_not_ok) and not str(result).startswith("error:")
 
         # Boundary 4: persist to idempotency ledger + checkpoint tool_executed
         record_tool_ledger(call_id, tool_execution_id, name, result, tool_ok, duration_ms)
@@ -5432,8 +5643,15 @@ def main():
 
     global RUN_CONFIG
     RUN_CONFIG = cfg
+    global ASK_MODE
+    # ASK-BEFORE-EXECUTE (PRD-A): the user's mode at dispatch time — gates
+    # EVERY tool call in this run (no-bypass rule): native handlers via the
+    # browser confirm round-trip, bridged calls via the browser bridge's own
+    # gate.
+    ASK_MODE = cfg.get("ask_mode") is True
     register_native_hf_tools(cfg)
     load_bridge_tools(cfg)
+    inject_ask_user_schemas()
 
     # v17 CHECKPOINT-RESUME DETECTION (E2B Auto-Stop & Recovery PRD):
     # When relaunched inside the same sandbox or a replacement E2B sandbox

@@ -18,8 +18,9 @@ describe("headless runner tool.result event payload (v18+)", () => {
     // (push_workspace / git_commit / retrieve_workspace / git_pull run
     // inside the sandbox with no open app session — the 40s bridge
     // fastfail fix).
+    // v24: universal ask_user field + runner-side confirm gate (PRD-A).
     expect(HEADLESS_RUNNER_VERSION).toBeGreaterThanOrEqual(20);
-    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 23");
+    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 24");
   });
 
   it("never slices the tool.result event payload to 4000 chars", () => {

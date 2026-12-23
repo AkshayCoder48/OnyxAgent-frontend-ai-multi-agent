@@ -123,6 +123,11 @@ async function runBridgeApprovalGate(
   }
 }
 
+/** Interactive review horizon for confirm-only round-trips (PRD-A) —
+ *  stays inside the runner's CONFIRM_TIMEOUT_SECONDS (900s) so a late
+ *  decision never executes unreported (same posture as ask_user's budget). */
+const BRIDGE_CONFIRM_GATE_TIMEOUT_MS = 870_000;
+
 export interface BrowserToolCall {
   /** Decrypted E2B key (used for the write-back call). */
   e2bApiKey: string;
@@ -142,6 +147,16 @@ export interface BrowserToolCall {
   bridgeToken?: string;
   name: string;
   args: Record<string, unknown>;
+  /** CONFIRM-ONLY (PRD-A): the runner gated a SANDBOX-NATIVE tool call
+   *  (ask_user:true or the user's ask mode) and is waiting for the user's
+   *  review BEFORE its handler runs in the sandbox. This tab renders the
+   *  argument-editor card and writes the DECISION back — it NEVER executes
+   *  the tool itself. */
+  confirmOnly?: boolean;
+  /** The native tool's schema (the card derives editable fields from it). */
+  schema?: Record<string, unknown> | null;
+  /** The native tool's description (card subtitle). */
+  description?: string;
   /** The browser_tool_call EVENT's seq — unique + monotonic per run, used
    *  as the dedup key (the call id alone collides across rounds). */
   eventSeq?: number;
@@ -444,6 +459,52 @@ export async function handleBrowserToolCall(call: BrowserToolCall): Promise<void
 
   const writeBack = (payload: { ok: true; result: unknown } | { ok: false; error: string }) =>
     writeBridgeResult(call.e2bApiKey, call.sandboxId, call.conversationId, call, payload);
+
+  // ── CONFIRM-ONLY ROUND-TRIP (PRD-A; user report 2026-12-23) ───────────
+  // The runner gated a SANDBOX-NATIVE tool call (the model set ask_user:true
+  // or the user's ask-before-execute mode is on) and is waiting for the
+  // user's decision BEFORE its handler runs inside the sandbox. Render the
+  // SAME interactive argument-editor card the in-browser runtime uses
+  // (maybeAskUserGate: store + WSEvent + orb override + CustomEvent wait)
+  // and write the DECISION back — the approved (possibly user-edited) args
+  // or the cancellation. This tab NEVER executes the tool: the runner
+  // dispatches its own handler with the approved arguments. No registry
+  // entry is needed — the runner supplies the schema + description.
+  if (call.confirmOnly) {
+    const askGate = await maybeAskUserGate({
+      toolName: call.name,
+      args: call.args ?? {},
+      toolCallId: call.callId,
+      conversationId: call.conversationId,
+      emit: call.emit,
+      signal: call.signal,
+      schema: call.schema ?? undefined,
+      description: call.description ?? "",
+      source: "bridge",
+      timeoutMs: BRIDGE_CONFIRM_GATE_TIMEOUT_MS,
+    });
+    if (askGate.verdict !== "allowed") {
+      const payload = { ok: false as const, error: askGate.reason };
+      try {
+        await writeBack(payload);
+        markBridgeDone(dedupKey, payload);
+      } catch {
+        // write-back failed — do NOT mark done (a replay may re-deliver)
+      }
+      return;
+    }
+    const payload = {
+      ok: true as const,
+      result: { decision: "execute" as const, args: askGate.args },
+    };
+    try {
+      await writeBack(payload);
+      markBridgeDone(dedupKey, payload);
+    } catch {
+      markBridgeDone(dedupKey);
+    }
+    return;
+  }
 
   const tool = getTool(call.name);
   if (!tool) {

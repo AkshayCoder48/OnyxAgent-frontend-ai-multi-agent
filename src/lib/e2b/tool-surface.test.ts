@@ -177,4 +177,33 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
       expect(bridgedNames.has(name), `${name} bridges to the browser registry`).toBe(true);
     }
   });
+
+  // ── ASK-BEFORE-EXECUTE (PRD-A; user report 2026-12-23) ────────────────────
+  // In the detached lane the model's tool schemas never carried the ask_user
+  // field and the sandbox-native handlers had NO gate — "ask_user: true"
+  // literally did nothing. These assertions pin the runner-side contract.
+
+  it("ASK-BEFORE-EXECUTE: every tool schema the model sees advertises ask_user", () => {
+    expect(RUNNER_SRC).toContain("def inject_ask_user_schemas():");
+    expect(RUNNER_SRC).toContain('ASK_USER_PROP = {');
+    expect(RUNNER_SRC).toContain('props["ask_user"] = ASK_USER_PROP');
+    expect(RUNNER_SRC).toContain('inject_ask_user_schemas()');
+  });
+
+  it("ASK-BEFORE-EXECUTE: the user's mode gates the run (no-bypass) and native calls confirm via the bridge", () => {
+    expect(RUNNER_SRC).toContain("ASK_MODE = cfg.get(\"ask_mode\") is True");
+    expect(RUNNER_SRC).toContain("if ask_flag or ASK_MODE:");
+    expect(RUNNER_SRC).toContain("def tool_confirm_roundtrip(");
+    // The confirm rides the browser_tool_call protocol with confirm_only.
+    expect(RUNNER_SRC).toContain('"confirm_only": True');
+    expect(RUNNER_SRC).toContain("CONFIRM_TIMEOUT_SECONDS = 900");
+    // A refused review NEVER dispatches the handler and settles not-ok.
+    expect(RUNNER_SRC).toContain("USER_REVIEW_NOT_APPROVED");
+    expect(RUNNER_SRC).toContain("forced_not_ok = True");
+    expect(RUNNER_SRC).toContain("tool_ok = (not forced_not_ok)");
+  });
+
+  it("ASK-BEFORE-EXECUTE: the runner version is stamped for redeploy", () => {
+    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 24");
+  });
 });

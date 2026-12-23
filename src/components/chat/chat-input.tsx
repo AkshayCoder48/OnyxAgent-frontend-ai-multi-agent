@@ -7,6 +7,7 @@ import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react";
 import { type FileUploadResponse, uploadFile } from "@/lib/file-api";
 import {
   BUILTIN_COMMANDS,
+  matchTypedCommand,
   searchCommands,
   type SlashCommand,
   type SlashCommandContext,
@@ -196,14 +197,18 @@ export const ChatInput = memo(function ChatInput({
   );
 
   const runSlashCommand = useCallback(
-    (cmd: SlashCommand) => {
+    (cmd: SlashCommand, argsOverride?: string) => {
       if (cmd.action.kind === "client") {
         // ARGUMENT-TAKING COMMANDS (e.g. /image): the remainder of the input
-        // line rides along as ctx.args. With NO argument the palette shows a
-        // hint instead of running blind (the user just typed "/image").
+        // line rides along as ctx.args — either the TYPED remainder (from
+        // matchTypedCommand, e.g. "/askbeforeexec on" → "on") or the
+        // palette-derived one. With NO argument: commands where an empty
+        // argument is meaningful (argsOptional, e.g. bare /askbeforeexec)
+        // still run; the rest only show a hint (the user just typed
+        // "/image").
         if (cmd.takesArgs) {
-          const args = argsForCommand(cmd, message);
-          if (!args) {
+          const args = argsOverride !== undefined ? argsOverride : argsForCommand(cmd, message);
+          if (!args && !cmd.argsOptional) {
             toast.info(
               `Add a prompt after the command — e.g. /${cmd.name} a red dragon on a cliff at sunset`,
             );
@@ -236,6 +241,21 @@ export const ChatInput = memo(function ChatInput({
     const trimmed = message.trim();
     if (!trimmed && attachedFiles.length === 0) return;
     if (disabled) return;
+
+    // TYPED SLASH COMMAND (user report 2026-12-23: "/askbeforeexec on" hit
+    // Enter and fell through to the MODEL as a plain chat message — the
+    // palette's prefix filter cannot match a query that includes arguments,
+    // so the model "pretended" the feature while nothing actually toggled).
+    // Parse the FIRST TOKEN exactly: if it names a real command (or alias),
+    // run that command locally with the typed remainder as its args — the
+    // raw command line NEVER reaches the model. Unknown /commands keep the
+    // legacy behavior (sent as text) so user-defined prompts like /explain
+    // with extra words still work as messages.
+    const typed = matchTypedCommand(allCommands, trimmed);
+    if (typed) {
+      runSlashCommand(typed.command, typed.args);
+      return;
+    }
 
     // `/image <prompt>` typed WITHOUT picking from the palette (paste +
     // Enter, or the palette filtered out) still routes through the direct

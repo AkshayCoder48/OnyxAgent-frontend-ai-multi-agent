@@ -33,6 +33,11 @@ export interface SlashCommand {
    *  argument (e.g. `/image a red dragon` → args "a red dragon"). The
    *  palette passes the remainder via SlashCommandContext.args. */
   takesArgs?: boolean;
+  /** True when the command still does something meaningful with NO
+   *  argument (e.g. bare `/askbeforeexec` toggles the mode on). Without
+   *  this flag, a takesArgs command with no argument only shows the
+   *  "add a prompt" hint and never runs. */
+  argsOptional?: boolean;
 }
 
 export interface SlashCommandContext {
@@ -54,39 +59,67 @@ export interface SlashCommandContext {
    *  2026-12-22 — hiding now lives ONLY in the hiddens page picker; unhiding
    *  stays a typed command because it must work INSIDE /hiddens/<chatId>.) */
   unhideChat?: () => void;
+  /** Send a chat message as the user (used by argument-taking commands that
+   *  combine a mode switch with a task — `/askbeforeexec search for dogs`
+   *  enables the mode AND sends "search for dogs" as the user's message). */
+  sendMessage?: (message: string) => void;
+}
+
+/** The parse result of an /askbeforeexec argument. */
+export type AskBeforeExecParse =
+  | { kind: "on" }
+  | { kind: "off" }
+  | { kind: "task"; task: string };
+
+/** Pure argument classifier for /askbeforeexec (unit-tested):
+ *  ""/on/enable/true → on · off/disable/false/stop → off · anything else is
+ *  a TASK — the mode turns on AND the text is sent as the user's message. */
+export function parseAskBeforeExecArg(raw: string | undefined | null): AskBeforeExecParse {
+  const arg = (raw ?? "").trim().toLowerCase();
+  if (arg === "off" || arg === "disable" || arg === "false" || arg === "stop") {
+    return { kind: "off" };
+  }
+  if (arg === "" || arg === "on" || arg === "enable" || arg === "true") {
+    return { kind: "on" };
+  }
+  return { kind: "task", task: (raw ?? "").trim() };
 }
 
 export const BUILTIN_COMMANDS: SlashCommand[] = [
   {
     name: "askbeforeexec",
     description:
-      "Review & edit tool arguments before they run: /askbeforeexec (on) · /askbeforeexec off. The AI generates arguments, you approve each tool call.",
+      "Review & edit tool arguments before they run: /askbeforeexec · /askbeforeexec off · /askbeforeexec <task> turns it on and runs the task. The AI generates arguments, you approve each tool call.",
     aliases: ["askfirst", "confirmtools"],
     takesArgs: true,
+    argsOptional: true,
     action: {
       kind: "client",
       run: (ctx) => {
-        const arg = (ctx.args ?? "").trim().toLowerCase();
+        const parsed = parseAskBeforeExecArg(ctx.args);
         void (async () => {
           const { useAskBeforeExecMode } = await import("@/lib/agent/ask-before-exec");
-          const off = arg === "off" || arg === "disable" || arg === "false" || arg === "stop";
-          const on = arg === "" || arg === "on" || arg === "enable" || arg === "true";
-          if (off) {
+          const { toast } = await import("sonner");
+          if (parsed.kind === "off") {
             useAskBeforeExecMode.getState().disable();
-            const { toast } = await import("sonner");
             toast.success("Ask-before-execute OFF — tools run without review again.");
             return;
           }
-          if (!on) {
-            const { toast } = await import("sonner");
-            toast.info("Usage: /askbeforeexec [on | off]");
-            return;
-          }
+          // "on" AND "task" both enable the mode (a task with review ON).
+          const wasActive = useAskBeforeExecMode.getState().active;
           useAskBeforeExecMode.getState().enable("slash_command");
-          const { toast } = await import("sonner");
           toast.success(
             "Ask-before-execute ON — every tool call now shows its arguments for you to review, edit and approve before running. Use /askbeforeexec off to disable.",
           );
+          if (parsed.kind === "task") {
+            const task = parsed.task;
+            if (task && ctx.sendMessage && !wasActive) {
+              // A brief beat so the toast registers before the turn starts.
+              setTimeout(() => ctx.sendMessage?.(task), 60);
+            } else if (task && ctx.sendMessage) {
+              ctx.sendMessage(task);
+            }
+          }
         })();
       },
     },
@@ -198,6 +231,33 @@ export function mergeWithUserCommands(userRecords: UserSlashCommandRecord[]): Sl
 function previewPrompt(prompt: string): string {
   const oneLine = prompt.replace(/\s+/g, " ").trim();
   return oneLine.length > 80 ? oneLine.slice(0, 77) + "…" : oneLine;
+}
+
+/**
+ * TYPED-COMMAND MATCH (the "/askbeforeexec on fell through to the model" fix,
+ * user report 2026-12-23): when the user TYPES a full command line and hits
+ * Enter — without picking a palette row — the palette's prefix filter cannot
+ * match (the query includes the arguments, so no command name starts with
+ * it) and the raw text used to be sent to the model as a chat message. This
+ * parser matches the FIRST TOKEN exactly (name or alias, case-insensitive)
+ * and returns the command plus the remainder as its args — the typed path
+ * and the picked-from-palette path now behave identically.
+ */
+export function matchTypedCommand(
+  commands: SlashCommand[],
+  raw: string,
+): { command: SlashCommand; args: string } | null {
+  const text = raw.trim();
+  if (!text.startsWith("/")) return null;
+  const tokens = text.replace(/^\/+/, "").trim();
+  if (!tokens || tokens.includes("\n")) return null;
+  const first = tokens.split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (!first) return null;
+  const cmd = commands.find((c) =>
+    [c.name, ...(c.aliases ?? [])].some((s) => s.toLowerCase() === first),
+  );
+  if (!cmd) return null;
+  return { command: cmd, args: tokens.slice(first.length).trim() };
 }
 
 /**
