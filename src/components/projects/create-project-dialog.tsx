@@ -1,6 +1,5 @@
 "use client";
 
-import { AiButton } from "@/components/ui/ai-button";
 import { MoreOptions } from "@/components/settings/more-options";
 
 /**
@@ -969,20 +968,26 @@ export function CreateProjectDialog({
           >
             Cancel
           </Button>
-          {/* AI BUTTON (Uiverse · Spacious74, redone 2026-12-24) — the
-              primary creation action: original gradient + conic glow + press
-              interaction at the compact scale; the sparkle glyph is the
-              element's own. Loading swaps to the spinner + shimmering halo. */}
-          <AiButton
+          {/* Primary creation action — the app's basic Button (user
+              directive 2026-12-24: basic buttons). Default variant = the
+              primary CTA the glass system skins; busy swaps to a spinner. */}
+          <Button
             type="button"
-            size="compact"
             onClick={() => void handleSubmit()}
-            disabled={!canSubmit}
-            loading={busy}
-            className="min-w-32! rounded-lg!"
+            disabled={!canSubmit || busy}
+            className="h-9 min-w-32 rounded-lg"
           >
-            {busy ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save changes" : "Create project"}
-          </AiButton>
+            {busy ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                {isEdit ? "Saving…" : "Creating…"}
+              </>
+            ) : isEdit ? (
+              "Save changes"
+            ) : (
+              "Create project"
+            )}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -2,8 +2,7 @@
 
 import { memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui";
-import { AiButton } from "@/components/ui/ai-button";
-import { Loader2, Paperclip, Square } from "lucide-react";
+import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react";
 import { type FileUploadResponse, uploadFile } from "@/lib/file-api";
 import {
   BUILTIN_COMMANDS,
@@ -589,37 +588,38 @@ export const ChatInput = memo(function ChatInput({
                 <Square className="h-3.5 w-3.5 fill-current" />
               </Button>
             ) : (
-              /* SEND — the Uiverse "Ai Button" (Spacious74, PRD 2026-12-23
-                 §6, redone 2026-12-24): the original gradient + conic glow +
-                 deep inset + press interaction carry the identity, and the
-                 sparkle glyph is the design's own (redone per the errored-
-                 button fix — the material is em-scaled so it renders
-                 faithfully at the 36px composer affordance). */
-              <AiButton
+              /* SEND — the app's basic Button (user directive 2026-12-24:
+                 back off the Uiverse gradient port). Default variant = the
+                 primary CTA; the glass system skins it (orange-glass.css
+                 button.bg-primary) so it still carries the app identity,
+                 ArrowUp affordance, and the mobile-keyboard "Send" expansion. */
+              <Button
                 key="send"
                 type="submit"
-                size="compact"
+                size="default"
                 onMouseDown={(e) => {
                   if (mobileKeyboardOpen) e.preventDefault();
                 }}
                 disabled={disabled || !canSend}
                 className={cn(
-                  "icon-swap-in w-auto!",
-                  mobileKeyboardOpen ? "px-3.5!" : "px-2.5!",
+                  "icon-swap-in h-9 min-w-9 gap-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  mobileKeyboardOpen ? "rounded-xl px-3.5" : "rounded-full px-2.5",
+                  canSend && !disabled && "shadow-sm",
                 )}
                 title="Send message"
                 aria-label="Send message"
               >
+                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />
                 <span
                   className={cn(
-                    "overflow-hidden whitespace-nowrap text-[0.85em] font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                    mobileKeyboardOpen ? "ml-0.5 max-w-[48px] opacity-100" : "ml-0 max-w-0 opacity-0",
+                    "overflow-hidden whitespace-nowrap text-xs font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    mobileKeyboardOpen ? "ml-1.5 max-w-[48px] opacity-100" : "ml-0 max-w-0 opacity-0",
                   )}
                   aria-hidden={!mobileKeyboardOpen}
                 >
                   Send
                 </span>
-              </AiButton>
+              </Button>
             )}
           </span>
         </div>

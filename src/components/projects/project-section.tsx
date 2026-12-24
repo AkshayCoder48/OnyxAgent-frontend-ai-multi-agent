@@ -1,6 +1,5 @@
 "use client";
 
-import { AiButton } from "@/components/ui/ai-button";
 
 /**
  * ProjectSection — the PROJECTS area of the chat sidebar (Task 1-b, PRD §3.2).
@@ -59,6 +58,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Search,
   Settings2,
   ShieldCheck,
@@ -651,15 +651,18 @@ export function ProjectSection({ onNavigate }: ProjectSectionProps) {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        {/* CREATE PROJECT (Uiverse · Spacious74 AiButton, redone 2026-12-24):
-            the sidebar's project-creation primary action — the design's own
-            gradient + conic glow at the xs scale, sparkle glyph. */}
-        <AiButton
-          size="xs"
+        {/* CREATE PROJECT — the app's basic ghost icon Button (user
+            directive 2026-12-24: basic buttons). */}
+        <Button
+          variant="ghost"
+          size="sm"
           onClick={openCreate}
+          className="text-muted-foreground hover:text-foreground h-6 w-6 p-0"
           title="Create project"
           aria-label="Create project"
-        />
+        >
+          <Plus className="h-4 w-4" aria-hidden />
+        </Button>
       </div>
 
       {/* Collapsible body — CSS grid-rows trick: structural parity between
@@ -690,16 +693,16 @@ export function ProjectSection({ onNavigate }: ProjectSectionProps) {
           )}
 
           {hydrated && totalActive === 0 && archivedProjects.length === 0 && !q ? (
-            // AI BUTTON (Uiverse · Spacious74, redone 2026-12-24) — the
-            // empty-state primary action: the design's own sparkle glyph +
-            // gradient, matching the dialog's primary CTA.
-            <AiButton
+            // Empty-state primary action — the app's basic Button (user
+            // directive 2026-12-24: basic buttons).
+            <Button
               type="button"
               onClick={openCreate}
-              className="mb-1 flex w-full! items-center rounded-xl! py-2.5! pl-3! pr-4! text-left!"
+              className="mb-1 flex h-auto w-full items-center justify-start gap-2 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium"
             >
+              <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden />
               Create your first project
-            </AiButton>
+            </Button>
           ) : (
             <div
               className={cn(

@@ -51,10 +51,10 @@
   --glass-composer-fill: rgb(18 8 2 / 0.6);
 
   /* ── borders (hairlines, never loud) ─────────────────────────────────── */
-  --glass-border: rgb(255 255 255 / 0.15);
-  --glass-border-hover: rgb(255 255 255 / 0.24);
-  --glass-border-strong: rgb(255 255 255 / 0.3);
-  --glass-edge-highlight: rgb(255 255 255 / 0.22);
+  --glass-border: rgb(255 255 255 / 0.18);
+  --glass-border-hover: rgb(255 255 255 / 0.28);
+  --glass-border-strong: rgb(255 255 255 / 0.35);
+  --glass-edge-highlight: rgb(255 255 255 / 0.3);
 
   /* ── UNIVERSAL RIM-LIGHT SYSTEM (PRD 2026-12-24 §4) ──────────────
      Four auto-derived lighting layers that give every glass surface a
@@ -64,11 +64,11 @@
      luminance for custom backgrounds (light canvases get a brighter,
      stronger rim; dark ones a quiet one) — the upper highlight stays
      ~2.5x more visible than the reflection. */
-  --glass-rim-light: rgb(255 255 255 / 0.24);
-  --glass-rim-light-hover: rgb(255 255 255 / 0.32);
-  --glass-rim-reflection: rgb(255 255 255 / 0.09);
-  --glass-ambient-reflection: rgb(255 255 255 / 0.035);
-  --glass-lower-edge: rgb(10 4 1 / 0.3);
+  --glass-rim-light: rgb(255 255 255 / 0.34);
+  --glass-rim-light-hover: rgb(255 255 255 / 0.45);
+  --glass-rim-reflection: rgb(255 255 255 / 0.13);
+  --glass-ambient-reflection: rgb(255 255 255 / 0.06);
+  --glass-lower-edge: rgb(10 4 1 / 0.4);
 
   /* ── composed depth sandwiches (rim + reflection + ambient + lower
      edge + elevation ladder) — the ONE shadow recipe every glass surface

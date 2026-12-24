@@ -280,11 +280,11 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
   const codeFill = isDark ? rgba(shadowInk, 0.52) : "rgb(24 20 16 / 0.92)";
 
   // Borders — hairlines from the line ink, visible but never loud.
-  const glassBorder = isDark ? "rgb(255 255 255 / 0.15)" : rgba(lineInk, 0.2);
-  const glassBorderHover = isDark ? "rgb(255 255 255 / 0.24)" : rgba(lineInk, 0.3);
-  const glassBorderStrong = isDark ? "rgb(255 255 255 / 0.3)" : rgba(lineInk, 0.38);
+  const glassBorder = isDark ? "rgb(255 255 255 / 0.18)" : rgba(lineInk, 0.24);
+  const glassBorderHover = isDark ? "rgb(255 255 255 / 0.28)" : rgba(lineInk, 0.34);
+  const glassBorderStrong = isDark ? "rgb(255 255 255 / 0.35)" : rgba(lineInk, 0.42);
   // Top edge highlight — the "light from above" glass sheen.
-  const edgeHighlight = isDark ? "rgb(255 255 255 / 0.22)" : "rgb(255 255 255 / 0.55)";
+  const edgeHighlight = isDark ? "rgb(255 255 255 / 0.3)" : "rgb(255 255 255 / 0.6)";
 
   // ── UNIVERSAL RIM-LIGHT SYSTEM (PRD 2026-12-24 §4) ─────────────────
   // Four auto-derived lighting layers compose realistic glass thickness on
@@ -299,11 +299,11 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
   // The upper highlight is intentionally ~2.5× more visible than the lower
   // reflection, creating the realistic glass-thickness read the PRD §4 asks
   // for. Composed shadows live in glass.css as --glass-depth-1/2/3.
-  const rimLight = isDark ? "rgb(255 255 255 / 0.24)" : "rgb(255 255 255 / 0.9)";
-  const rimLightHover = isDark ? "rgb(255 255 255 / 0.32)" : "rgb(255 255 255 / 1)";
-  const rimReflection = isDark ? "rgb(255 255 255 / 0.09)" : "rgb(255 255 255 / 0.4)";
-  const ambientReflection = isDark ? "rgb(255 255 255 / 0.035)" : "rgb(255 255 255 / 0.16)";
-  const lowerEdge = isDark ? rgba(shadowInk, 0.3) : rgba(shadowInk, 0.15);
+  const rimLight = isDark ? "rgb(255 255 255 / 0.34)" : "rgb(255 255 255 / 0.95)";
+  const rimLightHover = isDark ? "rgb(255 255 255 / 0.45)" : "rgb(255 255 255 / 1)";
+  const rimReflection = isDark ? "rgb(255 255 255 / 0.13)" : "rgb(255 255 255 / 0.45)";
+  const ambientReflection = isDark ? "rgb(255 255 255 / 0.06)" : "rgb(255 255 255 / 0.2)";
+  const lowerEdge = isDark ? rgba(shadowInk, 0.4) : rgba(shadowInk, 0.18);
 
   // Modal scrim — dims the page behind dialogs without blackening light UIs.
   const scrim = isDark ? rgba(shadowInk, 0.66) : rgba(shadowInk, 0.4);

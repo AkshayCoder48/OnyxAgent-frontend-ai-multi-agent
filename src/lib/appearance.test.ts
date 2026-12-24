@@ -166,7 +166,12 @@ describe("appearance · adaptive glass materials (glassmorphism overhaul)", () =
     const t = deriveCanvasTokens("#0b0200");
     expect(t.isDark).toBe(true);
     expect(t.vars["--glass-frost-fill"]!).toBe("rgb(255 255 255 / 0.09)");
-    expect(t.vars["--glass-border"]!).toBe("rgb(255 255 255 / 0.15)");
+    // Borders boosted one step (2026-12-24 "a bit more glass" directive:
+    // rim-light 0.24→0.34, borders 0.15→0.18) — still white-alpha
+    // translucent, never an opaque line.
+    expect(t.vars["--glass-border"]!).toBe("rgb(255 255 255 / 0.18)");
+    expect(t.vars["--glass-rim-light"]!).toBe("rgb(255 255 255 / 0.34)");
+    expect(t.vars["--glass-rim-reflection"]!).toBe("rgb(255 255 255 / 0.13)");
   });
 
   it("hue travels with the canvas (warm orange ink vs cool blue ink)", () => {
