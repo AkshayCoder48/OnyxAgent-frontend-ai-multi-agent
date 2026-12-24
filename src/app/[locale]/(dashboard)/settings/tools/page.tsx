@@ -38,7 +38,7 @@ import { customToolService } from "@/lib/services";
 // list without it.
 import "@/lib/tools";
 import { listTools } from "@/lib/tools/registry";
-import { toolDisplayName } from "@/lib/tool-display-names";
+import { toolDisplayName, toolDisplayDescription } from "@/lib/tool-display-names";
 
 interface CustomTool {
   id: string;
@@ -226,7 +226,13 @@ export default function ToolsSettingsPage() {
                             )}
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            {tool.description || "No description"}
+                            {/* UI-only plain description (PRD §11.3): never
+                                render the raw registry description — the
+                                umbrella specs carry LLM dispatch prose
+                                ("ONE tool, ONE action parameter …") that is
+                                for the model, not the user. */}
+                            {toolDisplayDescription(tool.description) ||
+                              "No description"}
                           </p>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">

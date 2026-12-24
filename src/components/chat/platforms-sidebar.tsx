@@ -66,12 +66,49 @@ import { cn } from "@/lib/utils";
 type RowState = "disconnected" | "connecting" | "connected" | "reconnect";
 
 type SortChoice = "popular" | "az" | "za";
-type ConnFilter = "all" | "connected" | "disconnected";
 
 interface CategoryChip {
   id: string;
   name: string;
 }
+
+/** UI-STABILIZATION PRD §7: Composio category labels arrive with mixed
+ *  casing ("productivity", "CRM", "Sales & Custom"). Normalize to Title
+ *  Case for display (small connector words stay lowercase) — the raw ids
+ *  and the server-side filter are untouched. */
+const SMALL_WORDS = new Set(["and", "of", "for", "the", "a", "an"]);
+function normalizeCategoryName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s+/g, " ")
+    .split(" ")
+    .map((w, i) =>
+      SMALL_WORDS.has(w.toLowerCase()) && i > 0
+        ? w.toLowerCase()
+        : w.charAt(0).toUpperCase() + w.slice(1),
+    )
+    .join(" ");
+}
+
+/** Normalize + dedupe the fetched category list (case-insensitive — the old
+ *  raw list could carry "Social" and "social" as two chips). */
+function normalizeCategories(
+  raw: { id: string; name: string }[] | undefined,
+): CategoryChip[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: CategoryChip[] = [];
+  for (const c of raw) {
+    const name = normalizeCategoryName(c.name ?? "");
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: c.id, name });
+  }
+  return out;
+}
+type ConnFilter = "all" | "connected" | "disconnected";
 
 const PAGE_SIZE = 100;
 const SEARCH_DEBOUNCE_MS = 400;
@@ -197,7 +234,7 @@ export function PlatformsSidebar() {
             setNextCursor(r.nextCursor);
             setTotalItems(r.totalItems);
             setCatalogError(null);
-            if (r.categories) setCategories(r.categories);
+            if (r.categories) setCategories(normalizeCategories(r.categories));
             return;
           }
           items = [...items].reverse();
@@ -206,7 +243,7 @@ export function PlatformsSidebar() {
         setNextCursor(r.nextCursor);
         setTotalItems(r.totalItems);
         setCatalogError(null);
-        if (r.categories) setCategories(r.categories);
+        if (r.categories) setCategories(normalizeCategories(r.categories));
       } catch (e) {
         if (reqId !== catalogReqIdRef.current) return; // superseded — drop
         const message = e instanceof Error ? e.message : "Composio request failed";
@@ -456,7 +493,7 @@ export function PlatformsSidebar() {
             <SelectContent>
               <SelectItem value="popular">
                 <span className="flex items-center gap-1.5">
-                  <Flame className="size-3.5" aria-hidden /> Popular
+                  <Flame className="size-3.5" aria-hidden /> Most used
                 </span>
               </SelectItem>
               <SelectItem value="az">
@@ -501,36 +538,46 @@ export function PlatformsSidebar() {
           </div>
         </div>
 
-        {/* Category chips (real Composio metadata, server-side filter) */}
+        {/* Category chips (real Composio metadata, server-side filter).
+            UI-STABILIZATION PRD §7: names normalized + deduped upstream; the
+            right-edge fade is the scroll cue (the row scrolls horizontally —
+            "Sales & Custom" used to just clip at the panel edge with no hint
+            that more chips exist). */}
         {categories.length > 0 && (
-          <div className="scrollbar-thin -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5">
-            <button
-              type="button"
-              onClick={() => setActiveCategory("")}
-              className={cn(
-                "shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
-                activeCategory === ""
-                  ? "border-primary bg-primary/10 text-primary"
-                  : "text-muted-foreground hover:text-foreground border-border",
-              )}
-            >
-              All
-            </button>
-            {categories.slice(0, 14).map((c) => (
+          <div className="relative">
+            <div className="scrollbar-thin -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5">
               <button
-                key={c.id}
                 type="button"
-                onClick={() => setActiveCategory(activeCategory === c.id ? "" : c.id)}
+                onClick={() => setActiveCategory("")}
                 className={cn(
                   "shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
-                  activeCategory === c.id
+                  activeCategory === ""
                     ? "border-primary bg-primary/10 text-primary"
                     : "text-muted-foreground hover:text-foreground border-border",
                 )}
               >
-                {c.name}
+                All
               </button>
-            ))}
+              {categories.slice(0, 14).map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setActiveCategory(activeCategory === c.id ? "" : c.id)}
+                  className={cn(
+                    "shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                    activeCategory === c.id
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "text-muted-foreground hover:text-foreground border-border",
+                  )}
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+            <div
+              aria-hidden
+              className="from-card pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l to-transparent"
+            />
           </div>
         )}
       </div>

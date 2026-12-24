@@ -1559,9 +1559,23 @@ function ChatUI({
           className="absolute inset-x-0 bottom-0 z-10 px-2 pb-2 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] sm:px-4 sm:pb-4"
         >
           {/* Soft bottom gradient prevents scrolled chat lines from bleeding
-              below the floating composer dock behind the disclaimer copy. */}
+              below the floating composer dock behind the disclaimer copy.
+              SOLID-BEFORE-DISCLAIMER (UI-stabilization PRD §4.2): the
+              gradient is fully opaque `var(--background)` through the ENTIRE
+              disclaimer strip (bottom 44px — enough for mt-2 + one line +
+              pb-4 on every breakpoint) and only starts fading ABOVE the
+              dock's bottom edge, where the fade is painted BEHIND the
+              z-[2] dock anyway. The old h-10 via-background/90 strip put
+              the mid-fade zone exactly behind the disclaimer text, so
+              scrolled chat lines shimmered through at 10–50% opacity.
+              (Inline style — Tailwind's arbitrary-value parser refuses
+              `var(--x)_0px` stops inside bg-[linear-gradient(...)].) */}
           <div
-            className="from-background via-background/90 pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-10 bg-gradient-to-t to-transparent sm:h-12"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-[76px]"
+            style={{
+              backgroundImage:
+                "linear-gradient(to top, var(--color-background, #0b0200) 0px, var(--color-background, #0b0200) 44px, transparent 76px)",
+            }}
             aria-hidden
           />
           {/* Pollinations media_generation two-step confirmation — the tool

@@ -133,12 +133,18 @@ export function SectionAppearance() {
 
   React.useEffect(() => {
     setMounted(true);
+    // Seed from persistence — NORMALIZED (UI-stabilization PRD §11.5): the
+    // persisted store may hold raw/un-normalized values (uppercase, no #)
+    // from older writes; normalizing at the seed keeps the hex field, the
+    // native picker and the live preview on ONE representation.
     const savedBg = readPersistedBackground();
-    setBackground(savedBg);
-    setHexDraft(savedBg ?? DEFAULT_BACKGROUND);
+    const bgSeed = savedBg ? normalizeHex(savedBg) : savedBg;
+    setBackground(bgSeed);
+    setHexDraft(bgSeed ?? DEFAULT_BACKGROUND);
     const savedGlow = readPersistedGlow();
-    setGlow(savedGlow);
-    setGlowDraft(savedGlow ?? DEFAULT_GLOW);
+    const glowSeed = savedGlow ? normalizeHex(savedGlow) : savedGlow;
+    setGlow(glowSeed);
+    setGlowDraft(glowSeed ?? DEFAULT_GLOW);
     const savedFont = (localStorage.getItem(FONT_KEY) as FontSize | null) ?? "base";
     setFontSize(savedFont);
     setOrbGlow(readPersistedOrbGlow());
@@ -176,19 +182,43 @@ export function SectionAppearance() {
   }
 
   function handleGlowDraftCommit() {
+    // Blur/Enter: revert INVALID drafts (valid ones committed live).
     if (!isValidHex(glowDraft)) {
       setGlowDraft(glow ?? DEFAULT_GLOW);
       return;
     }
-    handleGlow(glowDraft);
+    if (glowDraft !== (glow ?? DEFAULT_GLOW)) {
+      setGlowDraft(glow ?? DEFAULT_GLOW);
+    }
   }
 
   function handleHexDraftCommit() {
+    // Blur/Enter: revert INVALID drafts to the committed colour (the valid
+    // case already committed live in handleHexDraftChange).
     if (!isValidHex(hexDraft)) {
       setHexDraft(background ?? DEFAULT_BACKGROUND);
       return;
     }
-    handleBackground(hexDraft);
+    // Normalize the display of a committed value (e.g. "AB12CD" → #ab12cd).
+    if (hexDraft !== (background ?? DEFAULT_BACKGROUND)) {
+      setHexDraft(background ?? DEFAULT_BACKGROUND);
+    }
+  }
+
+  // LIVE SYNC (UI-stabilization PRD §11.5): the moment the draft is a
+  // COMPLETE valid hex, commit it — the native picker, the preview and the
+  // applied theme all update in the same tick. The two controls can no
+  // longer display different colours (the old commit-on-blur left the hex
+  // field showing an uncommitted value while the picker showed the applied
+  // one). Invalid intermediate input is simply not committed.
+  function handleHexDraftChange(raw: string) {
+    setHexDraft(raw);
+    if (isValidHex(raw)) handleBackground(raw);
+  }
+
+  function handleGlowDraftChange(raw: string) {
+    setGlowDraft(raw);
+    if (isValidHex(raw)) handleGlow(raw);
   }
 
   function handleFont(value: string) {
@@ -279,7 +309,7 @@ export function SectionAppearance() {
             <input
               type="text"
               value={hexDraft}
-              onChange={(e) => setHexDraft(e.target.value)}
+              onChange={(e) => handleHexDraftChange(e.target.value)}
               onBlur={handleHexDraftCommit}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -352,9 +382,12 @@ export function SectionAppearance() {
           {/* Live preview — the glow wash over the current canvas. */}
           <div
             aria-hidden
-            className="relative flex h-11 w-full max-w-[220px] items-center gap-2.5 overflow-hidden rounded-xl border px-3"
+            className="relative flex h-14 w-full max-w-[220px] items-center gap-2.5 overflow-hidden rounded-xl border px-3"
             style={{
-              background: `radial-gradient(120% 80% at 80% 0%, ${(glow ?? DEFAULT_GLOW) + "55"}, transparent 70%), ${isDefaultBg ? DEFAULT_BACKGROUND : background ?? DEFAULT_BACKGROUND}`,
+              /* UI-STABILIZATION PRD §11.6: the old 33%-alpha corner radial was
+                  invisible on a 44px box ("almost completely flat") — a wider,
+                  stronger wash keeps the glow legible in the preview. */
+              background: `radial-gradient(150% 110% at 72% -10%, ${(glow ?? DEFAULT_GLOW) + "aa"}, transparent 65%), radial-gradient(90% 70% at 100% 100%, ${(glow ?? DEFAULT_GLOW) + "55"}, transparent 70%), ${isDefaultBg ? DEFAULT_BACKGROUND : background ?? DEFAULT_BACKGROUND}`,
               borderColor: "color-mix(in srgb, currentColor 14%, transparent)",
               color: previewInk,
             }}
@@ -388,7 +421,7 @@ export function SectionAppearance() {
             <input
               type="text"
               value={glowDraft}
-              onChange={(e) => setGlowDraft(e.target.value)}
+              onChange={(e) => handleGlowDraftChange(e.target.value)}
               onBlur={handleGlowDraftCommit}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -448,6 +481,13 @@ export function SectionAppearance() {
           <h3 className="flex items-center gap-1.5 text-sm font-semibold">
             <Sparkles className="text-primary size-3.5" aria-hidden />
             Orb glow intensity
+            {/* Live value rides the header (UI-stabilization PRD §11.6): in
+                the old justify-between label row it occupied a fixed
+                mid-scale slot — at 100% it read as misaligned with the
+                thumb (a thumb can never reach the track's extreme edge). */}
+            <span className="text-muted-foreground ml-auto text-xs font-semibold tabular-nums">
+              {orbGlow}%{orbGlow === DEFAULT_ORB_GLOW ? " · default" : ""}
+            </span>
           </h3>
           <p className="text-muted-foreground text-xs">
             How strongly the background orb glows — its bloom, blur and ambient
@@ -471,20 +511,20 @@ export function SectionAppearance() {
           />
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-muted-foreground">0% · off</span>
-            <span className="text-muted-foreground">50% · balanced</span>
-            <span className="text-foreground font-semibold tabular-nums">
-              {orbGlow}%{orbGlow === DEFAULT_ORB_GLOW ? " · default" : ""}
-            </span>
             <span className="text-muted-foreground">100% · max</span>
           </div>
-          {/* Live bloom preview — the wash at its true strength. */}
+          {/* Live bloom preview. The real canvas wash runs at 0.34 ×
+              intensity (a subtle ambient); this box exaggerates 2.4× so the
+              DIFFERENCE between 0/50/100 stays legible in a small preview
+              (PRD §11.6 — the old 1:1 preview looked "almost completely
+              flat"). */}
           <div
             aria-hidden
-            className="relative h-12 overflow-hidden rounded-xl border"
+            className="relative h-14 overflow-hidden rounded-xl border"
             style={{
               borderColor: "color-mix(in srgb, currentColor 14%, transparent)",
               background:
-                `radial-gradient(70% 90% at 50% 110%, color-mix(in srgb, ${glow ?? DEFAULT_GLOW} ${(Math.round(0.34 * orbGlow)).toString().padStart(2, "0")}%, transparent), transparent 70%), ` +
+                `radial-gradient(110% 130% at 50% 120%, color-mix(in srgb, ${glow ?? DEFAULT_GLOW} ${Math.min(85, Math.round(0.34 * orbGlow * 2.4))}%, transparent), transparent 75%), ` +
                 (isDefaultBg ? DEFAULT_BACKGROUND : background ?? DEFAULT_BACKGROUND),
               color: previewInk,
             }}

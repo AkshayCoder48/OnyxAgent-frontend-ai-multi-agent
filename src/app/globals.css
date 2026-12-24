@@ -301,8 +301,6 @@
   --switch-track-active: var(--color-primary);
   --switch-thumb: #eef1f5;
   --switch-border: rgb(255 255 255 / 0.14);
-  --switch-indicator: #e05c5c;
-  --switch-indicator-active: #4ade80;
   --switch-shadow-inset: inset 0 4px 6px rgb(0 0 0 / 0.45),
     inset 0 1px 0 rgb(255 255 255 / 0.07);
   --switch-shadow-thumb: 0 2px 4px rgb(0 0 0 / 0.5), 0 0 1px rgb(0 0 0 / 0.55),
@@ -329,8 +327,6 @@
   --switch-track-active: var(--color-primary);
   --switch-thumb: #ffffff;
   --switch-border: rgb(15 23 42 / 0.18);
-  --switch-indicator: #c24141;
-  --switch-indicator-active: #16a34a;
   --switch-shadow-inset: inset 0 4px 6px rgb(0 0 0 / 0.18),
     inset 0 1px 0 rgb(255 255 255 / 0.8);
   --switch-shadow-thumb: 0 2px 4px rgb(0 0 0 / 0.25), 0 0 1px rgb(0 0 0 / 0.2),
@@ -357,8 +353,6 @@
   --switch-track-active: var(--color-primary);
   --switch-thumb: #eef1f5;
   --switch-border: rgb(255 255 255 / 0.14);
-  --switch-indicator: #e05c5c;
-  --switch-indicator-active: #4ade80;
   --switch-shadow-inset: inset 0 4px 6px rgb(0 0 0 / 0.45),
     inset 0 1px 0 rgb(255 255 255 / 0.07);
   --switch-shadow-thumb: 0 2px 4px rgb(0 0 0 / 0.5), 0 0 1px rgb(0 0 0 / 0.55),

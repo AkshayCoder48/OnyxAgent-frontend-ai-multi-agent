@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, FolderInput, Loader2, MessageSquare } from "lucide-react";
+import { Check, FolderInput, FolderPlus, Loader2, MessageSquare } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import { useConversations } from "@/hooks";
 import { useProjectsStore, useVisibleProjects } from "@/lib/projects/store";
 import { ProjectGlyph } from "./project-identity";
+import { CreateProjectDialog } from "./create-project-dialog";
 
 export interface MoveToProjectDialogProps {
   open: boolean;
@@ -35,6 +36,10 @@ export function MoveToProjectDialog({
   const refreshProjects = useProjectsStore((s) => s.refresh);
   const { moveConversationToProject } = useConversations();
   const [movingTarget, setMovingTarget] = useState<string | null>(null);
+  // Nested Create-Project flow (UI-stabilization PRD §9.5): the empty state
+  // used to be text-only — “Create one from the sidebar first” with no
+  // action in the dialog itself.
+  const [createOpen, setCreateOpen] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -105,9 +110,20 @@ export function MoveToProjectDialog({
           </button>
 
           {projects.length === 0 ? (
-            <p className="text-muted-foreground px-3 py-5 text-center text-xs">
-              No active projects yet. Create one from the sidebar first.
-            </p>
+            <div className="px-3 py-5 text-center">
+              <p className="text-muted-foreground text-xs">
+                No projects yet.
+              </p>
+              <button
+                type="button"
+                disabled={movingTarget !== null}
+                onClick={() => setCreateOpen(true)}
+                className="bg-primary text-primary-foreground hover:bg-brand-hover mt-3 inline-flex h-9 w-full items-center justify-center gap-2 rounded-xl px-3 text-sm font-medium shadow-sm transition-colors"
+              >
+                <FolderPlus className="h-4 w-4" aria-hidden />
+                Create project
+              </button>
+            </div>
           ) : (
             projects.map((p) => {
               const isCurrent = currentProjectId === p.id;
@@ -143,6 +159,16 @@ export function MoveToProjectDialog({
           )}
         </div>
       </DialogContent>
+      {/* Nested create flow — the new project lands in the shared projects
+          store, so the list above re-renders live; refresh on close covers
+          any store that settles asynchronously. */}
+      <CreateProjectDialog
+        open={createOpen}
+        onOpenChange={(next) => {
+          setCreateOpen(next);
+          if (!next) void refreshProjects();
+        }}
+      />
     </Dialog>
   );
 }

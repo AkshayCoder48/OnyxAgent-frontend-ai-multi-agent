@@ -160,10 +160,20 @@ export async function collectExportPreview(
     isExportableMessage,
   );
 
+  // Preview cap with a visible ellipsis (UI-stabilization PRD §9.4): the
+  // old bare `.slice(0, 110)` cut snippets mid-word with no truncation cue.
+  const PREVIEW_CAP = 110;
+  const truncatePreview = (raw: string | null | undefined): string => {
+    const text = (raw ?? "").replace(/\s+/g, " ").trim();
+    if (text.length <= PREVIEW_CAP) return text;
+    // Trim back to a word boundary so the ellipsis never splits a word.
+    return `${text.slice(0, PREVIEW_CAP).replace(/\s+\S*$/, "")}…`;
+  };
+
   const toPreview = (m: (typeof messages)[number]): ExportPreviewMessage => ({
     role: m.role,
     created_at: m.created_at,
-    contentPreview: (m.content ?? "").replace(/\s+/g, " ").trim().slice(0, 110),
+    contentPreview: truncatePreview(m.content),
     hasCode: /(^|\n)(`{3,}|~{3,})/.test(m.content ?? ""),
     toolCount: (m.tool_calls ?? []).filter(
       (t) => t.status === "completed" || t.status === "failed",

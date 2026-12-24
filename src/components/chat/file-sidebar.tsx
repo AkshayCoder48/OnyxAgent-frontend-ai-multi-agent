@@ -793,36 +793,43 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         className="sr-only"
         id="sidebar-upload-input"
       />
-      {/* Header */}
+      {/* Header. UI-STABILIZATION PRD §6: the row flex-WRAPS now — at the
+          panel's 240px minimum the old single no-wrap row put the title,
+          status chip and SIX icon buttons in direct competition and clipped
+          the rightmost controls off-panel. Title + status chip take the
+          first line (chip truncates); the toolbar wraps beneath, right
+          aligned; nothing is ever cut off. */}
       <div className="fluid-bar border-b border-border px-3 py-3 space-y-2">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold flex items-center gap-1.5">
-            <Folder className="h-4 w-4" />
-            Files
-          </h3>
-          {/* Auto-save status chip (2026-12-22 fix): the user finally SEES
-              whether the workspace is actually being checkpointed — a silent
-              auto-save failure used to lose files with zero indication. */}
-          {autoSave && !autoSave.ok ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
-              title={`${autoSave.status}${autoSave.detail ? ` — ${autoSave.detail}` : ""} — latest files are not checkpointed. Use the Push Workspace button (cloud icon) to retry, or add a Hugging Face token in Settings → API Keys.`}
-            >
-              <AlertTriangle className="h-3 w-3 shrink-0" />
-              <span className="max-w-[110px] truncate">
-                {autoSave.status === "not_configured" ? "Auto-save off — no HF token" : `Auto-save failed: ${autoSave.status}`}
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <h3 className="text-sm font-semibold flex shrink-0 items-center gap-1.5">
+              <Folder className="h-4 w-4" />
+              Files
+            </h3>
+            {/* Auto-save status chip (2026-12-22 fix): the user finally SEES
+                whether the workspace is actually being checkpointed — a silent
+                auto-save failure used to lose files with zero indication. */}
+            {autoSave && !autoSave.ok ? (
+              <span
+                className="inline-flex min-w-0 items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                title={`${autoSave.status}${autoSave.detail ? ` — ${autoSave.detail}` : ""} — latest files are not checkpointed. Use the Push Workspace button (cloud icon) to retry, or add a Hugging Face token in Settings → API Keys.`}
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                <span className="max-w-[110px] truncate">
+                  {autoSave.status === "not_configured" ? "Auto-save off — no HF token" : `Auto-save failed: ${autoSave.status}`}
+                </span>
               </span>
-            </span>
-          ) : autoSave?.ok && autoSave.status !== "skipped:disabled" ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
-              title={`Last automatic checkpoint at ${new Date(autoSave.at).toLocaleString()} (${autoSave.status}${autoSave.snapshotId ? `, snapshot ${autoSave.snapshotId}` : ""})`}
-            >
-              <CheckCircle2 className="h-3 w-3 shrink-0" />
-              Saved {new Date(autoSave.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-            </span>
-          ) : null}
-          <div className="flex items-center gap-1">
+            ) : autoSave?.ok && autoSave.status !== "skipped:disabled" ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                title={`Last automatic checkpoint at ${new Date(autoSave.at).toLocaleString()} (${autoSave.status}${autoSave.snapshotId ? `, snapshot ${autoSave.snapshotId}` : ""})`}
+              >
+                <CheckCircle2 className="h-3 w-3 shrink-0" />
+                Saved {new Date(autoSave.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              </span>
+            ) : null}
+          </div>
+          <div className="ml-auto flex items-center gap-1">
             {/* Push Workspace — manual checkpoint to Hugging Face (PRD §2) */}
             <Button
               size="sm"

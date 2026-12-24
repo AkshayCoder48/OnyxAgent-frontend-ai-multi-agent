@@ -407,7 +407,7 @@ const CANVAS_VARS = [
 ];
 
 /** The inline vars applyGlow writes (for clean removal). */
-const GLOW_VARS = ["--glow-color", "--color-primary-foreground", "--button-foreground"];
+const GLOW_VARS = ["--glow-color", "--color-primary-foreground", "--button-foreground", "--color-brand-foreground"];
 
 // ── application ─────────────────────────────────────────────────────────────
 
@@ -477,6 +477,13 @@ export function applyGlow(hex: string): void {
   root.style.setProperty("--glow-color", glow);
   root.style.setProperty("--color-primary-foreground", accentForeground(glow));
   root.style.setProperty("--button-foreground", accentForeground(glow));
+  // UI-STABILIZATION PRD §12.1/§2.1: brand buttons used a HARDCODED white
+  // foreground while user bubbles used the WCAG flip — on a red glow the
+  // same background painted white text on buttons and black text on
+  // bubbles. The brand foreground now rides the SAME contrast-aware flip
+  // (the static CSS fallback in orange-glass.css follows
+  // --color-primary-foreground for the default orange).
+  root.style.setProperty("--color-brand-foreground", accentForeground(glow));
   // Re-derive the canvas tokens (focus ring, accent bridge) against the
   // new glow when a custom canvas is live.
   const bg = readPersistedBackground();

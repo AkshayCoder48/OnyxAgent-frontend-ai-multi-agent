@@ -273,7 +273,12 @@
   --color-primary-foreground: #ffffff;
   --color-brand: var(--glow-color, #F07E12);
   --color-brand-hover: color-mix(in srgb, var(--color-brand) 85%, #000);
-  --color-brand-foreground: #ffffff;
+  /* UI-STABILIZATION PRD §12.1: brand buttons ride the SAME contrast-aware
+     foreground flip as user bubbles and primary buttons (applyGlow writes
+     the inline override for custom glows) — the old hardcoded #ffffff
+     painted white text on light/bright accents (unreadable on yellow) and
+     clashed with the flipped bubble ink on the same accent. */
+  --color-brand-foreground: var(--color-primary-foreground, #ffffff);
   --color-brand-muted: color-mix(in srgb, var(--color-brand) 55%, #000);
   --color-ring: var(--acc);
   --color-chart: var(--acc);
@@ -292,9 +297,8 @@
   --chat-code-header-bg: rgb(10 4 1 / 0.72);
   --chat-code-fg: color-mix(in srgb, var(--acc) 32%, #fff);
 
-  /* tactile primitives (globals.css) — "on" = CTA gradient, LED mint (§8.9, §1.4) */
+  /* tactile primitives (globals.css) — "on" = CTA gradient (§8.9, §1.4) */
   --switch-track-active: var(--acc);
-  --switch-indicator-active: #8FE3AE;
   --checkbox-checked: var(--acc);
   --checkbox-checked-glow: var(--acc-glow);
 }

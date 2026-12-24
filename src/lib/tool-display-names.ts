@@ -85,3 +85,36 @@ export function toolDisplayName(name: string): string {
   if (words.length === 0) return name;
   return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
+
+/**
+ * TOOL DISPLAY DESCRIPTIONS — the UI-only plain-language one-liner for a
+ * registry tool's raw `description` text (UI-stabilization PRD §11.3).
+ *
+ * Registry descriptions are written FOR THE MODEL: the umbrella specs start
+ * with a human summary but then carry LLM-facing dispatch instructions
+ * ("ONE tool, ONE `action` parameter — the action is the exact operation …"),
+ * per-action parameter enumerations, error-recovery fix strings and other
+ * developer prose that must NEVER leak onto a user-facing card. This
+ * extracts the leading human sentence (up to the first hard stop: period,
+ * "ONE tool", "Action:", or a parameter bullet) and appends an ellipsis
+ * whenever anything was hard-capped, so nothing is silently truncated.
+ */
+export function toolDisplayDescription(raw: string | null | undefined, cap = 120): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "No description";
+  // Cut at the first sentence boundary or LLM-instruction marker. A minimum
+  // length of 12 chars guards against degenerate boundaries inside
+  // abbreviations ("e.g." / "vs.").
+  const markers = [
+    text.search(/\.\s|\.$/), // first sentence end
+    text.search(/ONE tool|ONE `action`|Action:/i), // LLM dispatch prose
+    text.search(/\n/), // first line only
+  ].filter((i) => i >= 12);
+  const cut = markers.length ? Math.min(...markers) : -1;
+  if (cut > 0 && cut <= cap) {
+    return `${text.slice(0, cut).trim()}.`;
+  }
+  // No early boundary: hard-cap on a word boundary with a visible ellipsis.
+  if (text.length <= cap) return text;
+  return `${text.slice(0, cap).replace(/\s+\S*$/, "").trim()}…`;
+}

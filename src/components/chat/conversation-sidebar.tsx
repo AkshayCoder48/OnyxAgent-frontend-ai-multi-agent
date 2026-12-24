@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { memo, useEffect, useMemo, useState, useCallback, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter } from "next/navigation";
@@ -411,6 +411,20 @@ interface ConversationListProps {
   onLoadMore?: () => void;
 }
 
+// HYDRATION-SAFE media-query subscription (see usage below): the
+// module-level listener is shared across every ConversationSidebar
+// instance; React reads the live snapshot on the client and the server
+// snapshot during SSR + hydration.
+const DESKTOP_MQ = "(min-width: 768px)";
+function subscribeDesktopMq(onChange: () => void) {
+  const mq = window.matchMedia(DESKTOP_MQ);
+  mq.addEventListener("change", onChange);
+  return () => mq.removeEventListener("change", onChange);
+}
+function readDesktopMq(): boolean {
+  return window.matchMedia(DESKTOP_MQ).matches;
+}
+
 const ConversationList = memo(function ConversationList({
   conversations = [],
   hiddenConversations = [],
@@ -785,25 +799,17 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
   const locale = useAppLocale();
   // Viewport gate: never mount a hidden duplicate desktop <ConversationList />
   // while on mobile (<768px), and never mount the mobile <Sheet /> on desktop.
-  // (2026-12-21 hacker-audit) LAZY-FIRST-PAINT: before the effect runs,
-  // isDesktop is null and BOTH gates rendered (desktop list AND mobile
-  // sheet mounted together on the very first paint). The mobile gate is
-  // now strict (`=== false`) so the pre-hydration/null state mounts the
-  // desktop rail only — matching SSR — and mobile mounts the sheet right
-  // after the media query reports.
-  const [isDesktop, setIsDesktop] = useState<boolean | null>(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 768px)").matches
-      : null,
-  );
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 768px)");
-    const update = () => setIsDesktop(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, []);
+  // HYDRATION-SAFE (2026-12-24 UI-stabilization PRD): useSyncExternalStore
+  // with a SERVER SNAPSHOT — during SSR *and* the first client (hydration)
+  // render React uses getServerSnapshot (true = desktop rail) on BOTH sides,
+  // so the trees match byte-for-byte; right after hydration React
+  // synchronously re-renders with the live client value (no mismatch, no
+  // extra flash frame, no tree regeneration). The old lazy-useState
+  // initializer read window.matchMedia during the first CLIENT render —
+  // on a mobile viewport that returned false while SSR had rendered null
+  // → hydration mismatch → React threw away the server HTML and rebuilt
+  // the whole sidebar tree on every mobile load.
+  const isDesktop = useSyncExternalStore(subscribeDesktopMq, readDesktopMq, () => true);
   // Collapse state lives in the chat-sidebar store (not local state) so the
   // workspace layout (ChatPage) can auto-collapse the rail to its icon form
   // when a right-hand panel needs the horizontal space. SELECTOR-based

@@ -11,6 +11,7 @@ import {
   Search,
   Trash2,
   TriangleAlert,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -147,7 +148,17 @@ function LogEntryCard({ entry }: { entry: LogEntry }) {
   );
 }
 
-export function LogsViewer({ className }: { className?: string }) {
+export function LogsViewer({
+  className,
+  onClose,
+}: {
+  className?: string;
+  /** Closes the host surface — the docked panel on desktop / the Sheet on
+   *  mobile. UI-stabilization PRD §5.2/§6: the panel previously had NO
+   *  visible close control (only the hidden mid-edge chevron on desktop),
+   *  forcing users back through the chat ⋮ menu to dismiss it. */
+  onClose?: () => void;
+}) {
   const logs = useLogStore((s) => s.logs);
   const clear = useLogStore((s) => s.clear);
   const markSeen = useLogStore((s) => s.markSeen);
@@ -234,6 +245,18 @@ export function LogsViewer({ className }: { className?: string }) {
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
+            {onClose && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={onClose}
+                className="text-muted-foreground hover:text-foreground hover:bg-foreground/5 h-7 w-7 shrink-0 p-0"
+                aria-label="Close error logs panel"
+                title="Close"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
 

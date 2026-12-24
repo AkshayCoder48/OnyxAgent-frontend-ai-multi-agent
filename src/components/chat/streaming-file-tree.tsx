@@ -501,7 +501,9 @@ export function StreamingFileTree({
             <Stream.Field fallback={<Skeleton className="h-5 w-36" />}>
               {data?.title as string | undefined}
             </Stream.Field>
-            {!isLoading && (totalAdditions > 0 || totalDeletions > 0) && (
+            {/* UI-STABILIZATION PRD §14: single-file cards skip the
+                aggregate — it duplicated the lone row's own badge. */}
+            {!isLoading && fileCount > 1 && (totalAdditions > 0 || totalDeletions > 0) && (
               <span className="text-muted-foreground ml-auto font-mono text-[10px] tabular-nums">
                 <span className="text-emerald-600 dark:text-emerald-400">+{totalAdditions}</span>
                 {totalDeletions > 0 && <span className="text-destructive/80"> −{totalDeletions}</span>}
@@ -760,7 +762,10 @@ export function FilesFooter({
       <div className="text-muted-foreground mb-1 flex items-center gap-1.5 px-0.5 font-mono text-[9.5px] font-medium tracking-[0.12em] uppercase">
         <span>Files</span>
         <span className="text-foreground/50 tabular-nums">{fileCount}</span>
-        {(totalAdditions > 0 || totalDeletions > 0) && (
+        {/* UI-STABILIZATION PRD §14: the aggregate only renders when it
+            AGGREGATES (2+ files) — on a single-file card it repeated the
+            lone row's own +N badge verbatim, the audit's stacked "+356". */}
+        {fileCount > 1 && (totalAdditions > 0 || totalDeletions > 0) && (
           <span className="ml-auto font-mono text-[10px] tabular-nums">
             <span className="text-emerald-600 dark:text-emerald-400">+{totalAdditions}</span>
             {totalDeletions > 0 && <span className="text-destructive/70"> −{totalDeletions}</span>}

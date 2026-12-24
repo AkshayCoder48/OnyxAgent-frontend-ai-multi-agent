@@ -354,13 +354,14 @@ export function ExportDialog({
                   {LAYOUTS.map((l) => (
                     <SelectItem key={l.value} value={l.value}>
                       <span className="font-medium">{l.label}</span>
-                      <span className="text-muted-foreground ml-2 hidden text-xs sm:inline">
-                        {l.hint}
-                      </span>
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {/* The layout hint lives HERE — exactly once, always visible for
+                  the CURRENT selection (UI-stabilization PRD §9.3: the old
+                  per-SelectItem hint spans repeated this copy verbatim inside
+                  the open dropdown). */}
               <p className="text-muted-foreground text-xs">
                 {LAYOUTS.find((l) => l.value === layout)?.hint}
               </p>

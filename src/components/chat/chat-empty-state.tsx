@@ -105,8 +105,12 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
           ))}
         </div>
 
-        {/* Prompt cards — single-line descriptions on phones so the four
-            cards stay short; full two-line clamp from sm up. */}
+        {/* Prompt cards — two-line descriptions on EVERY viewport
+            (UI-stabilization PRD §13.2): the mobile cards are full-width
+            (grid-cols-1) with plenty of room, and the old
+            line-clamp-1 cut every description mid-sentence on phones —
+            the audit's "only the Search-the-web card truncates" report.
+            line-clamp's own ellipsis marks the rare overflow. */}
         <div className="stagger-in mt-3 grid w-full grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2 sm:gap-3">
           {PROMPTS.map((p) => (
             <button
@@ -117,7 +121,7 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
               <p.icon className={`mt-0.5 h-4 w-4 shrink-0 ${p.color} group-hover:scale-110 transition-transform`} />
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium">{p.title}</div>
-                <div className="mt-0.5 text-xs text-muted-foreground line-clamp-1 sm:line-clamp-2">{p.prompt}</div>
+                <div className="mt-0.5 text-xs text-muted-foreground line-clamp-2">{p.prompt}</div>
               </div>
               <ArrowUpRight className="ml-auto h-4 w-4 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
             </button>

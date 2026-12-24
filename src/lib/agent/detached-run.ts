@@ -47,7 +47,7 @@ import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
 import { clearDetachedActive, markDetachedActive } from "@/lib/agent/detached-active";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { notifyConversationsChanged } from "@/lib/chat-events";
-import { logInfo } from "@/lib/client-logger";
+import { logError, logInfo } from "@/lib/client-logger";
 import {
   normalizeLifecycleState,
   persistExecutionRecord,
@@ -2628,7 +2628,11 @@ async function landDetachedRun(
   }
 
   // STRUCTURED LANDING DIAGNOSTICS (PRD §8) — metadata only, never content.
-  logInfo("bg-run", finalStatus === "completed" ? "TASK_COMPLETED" : "TASK_FAILED", {
+  // UI-STABILIZATION PRD §12.2: failed runs log at ERROR level — the old
+  // single logInfo classified TASK_FAILED as informational, so the Error
+  // logs panel counted zero errors while failed bg-runs piled up under the
+  // Info filter with neutral (i) icons.
+  const landingContext = {
     context: {
       run_id: row.id,
       conversation_id: input.conversationId,
@@ -2642,7 +2646,12 @@ async function landDetachedRun(
       parts: parts.length,
       exec_id: row.exec_id ?? "",
     },
-  });
+  };
+  if (finalStatus === "completed") {
+    logInfo("bg-run", "TASK_COMPLETED", landingContext);
+  } else {
+    logError("bg-run", "TASK_FAILED", landingContext);
+  }
 
   // The tool calls the landing persists into the Dexie tool_calls table
   // (the FILES footer / tool history). Prefer the richest evidence across

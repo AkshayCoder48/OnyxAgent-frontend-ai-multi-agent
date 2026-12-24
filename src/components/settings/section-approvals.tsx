@@ -65,7 +65,7 @@ import {
   type ResourcePermission,
 } from "@/lib/projects/permissions";
 import { listApprovals, sweepExpired } from "@/lib/projects/approvals";
-import { toolDisplayName } from "@/lib/tool-display-names";
+import { toolDisplayName, toolDisplayDescription } from "@/lib/tool-display-names";
 import { db } from "@/lib/db";
 import { cn, timeAgo } from "@/lib/utils";
 import type { ApprovalRequest, ApprovalStatus } from "@/types";
@@ -78,11 +78,21 @@ import type { ApprovalRequest, ApprovalStatus } from "@/types";
  *  one switch: ON writes approval_required for every preset tool, OFF
  *  removes the preset entries. Individual tools can still be tuned in the
  *  PolicyEditor below or un-asked forever via [Always for this tool] on an
- *  approval card. */
+ *  approval card.
+ *
+ *  UI-STABILIZATION PRD §11.2 (2026-12-24): this preset and the global
+ *  Ask-Before-Execution mode are TWO DIFFERENT LAYERS (per-tool permission
+ *  gate vs universal argument-review middleware) — but their old labels
+ *  ("Ask before acting" / "Tools run without asking", both OFF, stacked
+ *  back-to-back) read as inverted duplicates. The card is now titled as
+ *  what it is — the SENSITIVE-TOOLS PRESET — its copy names its relationship
+ *  to the global mode explicitly, and it explains its own redundancy while
+ *  the global mode is on. */
 function ApprovalModeCard({ userId }: { userId: string }) {
   const [policy, setPolicy] = useState<Record<string, ResourcePermission>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const globalReviewActive = useAskBeforeExecMode((s) => s.active);
 
   useEffect(() => {
     let alive = true;
@@ -124,21 +134,29 @@ function ApprovalModeCard({ userId }: { userId: string }) {
 
   return (
     <SectionCard
-      title="Approval Mode"
-      description={'Pause the agent for your decision before destructive, external, expensive or unrestricted actions. Every approval card also has "Always for this tool".'}
+      title="Approval Mode — sensitive tools"
+      description="A preset for the per-tool permission policy below: gate destructive, external, expensive or unrestricted tools behind an approval prompt. Complements Ask Before Execution — that mode reviews EVERY call's arguments while it is on; this preset keeps the sensitive subset asking even with review off."
     >
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <p className="text-sm font-medium text-foreground">
-            Ask before acting
+            Ask before sensitive actions
           </p>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             {loading
               ? "Loading your policy…"
               : gatedCount > 0
-                ? `${gatedCount} of ${total} sensitive tools currently ask for approval${gatedCount < total ? " (customized below)" : ""}.`
-                : "All tools currently run without asking (your standing default)."}
+                ? `${gatedCount} of ${total} sensitive tools ask for approval${gatedCount < total ? " (customized below)" : ""}.`
+                : `No tools are gated by the preset — all ${total} sensitive tools run per their individual policies.`}
           </p>
+          {globalReviewActive && (
+            <p className="mt-1.5 flex items-center gap-1.5 text-[11px] leading-relaxed text-muted-foreground/80">
+              <ShieldQuestion className="h-3 w-3 shrink-0" aria-hidden />
+              Ask Before Execution is ON, so every tool call already shows a
+              review card — this preset's permissions apply when you turn
+              that mode off.
+            </p>
+          )}
         </div>
         <Switch
           checked={active}
@@ -331,9 +349,15 @@ function PolicyEditor({ userId }: { userId: string }) {
           </div>
         </div>
 
-        {/* Sensitive-by-default note — the argument-aware defaults. */}
-        <p className="rounded-lg border border-amber-500/30 bg-amber-500/[0.05] px-3 py-2 text-xs leading-relaxed text-amber-700 dark:text-amber-400">
-          Default policy: <strong>Composio execution</strong> (
+        {/* Sensitive-by-default note — the argument-aware defaults.
+            UI-STABILIZATION PRD §11.4: the old amber-700-on-5%-amber tint
+            left the highlighted rule text nearly illegible against the box
+            (the tint was imperceptible); the box now carries a visible amber
+            wash + border, the body copy is regular foreground (readable),
+            and amber is reserved for the semantic lead-in. */}
+        <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-foreground/85">
+          <strong className="text-amber-700 dark:text-amber-300">Default policy:</strong>{" "}
+          <strong>Composio execution</strong> (
           {SENSITIVE_TOOL_DEFAULTS.composioExecute.tools.join(", ")}),{" "}
           <strong>environment-variable writes</strong> ({" "}
           {SENSITIVE_TOOL_DEFAULTS.envVarWrites.writeActions
@@ -401,7 +425,8 @@ function PolicyEditor({ userId }: { userId: string }) {
                               </Badge>
                             </div>
                             <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
-                              {tool.description || "No description"}
+                              {toolDisplayDescription(tool.description) ||
+                                "No description"}
                             </p>
                           </div>
                           <Select
@@ -615,7 +640,7 @@ function AskBeforeExecCard() {
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">
-            {active ? "Every tool call asks for your approval" : "Tools run without asking"}
+            {active ? "Review every tool call before it runs" : "Tools run immediately"}
           </p>
           <p className="text-xs text-muted-foreground">
             {active

@@ -106,7 +106,13 @@ function runSummary(
   const calls = realCalls(items);
   const n = calls.length;
   const gen = message.generation;
-  const durationMs = runDurationMs(items);
+  // UI-STABILIZATION PRD §12.3: ONE duration source for every surface on a
+  // message — generation.durationMs when the turn stamped it (the SAME
+  // value the message footer chip shows), else the first→last span over
+  // the thinking/tool stamps. The old header used ONLY the span while the
+  // footer preferred durationMs, so the pair read "Worked 2m 32s" vs
+  // "2m 35s" on the same turn.
+  const durationMs = gen?.durationMs ?? runDurationMs(items);
   const durationLabel =
     durationMs !== null ? formatWorkDuration(durationMs) : null;
 

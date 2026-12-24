@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Play, RotateCcw } from "lucide-react";
+import { Check, Play, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   STREAMING_ANIMATIONS,
@@ -70,6 +70,33 @@ function PreviewWords({ words }: { words: string[] }) {
   );
 }
 
+/** Motion-character groups for display (UI-stabilization PRD §11.7): the
+ *  old flat 25-chip row dumped every preset into dense rows with no
+ *  structure. Grouping is presentational ONLY — ids, order of definition
+ *  and the engine are untouched. */
+const ANIM_GROUPS: readonly { label: string; ids: readonly string[] }[] = [
+  {
+    label: "Gentle fades",
+    ids: ["a1", "a2", "a7", "a3", "a20", "a9"],
+  },
+  {
+    label: "Slide & drift",
+    ids: ["a5", "a6", "a10", "a16", "a22", "a15"],
+  },
+  {
+    label: "Typewriter & scan",
+    ids: ["a4", "a23"],
+  },
+  {
+    label: "Pop & scale",
+    ids: ["a13", "a18", "a21", "a11"],
+  },
+  {
+    label: "Wave & glow",
+    ids: ["a8", "a12", "a19", "a17", "a14", "a24"],
+  },
+];
+
 export function StreamingAnimPicker() {
   // undefined = not read yet (SSR-safe placeholder); null = the default.
   const [selected, setSelected] = React.useState<string | null | undefined>(undefined);
@@ -127,38 +154,62 @@ export function StreamingAnimPicker() {
         </button>
       </div>
 
-      {/* OPTIONS — Default + the lab's 24 reveals. */}
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Streaming animation options">
-        <button
-          type="button"
-          aria-pressed={selected === null}
-          onClick={() => choose(null)}
-          className={cn(
-            "rounded-full border px-2.5 py-1 text-xs transition-colors",
-            selected === null
-              ? "border-primary/60 bg-primary/15 text-foreground font-medium"
-              : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-          )}
-        >
-          Default
-        </button>
-        {STREAMING_ANIMATIONS.map((anim, i) => (
+      {/* OPTIONS — Default + the lab's 24 reveals, grouped by motion
+          character (PRD §11.7): labelled groups, roomier chips, an explicit
+          Check on the selected preset. */}
+      <div className="space-y-3" role="group" aria-label="Streaming animation options">
+        <div className="flex flex-wrap gap-2">
           <button
-            key={anim.id}
             type="button"
-            aria-pressed={selected === anim.id}
-            title={`${String(i + 1).padStart(2, "0")} · ${anim.label}`}
-            onClick={() => choose(anim.id)}
+            aria-pressed={selected === null}
+            onClick={() => choose(null)}
             className={cn(
-              "rounded-full border px-2.5 py-1 text-xs transition-colors",
-              selected === anim.id
+              "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors",
+              selected === null
                 ? "border-primary/60 bg-primary/15 text-foreground font-medium"
                 : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
             )}
           >
-            {anim.label}
+            {selected === null && <Check className="size-3" aria-hidden />}
+            Default
           </button>
-        ))}
+        </div>
+        {ANIM_GROUPS.map((group) => {
+          const anims = group.ids
+            .map((id) => STREAMING_ANIMATIONS.find((a) => a.id === id))
+            .filter((a): a is (typeof STREAMING_ANIMATIONS)[number] => !!a);
+          if (anims.length === 0) return null;
+          return (
+            <div key={group.label}>
+              <p className="text-muted-foreground/70 mb-1.5 font-mono text-[10px] font-medium tracking-[0.14em] uppercase">
+                {group.label}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {anims.map((anim) => {
+                  const isSelected = selected === anim.id;
+                  return (
+                    <button
+                      key={anim.id}
+                      type="button"
+                      aria-pressed={isSelected}
+                      title={anim.label}
+                      onClick={() => choose(anim.id)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors",
+                        isSelected
+                          ? "border-primary/60 bg-primary/15 text-foreground font-medium"
+                          : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      )}
+                    >
+                      {isSelected && <Check className="size-3" aria-hidden />}
+                      {anim.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
       </div>
     </section>
   );

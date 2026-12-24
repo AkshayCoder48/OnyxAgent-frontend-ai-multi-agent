@@ -828,7 +828,9 @@ export function ChatWorkspace() {
         maxWidth={720}
         sheetClassName="w-[92vw] sm:max-w-md"
       >
-        <LogsViewer />
+        {/* onClose: visible header X on every viewport (PRD §5.2/§6 — the
+            panel previously had no visible close control). */}
+        <LogsViewer onClose={closeSidePanel} />
       </DockedPanel>
 
       {/* OnyxCode DOCKED PANELS (audit fix): the Database / Preview panels

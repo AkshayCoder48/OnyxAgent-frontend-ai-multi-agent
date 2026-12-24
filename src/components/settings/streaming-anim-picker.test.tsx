@@ -89,9 +89,10 @@ describe("StreamingAnimPicker (motion lab options)", () => {
     act(() => {
       vi.advanceTimersByTime(0);
     });
-    // The Floating Rise chip reads as pressed (queried by its numbered
-    // title — the "Selected:" line also spells the label).
-    const chip = container.querySelector('[title="05 · Floating Rise"]') as HTMLElement;
+    // The Floating Rise chip reads as pressed (queried by its label title —
+    // the "Selected:" line also spells the label; the numbered title prefix
+    // went away with the grouped options layout, UI-stabilization PRD §11.7).
+    const chip = container.querySelector('[title="Floating Rise"]') as HTMLElement;
     expect(chip).not.toBeNull();
     expect(chip.getAttribute("aria-pressed")).toBe("true");
     // The preview pane carries the animation attribute.
