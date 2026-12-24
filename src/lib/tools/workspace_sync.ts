@@ -24,7 +24,7 @@
 
 import { registerTool } from "./registry";
 import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
-import { bumpWorkspaceVersion } from "./workspace-snapshot";
+import { bumpWorkspaceVersion, getWorkspaceFsVersion } from "./workspace-snapshot";
 import {
   pushWorkspaceSnapshot,
   retrieveWorkspaceSnapshot,
@@ -102,6 +102,22 @@ const EMPTY_RETRIEVE: HfRetrieveResult = {
 // with ONE verified push; auto-persist remains the safety net)
 // ---------------------------------------------------------------------------
 
+// RAPID-REPEAT GUARD (2026-12-24 loop report — "why is it regenerating
+// repeatedly, triggered by push_workspace"): the model re-issued
+// push_workspace ~6× in one turn, each with a slightly rewritten change
+// report, so the runtime's identical-call retry budget (name+args hash)
+// never recognized the repetition and every re-push re-failed, each failure
+// spawning another regenerated final summary. The tool itself now remembers
+// the last DETERMINISTIC failure per conversation; a repeat within the
+// window returns the recorded outcome with a DO-NOT-RETRY note instead of
+// re-dispatching. "partial" never enters the record (its own result says
+// re-running resumes cheaply), and any success clears it.
+const PUSH_REPEAT_WINDOW_MS = 90_000;
+const pushRepeatFailures = new Map<
+  string,
+  { at: number; result: HfPushResult; fsVersion: number }
+>();
+
 registerTool(
   "push_workspace",
   `Create a verified, immutable snapshot of the COMPLETE current workspace and make it the active checkpoint in the user's Hugging Face repo (private dataset).
@@ -116,12 +132,12 @@ How it works: files are hashed, changed blobs are uploaded and VERIFIED (a snaps
 
 Results (structured, trustworthy):
 - status "success" — snapshot_id, generation, blobs_uploaded/reused/verified, snapshot_activated: true.
-- status "already_up_to_date" — the cloud already matches the workspace.
+- status "already_up_to_date" — the cloud already matches the workspace (also returned when the workspace AND the cloud are both empty: nothing to save, nothing at risk — the save obligation is SATISFIED).
 - status "partial" — NOTHING was committed; safe to re-run (blobs are reused).
-- status "empty_blocked" — the sandbox has no syncable files; retrieve first (force=true needs the user's explicit confirmation).
-- status "not_configured" — no HF token saved. Tell the user plainly: their files are NOT being saved until they add a write-enabled Hugging Face token in Settings → API Keys.
+- status "empty_blocked" — PROTECTION refusal: the sandbox is empty while the cloud still holds the previous snapshot (nothing was lost, nothing was deleted — the cloud snapshot survives). This TERMINAL outcome DISCHARGES the turn's save obligation: report it ONCE and STOP. Never re-push after empty_blocked, and never call retrieve_workspace unless the user asks for the cloud files back. force=true (replacing the cloud state) needs the user's explicit confirmation.
+- status "not_configured" — no HF token saved. Tell the user plainly: their files are NOT being saved until they add a write-enabled Hugging Face token in Settings → API Keys. Report ONCE — do not re-push in a loop waiting for it to change.
 
-Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date — if it returned not_configured or an error, SAY SO; files that were never checkpointed WILL be lost when the sandbox resets.
+Wait for the structured result and report its ACTUAL numbers. Never claim the workspace was saved unless this tool returned success/already_up_to_date — if it returned not_configured or an error, SAY SO once (e.g. "your files cannot be saved until a Hugging Face token is added in Settings → API Keys → Hugging Face") — an honest failed save beats a fabricated success, because files that were never checkpointed WILL be lost when the sandbox resets. NEVER re-issue push_workspace in the same turn after a terminal outcome (success, already_up_to_date, empty_blocked) or after the same error twice — report honestly instead; the rapid-repeat guard short-circuits identical failing pushes anyway.
 
 FAILURE DIAGNOSIS RULES (hard honesty): on a failed push the errors carry the Hub's STRUCTURED response (HTTP status, errorType, rejected path, raw body). Relay those fields verbatim. NEVER invent or extrapolate a cause the Hub did not state — no "this blob is unsupported", no "platform-side constraint", no "XET limitation", and NEVER claim "the previous snapshot stays active" unless the result says so explicitly. If the structured fields do not identify a cause, report that the cause is undetermined and include the raw detail. Binary and deduplicated blobs are fully supported — a failure means something specific the result will name.`,
   {
@@ -210,6 +226,40 @@ FAILURE DIAGNOSIS RULES (hard honesty): on a failed push the errors carry the Hu
       sessionId: ctx.conversationId,
     });
     let result: HfPushResult;
+    // RAPID-REPEAT GUARD: the same deterministic failure already returned
+    // within the window AND the workspace is byte-for-byte as it was (the
+    // fsVersion counter did not move) → return it immediately (annotated)
+    // instead of re-dispatching an identical doomed push. A CHANGED
+    // workspace (files created/deleted since) or an explicit force=true
+    // always gets a real dispatch — the guard only stops re-pushes that
+    // provably cannot change the outcome.
+    const convKey = ctx.conversationId ?? "anon";
+    const last = pushRepeatFailures.get(convKey);
+    if (
+      last &&
+      args.force !== true &&
+      Date.now() - last.at < PUSH_REPEAT_WINDOW_MS &&
+      last.fsVersion === getWorkspaceFsVersion()
+    ) {
+      const secs = Math.round((Date.now() - last.at) / 1000);
+      const [firstErr, ...restErrs] = last.result.errors;
+      return {
+        ...last.result,
+        durationMs: 0,
+        errors: [
+          ...(firstErr
+            ? [{
+                ...firstErr,
+                message:
+                  `${firstErr.message} [RAPID-REPEAT GUARD: this exact outcome was already returned ${secs}s ago in this conversation — ` +
+                  `the push was NOT re-dispatched. Re-pushing an unchanged workspace cannot change the result: report the outcome honestly ` +
+                  `and move on, do NOT call push_workspace again this turn.]`,
+              }]
+            : []),
+          ...restErrs,
+        ],
+      } satisfies HfPushResult;
+    }
     try {
       // SHARED PUSH GATE (2026-12-21 bug-hunt): serialized against the
       // lifecycle auto-persist — the two pushes read the same
@@ -235,16 +285,34 @@ FAILURE DIAGNOSIS RULES (hard honesty): on a failed push the errors carry the Hu
     } catch (e) {
       result = { ...EMPTY_PUSH, errors: [{ code: "KV_WRITE_FAILED", message: e instanceof Error ? e.message : "push failed" }] };
     }
+    // Record / clear the rapid-repeat ledger entry for this conversation.
+    if (result.ok) {
+      pushRepeatFailures.delete(convKey);
+    } else if (result.status !== "partial") {
+      pushRepeatFailures.set(convKey, {
+        at: Date.now(),
+        result,
+        fsVersion: getWorkspaceFsVersion(),
+      });
+    }
     // Stamp the clean markers so the next auto-persist skips a duplicate,
     // and record the ai_tool outcome (the model + Files panel read it).
-    const pushOk = result.ok && (result.status === "success" || result.status === "already_up_to_date");
+    // SAFETY-SHAPED OUTCOMES (2026-12-24 loop fix): empty_blocked is a
+    // protection refusal, not a save failure — the cloud snapshot survives
+    // and the empty sandbox has nothing to lose — so it must not read as
+    // "save failed" on the status board (that fed the auto-save nag).
+    const pushSaved =
+      result.ok && (result.status === "success" || result.status === "already_up_to_date");
+    const safeOutcome = pushSaved || result.status === "empty_blocked";
     setPersistStatus({
-      at: Date.now(), lane: "ai_tool", ok: pushOk, status: result.status,
+      at: Date.now(), lane: "ai_tool", ok: safeOutcome, status: result.status,
       detail: result.errors?.[0]?.message, filesChanged: result.filesChanged,
       snapshotId: result.snapshotId,
     });
-    if (pushOk) {
+    if (safeOutcome) {
       markPersistedClean();
+    }
+    if (pushSaved) {
       await stampHfLastPushed(creds.userId).catch(() => undefined);
     }
     return result;

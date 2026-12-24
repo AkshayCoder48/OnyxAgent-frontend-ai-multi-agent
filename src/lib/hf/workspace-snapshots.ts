@@ -1312,13 +1312,35 @@ export async function pushWorkspaceSnapshot(opts: PushSnapshotOptions): Promise<
   const parentManifest = parent?.manifest ?? null;
   metrics.cloudReadMs = Date.now() - tCloud;
 
-  // ── 3. Empty-push guard (PRD safety: never wipe a surviving snapshot).
-  if (files.length === 0 && pointer && pointer.totalFiles > 0 && !opts.force) {
-    return fail(
-      "empty_blocked",
-      "EMPTY_PUSH_BLOCKED",
-      `Refused to push: the sandbox has no syncable files, but the cloud still holds ${pointer.totalFiles} file(s) (snapshot from ${pointer.updatedAt}). Run retrieve_workspace first — use force=true ONLY with the user's explicit confirmation.`,
-    );
+  // ── 3. Empty-workspace handling (PRD safety + 2026-12-24 loop fix).
+  //      The old guard ONLY covered "empty sandbox + surviving cloud
+  //      snapshot" (empty_blocked). An empty sandbox over an EMPTY cloud
+  //      fell through to a 0-file commit that died with a generic error —
+  //      the model (bound by the mandatory-save rule) then re-pushed with a
+  //      rewritten change report over and over, regenerating its final
+  //      summary ~7× in one turn. Two clean outcomes close that loop.
+  if (files.length === 0 && emptyDirs.length === 0) {
+    if (pointer && pointer.totalFiles > 0 && !opts.force) {
+      // Never wipe a surviving snapshot — but say so TERMINALLY so the
+      // model reports once and stops instead of retrying a refused push.
+      return fail(
+        "empty_blocked",
+        "EMPTY_PUSH_BLOCKED",
+        `Refused to push: the sandbox has no syncable files, but the cloud still holds ${pointer.totalFiles} file(s) (snapshot from ${pointer.updatedAt}) — pushing now would DELETE them. This is a PROTECTION refusal, not a save failure: nothing was lost, and this turn's save obligation is DISCHARGED. Do NOT retry the same push; report once that the sandbox is empty and the cloud still holds the previous snapshot. Use force=true ONLY with the user's explicit confirmation.`,
+      );
+    }
+    // Nothing local AND nothing in the cloud — there is genuinely nothing
+    // to save. A success-shaped no-op closes the agent's mandatory-save
+    // loop instead of feeding it a commit that can never succeed.
+    base.ok = true;
+    base.status = "already_up_to_date";
+    base.snapshotId = pointer?.snapshotId;
+    base.generation = pointer?.generation;
+    base.manifestCommitted = true;
+    base.snapshotActivated = true;
+    base.durationMs = metrics.totalMs = Date.now() - t0;
+    stage("done", "Nothing to save — the workspace and the cloud are both empty");
+    return base;
   }
 
   // ── 4. Hashes — from the sandbox walk (free), else the fallback read.

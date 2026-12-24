@@ -225,7 +225,14 @@ async function doFinalize(opts: FinalizeCheckpointOptions): Promise<HfPushResult
 
     // 5. Stamp the clean marker + the "last pushed" display field, and
     //    record the outcome (the model + Files panel read it next turn).
-    const finalOk = result.ok && (result.status === "success" || result.status === "already_up_to_date");
+    //    SAFETY-SHAPED outcomes (2026-12-24 loop fix): empty_blocked is a
+    //    PROTECTION refusal — the cloud snapshot survives and the empty
+    //    sandbox has nothing to lose — so it must NOT read as a failure on
+    //    the auto lane. A "failed" record nagged the model's system prompt
+    //    ("AUTO-SAVE FAILED — ACTION NEEDED") into re-pushing every turn.
+    const finalOk =
+      (result.ok && (result.status === "success" || result.status === "already_up_to_date")) ||
+      result.status === "empty_blocked";
     setPersistStatus({
       at: Date.now(),
       lane: "auto",

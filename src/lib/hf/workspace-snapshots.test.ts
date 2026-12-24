@@ -504,6 +504,22 @@ describe("pushWorkspaceSnapshot (v3 unified storage)", () => {
     const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "auto" });
     expect(res.status).toBe("empty_blocked");
     expect(res.snapshotActivated).toBe(false);
+    // TERMINAL language (2026-12-24 loop fix): the refusal must tell the
+    // model the obligation is discharged so it stops re-pushing.
+    expect(res.errors[0]?.message).toMatch(/DISCHARGED/i);
+    expect(res.errors[0]?.message).toMatch(/Do NOT retry/i);
+  });
+
+  it("empty workspace over an EMPTY cloud → clean no-op (closes the re-push loop)", async () => {
+    const hf = new FakeHfHub();
+    const e2b = makeE2B({});
+    const res = await pushWorkspaceSnapshot({ e2b: e2b as unknown as WorkspaceFsClient, hf: asHf(hf), source: "ai_tool" });
+    // 2026-12-24 loop fix: this used to fall through to a 0-file commit that
+    // died with a generic error — the model then re-pushed over and over.
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("already_up_to_date");
+    expect(res.snapshotActivated).toBe(true);
+    expect(res.errors).toHaveLength(0);
   });
 
   it("mass deletion without force → blocked as a probable torn read", async () => {
