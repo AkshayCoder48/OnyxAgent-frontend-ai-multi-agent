@@ -258,13 +258,16 @@ const ConversationItem = memo(function ConversationItem({
   return (
     <div
       className={cn(
-        // Date-grouped history rows — the ACTIVE row is a soft-terracotta
-        // pill (#F0E3D5 fill, #EAD6C4 hairline) with a terracotta icon.
-        // New rows materialize softly (PRD §20 motion system).
+        // Date-grouped history rows — GLASS (universal glass PRD 2026-12-24
+        // §6.3): idle rows are quiet and go glass on hover; the ACTIVE row
+        // is a frosted glass pill with an accent-tinted rim (glass-row /
+        // glass-row-selected in orange-glass.css §17.1 — every colour and
+        // canvas re-derives automatically). New rows materialize softly
+        // (PRD §20 motion system).
         "mb-fade-in-soft group relative flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-sm transition-all",
         isActive
-          ? "bg-accent text-accent-foreground border border-primary/50 dark:border-primary/40"
-          : "text-foreground/70 hover:bg-foreground/5 hover:text-foreground border border-transparent",
+          ? "glass-row-selected text-accent-foreground"
+          : "glass-row text-foreground/70 hover:text-foreground",
       )}
       onClick={() => onSelect(conversation.id)}
     >
@@ -357,7 +360,7 @@ const ConversationItem = memo(function ConversationItem({
                         ? { top: menuPos.top, left: menuPos.left }
                         : { top: "50%", left: "50%", transform: "translate(-50%, -50%)" }
                     }
-                    className="bg-popover text-popover-foreground fixed z-[71] w-44 origin-top-right overflow-hidden rounded-xl border border-border shadow-xl shadow-foreground/10"
+                    className="glass-float-panel text-popover-foreground fixed z-[71] w-44 origin-top-right overflow-hidden rounded-xl shadow-xl shadow-foreground/10"
                   >
                     {menuItems.map((item) => (
                       <button
@@ -639,7 +642,9 @@ const ConversationList = memo(function ConversationList({
             2026-12-17, updated 2026-12-22) — no eye button here, no row-menu
             option: hiding is the picker on the /hiddens page, viewing is the
             route. */}
-        <div className="bg-background border-border/60 flex rounded-lg border p-0.5">
+        {/* GLASS (PRD 2026-12-24 §6.3): the segmented control well is a
+            recessed glass well; the active tab inside is a glass pill. */}
+        <div className="flex rounded-lg border border-[var(--glass-border)] bg-[var(--glass-well-fill)] p-0.5">
           <ViewTab
             label="Active"
             count={activeCount}
@@ -1154,7 +1159,11 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
           list + framer-motion rows on every tap. */}
       {isDesktop === false && (
       <Sheet open={isOpen} onOpenChange={close} keepMountedOnceOpen>
-        <SheetContent side="left" className="w-80 p-0 flex flex-col bg-secondary">
+        <SheetContent side="left" className="w-80 p-0 flex flex-col">
+          {/* no bg override — SheetContent's own bg-background/85 +
+              .sheet-glass blur (press-glass.css) IS the drawer glass; the
+              old bg-secondary here de-translucified it (universal glass
+              PRD 2026-12-24 §6.3). */}
           <SheetHeader className="h-12 shrink-0 px-4">
             <SheetTitle className="font-display tracking-tight">{t("conversations")}</SheetTitle>
             <SheetClose onClick={close} />
@@ -1212,9 +1221,10 @@ function ViewTab({
       className={cn(
         // TAB SCENARIO (PRD 2026-12-22): the switch rides the central
         // --dur-tab token via the .anim-tab utility (motion.css).
+        // GLASS (PRD 2026-12-24 §6.3): active = glass-tab frosted pill.
         "anim-tab flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium",
         active
-          ? "bg-background text-foreground shadow-sm"
+          ? "glass-tab text-foreground"
           : "text-muted-foreground hover:text-foreground",
       )}
     >

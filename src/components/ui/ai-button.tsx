@@ -5,11 +5,16 @@
  * MIT License, Copyright (c) Spacious74 (VishalS)
  *
  * "Ai Button" — adapted into OnyxAgent's React architecture (PRD 2026-12-23
- * §6). Original gradient, SVG sparkle icon, conic-gradient hover glow, and
- * active press interaction preserved; classes scoped via CSS Module; adds
- * keyboard accessibility, disabled and loading states; adapts its colours
- * to light/dark app backgrounds automatically. Used as the main prompt
- * send button and the project-creation primary action.
+ * §6, redone 2026-12-24 per the universal glass PRD). Original gradient,
+ * SVG sparkle icon, conic-gradient hover glow, and active press interaction
+ * preserved; classes scoped via CSS Module; adds keyboard accessibility,
+ * disabled and loading states; adapts its colours to light/dark app
+ * backgrounds automatically. Used as the main prompt send button and the
+ * project-creation primary action.
+ *
+ * SIZING: the material is EM-scaled (see ai-button.module.css) — the design
+ * renders identically at every size. Do NOT override font-size from
+ * consumers; pick `size` instead so the inset shadows stay proportional.
  */
 
 import * as React from "react";
@@ -23,24 +28,22 @@ export interface AiButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElem
   /** Busy state: keeps size, shows a spinner in place of the glyph and a
    *  soft pulsing halo; clicks are suppressed. */
   loading?: boolean;
-  /** Context-appropriate glyph override (PRD §6: "Use appropriate labels
-   *  and icons for each context") — defaults to the original Uiverse
-   *  sparkle. */
+  /** Context-appropriate glyph override — defaults to the original
+   *  Uiverse sparkle (the design's own glyph and the shared identity of
+   *  the send / create actions). */
   icon?: React.ReactNode;
-  /** Compact variant for icon-sized placements (e.g. the send button):
-   *  tighter padding, square-ish radius, smaller glyph. */
+  /** Full reference size (48px, 1rem) — the default. */
+  size?: "md" | "compact" | "xs";
+  /** @deprecated use `size="compact"` — kept for the prior API. */
   compact?: boolean;
 }
 
 /** The original Uiverse sparkle glyph (24×24, currentColor). */
-function AiSparkGlyph({ className }: { className?: string }) {
+function AiSparkGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      height="24"
-      width="24"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
       aria-hidden="true"
       focusable="false"
     >
@@ -57,10 +60,21 @@ function AiSparkGlyph({ className }: { className?: string }) {
 
 export const AiButton = React.forwardRef<HTMLButtonElement, AiButtonProps>(
   function AiButton(
-    { children, loading = false, icon, compact = false, disabled, className, type = "button", ...rest },
+    {
+      children,
+      loading = false,
+      icon,
+      compact = false,
+      size,
+      disabled,
+      className,
+      type = "button",
+      ...rest
+    },
     ref,
   ) {
     const isDisabled = disabled || loading;
+    const scale: "md" | "compact" | "xs" = size ?? (compact ? "compact" : "md");
     return (
       <button
         ref={ref}
@@ -69,21 +83,20 @@ export const AiButton = React.forwardRef<HTMLButtonElement, AiButtonProps>(
         aria-busy={loading || undefined}
         className={cn(
           styles.outer,
-          compact && "h-9! w-9! p-0! rounded-xl! text-base!",
+          scale === "compact" && styles.compact,
+          scale === "xs" && styles.xs,
           loading && styles.loading,
           className,
         )}
         {...rest}
       >
         {loading ? (
-          <Loader2 className="size-5 animate-spin" aria-hidden="true" />
+          <Loader2 className="shrink-0 animate-spin" style={{ width: "1.5em", height: "1.5em" }} aria-hidden="true" />
         ) : (
-          (icon ?? <AiSparkGlyph className={cn("shrink-0", compact ? "size-5" : "size-6")} />)
+          (icon ?? <AiSparkGlyph />)
         )}
         {children ? (
-          <span className={cn("select-none font-semibold", compact ? "hidden" : "inline")}>
-            {children}
-          </span>
+          <span className={cn("select-none font-semibold")}>{children}</span>
         ) : null}
       </button>
     );

@@ -125,7 +125,7 @@ function Citation({
         aria-hidden={!open}
         className={cn(
           "absolute bottom-[calc(100%+0.4rem)] left-0 z-30 w-64 origin-bottom-left rounded-xl p-3",
-          "border border-border bg-secondary shadow-lg transition-all duration-150",
+          "glass-float-panel shadow-lg transition-all duration-150",
           open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0",
         )}
         role={open ? "tooltip" : undefined}

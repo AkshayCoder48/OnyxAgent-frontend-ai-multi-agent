@@ -562,7 +562,7 @@ export function DatabasePanel() {
   };
 
   return (
-    <div className="animate-in fade-in duration-150 flex h-full min-h-0 flex-col">
+    <div className="glass-dock-panel animate-in fade-in duration-150 flex h-full min-h-0 flex-col">
       {/* Header — DATABASE + OnyxBase reachability + scope + refresh */}
       <div className="fluid-bar border-border flex shrink-0 items-center gap-2 border-b px-2.5 py-2">
         <Database className="text-primary h-3.5 w-3.5 shrink-0" aria-hidden />

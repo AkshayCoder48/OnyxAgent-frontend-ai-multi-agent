@@ -969,16 +969,17 @@ export function CreateProjectDialog({
           >
             Cancel
           </Button>
-          {/* AI BUTTON (Uiverse · Spacious74, PRD 2026-12-23 §6) — the
+          {/* AI BUTTON (Uiverse · Spacious74, redone 2026-12-24) — the
               primary creation action: original gradient + conic glow + press
-              interaction; the sparkle glyph is the element's own. Loading
-              swaps to the spinner + shimmering halo. */}
+              interaction at the compact scale; the sparkle glyph is the
+              element's own. Loading swaps to the spinner + shimmering halo. */}
           <AiButton
             type="button"
+            size="compact"
             onClick={() => void handleSubmit()}
             disabled={!canSubmit}
             loading={busy}
-            className="h-9! min-w-32! rounded-lg! text-sm!"
+            className="min-w-32! rounded-lg!"
           >
             {busy ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save changes" : "Create project"}
           </AiButton>

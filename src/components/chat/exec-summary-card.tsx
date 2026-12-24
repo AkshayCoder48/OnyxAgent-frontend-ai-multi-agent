@@ -184,7 +184,7 @@ function ExecutionMetadataPanel({
   ];
 
   return (
-    <div className="border-border bg-muted/20 border-b px-4 py-2.5 text-[11px]">
+    <div className="border-border glass-well border-b px-4 py-2.5 text-[11px]">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <span className="text-muted-foreground text-[10px] font-semibold tracking-wide uppercase">
           Execution metadata
@@ -223,7 +223,7 @@ function ExecutionMetadataPanel({
         </div>
       ) : null}
       {showMetaJson && meta ? (
-        <pre className="bg-muted/50 mt-2 max-h-36 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
+        <pre className="glass-well mt-2 max-h-36 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
           <JsonHighlighted code={JSON.stringify(maskDeep(meta), null, 2)} />
         </pre>
       ) : null}
@@ -254,7 +254,7 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
             <button
               type="button"
               onClick={() => setExpanded(open ? null : id)}
-              className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-muted/40"
+              className="glass-chip-hover flex w-full items-center gap-2 px-3 py-2 text-left"
             >
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${ok ? "bg-emerald-500" : op.status === "in_flight" ? "bg-amber-400" : "bg-red-500"}`}
@@ -282,7 +282,7 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                   <p className="text-muted-foreground mb-1 text-[10px] font-medium tracking-wide uppercase">
                     Request
                   </p>
-                  <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
+                  <pre className="glass-well max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
                     <JsonHighlighted
                       code={JSON.stringify(
                         maskDeep(
@@ -312,7 +312,7 @@ function OperationsList({ operations }: { operations: ExecOperation[] }) {
                   <p className="text-muted-foreground mb-1 text-[10px] font-medium tracking-wide uppercase">
                     Response
                   </p>
-                  <pre className="bg-muted/50 max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
+                  <pre className="glass-well max-h-40 overflow-auto rounded-md p-2 text-[11px] leading-relaxed">
                     <JsonHighlighted
                       code={JSON.stringify(
                         maskDeep(
@@ -421,7 +421,7 @@ export function ExecSummaryCard({ message }: { message: ChatMessage }) {
 
   return (
     <div className="mt-2">
-      <div className="border-border/60 bg-card/60 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border px-3 py-2 text-[11px]">
+      <div className="border-border/60 glass-panel-frost flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border px-3 py-2 text-[11px]">
         <span className="text-muted-foreground inline-flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" aria-hidden />
           Ran in your E2B sandbox — {summary.state}

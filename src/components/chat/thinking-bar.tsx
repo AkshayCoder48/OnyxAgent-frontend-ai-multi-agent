@@ -124,7 +124,7 @@ export const ThinkingBar = React.memo(function ThinkingBar({
         aria-expanded={open}
         aria-label={`Toggle ${liveLabel.toLowerCase()}`}
         onClick={() => setOpen(!open)}
-        className="group/think mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-start text-sm font-medium text-foreground/75 transition-colors hover:bg-accent/40 outline-none"
+        className="group/think mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-start text-sm font-medium text-foreground/75 transition-colors glass-chip-hover outline-none"
       >
         {/* Leading glyph — same geometry as the ToolTimeline's step icons
             (size-3.5), so the rows read as ONE system. */}

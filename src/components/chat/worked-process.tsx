@@ -191,7 +191,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
             toggle();
           }
         }}
-        className="flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        className="flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
         {live ? (
           // LIVE GLYPH (user directive 2026-12-20): the glowing pulse circle

@@ -50,18 +50,19 @@ describe("AiButton component (Uiverse Spacious74 port)", () => {
     expect(label?.className).not.toMatch(/\bhidden\b/);
   });
 
-  it("compact mode hides the label (icon-sized placements, e.g. the send pill)", () => {
+  it("compact mode keeps the label in the flow (call sites drive visibility, e.g. the send pill's animated Send)", () => {
     render(
-      <AiButton compact icon={<span data-testid="glyph">↑</span>}>
+      <AiButton size="compact" icon={<span data-testid="glyph">↑</span>}>
         Send
       </AiButton>,
     );
     const label = screen
       .getByRole("button")
       .querySelector("span:not([data-testid])");
-    // the label stays in the DOM but is visually hidden in compact mode
-    // (the send call site carries its own aria-label)
-    expect(label?.className).toMatch(/\bhidden\b/);
+    // the label stays mounted and visible — the composer send button
+    // expands/collapses it via its own animated span
+    expect(label).toBeInTheDocument();
+    expect(label?.className).not.toMatch(/\bhidden\b/);
   });
 
   it("defaults to type=button and forwards type=submit (composer Send)", () => {

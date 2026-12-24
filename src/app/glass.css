@@ -56,6 +56,48 @@
   --glass-border-strong: rgb(255 255 255 / 0.3);
   --glass-edge-highlight: rgb(255 255 255 / 0.22);
 
+  /* ── UNIVERSAL RIM-LIGHT SYSTEM (PRD 2026-12-24 §4) ──────────────
+     Four auto-derived lighting layers that give every glass surface a
+     realistic thickness: a thin upper-edge highlight, a softer internal
+     upper reflection, a faint ambient sheen, and a delicate lower-edge
+     depth shadow. appearance.ts re-derives the opacities from the canvas
+     luminance for custom backgrounds (light canvases get a brighter,
+     stronger rim; dark ones a quiet one) — the upper highlight stays
+     ~2.5x more visible than the reflection. */
+  --glass-rim-light: rgb(255 255 255 / 0.24);
+  --glass-rim-light-hover: rgb(255 255 255 / 0.32);
+  --glass-rim-reflection: rgb(255 255 255 / 0.09);
+  --glass-ambient-reflection: rgb(255 255 255 / 0.035);
+  --glass-lower-edge: rgb(10 4 1 / 0.3);
+
+  /* ── composed depth sandwiches (rim + reflection + ambient + lower
+     edge + elevation ladder) — the ONE shadow recipe every glass surface
+     shares. Elevation 1 = resting cards/controls, 2 = floating overlays,
+     3 = modals. */
+  --glass-depth-1:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 0 14px var(--glass-ambient-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    var(--glass-shadow-1);
+  --glass-depth-2:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 0 18px var(--glass-ambient-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    var(--glass-shadow-2);
+  --glass-depth-3:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 3px 10px var(--glass-rim-reflection),
+    inset 0 0 22px var(--glass-ambient-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    var(--glass-shadow-3);
+
+  /* ── semantic interaction aliases (PRD §7) ──────────────────────── */
+  --glass-hover: var(--glass-frost-fill-hover);
+  --glass-active: var(--glass-frost-fill);
+  --glass-radius: 12px;
+
   /* ── elevation ladder (spec §7) ──────────────────────────────────────── */
   --glass-shadow-1: 0 1px 2px rgb(10 4 1 / 0.11), 0 4px 14px rgb(10 4 1 / 0.2);
   --glass-shadow-2: 0 2px 6px rgb(10 4 1 / 0.15), 0 10px 28px rgb(10 4 1 / 0.3);
@@ -79,6 +121,9 @@
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--glass-blur-soft);
   backdrop-filter: var(--glass-blur-soft);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 -1px 0 var(--glass-lower-edge);
 }
 .glass-soft:hover { background: var(--glass-soft-fill-hover); }
 
@@ -87,7 +132,7 @@
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--glass-blur-frost);
   backdrop-filter: var(--glass-blur-frost);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow: var(--glass-depth-1);
 }
 .glass-frost:hover { background: var(--glass-frost-fill-hover); }
 
@@ -96,7 +141,7 @@
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--glass-blur-dock);
   backdrop-filter: var(--glass-blur-dock);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow: var(--glass-depth-1);
 }
 
 .glass-float {
@@ -104,14 +149,63 @@
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--glass-blur-float);
   backdrop-filter: var(--glass-blur-float);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-2);
+  box-shadow: var(--glass-depth-2);
 }
 .glass-float:hover { background: var(--glass-float-fill-hover); }
 
 .glass-solid {
   background: var(--glass-solid-fill);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow-2);
+  box-shadow: var(--glass-depth-2);
+}
+
+/* ── GLASS-INTERACTIVE — the universal interaction states (PRD §7) ──
+   Every glassy control shares ONE state recipe: a quiet resting fill, a
+   hover that lifts the fill + border + rim slightly, a pressed state
+   that scales down 3% with a deeper surface read, and a theme-accent
+   focus ring that never replaces the glass border. Compose onto any
+   material class or component surface. */
+.glass-interactive {
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    transform 120ms ease;
+}
+.glass-interactive:hover {
+  background: var(--glass-hover, var(--glass-frost-fill-hover));
+  border-color: var(--glass-border-hover);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light-hover, var(--glass-rim-light)),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    var(--glass-shadow-1);
+}
+.glass-interactive:active {
+  transform: scale(0.97);
+  background: var(--glass-active, var(--glass-frost-fill));
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 3px 10px var(--glass-rim-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    inset 0 2px 6px rgb(var(--glass-ink) / 0.18);
+}
+.glass-interactive:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--color-ring, #f07e12));
+  outline-offset: 2px;
+}
+.glass-interactive:disabled,
+.glass-interactive[aria-disabled="true"] {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-interactive,
+  .glass-interactive:active {
+    transform: none;
+    transition-duration: 0.01ms;
+  }
 }
 
 /* Elevation helpers (compose with any material). */
@@ -119,6 +213,11 @@
 .elev-1 { box-shadow: var(--glass-shadow-1); }
 .elev-2 { box-shadow: var(--glass-shadow-2); }
 .elev-3 { box-shadow: var(--glass-shadow-3); }
+
+/* Depth helpers — the full rim-lit sandwich at each elevation. */
+.depth-1 { box-shadow: var(--glass-depth-1); }
+.depth-2 { box-shadow: var(--glass-depth-2); }
+.depth-3 { box-shadow: var(--glass-depth-3); }
 
 /* ── Tailwind shadow ladder → adaptive elevation ─────────────────────────
    Registered in globals.css @theme (a bare @theme in a secondary sheet

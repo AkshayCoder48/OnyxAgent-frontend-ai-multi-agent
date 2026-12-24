@@ -3,7 +3,7 @@
 import { memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui";
 import { AiButton } from "@/components/ui/ai-button";
-import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react";
+import { Loader2, Paperclip, Square } from "lucide-react";
 import { type FileUploadResponse, uploadFile } from "@/lib/file-api";
 import {
   BUILTIN_COMMANDS,
@@ -495,8 +495,8 @@ export const ChatInput = memo(function ChatInput({
           className={cn(
             "inline-flex shrink-0 items-center justify-center gap-0 overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
             mobileKeyboardOpen
-              ? "border-border/75 bg-muted/65 text-foreground hover:bg-muted h-9 min-w-9 rounded-xl border px-3 shadow-xs"
-              : "text-muted-foreground hover:text-foreground hover:bg-muted/60 h-8 min-w-8 rounded-lg px-2",
+              ? "border-[var(--glass-border)] bg-[var(--glass-soft-fill)] text-foreground hover:bg-[var(--glass-soft-fill-hover)] h-9 min-w-9 rounded-xl border px-3 shadow-[inset_0_1px_0_var(--glass-rim-light)]"
+              : "glass-ghost-hover text-muted-foreground hover:text-foreground h-8 min-w-8 rounded-lg px-2",
           )}
           title="Attach file"
           aria-label="Attach file"
@@ -590,29 +590,30 @@ export const ChatInput = memo(function ChatInput({
               </Button>
             ) : (
               /* SEND — the Uiverse "Ai Button" (Spacious74, PRD 2026-12-23
-                 §6): the gradient + conic glow + press interaction carry the
-                 identity; the glyph is context-appropriate (ArrowUp for
-                 send). Sizing overrides keep the composer's 36px affordance
-                 and the mobile-keyboard "Send" expansion intact. */
+                 §6, redone 2026-12-24): the original gradient + conic glow +
+                 deep inset + press interaction carry the identity, and the
+                 sparkle glyph is the design's own (redone per the errored-
+                 button fix — the material is em-scaled so it renders
+                 faithfully at the 36px composer affordance). */
               <AiButton
                 key="send"
                 type="submit"
+                size="compact"
                 onMouseDown={(e) => {
                   if (mobileKeyboardOpen) e.preventDefault();
                 }}
                 disabled={disabled || !canSend}
                 className={cn(
-                  "icon-swap-in h-9! min-w-9! py-0! gap-0! text-sm! font-semibold!",
-                  mobileKeyboardOpen ? "rounded-xl! px-3.5!" : "rounded-full! px-2.5!",
+                  "icon-swap-in w-auto!",
+                  mobileKeyboardOpen ? "px-3.5!" : "px-2.5!",
                 )}
                 title="Send message"
                 aria-label="Send message"
-                icon={<ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />}
               >
                 <span
                   className={cn(
-                    "overflow-hidden whitespace-nowrap text-xs font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                    mobileKeyboardOpen ? "ml-1.5 max-w-[48px] opacity-100" : "ml-0 max-w-0 opacity-0",
+                    "overflow-hidden whitespace-nowrap text-[0.85em] font-semibold tracking-tight transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    mobileKeyboardOpen ? "ml-0.5 max-w-[48px] opacity-100" : "ml-0 max-w-0 opacity-0",
                   )}
                   aria-hidden={!mobileKeyboardOpen}
                 >

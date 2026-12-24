@@ -192,7 +192,7 @@ export function SelectionToolbar({ onQuote }: { onQuote?: (quotedText: string) =
       role="toolbar"
       aria-label="Quote selected text"
       className={cn(
-        "fixed z-50 flex items-center rounded-lg border border-border bg-background px-1 py-0.5 shadow-lg",
+        "glass-float-panel fixed z-50 flex items-center rounded-lg px-1 py-0.5 shadow-lg",
         below ? "quote-toolbar-below" : "quote-toolbar-in",
       )}
       style={{ top, left }}
@@ -228,7 +228,7 @@ export function ComposerQuotePreview({
     <div
       data-slot="composer-quote-preview"
       className={cn(
-        "animate-fade-in flex items-start gap-2 rounded-lg border border-border border-l-2 border-l-primary bg-muted/50 px-3 py-2",
+        "animate-fade-in flex items-start gap-2 rounded-lg border border-[var(--glass-border)] border-l-2 border-l-primary bg-[var(--glass-soft-fill)] px-3 py-2",
         className,
       )}
     >

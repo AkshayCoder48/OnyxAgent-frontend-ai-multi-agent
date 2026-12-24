@@ -25,7 +25,7 @@ export function ReasoningBlock({ content, isStreaming, variant = "reasoning" }: 
     <div
       className={cn(
         "mb-2 overflow-hidden rounded-md border text-xs",
-        variant === "thinking" ? "border-border bg-muted/40" : "border-dashed border-primary/30 bg-muted/30",
+        variant === "thinking" ? "border-border glass-well" : "border-dashed border-primary/30 bg-muted/30",
       )}
     >
       <button

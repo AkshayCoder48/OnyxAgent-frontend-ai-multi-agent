@@ -59,7 +59,6 @@ import {
   Pencil,
   Pin,
   PinOff,
-  Plus,
   Search,
   Settings2,
   ShieldCheck,
@@ -652,16 +651,15 @@ export function ProjectSection({ onNavigate }: ProjectSectionProps) {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <Button
-          variant="ghost"
-          size="sm"
+        {/* CREATE PROJECT (Uiverse · Spacious74 AiButton, redone 2026-12-24):
+            the sidebar's project-creation primary action — the design's own
+            gradient + conic glow at the xs scale, sparkle glyph. */}
+        <AiButton
+          size="xs"
           onClick={openCreate}
-          className="text-muted-foreground hover:text-foreground h-6 w-6 p-0"
           title="Create project"
           aria-label="Create project"
-        >
-          <Plus className="h-4 w-4" aria-hidden />
-        </Button>
+        />
       </div>
 
       {/* Collapsible body — CSS grid-rows trick: structural parity between
@@ -692,14 +690,13 @@ export function ProjectSection({ onNavigate }: ProjectSectionProps) {
           )}
 
           {hydrated && totalActive === 0 && archivedProjects.length === 0 && !q ? (
-            // AI BUTTON (Uiverse · Spacious74, PRD 2026-12-23 §6) — the
-            // empty-state primary action, restyled to the compact gradient
-            // chip so the creation entry matches the dialog's primary.
+            // AI BUTTON (Uiverse · Spacious74, redone 2026-12-24) — the
+            // empty-state primary action: the design's own sparkle glyph +
+            // gradient, matching the dialog's primary CTA.
             <AiButton
               type="button"
               onClick={openCreate}
-              icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-              className="mb-1 flex w-full! items-center gap-2! rounded-xl! px-3! py-2.5! text-left! text-[13px]! font-medium!"
+              className="mb-1 flex w-full! items-center rounded-xl! py-2.5! pl-3! pr-4! text-left!"
             >
               Create your first project
             </AiButton>

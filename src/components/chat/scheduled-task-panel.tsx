@@ -274,7 +274,7 @@ export function ScheduledTaskPanel() {
 
   return (
     <div className="pointer-events-auto mx-auto w-full max-w-3xl px-3 pb-2">
-      <div className="rounded-xl border border-border/50 bg-card/70 text-xs backdrop-blur-md">
+      <div className="rounded-xl border border-border/50 glass-panel-frost text-xs">
         {/* Header row: name + schedule + controls */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
           <CalendarClock className="h-3.5 w-3.5 shrink-0 text-primary" />

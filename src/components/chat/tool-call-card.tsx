@@ -209,8 +209,8 @@ function LiveWritePreview({
   const tail = text.length > LIVE_WRITE_TAIL ? `…${text.slice(-LIVE_WRITE_TAIL)}` : text;
   const lines = (text.match(/\n/g) ?? []).length + 1;
   return (
-    <div className="mt-1.5 ml-5 min-w-0 overflow-hidden rounded-lg border border-foreground/10 bg-foreground/[0.03]">
-      <div className="flex items-center justify-between gap-2 border-b border-foreground/8 px-2.5 py-1.5">
+    <div className="mt-1.5 ml-5 min-w-0 overflow-hidden rounded-lg border border-[var(--glass-border)] glass-well">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--glass-border)] px-2.5 py-1.5">
         <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-medium tracking-wide uppercase text-muted-foreground">
           <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-primary/80" aria-hidden />
           {label && (
@@ -465,7 +465,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
             setDetailsOpen((v) => !v);
           }
         }}
-        className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
         {isComposio ? (
           <ComposioToolBadge branding={branding} size={14} />
@@ -484,7 +484,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
         {/* Platform identity chip — the app name rides next to the badge
             (PRD §26: “GitHub — …”), before the friendly sentence. */}
         {isComposio && branding?.appName ? (
-          <span className="bg-foreground/[0.06] text-foreground/75 inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium">
+          <span className="glass-chip text-foreground/75 inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium">
             {branding.appName}
           </span>
         ) : null}
@@ -518,7 +518,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
               {step.detail && !isError && (
                 <>
                   {" "}
-                  <span className="rounded-md bg-foreground/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-foreground/70">{step.detail}</span>
+                  <span className="rounded-md glass-chip px-1.5 py-0.5 font-mono text-[11px] text-foreground/70">{step.detail}</span>
                 </>
               )}
             </span>
@@ -630,7 +630,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
                 {runPythonAnswer}
               </p>
             )}
-            <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-foreground/10 pb-1.5">
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--glass-border)] pb-1.5">
               <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/55">
                 {toolCall.name || "tool"}
               </span>
@@ -1018,8 +1018,8 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
           }
         }}
         className={cn(
-          "mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary",
-          isError && "hover:bg-destructive/10",
+          "mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary",
+          isError && "hover:bg-[color-mix(in_srgb,var(--color-destructive)_14%,transparent)]",
         )}
       >
         {/* NO chevron, NO expand button (Task 24 spec): the row is a bare
@@ -1151,7 +1151,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
               with the raw/formatted toggle INSIDE the details — never on
               the row). Errors surface their status here too. */}
           {!isRunning && (
-            <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-foreground/10 pb-1.5">
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--glass-border)] pb-1.5">
               <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/55">
                 {toolCall.name || "tool"}
               </span>
@@ -1173,7 +1173,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
                   setShowRaw((r) => !r);
                 }}
                 className={cn(
-                  "ml-auto rounded-md px-1.5 py-0.5 font-mono text-[10px] transition-colors hover:bg-foreground/10",
+                  "glass-chip-hover ml-auto rounded-md px-1.5 py-0.5 font-mono text-[10px] transition-colors",
                   showRaw ? "text-primary" : "text-muted-foreground hover:text-foreground",
                 )}
                 aria-pressed={showRaw}
@@ -1318,7 +1318,7 @@ function RunningToolPanel({
         (writeStream ? (
           <LiveWritePreview stream={writeStream} label={streamingArgHint(streamingArgs)} />
         ) : (
-          <div className="bg-foreground/[0.03] rounded-lg border border-foreground/8 p-3">
+          <div className="glass-well rounded-lg border border-[var(--glass-border)] p-3">
             <div className="text-muted-foreground mb-1.5 text-[10px] font-medium tracking-wide uppercase">
               {toolCall.status === "pending" ? "Composing" : "Arguments"}
             </div>
@@ -1329,7 +1329,7 @@ function RunningToolPanel({
           are gone (replaced by parsed args). If streaming args still exist,
           they're shown above — don't duplicate. */}
       {!streamingArgs && previewArg && (
-        <div className="bg-foreground/[0.03] rounded-lg border border-foreground/8 p-3">
+        <div className="glass-well rounded-lg border border-[var(--glass-border)] p-3">
           <div className="text-muted-foreground mb-1.5 text-[10px] font-medium tracking-wide uppercase">
             Arguments
           </div>
@@ -1339,8 +1339,8 @@ function RunningToolPanel({
         </div>
       )}
       {hasLiveOutput && (
-        <div className="bg-foreground/[0.03] scrollbar-thin overflow-hidden rounded-lg border border-foreground/8">
-          <div className="text-muted-foreground flex items-center justify-between border-b border-foreground/8 px-3 py-2 text-[10px] font-medium tracking-wide uppercase">
+        <div className="glass-well scrollbar-thin overflow-hidden rounded-lg border border-[var(--glass-border)]">
+          <div className="text-muted-foreground flex items-center justify-between border-b border-[var(--glass-border)] px-3 py-2 text-[10px] font-medium tracking-wide uppercase">
             <span className="flex items-center gap-1.5">
               <span className="bg-primary/70 inline-block h-1.5 w-1.5 animate-pulse rounded-full" />
               Live output
@@ -1375,7 +1375,7 @@ function StreamingArgsDisplay({ args }: { args: string }) {
   return (
     <pre
       ref={preRef}
-      className="scrollbar-thin max-h-48 overflow-auto border border-foreground/10 bg-background/60 rounded-lg p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"
+      className="scrollbar-thin max-h-48 overflow-auto border border-[var(--glass-border)] bg-[var(--glass-well-fill)] rounded-lg p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"
     >
       <StreamLines text={args.slice(-2000)} />
       <span className="ml-0.5 inline-block h-3 w-1.5 align-middle animate-pulse rounded-xs bg-primary/70" aria-hidden />

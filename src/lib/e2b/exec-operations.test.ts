@@ -150,6 +150,6 @@ describe("pause model — the frontend never cancels, pausing never probes", () 
     expect(input).not.toContain("onResumeExecution");
     expect(input).not.toMatch(/title="Pause/);
     expect(input).not.toMatch(/title="Resume/);
-    expect(input).toContain('import { ArrowUp, Loader2, Paperclip, Square } from "lucide-react"');
+    expect(input).toContain('import { Loader2, Paperclip, Square } from "lucide-react"');
   });
 });

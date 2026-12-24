@@ -60,7 +60,7 @@ export function TimelineStepRow({
             rows keep the past ("Fetched") — 2026-12-19 directive. */}
         {active ? `${gerundOf(step.verb)}…` : step.verb}
       </ShimmerLabel>
-      <span className="bg-foreground/[0.06] text-foreground/70 rounded-md px-1.5 py-0.5 font-mono text-[11px]">
+      <span className="glass-chip text-foreground/70 rounded-md px-1.5 py-0.5 font-mono text-[11px]">
         {step.chip}
       </span>
     </>
@@ -73,7 +73,7 @@ export function TimelineStepRow({
       <CollapsibleTrigger
         data-tool-run-step
         aria-expanded={open}
-        className={`${rowClasses} cursor-pointer rounded-lg px-1 py-1 transition-colors hover:bg-accent/40`}
+        className={`${rowClasses} cursor-pointer rounded-lg px-1 py-1 transition-colors glass-chip-hover`}
       >
         {rowInner}
       </CollapsibleTrigger>
@@ -124,7 +124,7 @@ export function ToolTimeline({
           directive): same text-sm font-medium, same gap-2 rhythm, same
           min-h/rounded/hover chrome — and NO chevron arrow; the leading
           glyph is the run's most-used tool SVG. */}
-      <CollapsibleTrigger className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left text-sm font-medium text-foreground/75 transition-colors hover:bg-accent/40 outline-none">
+      <CollapsibleTrigger className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left text-sm font-medium text-foreground/75 glass-chip-hover transition-colors outline-none">
         {Icon ? (
           <Icon className="size-3.5 shrink-0 text-muted-foreground" />
         ) : null}
@@ -155,7 +155,7 @@ export function ToolTimeline({
               {stats.map((stat) => (
                 <span
                   key={stat.file}
-                  className="bg-foreground/[0.06] text-foreground/70 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px]"
+                  className="glass-chip text-foreground/70 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px]"
                 >
                   <span>{stat.file}</span>
                   {stat.added !== undefined && (

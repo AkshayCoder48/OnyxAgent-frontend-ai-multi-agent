@@ -274,7 +274,7 @@ export const DockedPanel = memo(function DockedPanel({
         inert={!open}
         data-dragging={dragging}
         data-open={open}
-        className="docked-panel relative hidden shrink-0 overflow-hidden md:block"
+        className="docked-panel glass-dock-panel relative hidden shrink-0 overflow-hidden md:block"
         style={{ width: open ? fittedWidth : 0 }}
       >
         {/* Fixed-width inner column — the content never reflows while the
@@ -285,7 +285,7 @@ export const DockedPanel = memo(function DockedPanel({
             through a static window — see .docked-panel-inner in globals.css
             (skipped entirely under prefers-reduced-motion). */}
         <div
-          className="docked-panel-inner border-border flex h-full flex-col border-l"
+          className="docked-panel-inner glass-dock-panel border-border flex h-full flex-col border-l"
           style={{ width: fittedWidth }}
         >
           {isDesktop && contentVisible ? children : null}

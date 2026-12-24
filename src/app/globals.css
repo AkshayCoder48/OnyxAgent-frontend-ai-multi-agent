@@ -3594,12 +3594,17 @@ html.theme-transitioning .animate-backdrop {
 }
 
 :root {
-  --glass-line: color-mix(in srgb, var(--color-foreground) 11%, transparent);
-  --glass-line-2: color-mix(in srgb, var(--color-foreground) 17%, transparent);
-  --glass-surface: color-mix(in srgb, var(--color-foreground) 3.5%, transparent);
-  --glass-surface-2: color-mix(in srgb, var(--color-foreground) 6%, transparent);
-  --glass-highlight: color-mix(in srgb, var(--color-foreground) 4.5%, transparent);
-  --glass-shadow: 0 18px 60px color-mix(in srgb, var(--color-foreground) 13%, transparent);
+  /* UNIFIED onto the adaptive glass contract (PRD 2026-12-24 §3): the
+     markdown kit's hairlines/fills/highlights now ride the SAME
+     appearance-derived tokens every other surface uses — one system, so
+     custom canvases (light, cream, orange, blue…) re-derive the markdown
+     glass automatically. */
+  --glass-line: var(--glass-border, color-mix(in srgb, var(--color-foreground) 11%, transparent));
+  --glass-line-2: var(--glass-border-strong, color-mix(in srgb, var(--color-foreground) 17%, transparent));
+  --glass-surface: var(--glass-soft-fill, color-mix(in srgb, var(--color-foreground) 3.5%, transparent));
+  --glass-surface-2: var(--glass-frost-fill, color-mix(in srgb, var(--color-foreground) 6%, transparent));
+  --glass-highlight: var(--glass-rim-reflection, color-mix(in srgb, var(--color-foreground) 4.5%, transparent));
+  --glass-shadow: var(--glass-shadow-1, 0 18px 60px color-mix(in srgb, var(--color-foreground) 13%, transparent));
   /* Kit warm accent (table headers), lightness-flipped per theme: dark
      foreground → warm sand (#e8c49d), light foreground → warm brown. */
   --glass-warm: color-mix(in srgb, var(--color-foreground) 68%, #e8c49d);

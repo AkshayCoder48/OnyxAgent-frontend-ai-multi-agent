@@ -170,10 +170,10 @@ export function ComposerVoiceButton({
       aria-label={ariaLabel}
       title={ariaLabel}
       className={cn(
-        "relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
+        "glass-ghost-hover relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:text-foreground",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
         "disabled:pointer-events-none disabled:opacity-50",
-        active && "text-destructive hover:bg-destructive/10 hover:text-destructive",
+        active && "glass-destructive text-destructive hover:text-destructive",
         className,
       )}
     >

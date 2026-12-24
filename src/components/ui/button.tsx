@@ -31,14 +31,20 @@ const buttonVariants = cva(
       variant: {
         default:
           "bg-primary text-primary-foreground shadow hover:bg-primary/90 bg-[linear-gradient(105deg,rgba(255,255,255,0.12)_0%,rgba(255,255,255,0.06)_20%,transparent_38%,rgba(255,255,255,0.32)_48%,rgba(255,255,255,0.32)_52%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
+        /* GLASS (universal glass PRD 2026-12-24 §6.2): destructive keeps its
+           semantic red as a translucent tinted glass (glass-destructive,
+           orange-glass.css §17.4) instead of a flat opaque fill. */
         destructive:
-          "bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90 bg-[linear-gradient(105deg,rgba(255,255,255,0.10)_0%,rgba(255,255,255,0.05)_20%,transparent_38%,rgba(255,255,255,0.28)_48%,rgba(255,255,255,0.28)_52%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
+          "glass-destructive text-destructive-foreground bg-[linear-gradient(105deg,rgba(255,255,255,0.10)_0%,rgba(255,255,255,0.05)_20%,transparent_38%,rgba(255,255,255,0.28)_48%,rgba(255,255,255,0.28)_52%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
         outline:
           "border border-input bg-background shadow-sm hover:bg-accent hover:text-accent-foreground bg-[linear-gradient(105deg,transparent_42%,color-mix(in_oklab,var(--color-foreground)_9%,transparent)_50%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
         secondary:
           "bg-secondary text-secondary-foreground shadow-sm hover:bg-secondary/80 bg-[linear-gradient(105deg,transparent_42%,color-mix(in_oklab,var(--color-foreground)_10%,transparent)_50%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
+        /* GLASS (PRD 2026-12-24 §6.2): ghost stays invisible at rest but its
+           hover is a real glass chip (glass-ghost-hover — token fill + rim +
+           lower edge, re-derives on every canvas colour). */
         ghost:
-          "hover:bg-accent hover:text-accent-foreground bg-[linear-gradient(105deg,transparent_42%,color-mix(in_oklab,var(--color-brand)_26%,transparent)_50%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
+          "glass-ghost-hover bg-[linear-gradient(105deg,transparent_42%,color-mix(in_oklab,var(--color-brand)_26%,transparent)_50%,transparent_58%)] [background-size:250%_100%] hover:[background-position:100%_0]",
         link: "text-primary underline-offset-4 hover:underline",
       },
       size: {

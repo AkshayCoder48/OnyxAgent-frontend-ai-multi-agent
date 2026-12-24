@@ -252,7 +252,7 @@ export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPa
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         {/* Desktop vertical nav — grouped with tracked-caps headers so
             similar settings live together (less messy). */}
-        <nav className="bg-secondary/50 hidden w-64 shrink-0 border-r md:block">
+        <nav className="hidden w-64 shrink-0 border-r border-[var(--glass-border)] bg-[var(--glass-soft-fill)] md:block">
           <ScrollArea className="h-full">
             <div className="flex flex-col gap-4 p-3">
               {NAV_GROUPS.map((group) => (

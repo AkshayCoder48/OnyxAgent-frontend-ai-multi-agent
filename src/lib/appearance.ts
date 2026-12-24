@@ -285,6 +285,26 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
   const glassBorderStrong = isDark ? "rgb(255 255 255 / 0.3)" : rgba(lineInk, 0.38);
   // Top edge highlight — the "light from above" glass sheen.
   const edgeHighlight = isDark ? "rgb(255 255 255 / 0.22)" : "rgb(255 255 255 / 0.55)";
+
+  // ── UNIVERSAL RIM-LIGHT SYSTEM (PRD 2026-12-24 §4) ─────────────────
+  // Four auto-derived lighting layers compose realistic glass thickness on
+  // EVERY canvas. The highlight stays neutral-white (light from above is
+  // neutral) while every OPACITY is calculated from the canvas luminance,
+  // so the rim reads on black, cream, orange, blue — any pick — without
+  // ever looking like a solid border:
+  //   rim         — thin upper-edge highlight (the 1px light line)
+  //   reflection  — softer internal upper reflection just under the rim
+  //   ambient     — very subtle interior sheen (controlled transparency)
+  //   lower edge  — delicate lower-edge depth shadow (pane thickness)
+  // The upper highlight is intentionally ~2.5× more visible than the lower
+  // reflection, creating the realistic glass-thickness read the PRD §4 asks
+  // for. Composed shadows live in glass.css as --glass-depth-1/2/3.
+  const rimLight = isDark ? "rgb(255 255 255 / 0.24)" : "rgb(255 255 255 / 0.9)";
+  const rimLightHover = isDark ? "rgb(255 255 255 / 0.32)" : "rgb(255 255 255 / 1)";
+  const rimReflection = isDark ? "rgb(255 255 255 / 0.09)" : "rgb(255 255 255 / 0.4)";
+  const ambientReflection = isDark ? "rgb(255 255 255 / 0.035)" : "rgb(255 255 255 / 0.16)";
+  const lowerEdge = isDark ? rgba(shadowInk, 0.3) : rgba(shadowInk, 0.15);
+
   // Modal scrim — dims the page behind dialogs without blackening light UIs.
   const scrim = isDark ? rgba(shadowInk, 0.66) : rgba(shadowInk, 0.4);
   // The composer pane sits over LIVE streaming text — it gets its own
@@ -335,6 +355,12 @@ export function deriveCanvasTokens(bg: string, glow: string = DEFAULT_GLOW): Can
       "--glass-border-hover": glassBorderHover,
       "--glass-border-strong": glassBorderStrong,
       "--glass-edge-highlight": edgeHighlight,
+      // ── universal rim-light layers (PRD 2026-12-24 §4) ────────────────
+      "--glass-rim-light": rimLight,
+      "--glass-rim-light-hover": rimLightHover,
+      "--glass-rim-reflection": rimReflection,
+      "--glass-ambient-reflection": ambientReflection,
+      "--glass-lower-edge": lowerEdge,
       "--glass-shadow-1": shadow1,
       "--glass-shadow-2": shadow2,
       "--glass-shadow-3": shadow3,

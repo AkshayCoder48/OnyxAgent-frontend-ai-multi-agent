@@ -279,7 +279,10 @@ export const ChatControls = memo(function ChatControls({
           aria-label={`Model selector — currently ${modelLabel}`}
           title={modelLabel}
           className={cn(
-            "border-border/70 bg-card/60 hover:border-foreground/25 hover:bg-foreground/[0.05] inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+            /* GLASS (universal glass PRD 2026-12-24 §6.1): the model chip is
+               a soft glass pill — token fill + hairline + rim, re-derives on
+               every background colour. */
+            "border-[var(--glass-border)] bg-[var(--glass-soft-fill)] hover:border-[var(--glass-border-hover)] hover:bg-[var(--glass-soft-fill-hover)] inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium shadow-[inset_0_1px_0_var(--glass-rim-light)] transition-colors",
             hasOverrides ? "text-foreground" : "text-foreground/65",
           )}
         >

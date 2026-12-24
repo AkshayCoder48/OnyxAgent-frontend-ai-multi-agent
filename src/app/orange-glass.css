@@ -321,22 +321,27 @@ div.h-dvh.bg-background {
 
 /* ---- 3 · Fixed chrome → glass grades (§13 table) --------------------- */
 
-/* Header — grade C dock glass over the hot top of the page (§3.2 C). */
+/* Header — grade C dock glass over the hot top of the page (§3.2 C).
+   Depth: the universal rim-lit sandwich (rim + reflection + ambient +
+   lower edge + elevation). */
 .glass-header {
   background: var(--glass-dock-fill);
   border-bottom: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-dock);
   backdrop-filter: var(--og-bf-dock);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow: var(--glass-depth-1);
 }
 
-/* Nav drawer / sidebar — grade C drawer glass (§8.6). */
+/* Nav drawer / sidebar — grade C drawer glass (§8.6). The rim light
+   runs down the inner edge (light from above catches the drawer lip). */
 .conv-sidebar {
   background: var(--glass-dock-fill);
   border-right: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-drawer);
   backdrop-filter: var(--og-bf-drawer);
-  box-shadow: inset 1px 0 0 var(--glass-edge-highlight);
+  box-shadow:
+    inset 1px 0 0 var(--glass-rim-light),
+    inset -1px 0 0 var(--glass-lower-edge);
 }
 
 /* Mobile sheets — same drawer recipe (they anchor to an edge). */
@@ -345,7 +350,9 @@ div.fixed.inset-y-0.bg-background {
   border-right: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-drawer);
   backdrop-filter: var(--og-bf-drawer);
-  box-shadow: inset 1px 0 0 var(--glass-edge-highlight);
+  box-shadow:
+    inset 1px 0 0 var(--glass-rim-light),
+    inset -1px 0 0 var(--glass-lower-edge);
 }
 
 /* Cards / panels / tiles — grade B card glass + sheen (§3.1 six layers).
@@ -359,10 +366,8 @@ div.fixed.inset-y-0.bg-background {
   -webkit-backdrop-filter: var(--og-bf-ogcard);
   backdrop-filter: var(--og-bf-ogcard);
   box-shadow:
-    inset 0 1px 0 var(--glass-edge-highlight),
-    inset 0 0 0 1px rgb(255 255 255 / 0.035),
-    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.14),
-    var(--glass-shadow-1);
+    var(--glass-depth-1),
+    inset 0 0 0 1px rgb(255 255 255 / 0.035);
 }
 .glass-card::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
@@ -375,9 +380,7 @@ div.fixed.inset-y-0.bg-background {
 /* Composer focus — the ring reads as a light source (§8.3). */
 .glass-card:focus-within {
   border-color: color-mix(in srgb, var(--acc) 45%, transparent);
-  box-shadow: 0 0 0 2.5px var(--acc-glow),
-              inset 0 1px 0 var(--glass-edge-highlight),
-              var(--glass-shadow-1);
+  box-shadow: 0 0 0 2.5px var(--acc-glow), var(--glass-depth-1);
 }
 
 /* COMPOSER DOCK — TRUE PREMIUM GLASS over the live chat (Task 24 + PRD
@@ -394,19 +397,15 @@ div.fixed.inset-y-0.bg-background {
   -webkit-backdrop-filter: var(--og-bf-drawer);
   backdrop-filter: var(--og-bf-drawer);
   box-shadow:
-    var(--glass-shadow-2),
-    inset 0 1px 0 var(--glass-edge-highlight),
+    var(--glass-depth-2),
     inset 0 0 0 1px rgb(255 255 255 / 0.04),
-    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.16),
     inset 0 14px 28px -20px rgb(255 255 255 / 0.14);
 }
 .composer-dock:focus-within {
   border-color: color-mix(in srgb, var(--focus-ring, var(--acc)) 34%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus-ring, var(--acc)) 45%, transparent),
-              var(--glass-shadow-2),
-              inset 0 1px 0 var(--glass-edge-highlight),
-              inset 0 0 0 1px rgb(255 255 255 / 0.04),
-              inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.16);
+              var(--glass-depth-2),
+              inset 0 0 0 1px rgb(255 255 255 / 0.04);
 }
 
 .bg-card {
@@ -416,10 +415,8 @@ div.fixed.inset-y-0.bg-background {
   -webkit-backdrop-filter: var(--og-bf-card);
   backdrop-filter: var(--og-bf-card);
   box-shadow:
-    inset 0 1px 0 var(--glass-edge-highlight),
-    inset 0 0 0 1px rgb(255 255 255 / 0.03),
-    inset 0 -1px 0 rgb(var(--glass-ink, 0 0 0) / 0.12),
-    var(--glass-shadow-1);
+    var(--glass-depth-1),
+    inset 0 0 0 1px rgb(255 255 255 / 0.03);
 }
 
 /* Strong pane (unused today, kept mapped) — deep tinted glass. */
@@ -428,7 +425,7 @@ div.fixed.inset-y-0.bg-background {
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-dock);
   backdrop-filter: var(--og-bf-dock);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow: var(--glass-depth-1);
 }
 
 /* ---- 4 · Overlays — grade D hero glass (§3.2 D, §10) -
@@ -452,10 +449,8 @@ div.fixed.inset-y-0.bg-background {
   -webkit-backdrop-filter: var(--og-bf-hero);
   backdrop-filter: var(--og-bf-hero);
   box-shadow:
-    var(--glass-shadow-3),
-    inset 0 1.5px 0 var(--glass-edge-highlight),
-    inset 0 0 0 1px rgb(255 255 255 / 0.04),
-    inset 0 -1.5px 0 rgb(var(--glass-ink, 0 0 0) / 0.16);
+    var(--glass-depth-3),
+    inset 0 0 0 1px rgb(255 255 255 / 0.04);
 }
 [role="dialog"]::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
@@ -470,8 +465,7 @@ div.fixed.inset-y-0.bg-background {
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-pop);
   backdrop-filter: var(--og-bf-pop);
-  box-shadow: var(--glass-shadow-2),
-              inset 0 1.5px 0 var(--glass-edge-highlight);
+  box-shadow: var(--glass-depth-2);
 }
 
 /* Tooltips — small hero panes (§3.4: gets glass). */
@@ -480,7 +474,7 @@ div.fixed.inset-y-0.bg-background {
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-ctl);
   backdrop-filter: var(--og-bf-ctl);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight), var(--glass-shadow-1);
+  box-shadow: var(--glass-depth-1);
 }
 
 /* ---- 5 · Buttons (§8.1) ----------------------------------------------
@@ -510,14 +504,18 @@ div.bg-primary {
   color: var(--acc-xh);
 }
 
-/* Secondary + outline buttons — control glass (§3.2 A). */
+/* Secondary + outline buttons — control glass (§3.2 A) with the layered
+   rim lighting: thin top highlight, soft upper reflection, lower edge. */
 button.bg-secondary,
 button.bg-background {
   background: var(--glass-soft-fill-hover);
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-ctl);
   backdrop-filter: var(--og-bf-ctl);
-  box-shadow: inset 0 1px 0 var(--glass-edge-highlight);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge);
   color: var(--text-primary, rgba(255,255,255,.9));
   transition: background-color .18s ease, border-color .18s ease, box-shadow .18s ease;
 }
@@ -525,6 +523,11 @@ button.bg-secondary:hover,
 button.bg-background:hover {
   background: var(--glass-frost-fill-hover);
   border-color: var(--glass-border-hover);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light-hover),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    var(--glass-shadow-1);
 }
 
 /* ---- 6 · Inputs (§8.3) -----------------------------------------------
@@ -752,12 +755,13 @@ html.custom-canvas .conv-sidebar a:hover { border-color: var(--glass-border-hove
    §16 LIGHT-CANVAS GLASS ADAPTATION (PRD 2026-12-23 §5 "Light Background
    Compatibility") — html[data-canvas-luminance="light"] is written by the
    appearance engine whenever the background's WCAG ink flips to black
-   (cream, paper, white or any bright canvas). The engine already derives
-   darker hairline borders + brighter top-edge whites for those canvases;
-   this block tunes the REFLECTIVE layers: a stronger specular sweep from
-   above and a dark-tinted inner pane ring so glass keeps its physical
-   "pane thickness" definition on white — glass stays GLASS, never a flat
-   solid card. (Dark canvases keep the §13 recipes untouched.)
+   (cream, paper, white or any bright canvas). The engine now derives the
+   whole rim-light ladder per luminance (--glass-rim-light, reflection,
+   ambient, lower edge and the depth sandwiches all brighten on light
+   canvases automatically), so the material recipes need NO manual
+   re-inking here — only the reflective specular sweep gets stronger so
+   glass keeps its physical "pane thickness" definition on white. Glass
+   stays GLASS, never a flat solid card.
    ========================================================================= */
 html[data-canvas-luminance="light"] .glass-card::after,
 html[data-canvas-luminance="light"] .og-card::after,
@@ -767,6 +771,8 @@ html[data-canvas-luminance="light"] .og-hero::after {
     rgb(255 255 255 / 0.5) 0%, rgb(255 255 255 / 0.12) 26%,
     rgb(255 255 255 / 0) 62%, rgb(255 255 255 / 0.2) 100%);
 }
+/* The extra inner pane ring keeps the edge definition on white without
+   darkening the fill (ink at whisper alpha — a hairline, not a border). */
 html[data-canvas-luminance="light"] .glass-card,
 html[data-canvas-luminance="light"] .og-card,
 html[data-canvas-luminance="light"] .bg-card,
@@ -774,16 +780,182 @@ html[data-canvas-luminance="light"] [role="dialog"],
 html[data-canvas-luminance="light"] [data-radix-popper-content-wrapper] > *,
 html[data-canvas-luminance="light"] [role="tooltip"] {
   box-shadow:
-    inset 0 1px 0 var(--glass-edge-highlight),
-    inset 0 0 0 1px rgb(var(--glass-ink, 40 30 20) / 0.05),
-    inset 0 -1px 0 rgb(var(--glass-ink, 40 30 20) / 0.18),
-    var(--glass-shadow-1);
+    var(--glass-depth-1),
+    inset 0 0 0 1px rgb(var(--glass-ink, 40 30 20) / 0.05);
 }
 html[data-canvas-luminance="light"] .composer-dock {
   box-shadow:
-    var(--glass-shadow-2),
-    inset 0 1px 0 var(--glass-edge-highlight),
+    var(--glass-depth-2),
     inset 0 0 0 1px rgb(var(--glass-ink, 40 30 20) / 0.06),
-    inset 0 -1px 0 rgb(var(--glass-ink, 40 30 20) / 0.2),
     inset 0 14px 28px -20px rgb(255 255 255 / 0.22);
+}
+
+/* =========================================================================
+   §17 · UNIVERSAL GLASS · GAP FILLS (PRD 2026-12-24 §6)
+   Surfaces the §13 mapping missed: opacity-modified Tailwind utilities,
+   hand-rolled (non-Radix) popovers, select triggers, sidebar rows, tool
+   execution surfaces, ghost/destructive buttons, tab pills. Every rule
+   consumes the SAME adaptive tokens — nothing is hardcoded, so every
+   appearance colour, light or dark, re-derives automatically.
+   ========================================================================= */
+
+/* ---- 17.1 · Sidebar chat rows (§6.3) — glass hover + selected ---------- */
+.conv-sidebar .glass-row,
+.conv-sidebar .glass-row a {
+  border: 1px solid transparent;
+  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.conv-sidebar .glass-row:hover {
+  background: var(--glass-soft-fill-hover);
+  border-color: var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 -1px 0 var(--glass-lower-edge);
+}
+.conv-sidebar .glass-row-selected,
+.conv-sidebar .glass-row-selected:hover {
+  background: var(--glass-frost-fill);
+  border-color: color-mix(in srgb, var(--focus-ring, var(--acc)) 38%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 2px 8px var(--glass-rim-reflection),
+    inset 0 -1px 0 var(--glass-lower-edge),
+    inset 0 0 0 1px color-mix(in srgb, var(--focus-ring, var(--acc)) 10%, transparent);
+}
+
+/* ---- 17.2 · Hand-rolled floating panels (§6.4) --------------------------
+   The app's non-Radix popovers (slash palette, chat-row context menu,
+   quote toolbar, inline citations, confirm strips). One utility = the
+   same float glass the Radix menus get. */
+.glass-float-panel {
+  background: var(--glass-float-fill);
+  border: 1px solid var(--glass-border-strong);
+  -webkit-backdrop-filter: var(--og-bf-pop);
+  backdrop-filter: var(--og-bf-pop);
+  box-shadow: var(--glass-depth-2);
+}
+.glass-float-panel::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(115deg,
+    rgb(255 255 255 / 0.14) 0%, rgb(255 255 255 / 0.02) 30%,
+    rgb(255 255 255 / 0) 66%, rgb(255 255 255 / 0.06) 100%);
+}
+.glass-float-panel > * { position: relative; z-index: 1; }
+
+/* ---- 17.3 · Select triggers (§6.7) — control glass ------------------- */
+button[data-slot="select-trigger"],
+button[data-slot="select-trigger"]:hover {
+  background: var(--glass-soft-fill-hover);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 -1px 0 var(--glass-lower-edge);
+}
+
+/* ---- 17.4 · Ghost + destructive buttons (§6.2) --------------------------
+   Ghost stays quiet at rest but becomes a genuine glass chip on hover
+   (fill + rim + lower edge — the material, just whisper-quiet); the
+   destructive keeps its semantic red as a TINTED glass, never flat. */
+.glass-ghost-hover {
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+.glass-ghost-hover:hover {
+  /* background-COLOR (never the shorthand): the ghost's glint sweep is a
+     background-IMAGE layer and must survive the hover fill. */
+  background-color: var(--glass-soft-fill-hover);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 -1px 0 var(--glass-lower-edge);
+}
+.glass-destructive {
+  background-color: color-mix(in srgb, var(--color-destructive) 26%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-destructive) 45%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.18),
+    inset 0 -1px 0 rgb(var(--glass-ink) / 0.22),
+    0 4px 14px color-mix(in srgb, var(--color-destructive) 30%, transparent);
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+.glass-destructive:hover {
+  background-color: color-mix(in srgb, var(--color-destructive) 36%, transparent);
+  border-color: color-mix(in srgb, var(--color-destructive) 58%, transparent);
+}
+
+/* ---- 17.5 · Tool surfaces (§6.6) — inline glass chips & wells ----------
+   Small chip/well utilities for tool cards, timeline rows, thinking and
+   activity strips: translucent token fills WITHOUT backdrop-filter (the
+   blur belongs to the big panes; per-chip blur would murder scroll perf
+   in long chats — PRD §10). */
+.glass-chip {
+  background: var(--glass-soft-fill);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim-light);
+}
+.glass-chip-hover:hover {
+  background: var(--glass-soft-fill-hover);
+  border-color: var(--glass-border-hover);
+}
+.glass-well {
+  background: var(--glass-well-fill);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim-light);
+}
+.glass-well-hover:hover {
+  background: var(--glass-well-fill-hover);
+  border-color: var(--glass-border-hover);
+}
+
+/* ---- 17.6 · Docked workspace panels (§6.6) ----------------------------- */
+.glass-dock-panel {
+  background: var(--glass-dock-fill);
+  -webkit-backdrop-filter: var(--og-bf-dock);
+  backdrop-filter: var(--og-bf-dock);
+}
+/* .fluid-bar headers inside glass docks — soft glass strip, not flat card */
+.glass-dock-panel .fluid-bar,
+.fluid-bar.glassify {
+  background-color: var(--glass-soft-fill);
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim-light);
+}
+
+/* ---- 17.7 · Segmented tabs / nav pills (§6.3, §9b) --------------------- */
+.glass-tab {
+  background: var(--glass-soft-fill);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim-light);
+  transition: background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+.glass-tab[data-state="active"],
+.glass-tab[aria-selected="true"] {
+  background: var(--glass-frost-fill);
+  border-color: color-mix(in srgb, var(--focus-ring, var(--acc)) 30%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-light),
+    inset 0 0 0 1px color-mix(in srgb, var(--focus-ring, var(--acc)) 10%, transparent);
+}
+
+/* ---- 17.8 · Opacity-utility panels → glass (§13 escape-hatch fix) ------
+   Tailwind bg-card/60, bg-background/70 … never matched §13's exact
+   class selectors. Large panels carrying those get the frost material;
+   keeps their layout classes untouched. */
+.glass-panel-frost {
+  background: var(--glass-frost-fill) !important;
+  border: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: var(--og-bf-card);
+  backdrop-filter: var(--og-bf-card);
+  box-shadow: var(--glass-depth-1);
+}
+
+/* ---- 17.9 · No-blur + mobile fallbacks for §17 surfaces -------------- */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass-float-panel, .glass-dock-panel, .glass-panel-frost { background: var(--glass-solid-fill); }
+}
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .glass-float-panel, .glass-dock-panel, .glass-panel-frost {
+    background: var(--glass-solid-fill);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .glass-float-panel::after { display: none; }
 }
