@@ -67,6 +67,12 @@ vi.mock("@/lib/composio/browser", () => ({
   apiComposioConnect: vi.fn(),
 }));
 
+// The Cloudflare row imports this (its actions bust the workspace-connection
+// cache); it plays no part in rendering.
+vi.mock("@/lib/workspace/env-key", () => ({
+  bustWorkspaceConnectionCache: vi.fn(),
+}));
+
 vi.mock("@/lib/onyxbase/kv-client", () => ({
   OnyxBaseKV: class {},
   resolveOnyxBaseUrl: () => "",
@@ -123,5 +129,47 @@ describe("SectionApiKeys — Hugging Face workspace persistence row", () => {
     await waitFor(() => {
       expect(update).toHaveBeenCalledWith({ hf_repo: "user/new-workspaces" });
     });
+  });
+});
+
+describe("SectionApiKeys — Cloudflare Workers & Queues row", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // The row probes /api/cloudflare/deployment on mount; a plain not-ok
+    // answer leaves it in the "Not connected" state with both inputs.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The 2026-12-24 user report: "there's no cloudflare key input in api
+  // keys tab of settings" — production was serving the pre-Cloudflare build
+  // (d854afe's Vercel build failed; the fix commit was never built). This
+  // pins that the input is part of the API Keys tab, first row.
+  it("renders the Cloudflare API token + Account ID inputs in the API Keys tab", async () => {
+    render(<SectionApiKeys />);
+    // Row title (first row of "Platform & app keys").
+    expect(screen.getByText("Cloudflare Workers & Queues")).toBeTruthy();
+    // Both credential inputs, a11y-labeled.
+    expect(screen.getByLabelText("Cloudflare API token")).toBeTruthy();
+    expect(screen.getByLabelText("Cloudflare Account ID")).toBeTruthy();
+    // The deployment probe resolves not-ok → the calm unconnected badge.
+    expect(await screen.findByText("Not connected")).toBeTruthy();
+  });
+
+  it("Connect & Provision unlocks only with BOTH the token and the account id", () => {
+    render(<SectionApiKeys />);
+    const connect = screen.getByRole("button", { name: /Connect & Provision/ });
+    expect(connect.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(screen.getByLabelText("Cloudflare API token"), {
+      target: { value: "cf_token_example_123" },
+    });
+    expect(connect.hasAttribute("disabled")).toBe(true); // still no account id
+    fireEvent.change(screen.getByLabelText("Cloudflare Account ID"), {
+      target: { value: "0123456789abcdef0123456789abcdef" },
+    });
+    expect(connect.hasAttribute("disabled")).toBe(false);
   });
 });
