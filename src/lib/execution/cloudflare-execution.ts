@@ -55,6 +55,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
         toolsEnabled: input.toolsEnabled ?? true,
         maxRounds: input.maxRounds ?? 24,
         hfRepo: input.hfRepo ?? (ctx.row.hfRepo || null),
+        e2bApiKey: input.e2bApiKey || undefined,
       }),
     });
 

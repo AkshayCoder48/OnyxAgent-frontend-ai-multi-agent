@@ -196,6 +196,7 @@ export function SectionApiKeys() {
   const [testingOnyxBase, setTestingOnyxBase] = React.useState(false);
   const [testingHf, setTestingHf] = React.useState(false);
   const [savingHfRepo, setSavingHfRepo] = React.useState(false);
+  const [testingE2B, setTestingE2B] = React.useState(false);
   // Auto-commit toggle state — mirrors settings.auto_workspace_persist
   // (undefined → ON, the safe default) so the Switch shows the effective
   // value; toggling writes it through useSettings' mutation.
@@ -264,11 +265,106 @@ export function SectionApiKeys() {
     skillsmp: !!(settings as { skillsmp_api_key_present?: boolean } | null)?.skillsmp_api_key_present,
     hf: !!(settings as { hf_token_present?: boolean } | null)?.hf_token_present,
   };
+  // E2B status hints (follow-up PRD: sandbox availability + last successful
+  // connection) — written by testE2B, surfaced in the E2B row badge.
+  const e2bSandboxCount =
+    typeof (settings as { e2b_sandbox_count?: number | null } | null)?.e2b_sandbox_count === "number"
+      ? ((settings as { e2b_sandbox_count?: number | null }).e2b_sandbox_count ?? null)
+      : null;
+  const e2bLastOkRaw = (settings as { e2b_last_ok_at?: string | null } | null)?.e2b_last_ok_at;
+  const e2bLastOk = e2bLastOkRaw
+    ? new Date(e2bLastOkRaw).toLocaleString([], {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
   // Persisted Pollinations connection (audit fix: the store's
   // connectionStatus is only correct after an init(userId) this tab never
   // performs — the settings flags are always hydrated).
   const pollinationsConnected = !!(settings as { pollinations_connected?: boolean } | null)?.pollinations_connected
     || pollinations.connectionStatus === "connected";
+
+  // ── E2B (restored 2026-12-24 follow-up PRD: E2B is the sandbox/code
+  //    execution engine again — Cloudflare orchestrates background jobs but
+  //    executes their code in E2B. The two rows are independent.) ─────────
+  async function saveE2B() {
+    const key = (values.e2b ?? "").trim();
+    if (!key || !userId) return;
+    setRowBusy("e2b", true);
+    try {
+      await setSandboxKey(key);
+      // The legacy plaintext localStorage copy is NO LONGER written; the
+      // vault is the only source of truth. getDecryptedSandboxKey still
+      // READS a legacy copy for users who saved one before this change.
+      try {
+        const { evictAllE2BClients } = await import("@/lib/e2b/client");
+        evictAllE2BClients();
+      } catch { /* next turn re-reads the key anyway */ }
+      setValue("e2b", "");
+      toast.success("E2B Sandbox key saved");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setRowBusy("e2b", false);
+    }
+  }
+
+  /** CLEAR the E2B key (audit fix: there was no way to ever remove it).
+   *  Clears the vault value AND the legacy localStorage fallback so a
+   *  rotated-out key can never silently resurrect. */
+  async function clearE2B() {
+    if (!userId) return;
+    setRowBusy("e2b", true);
+    try {
+      await setSandboxKey(null);
+      if (typeof window !== "undefined") window.localStorage.removeItem("e2b_api_key");
+      try {
+        const { evictAllE2BClients } = await import("@/lib/e2b/client");
+        evictAllE2BClients();
+      } catch { /* next turn re-reads the key anyway */ }
+      try {
+        await updateSettings({ e2b_last_ok_at: null, e2b_sandbox_count: null });
+      } catch { /* status hint is best-effort */ }
+      toast.success("E2B Sandbox key cleared");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to clear");
+    } finally {
+      setRowBusy("e2b", false);
+    }
+  }
+
+  /** Key validation + sandbox availability + last successful connection —
+   *  the follow-up PRD's E2B configuration status surface. */
+  async function testE2B() {
+    if (!userId) return;
+    setTestingE2B(true);
+    try {
+      let apiKey = (values.e2b ?? "").trim();
+      if (!apiKey) apiKey = (await settingsService.getDecryptedSandboxKey(userId)) ?? "";
+      if (!apiKey) {
+        toast.error("No key to test yet");
+        return;
+      }
+      const { E2BClient } = await import("@/lib/e2b/client");
+      const items = await E2BClient.listSandboxes(apiKey);
+      try {
+        await updateSettings({
+          e2b_last_ok_at: new Date().toISOString(),
+          e2b_sandbox_count: items.length,
+        });
+      } catch { /* status hint is best-effort */ }
+      toast.success(`E2B key valid · ${items.length} running sandbox${items.length === 1 ? "" : "es"}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Connection failed";
+      toast.error(/auth|401|403|invalid/i.test(msg) ? "Invalid E2B key — check it at e2b.dev" : msg, {
+        icon: <XCircle className="size-4" />,
+      });
+    } finally {
+      setTestingE2B(false);
+    }
+  }
 
   // ── Pollinations ────────────────────────────────────────────────────────
   async function savePollinations() {
@@ -527,6 +623,61 @@ export function SectionApiKeys() {
         <ul className="divide-y divide-border">
           {/* ── Cloudflare Workers & Queues ── */}
           <CloudflareKeySection userId={userId} hfRepo={(settings as { hf_repo?: string | null } | null)?.hf_repo ?? null} />
+
+          {/* ── E2B Sandbox (restored — follow-up PRD: independent from the
+              Cloudflare row; E2B executes, Cloudflare orchestrates) ── */}
+          <KeyRow
+            platform="e2b"
+            title="E2B Sandbox"
+            href="https://e2b.dev"
+            badge={
+              <StatusBadge
+                state={flags.e2b ? "connected" : "off"}
+                label={
+                  flags.e2b
+                    ? e2bLastOk
+                      ? `connected · last ok ${e2bLastOk}`
+                      : "connected"
+                    : "Not set"
+                }
+              />
+            }
+            description={
+              flags.e2b && e2bSandboxCount !== null
+                ? `Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox — including background jobs (executed via E2B on Cloudflare's orchestrator). ${e2bSandboxCount} sandbox${e2bSandboxCount === 1 ? "" : "es"} running at last check.`
+                : "Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox — including background jobs (executed via E2B on Cloudflare's orchestrator)."
+            }
+          >
+            <KeyInput
+              id="api-key-e2b"
+              label="E2B sandbox API key"
+              value={values.e2b ?? ""}
+              onChange={(v) => setValue("e2b", v)}
+              revealed={!!revealed.e2b}
+              onToggleReveal={() => toggleReveal("e2b")}
+              placeholder={flags.e2b ? "•••••••• (saved) — enter a new key to replace" : "e2b_…"}
+            />
+            <Button size="sm" onClick={() => void saveE2B()} disabled={busy.e2b || !(values.e2b ?? "").trim()}>
+              {spin("e2b")} Save
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void testE2B()} disabled={testingE2B}>
+              {testingE2B ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Plug className="mr-0.5 size-3.5" />}
+              Test
+            </Button>
+            {flags.e2b ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive hover:text-destructive"
+                onClick={() => void clearE2B()}
+                disabled={busy.e2b}
+                title="Remove the stored E2B key from the vault and legacy storage"
+              >
+                {busy.e2b ? <Loader2 className="mr-0.5 size-3.5 animate-spin" /> : <Trash2 className="mr-0.5 size-3.5" />}
+                Clear
+              </Button>
+            ) : null}
+          </KeyRow>
 
           {/* ── Pollinations ── */}
           {/* AUDIT FIX: the status badge + Disconnect affordance are derived

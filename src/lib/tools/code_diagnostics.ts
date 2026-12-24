@@ -26,8 +26,8 @@
  */
 
 import { registerTool, type ToolContext } from "./registry";
-import { type E2BClient } from "@/lib/workspace/client";
-import { codeSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
+import { type E2BClient } from "@/lib/e2b/client";
+import { codeSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
 import { bumpWorkspaceVersion, getWorkspaceFsVersion } from "./workspace-snapshot";
 import { webSession } from "./code_web_session";
 import { findPreviewSession, usePreviewSessionStore } from "@/stores/preview-session-store";

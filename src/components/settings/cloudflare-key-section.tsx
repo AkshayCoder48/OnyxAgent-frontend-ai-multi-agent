@@ -40,6 +40,9 @@ interface DeploymentStatusView {
   deploymentStatus: string;
   healthStatus: string;
   hfConfigured: boolean;
+  /** Live from the Worker /health (bindings.e2bConfigured) — whether the
+   *  Worker's E2B_API_KEY secret is bound (E2B = execution engine). */
+  e2bConfigured?: boolean;
   hfRepo: string | null;
   lastError: string | null;
   lastDeployedAt: string | null;
@@ -86,6 +89,23 @@ export function CloudflareKeySection({
   const [deployment, setDeployment] = React.useState<DeploymentStatusView | null>(null);
   const [stages, setStages] = React.useState<ProvisionStageItem[]>([]);
 
+  // Follow-up PRD (2026-12-24): the Worker's E2B_API_KEY + HF_TOKEN secrets
+  // cannot be read back from Cloudflare, so every deploy-triggering action
+  // carries the browser-vault copies. Injected server-side; never logged.
+  const readVaultWorkerCredentials = React.useCallback(async () => {
+    if (!userId) return { e2bApiKey: "", hfToken: "" };
+    try {
+      const { settingsService } = await import("@/lib/services");
+      const [e2bApiKey, hfToken] = await Promise.all([
+        settingsService.getDecryptedSandboxKey(userId).catch(() => null),
+        settingsService.getDecryptedHfBackupToken(userId).catch(() => null),
+      ]);
+      return { e2bApiKey: e2bApiKey ?? "", hfToken: hfToken ?? "" };
+    } catch {
+      return { e2bApiKey: "", hfToken: "" };
+    }
+  }, [userId]);
+
   const loadStatus = React.useCallback(async () => {
     setLoading(true);
     try {
@@ -128,6 +148,7 @@ export function CloudflareKeySection({
     );
 
     try {
+      const vault = await readVaultWorkerCredentials();
       const res = await fetch("/api/cloudflare/provision", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -135,6 +156,8 @@ export function CloudflareKeySection({
           userId: userId || undefined,
           apiToken: cleanToken,
           accountId: cleanAccount,
+          hfToken: vault.hfToken || undefined,
+          e2bApiKey: vault.e2bApiKey || undefined,
           hfRepo: hfRepo || undefined,
           stream: true,
         }),
@@ -237,10 +260,12 @@ export function CloudflareKeySection({
       const res = await fetch(`/api/cloudflare/health${q}`, { cache: "no-store" });
       const data = (await res.json()) as {
         connected?: boolean;
-        health?: { status?: string; error?: string } | null;
+        health?: { status?: string; error?: string; e2bConfigured?: boolean } | null;
         deployment?: DeploymentStatusView;
       };
-      if (data.deployment) setDeployment(data.deployment);
+      if (data.deployment) {
+        setDeployment({ ...data.deployment, e2bConfigured: data.health?.e2bConfigured });
+      }
       bustWorkspaceConnectionCache();
       if (data.health?.status === "healthy") {
         toast.success("Cloudflare Worker, KV & Queue are healthy");
@@ -263,6 +288,18 @@ export function CloudflareKeySection({
   ) {
     setBusy(true);
     try {
+      // Deploy-triggering actions re-inject the vault E2B key: secret values
+      // can't be read back from Cloudflare, so a redeploy without it would
+      // silently drop the Worker's E2B_API_KEY secret (follow-up PRD).
+      const redeploysWorker = [
+        "/api/cloudflare/redeploy",
+        "/api/cloudflare/repair",
+        "/api/cloudflare/deployment",
+      ].includes(endpoint);
+      if (redeploysWorker) {
+        const vault = await readVaultWorkerCredentials();
+        if (vault.e2bApiKey) bodyPayload = { ...bodyPayload, e2bApiKey: vault.e2bApiKey };
+      }
       const res = await fetch(endpoint, {
         method,
         headers: { "content-type": "application/json" },
@@ -527,6 +564,17 @@ export function CloudflareKeySection({
               <span>
                 <span className="text-muted-foreground">Version:</span>{" "}
                 <span>v{deployment.deploymentVersion || "1.0.0"}</span>
+              </span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1",
+                  deployment.e2bConfigured ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400",
+                )}
+              >
+                <ShieldCheck className="size-3" />
+                {deployment.e2bConfigured
+                  ? "E2B execution connected"
+                  : "E2B key not injected — re-provision with an E2B key"}
               </span>
             </div>
             {deployment.lastError ? (

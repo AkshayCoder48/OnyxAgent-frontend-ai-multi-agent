@@ -34,6 +34,11 @@ export interface WorkerEnv {
   AGENT_DLQ?: Queue<QueueJobMessage>;
   WORKER_AUTH_SECRET?: string;
   HF_TOKEN?: string;
+  /** E2B sandbox API key — injected at provisioning (follow-up PRD: E2B is
+   *  the execution engine; the Worker only orchestrates). */
+  E2B_API_KEY?: string;
+  /** Optional custom E2B sandbox template id (defaults to the SDK's). */
+  E2B_SANDBOX_TEMPLATE?: string;
   ONYX_BUILD_ID?: string;
   ONYX_VERSION?: string;
   WORKER_NAME?: string;
@@ -75,6 +80,10 @@ export interface WorkerJobSubmission {
   toolsEnabled?: boolean;
   maxRounds?: number;
   hfRepo?: string | null;
+  /** Per-submission E2B key fallback (used when the Worker's E2B_API_KEY
+   *  secret is absent — keeps E2B execution independent of deployment
+   *  state, per the follow-up PRD). */
+  e2bApiKey?: string;
 }
 
 export interface QueueJobMessage {
@@ -106,6 +115,9 @@ export interface WorkerCheckpoint {
   thinking: string;
   todos: Array<{ id: string; title: string; status: string }>;
   hfSnapshotId?: string | null;
+  /** The E2B sandbox this job's execution lives in (continuity: reconnect,
+   *  never recreate unnecessarily — follow-up PRD). */
+  e2bSandboxId?: string | null;
   updatedAt: number;
 }
 
@@ -132,6 +144,9 @@ export interface WorkerJobRecord {
   lastEventSeq: number;
   hfSnapshotBefore: string | null;
   hfSnapshotAfter: string | null;
+  /** Live E2B sandbox id for observability (authoritative copy lives in the
+   *  checkpoint). */
+  e2bSandboxId?: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;

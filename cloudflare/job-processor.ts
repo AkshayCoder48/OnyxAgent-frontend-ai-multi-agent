@@ -178,6 +178,12 @@ export async function processQueueJobMessage(
 
     job = await transitionJobStatus(env, job, "RUNNING");
 
+    // E2B continuity (follow-up PRD): the shared sandbox slot is seeded from
+    // the checkpoint — a continuation slice reconnects to the same sandbox
+    // instead of creating a new one. The id is persisted back into every
+    // checkpoint below.
+    const sandboxRef = { sandboxId: checkpoint.e2bSandboxId ?? null, sandbox: null };
+
     const completedToolSet = new Set<string>(checkpoint.completedToolIds);
     const modifiedFileSet = new Set<string>(checkpoint.modifiedFiles);
     const toolRecords: WorkerToolRecord[] = [...checkpoint.toolRecords];
@@ -208,6 +214,7 @@ export async function processQueueJobMessage(
           thinking,
           todos,
           hfSnapshotId: job.hfSnapshotAfter ?? job.hfSnapshotBefore,
+          e2bSandboxId: sandboxRef.sandboxId,
         });
         return "acked";
       }
@@ -281,6 +288,7 @@ export async function processQueueJobMessage(
           thinking,
           todos,
           hfSnapshotId: finalSnapshotId,
+          e2bSandboxId: sandboxRef.sandboxId,
           updatedAt: Date.now(),
         });
 
@@ -291,6 +299,7 @@ export async function processQueueJobMessage(
           checkpointId: finalCkptId,
           checkpointSeq: job.checkpointSeq + 1,
           hfSnapshotAfter: finalSnapshotId,
+          e2bSandboxId: sandboxRef.sandboxId,
           completedAt: Date.now(),
           updatedAt: Date.now(),
           result: {
@@ -360,6 +369,8 @@ export async function processQueueJobMessage(
           hfRepo: submission.hfRepo,
           todos,
           modifiedFiles: modifiedFileSet,
+          sandboxRef,
+          e2bApiKey: submission.e2bApiKey,
         });
 
         completedToolSet.add(toolCallId);
@@ -404,6 +415,7 @@ export async function processQueueJobMessage(
       thinking,
       todos,
       hfSnapshotId: job.hfSnapshotAfter ?? job.hfSnapshotBefore,
+      e2bSandboxId: sandboxRef.sandboxId,
     });
     return "acked";
   } finally {

@@ -71,7 +71,7 @@ import { accentAlpha, normalizeAccent } from "@/components/projects/project-iden
 import { MoveToProjectDialog } from "@/components/projects/move-to-project-dialog";
 import { ProjectHistoryDrawer } from "@/components/projects/project-history-drawer";
 import { useProjectSelectionSync } from "@/components/projects/project-conversations";
-import { prewarmSandbox } from "@/lib/workspace/sandbox-rotation";
+import { prewarmSandbox } from "@/lib/e2b/sandbox-rotation";
 // SEMANTIC SEARCH (Task 2-b) — the global search dialog, mounted ONCE so it
 // is reachable from anywhere in the chat UI (sidebar affordance, Ctrl/Cmd+
 // Shift+F, drawer hits reuse its reveal helper).

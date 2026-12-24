@@ -21,8 +21,8 @@
  * silent substitutions.
  */
 
-import type { E2BClient } from "@/lib/workspace/client";
-import { chatSandboxForCtx, type ResolvedSandbox } from "@/lib/workspace/sandbox-rotation";
+import type { E2BClient } from "@/lib/e2b/client";
+import { chatSandboxForCtx, type ResolvedSandbox } from "@/lib/e2b/sandbox-rotation";
 import { getUploadByName, readUploadBytes } from "@/lib/uploads/registry";
 import type { UploadedFileRecord } from "@/lib/uploads/registry";
 import type { ToolContext } from "./registry";

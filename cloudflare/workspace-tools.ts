@@ -1,4 +1,34 @@
-import type { WorkerEnv } from "./types";
+/**
+ * Background job tool execution — E2B-backed (follow-up PRD 2026-12-24).
+ *
+ * The Worker orchestrates; E2B executes. Every filesystem/terminal/dev-server
+ * operation below is forwarded to the job's E2B Linux sandbox through the
+ * injected E2B_API_KEY. The Cloudflare KV store is NOT the workspace — it is
+ * only a write-through METADATA/CONTENT MIRROR so the frontend's workspace
+ * views (worker /workspace/tree + /workspace/files) and the Hugging Face
+ * snapshot push (hf-sync) keep working unchanged. Durable persistence is
+ * always Hugging Face; the live filesystem is always E2B.
+ *
+ * Continuity: the sandbox id lives in the shared mutable `sandboxRef`
+ * (seeded from the job checkpoint by job-processor) so every checkpoint
+ * persists the current E2B sandbox identifier and the next consumer slice
+ * reconnects instead of recreating.
+ */
+import type { Sandbox } from "@e2b/code-interpreter";
+import {
+  ensureSandbox,
+  listWorkspaceFiles,
+  MIRROR_MAX_FILE_BYTES,
+  MIRROR_MAX_FILES,
+  MIRROR_MAX_TOTAL_BYTES,
+  readTextFile,
+  relPath,
+  runCommand,
+  runPython,
+  writeTextFile,
+  deleteFile as e2bDeleteFile,
+  WORKSPACE_ROOT,
+} from "./e2b-client";
 import {
   deleteWorkspaceFile,
   getWorkspaceIndex,
@@ -9,6 +39,7 @@ import {
   saveWorkspaceIndex,
   writeWorkspaceFile,
 } from "./hf-sync";
+import type { WorkerEnv } from "./types";
 
 export interface WorkerToolContext {
   env: WorkerEnv;
@@ -17,6 +48,85 @@ export interface WorkerToolContext {
   hfRepo?: string | null;
   todos: Array<{ id: string; title: string; status: string }>;
   modifiedFiles: Set<string>;
+  /** Shared mutable sandbox slot (seeded from the checkpoint; read back at
+   *  checkpoint time). Holds the live handle once a tool needed E2B. */
+  sandboxRef: { sandboxId: string | null; sandbox: Sandbox | null };
+  /** Per-submission E2B key fallback (from the browser vault). */
+  e2bApiKey?: string;
+}
+
+/** Get (or create) the job's E2B sandbox, reconnecting when possible. */
+async function getSandbox(ctx: WorkerToolContext): Promise<Sandbox> {
+  if (ctx.sandboxRef.sandbox) return ctx.sandboxRef.sandbox;
+  const handle = await ensureSandbox(ctx.env, {
+    jobId: ctx.jobId,
+    priorSandboxId: ctx.sandboxRef.sandboxId,
+    submissionKey: ctx.e2bApiKey,
+  });
+  ctx.sandboxRef.sandbox = handle.sandbox;
+  ctx.sandboxRef.sandboxId = handle.sandboxId;
+  if (!handle.reused) {
+    // Fresh sandbox → materialize the persistent workspace (KV mirror, which
+    // restoreFromHuggingFaceIfNeeded keeps synced from the HF snapshot)
+    // into the Linux filesystem. Continuation slices skip this (reused).
+    await materializeMirrorIntoSandbox(ctx);
+  }
+  return handle.sandbox;
+}
+
+/** Write the KV mirror's files into a freshly created sandbox. */
+async function materializeMirrorIntoSandbox(ctx: WorkerToolContext): Promise<void> {
+  const index = await getWorkspaceIndex(ctx.env, ctx.workspaceId);
+  const paths = Object.keys(index.files).slice(0, MIRROR_MAX_FILES);
+  for (const p of paths) {
+    const meta = index.files[p];
+    if (!meta || meta.size > MIRROR_MAX_FILE_BYTES) continue;
+    const content = await readWorkspaceFile(ctx.env, ctx.workspaceId, p);
+    if (content === null) continue;
+    try {
+      await writeTextFile(ctx.sandboxRef.sandbox as Sandbox, p, content);
+    } catch {
+      // best-effort per file — the snapshot restore continues
+    }
+  }
+}
+
+/** Pull the sandbox filesystem back into the KV mirror before an HF push so
+ *  terminal-created files (npm scaffolds, build output, git clones…) are
+ *  persisted too — E2B stays the source of truth at persistence time. */
+async function syncSandboxToMirror(ctx: WorkerToolContext): Promise<{ files: number; skipped: number }> {
+  const sandbox = await getSandbox(ctx);
+  const files = await listWorkspaceFiles(sandbox);
+  const index = await getWorkspaceIndex(ctx.env, ctx.workspaceId);
+  let synced = 0;
+  let skipped = 0;
+  let total = 0;
+  for (const f of files.slice(0, MIRROR_MAX_FILES)) {
+    if (f.size > MIRROR_MAX_FILE_BYTES) {
+      skipped += 1;
+      continue;
+    }
+    if (total + f.size > MIRROR_MAX_TOTAL_BYTES) {
+      skipped += 1;
+      continue;
+    }
+    const existing = index.files[f.path];
+    if (existing && existing.size === f.size && existing.updatedAt > 0) {
+      // same size — assume unchanged (cheap heuristic; edited files change size)
+      continue;
+    }
+    try {
+      const read = await readTextFile(sandbox, f.path);
+      if (!read) continue;
+      await writeWorkspaceFile(ctx.env, ctx.workspaceId, f.path, read.content);
+      ctx.modifiedFiles.add(f.path);
+      total += f.size;
+      synced += 1;
+    } catch {
+      skipped += 1;
+    }
+  }
+  return { files: synced, skipped };
 }
 
 export async function executeWorkerTool(
@@ -27,56 +137,83 @@ export async function executeWorkerTool(
   try {
     switch (name) {
       case "list_folder": {
-        const prefix = String(args.path ?? ".").trim().replace(/^\/+/, "");
-        const normPrefix = prefix === "." || prefix === "" ? "" : `${prefix.replace(/\/+$/, "")}/`;
-        const index = await getWorkspaceIndex(ctx.env, ctx.workspaceId);
-        const entries = Object.values(index.files)
-          .filter((f) => !normPrefix || f.path.startsWith(normPrefix))
-          .map((f) => ({ path: f.path, type: "file", size: f.size }));
+        const sandbox = await getSandbox(ctx);
+        const prefix = normalizeRelPath(String(args.path ?? ".")).replace(/\/+$/, "");
+        const res = await runCommand(sandbox, {
+          command: `find ${prefix === "." || prefix === "" ? "." : prefix} -type f -printf '%s\\t%p\\n' | sort -k2 | head -n 400`,
+          timeoutMs: 20_000,
+        });
+        const entries = res.stdout
+          .split("\n")
+          .map((line) => /^(\d+)\t(.+)$/.exec(line.trim()))
+          .filter((m): m is RegExpExecArray => Boolean(m))
+          .map((m) => ({ path: (m[2] ?? "").replace(/^\.\//, ""), type: "file", size: Number(m[1]) || 0 }));
         return {
           result: JSON.stringify({ path: prefix || ".", entries, count: entries.length }),
         };
       }
       case "read_file": {
+        const sandbox = await getSandbox(ctx);
         const path = normalizeRelPath(String(args.path ?? ""));
-        const content = await readWorkspaceFile(ctx.env, ctx.workspaceId, path);
-        if (content === null) {
+        const read = await readTextFile(sandbox, path);
+        if (read === null) {
           return { result: JSON.stringify({ error: `File not found: ${path}` }), isError: true };
         }
-        return { result: JSON.stringify({ path, content }) };
+        // write-through mirror (foreground UI can preview the file)
+        try {
+          await writeWorkspaceFile(ctx.env, ctx.workspaceId, path, read.content);
+        } catch { /* mirror is best-effort */ }
+        return { result: JSON.stringify({ path, content: read.content }) };
       }
       case "create_file":
       case "write_file": {
+        const sandbox = await getSandbox(ctx);
         const path = normalizeRelPath(String(args.path ?? ""));
         const content = String(args.content ?? "");
-        await writeWorkspaceFile(ctx.env, ctx.workspaceId, path, content);
+        await writeTextFile(sandbox, path, content);
         ctx.modifiedFiles.add(path);
+        try {
+          await writeWorkspaceFile(ctx.env, ctx.workspaceId, path, content);
+        } catch { /* mirror is best-effort */ }
         return { result: JSON.stringify({ ok: true, path, bytes: content.length }) };
       }
       case "edit_file": {
+        const sandbox = await getSandbox(ctx);
         const path = normalizeRelPath(String(args.path ?? ""));
         const oldStr = String(args.old_str ?? args.oldText ?? "");
         const newStr = String(args.new_str ?? args.newText ?? "");
-        const existing = await readWorkspaceFile(ctx.env, ctx.workspaceId, path);
+        const existing = await readTextFile(sandbox, path);
         if (existing === null) {
           return { result: JSON.stringify({ error: `File not found: ${path}` }), isError: true };
         }
-        if (!existing.includes(oldStr)) {
+        if (!existing.content.includes(oldStr)) {
           return { result: JSON.stringify({ error: `Target snippet not found in ${path}` }), isError: true };
         }
-        const next = existing.replace(oldStr, newStr);
-        await writeWorkspaceFile(ctx.env, ctx.workspaceId, path, next);
+        const next = existing.content.replace(oldStr, newStr);
+        await writeTextFile(sandbox, path, next);
         ctx.modifiedFiles.add(path);
+        try {
+          await writeWorkspaceFile(ctx.env, ctx.workspaceId, path, next);
+        } catch { /* mirror is best-effort */ }
         return { result: JSON.stringify({ ok: true, path }) };
       }
       case "delete_file": {
+        const sandbox = await getSandbox(ctx);
         const path = normalizeRelPath(String(args.path ?? ""));
-        await deleteWorkspaceFile(ctx.env, ctx.workspaceId, path);
+        await e2bDeleteFile(sandbox, path);
         ctx.modifiedFiles.add(path);
+        try {
+          await deleteWorkspaceFile(ctx.env, ctx.workspaceId, path);
+        } catch { /* mirror is best-effort */ }
         return { result: JSON.stringify({ ok: true, deleted: path }) };
       }
       case "create_folder": {
+        const sandbox = await getSandbox(ctx);
         const path = normalizeRelPath(String(args.path ?? ""));
+        const res = await runCommand(sandbox, { command: `mkdir -p ${path}`, timeoutMs: 15_000 });
+        if (res.exitCode !== 0) {
+          return { result: JSON.stringify({ error: res.stderr || "mkdir failed" }), isError: true };
+        }
         const index = await getWorkspaceIndex(ctx.env, ctx.workspaceId);
         if (!index.dirs.includes(path)) {
           index.dirs.push(path);
@@ -85,24 +222,67 @@ export async function executeWorkerTool(
         return { result: JSON.stringify({ ok: true, dir: path }) };
       }
       case "search_files": {
-        const query = String(args.query ?? args.pattern ?? "").toLowerCase();
-        const index = await getWorkspaceIndex(ctx.env, ctx.workspaceId);
-        const matches: Array<{ path: string; line: number; snippet: string }> = [];
-        for (const p of Object.keys(index.files)) {
-          if (!query) continue;
-          const content = await readWorkspaceFile(ctx.env, ctx.workspaceId, p);
-          if (!content) continue;
-          const lines = content.split("\n");
-          for (let i = 0; i < lines.length; i += 1) {
-            const line = lines[i] ?? "";
-            if (line.toLowerCase().includes(query)) {
-              matches.push({ path: p, line: i + 1, snippet: line.slice(0, 180) });
-              if (matches.length >= 40) break;
-            }
-          }
-          if (matches.length >= 40) break;
-        }
+        const sandbox = await getSandbox(ctx);
+        const query = String(args.query ?? args.pattern ?? "");
+        if (!query) return { result: JSON.stringify({ query, matches: [] }) };
+        const res = await runCommand(sandbox, {
+          command: `grep -rn -i -I --exclude-dir=node_modules --exclude-dir=.git -e ${JSON.stringify(query)} . | head -n 40 || true`,
+          timeoutMs: 30_000,
+        });
+        const matches = res.stdout
+          .split("\n")
+          .filter(Boolean)
+          .slice(0, 40)
+          .map((line) => {
+            const sep = line.indexOf(":");
+            const second = line.indexOf(":", sep + 1);
+            if (sep < 0 || second < 0) return { line: line.slice(0, 180) };
+            return {
+              path: line.slice(0, sep),
+              line: Number(line.slice(sep + 1, second)) || 0,
+              snippet: line.slice(second + 1).slice(0, 180),
+            };
+          });
         return { result: JSON.stringify({ query, matches }) };
+      }
+      case "run_terminal": {
+        const sandbox = await getSandbox(ctx);
+        const command = String(args.command ?? args.cmd ?? "");
+        if (!command.trim()) {
+          return { result: JSON.stringify({ error: "Empty command" }), isError: true };
+        }
+        const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : undefined;
+        const background = args.background === true;
+        const res = await runCommand(sandbox, { command, timeoutMs, background });
+        return {
+          result: JSON.stringify({
+            ok: res.exitCode === 0,
+            exit_code: res.exitCode,
+            stdout: res.stdout.slice(0, 30_000),
+            stderr: res.stderr.slice(0, 10_000),
+          }),
+          isError: res.exitCode !== 0,
+        };
+      }
+      case "run_python": {
+        const sandbox = await getSandbox(ctx);
+        const code = String(args.code ?? "");
+        if (!code.trim()) {
+          return { result: JSON.stringify({ error: "Empty code" }), isError: true };
+        }
+        const res = await runPython(sandbox, {
+          code,
+          timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+        });
+        return {
+          result: JSON.stringify({
+            ok: res.exitCode === 0,
+            exit_code: res.exitCode,
+            stdout: res.stdout.slice(0, 30_000),
+            stderr: res.stderr.slice(0, 10_000),
+          }),
+          isError: res.exitCode !== 0,
+        };
       }
       case "web_fetch": {
         const url = String(args.url ?? "").trim();
@@ -141,31 +321,33 @@ export async function executeWorkerTool(
       }
       case "push_workspace": {
         const summary = typeof args.summary === "string" ? args.summary : undefined;
+        // E2B is the source of truth — sync it into the KV mirror first so
+        // terminal-created files reach the HF snapshot too.
+        const synced = await syncSandboxToMirror(ctx);
         const pushed = await pushToHuggingFaceSnapshot(ctx.env, ctx.workspaceId, {
           explicitRepo: ctx.hfRepo,
           jobId: ctx.jobId,
           summary,
         });
-        return { result: JSON.stringify(pushed), isError: !pushed.ok };
+        return {
+          result: JSON.stringify({ ...pushed, sandboxSync: synced }),
+          isError: !pushed.ok,
+        };
       }
       case "retrieve_workspace": {
         const restored = await restoreFromHuggingFaceIfNeeded(ctx.env, ctx.workspaceId, ctx.hfRepo);
+        // If a sandbox is already live for this job, materialize the freshly
+        // restored files into it; if not, the next tool call creates one and
+        // materialization happens at creation.
+        if (ctx.sandboxRef.sandbox) {
+          await materializeMirrorIntoSandbox(ctx);
+        }
         return { result: JSON.stringify(restored) };
-      }
-      case "run_terminal":
-      case "run_python": {
-        return {
-          result: JSON.stringify({
-            error:
-              "This background execution runs inside a Cloudflare Worker isolate (V8 JavaScript/Web APIs + KV/Hugging Face workspace storage). Native Linux OS shell/Python processes are unavailable in Worker isolates.",
-          }),
-          isError: true,
-        };
       }
       default: {
         return {
           result: JSON.stringify({
-            error: `Tool "${name}" is not supported inside Cloudflare Worker background jobs.`,
+            error: `Tool "${name}" is not supported inside Cloudflare background jobs.`,
           }),
           isError: true,
         };
@@ -183,8 +365,40 @@ export const WORKER_TOOL_DEFINITIONS = [
   {
     type: "function",
     function: {
+      name: "run_terminal",
+      description:
+        "Execute a terminal command in the job's E2B Linux sandbox (real shell: package installs, builds, git, dev servers, file ops). Long-lived processes (dev servers, watchers) should pass background=true.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command to run" },
+          timeout_ms: { type: "number", description: "Optional timeout in milliseconds (default 120000)" },
+          background: { type: "boolean", description: "Detach under nohup (log: /tmp/onyx-bg.log)" },
+        },
+        required: ["command"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_python",
+      description: "Execute Python code inside the E2B sandbox.",
+      parameters: {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          timeout_ms: { type: "number" },
+        },
+        required: ["code"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "list_folder",
-      description: "List workspace files stored in Cloudflare KV/Hugging Face.",
+      description: "List files in a folder of the E2B sandbox workspace.",
       parameters: {
         type: "object",
         properties: { path: { type: "string" } },
@@ -195,7 +409,7 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a file from the workspace.",
+      description: "Read a file from the E2B sandbox workspace.",
       parameters: {
         type: "object",
         properties: { path: { type: "string" } },
@@ -207,7 +421,7 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "write_file",
-      description: "Write or overwrite a workspace file.",
+      description: "Write or overwrite a workspace file in the E2B sandbox.",
       parameters: {
         type: "object",
         properties: { path: { type: "string" }, content: { type: "string" } },
@@ -246,8 +460,20 @@ export const WORKER_TOOL_DEFINITIONS = [
   {
     type: "function",
     function: {
+      name: "create_folder",
+      description: "Create a folder (mkdir -p) in the workspace.",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "search_files",
-      description: "Search across workspace files for a text query.",
+      description: "Grep across workspace files for a text query.",
       parameters: {
         type: "object",
         properties: { query: { type: "string" } },
@@ -288,10 +514,21 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "push_workspace",
-      description: "Persist workspace files to the user's Hugging Face dataset snapshot.",
+      description: "Persist the E2B sandbox workspace to the user's Hugging Face dataset snapshot.",
       parameters: {
         type: "object",
         properties: { summary: { type: "string" } },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "retrieve_workspace",
+      description: "Restore the latest Hugging Face workspace snapshot into the job's E2B sandbox.",
+      parameters: {
+        type: "object",
+        properties: {},
       },
     },
   },

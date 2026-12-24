@@ -21,6 +21,7 @@ export async function PATCH(req: NextRequest) {
       apiToken?: string;
       hfToken?: string | null;
       hfRepo?: string | null;
+      e2bApiKey?: string;
       rotateWorkerSecret?: boolean;
     };
     const auth = authorizeCloudflareRequest(req, body.userId);
@@ -34,6 +35,7 @@ export async function PATCH(req: NextRequest) {
       newApiToken: newApiToken || undefined,
       newHfToken: body.hfToken === null ? null : body.hfToken !== undefined ? newHfToken : undefined,
       newHfRepo: body.hfRepo,
+      newE2BApiKey: body.e2bApiKey ?? null,
       rotateWorkerSecret: Boolean(body.rotateWorkerSecret),
     });
 

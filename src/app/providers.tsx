@@ -9,6 +9,7 @@ import { TooltipProvider } from "@/components/ui";
 import { GlobalErrorCapture } from "@/components/dev/global-error-capture";
 import { applyPersistedAppearance } from "@/lib/appearance";
 import { applyPersistedStreamingAnim } from "@/lib/streaming-motion";
+import { SandboxLifecycleSync } from "@/lib/e2b/lifecycle-client";
 import { useAuthStore } from "@/stores/auth-store";
 import { isLegacyClassicUrl } from "@/lib/agent/provider-url";
 import { hydrateModelPrefFromRows } from "@/lib/agent/model-pref";
@@ -272,11 +273,11 @@ export function Providers({ children }: ProvidersProps) {
             route so non-chat surfaces never fall back to a "fixed" first
             catalog model (see its doc comment). */}
         <ModelPrefHydrator />
-        {/* E2B persistency: pre-warms the lifecycle caches + auto-pauses
-            workspace sandboxes (full state: filesystem + RAM) on app exit;
-            the next open auto-resumes them via Sandbox.connect. Sandboxes
-            hosting a live detached runner are skipped (detached-active). */}
-        
+        {/* E2B lifecycle (restored 2026-12-24 follow-up PRD): pre-warms the
+            lifecycle caches + runs the interactive-sandbox KEEPALIVE while
+            the app is open (interactive UX — no mid-session recreation).
+            Durable files live in HF snapshots; this is lifecycle only. */}
+        <SandboxLifecycleSync />
         {/* AUTO WORKSPACE RETRIEVE (PRD §8): when the shared sandbox comes
             back empty/reset after a restart, the latest valid snapshot is
             restored automatically before the user has to ask. */}

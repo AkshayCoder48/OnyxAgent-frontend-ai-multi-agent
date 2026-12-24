@@ -42,6 +42,10 @@ export interface ExecutionJobInput {
   toolsEnabled?: boolean;
   maxRounds?: number;
   hfRepo?: string | null;
+  /** Browser-vault E2B key — passed through to the Worker as a per-job
+   *  fallback when its E2B_API_KEY secret is missing (follow-up PRD: E2B
+   *  execution must survive Worker secret loss). */
+  e2bApiKey?: string;
 }
 
 export interface ExecutionJobEvent {

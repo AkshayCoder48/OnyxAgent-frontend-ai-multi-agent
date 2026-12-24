@@ -52,6 +52,7 @@ const worker = {
           kv: kvConnected,
           queue: queueConnected,
           hfConfigured: Boolean(env.HF_TOKEN?.trim()),
+          e2bConfigured: Boolean(env.E2B_API_KEY?.trim()),
         },
         version: env.ONYX_VERSION || "1.0.0",
         buildId: env.ONYX_BUILD_ID || "dev",

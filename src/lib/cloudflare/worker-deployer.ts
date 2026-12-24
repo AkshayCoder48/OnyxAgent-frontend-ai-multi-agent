@@ -43,6 +43,9 @@ export function buildWorkerMetadata(opts: {
   dlqName?: string;
   workerAuthSecret: string;
   hfToken?: string;
+  /** E2B sandbox key — the Worker's code-execution engine (follow-up PRD:
+   *  Cloudflare orchestrates, E2B executes). */
+  e2bApiKey?: string;
   version: string;
   buildId: string;
 }): Record<string, unknown> {
@@ -95,6 +98,14 @@ export function buildWorkerMetadata(opts: {
     });
   }
 
+  if (opts.e2bApiKey?.trim()) {
+    bindings.push({
+      type: "secret_text",
+      name: "E2B_API_KEY",
+      text: opts.e2bApiKey.trim(),
+    });
+  }
+
   return {
     main_module: "worker.js",
     compatibility_date: "2024-11-01",
@@ -112,6 +123,7 @@ export async function deployWorkerAndEnableUrl(
     dlqName?: string;
     workerAuthSecret: string;
     hfToken?: string;
+    e2bApiKey?: string;
   },
 ): Promise<{ workerUrl: string; version: string; buildId: string }> {
   const bundle = readBuiltWorkerBundle();

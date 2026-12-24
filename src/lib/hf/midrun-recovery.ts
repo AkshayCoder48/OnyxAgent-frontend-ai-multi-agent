@@ -35,7 +35,7 @@ import {
 } from "./workspace-snapshots";
 import { resolveHfWorkspace } from "./workspace-creds";
 import { setPersistStatus } from "./persist-status";
-import { getE2BClient } from "@/lib/workspace/client";
+import { getE2BClient } from "@/lib/e2b/client";
 import { classifyWorkspaceState } from "./local-state";
 
 /** Cooldown per recovery target — one restore attempt per 90s. */

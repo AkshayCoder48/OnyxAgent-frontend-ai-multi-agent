@@ -97,6 +97,12 @@ export interface DetachedRunConfig {
   hf_token?: string;
   /** Optional explicit HF dataset repo id (Settings "Workspace repo"). */
   hf_repo?: string;
+  /** Follow-up PRD (2026-12-24): the browser-vault E2B API key rides with
+   *  the background job submission. The Worker drives the job's E2B
+   *  sandbox with it — the E2B_API_KEY secret injected at provisioning is
+   *  primary; this per-job copy keeps E2B execution alive even when the
+   *  Worker lost its secret (independent recovery paths). */
+  e2b_api_key?: string;
   /** Browser-registry tool defs exposed as BRIDGED tools (they execute in
    *  the user's open app session through the browser bridge). */
   bridge_tools?: Array<{
@@ -528,6 +534,17 @@ export async function chatE2BClient(userId: string, conversationId: string) {
  * resets the sandbox window to 24h at start (pause-on-timeout — the run is
  * never cut mid-flight by the E2B lifetime cap).
  */
+/** Read the user's E2B API key from the browser vault (best-effort — an
+ *  empty string simply means the Worker must rely on its injected secret). */
+async function readVaultE2BKey(userId: string): Promise<string> {
+  try {
+    const { settingsService } = await import("@/lib/services");
+    return (await settingsService.getDecryptedSandboxKey(userId)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export async function startDetachedRun(
   input: StartDetachedRunInput,
 ): Promise<StartDetachedRunResult> {
@@ -573,6 +590,8 @@ export async function startDetachedRun(
     // retrieves against the Hub directly — no open app session required.
     hf_token: input.hfToken ?? "",
     hf_repo: input.hfRepo ?? "",
+    // Follow-up PRD: browser-vault E2B key for the Worker's sandbox lane.
+    e2b_api_key: await readVaultE2BKey(input.userId),
     // BRIDGED registry tools — execute in the user's open app session.
     bridge_tools: [...(input.bridgeTools ?? [])],
     // ASK-BEFORE-EXECUTE mode flag (PRD-A) — gates every tool call in the

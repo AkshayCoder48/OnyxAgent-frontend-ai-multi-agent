@@ -2,7 +2,7 @@
 
 import { getWorkspaceFsVersion } from "./workspace-snapshot";
 import { WEB_SESSION_DRIVER_SOURCE } from "./web-session-driver";
-import type { E2BClient } from "@/lib/workspace/client";
+import type { E2BClient } from "@/lib/e2b/client";
 
 /**
  * OnyxCode web sessions (OnyxCode PRD §6 — `start_web_session`) — a real

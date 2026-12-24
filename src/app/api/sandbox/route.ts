@@ -490,6 +490,10 @@ export async function POST(req: NextRequest) {
           },
           maxRounds: typeof cfg.max_rounds === "number" ? cfg.max_rounds : 24,
           hfRepo: typeof cfg.hf_repo === "string" ? cfg.hf_repo : undefined,
+          // Follow-up PRD: the browser-vault E2B key rides with the job so
+          // the Worker can drive the E2B sandbox even without its
+          // E2B_API_KEY secret (independent recovery paths).
+          e2bApiKey: typeof cfg.e2b_api_key === "string" ? cfg.e2b_api_key : undefined,
         });
         return auth.attachCookie(
           NextResponse.json({

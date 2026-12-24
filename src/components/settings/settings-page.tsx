@@ -189,8 +189,8 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       {
         id: "sandbox",
-        label: "Cloudflare Workers",
-        description: "Worker deployment, queues, and background jobs",
+        label: "Sandbox & Workers",
+        description: "E2B sandbox lifecycle, Worker deployment, queues, and background jobs",
         icon: Cloud,
       },
       {

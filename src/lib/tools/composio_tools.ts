@@ -498,7 +498,7 @@ registerTool(
     let bytes: Uint8Array;
     let filename: string;
     if (filePath) {
-      const { chatSandboxForCtx } = await import("@/lib/workspace/sandbox-rotation");
+      const { chatSandboxForCtx } = await import("@/lib/e2b/sandbox-rotation");
       const sbx = await chatSandboxForCtx(ctx);
       if (!sbx) {
         return { success: false, output: null, error: "No sandbox configured — the workspace file can't be read. Use inline `content` instead." };

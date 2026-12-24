@@ -4,7 +4,7 @@ import { registerTool } from "./registry";
 import {
   codeSandboxForCtx,
   resolveSandboxApiKey,
-} from "@/lib/workspace/sandbox-rotation";
+} from "@/lib/e2b/sandbox-rotation";
 import { getScaffold, normalizeAppName } from "@/lib/code/scaffolds";
 import {
   NO_KEY_ERROR,

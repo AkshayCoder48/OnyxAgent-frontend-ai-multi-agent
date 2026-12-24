@@ -38,6 +38,9 @@ export async function provisionCloudflareInfrastructure(opts: {
   accountId: string;
   hfToken?: string;
   hfRepo?: string;
+  /** E2B API key injected as the Worker's E2B_API_KEY secret (follow-up
+   *  PRD: background orchestration executes through E2B sandboxes). */
+  e2bApiKey?: string;
   onProgress?: (ev: ProvisionProgressEvent) => void;
 }): Promise<{ ok: boolean; deployment: PublicDeploymentView; error?: string }> {
   const emit = opts.onProgress ?? (() => {});
@@ -104,6 +107,7 @@ export async function provisionCloudflareInfrastructure(opts: {
       dlqName,
       workerAuthSecret,
       hfToken: effectiveHfToken || undefined,
+      e2bApiKey: opts.e2bApiKey?.trim() || undefined,
     });
     tracker.createdWorkerName = workerName;
 
@@ -187,6 +191,7 @@ export async function provisionCloudflareInfrastructure(opts: {
     const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), [
       cleanToken,
       opts.hfToken,
+      opts.e2bApiKey,
     ]);
     await cleanupProvisionedResources(client, tracker).catch(() => {});
     emit({ stage: "failed", message: safeMsg, ok: false });
@@ -206,6 +211,10 @@ export async function redeployUserWorker(opts: {
   newApiToken?: string;
   newHfToken?: string | null;
   newHfRepo?: string | null;
+  /** Browser-vault E2B key re-injected on redeploy (follow-up PRD — the
+   *  E2B_API_KEY secret cannot be read back from Cloudflare, so every
+   *  deploy-triggering action from the client carries it when configured). */
+  newE2BApiKey?: string | null;
 }): Promise<{ ok: boolean; deployment: PublicDeploymentView; error?: string }> {
   const ctx = await getDeploymentWithSecrets(opts.userId);
   if (!ctx) {
@@ -234,6 +243,7 @@ export async function redeployUserWorker(opts: {
       dlqName: ctx.row.dlqName || undefined,
       workerAuthSecret: effectiveWorkerSecret,
       hfToken: effectiveHfToken || undefined,
+      e2bApiKey: opts.newE2BApiKey?.trim() || undefined,
     });
 
     const health = await checkWorkerHealth(deployed.workerUrl);
@@ -269,7 +279,10 @@ export async function redeployUserWorker(opts: {
   }
 }
 
-export async function repairUserInfrastructure(userId: string) {
+export async function repairUserInfrastructure(
+  userId: string,
+  opts?: { e2bApiKey?: string | null },
+) {
   const ctx = await getDeploymentWithSecrets(userId);
   if (!ctx) {
     return {
@@ -284,6 +297,7 @@ export async function repairUserInfrastructure(userId: string) {
     accountId: ctx.row.accountId,
     hfToken: ctx.hfToken || undefined,
     hfRepo: ctx.row.hfRepo || undefined,
+    e2bApiKey: opts?.e2bApiKey?.trim() || undefined,
   });
 }
 

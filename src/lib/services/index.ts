@@ -54,13 +54,13 @@ import {
   clampValue,
 } from "@/lib/services/payload-clamp";
 // Lazy-load the E2B sandbox client . The class lives at
-// `@/lib/workspace/client` for back-compat with the existing import paths; it
+// `@/lib/e2b/client` for back-compat with the existing import paths; it
 // now talks to E2B's REST API instead of the old proxy.
 let _evictAllE2BClients: (() => void) | null = null;
 async function evictAllE2BClients() {
   if (!_evictAllE2BClients) {
     try {
-      const mod = await import("@/lib/workspace/client");
+      const mod = await import("@/lib/e2b/client");
       _evictAllE2BClients = mod.evictAllE2BClients;
     } catch {
       // Sandbox client not available — no-op.
@@ -2640,7 +2640,7 @@ export const settingsService = {
     };
     await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
     // The next /api/sandbox request must pick the new values up.
-    void import("@/lib/workspace/backup-creds").then((m) => m.bustBackupCredsCache());
+    void import("@/lib/e2b/backup-creds").then((m) => m.bustBackupCredsCache());
   },
 
   /** Decrypt + return the BYOK HF backup token, or null when unconfigured. */

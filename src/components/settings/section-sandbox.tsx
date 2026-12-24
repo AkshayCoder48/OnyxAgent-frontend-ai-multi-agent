@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { Badge, Button } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
+import { E2BSandboxPanel } from "@/components/settings/e2b-sandbox-panel";
 import { useAuth } from "@/hooks";
 
 interface DeploymentStatusView {
@@ -38,7 +39,7 @@ interface BackgroundJobSummary {
   updatedAt: string;
 }
 
-export function SectionSandbox() {
+function CloudflareInfrastructurePanel() {
   const { user } = useAuth();
   const userId = user?.id ?? null;
   const [loading, setLoading] = React.useState(true);
@@ -196,6 +197,21 @@ export function SectionSandbox() {
           </ul>
         )}
       </SectionCard>
+    </div>
+  );
+}
+
+/**
+ * The Sandbox tab (follow-up PRD 2026-12-24): BOTH execution layers, with
+ * independent status displays —
+ *   · E2B Sandbox — the Linux execution engine (interactive sessions).
+ *   · Cloudflare Workers — the background orchestration infrastructure.
+ */
+export function SectionSandbox() {
+  return (
+    <div className="space-y-6">
+      <E2BSandboxPanel />
+      <CloudflareInfrastructurePanel />
     </div>
   );
 }

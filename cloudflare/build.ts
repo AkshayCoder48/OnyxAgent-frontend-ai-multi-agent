@@ -17,6 +17,11 @@ await esbuild.build({
   target: "es2022",
   platform: "neutral",
   mainFields: ["worker", "browser", "module", "main"],
+  // The E2B SDK ships node builtins in its module graph; they are only
+  // USED for local-file upload paths the Worker never takes, and the
+  // Worker is deployed with compatibility_flags: ["nodejs_compat"], so
+  // workerd resolves them at runtime.
+  external: ["node:*"],
   minify: false,
   logLevel: "warning",
 });

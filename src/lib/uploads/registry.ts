@@ -31,7 +31,8 @@
 import { fileService } from "@/lib/services";
 import { db } from "@/lib/db";
 import { useAuthStore } from "@/stores";
-import { getE2BClient, type E2BClient } from "@/lib/workspace/client";
+import { getE2BClient, type E2BClient } from "@/lib/e2b/client";
+import { CLOUDFLARE_CONNECTED_SENTINEL } from "@/lib/workspace/env-key";
 import {
   readFile as opfsReadFile,
   deleteFile as opfsDeleteFile,
@@ -295,9 +296,17 @@ export async function deleteUpload(fileId: string, userId: string): Promise<bool
 
 /**
  * Which sandbox an upload mirrors into (and deletes from): always the
- * user-level shared workspace sandbox.
+ * user-level shared workspace sandbox. DUAL-LANE (2026-12-24 follow-up PRD):
+ * when the caller passes the CLOUDFLARE_CONNECTED sentinel (background
+ * detached runs — uploads must reach the Cloudflare Worker's KV workspace),
+ * resolve the Cloudflare workspace client; a real E2B API key resolves the
+ * E2B sandbox client (foreground interactive runs).
  */
 async function mirrorSandboxClient(apiKey: string): Promise<E2BClient> {
+  if (apiKey === CLOUDFLARE_CONNECTED_SENTINEL) {
+    const { getE2BClient: getWorkspaceClient } = await import("@/lib/workspace/client");
+    return getWorkspaceClient(apiKey, null, "shared") as unknown as E2BClient;
+  }
   return getE2BClient(apiKey, null, "shared");
 }
 

@@ -42,7 +42,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks";
 import { useAppLocale } from "@/hooks/use-app-locale";
-import { getE2BClient, E2BClient, type E2BFile } from "@/lib/workspace/client";
+import { getE2BClient, E2BClient, type E2BFile } from "@/lib/e2b/client";
 import { settingsService } from "@/lib/services";
 import { uploadFile } from "@/lib/file-api";
 import { useConversationStore, useFilePreviewStore } from "@/stores";
@@ -724,7 +724,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
     // detached runner uses the effective key, so staging must too.
     let sandboxKey: string | null = null;
     try {
-      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
+      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
       sandboxKey = await getEffectiveE2BKey(user.id);
     } catch {
       sandboxKey = null;

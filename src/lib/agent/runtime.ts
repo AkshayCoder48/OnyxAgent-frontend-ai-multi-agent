@@ -57,7 +57,7 @@ import { promptKb } from "@/lib/agent/tool-digest";
 import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wait";
 import { conversationService, settingsService } from "@/lib/services";
 import { clearSkipWait, getSkipWaitRace } from "@/lib/agent/skip-wait";
-import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
+import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
 import { readChatTheme, genuiThemePromptBlock } from "@/lib/genui/theme";
 import { normalizeGenUISentinels } from "@/lib/genui/stream-parser";
 import {
@@ -2109,7 +2109,7 @@ async function readWorkReportContext(
     if (workReportCache?.key === key && workReportCache.fsVersion === fsVersion) {
       return workReportCache.content;
     }
-    const { getE2BClient } = await import("@/lib/workspace/client");
+    const { getE2BClient } = await import("@/lib/e2b/client");
     const client = getE2BClient(sandboxApiKey, conversationId, mode);
     const { workReportPathFor, LEGACY_WORK_REPORT_PATH } = await import("@/lib/agent/work-report");
     // THIS conversation's own report first …
@@ -2760,7 +2760,7 @@ ${genuiThemePromptBlock(readChatTheme())}`;
       let fileSaved = false;
       if (sandboxApiKey && typeof window !== "undefined") {
         try {
-          const { getE2BClient } = await import("@/lib/workspace/client");
+          const { getE2BClient } = await import("@/lib/e2b/client");
           const client = getE2BClient(sandboxApiKey, conversationId, sandboxMode);
           // Ensure the chats/ directory exists, then write the file.
           await client.createFolder("/home/user/chats").catch(() => {});

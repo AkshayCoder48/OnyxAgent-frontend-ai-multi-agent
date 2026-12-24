@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: NextRequest) {
   let apiToken = "";
   let hfToken = "";
+  let e2bApiKey = "";
   try {
     const body = (await req.json()) as {
       userId?: string;
@@ -15,6 +16,7 @@ export async function POST(req: NextRequest) {
       accountId?: string;
       hfToken?: string;
       hfRepo?: string;
+      e2bApiKey?: string;
       stream?: boolean;
     };
     const auth = authorizeCloudflareRequest(req, body.userId);
@@ -22,6 +24,7 @@ export async function POST(req: NextRequest) {
 
     apiToken = (body.apiToken ?? "").trim();
     hfToken = (body.hfToken ?? "").trim();
+    e2bApiKey = (body.e2bApiKey ?? "").trim();
     const accountId = (body.accountId ?? "").trim();
 
     if (body.stream) {
@@ -37,6 +40,7 @@ export async function POST(req: NextRequest) {
             accountId,
             hfToken: hfToken || undefined,
             hfRepo: body.hfRepo,
+            e2bApiKey: e2bApiKey || undefined,
             onProgress: (ev) => send({ type: "progress", ...ev }),
           });
           send({ type: "result", ...result });
@@ -56,10 +60,11 @@ export async function POST(req: NextRequest) {
       accountId,
       hfToken: hfToken || undefined,
       hfRepo: body.hfRepo,
+      e2bApiKey: e2bApiKey || undefined,
     });
     const res = NextResponse.json(result, { status: result.ok ? 200 : 400 });
     return auth.attachCookie(res);
   } catch (err) {
-    return safeErrorResponse(err, [apiToken, hfToken], 400);
+    return safeErrorResponse(err, [apiToken, hfToken, e2bApiKey], 400);
   }
 }

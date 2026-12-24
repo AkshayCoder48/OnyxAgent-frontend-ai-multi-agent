@@ -6,6 +6,9 @@ export interface WorkerHealthResult {
   kvConnected: boolean;
   queueConnected: boolean;
   hfConfigured: boolean;
+  /** Live truth from the Worker's /health — whether its E2B_API_KEY secret
+   *  is bound (follow-up PRD: independent status display per layer). */
+  e2bConfigured: boolean;
   version: string;
   buildId: string;
   error?: string;
@@ -25,6 +28,7 @@ export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealth
         kvConnected: false,
         queueConnected: false,
         hfConfigured: false,
+        e2bConfigured: false,
         version: "unknown",
         buildId: "unknown",
         error: `Worker /health returned HTTP ${res.status}`,
@@ -34,13 +38,14 @@ export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealth
       ok?: boolean;
       success?: boolean;
       status?: string;
-      bindings?: { kv?: boolean; queue?: boolean; hfConfigured?: boolean };
+      bindings?: { kv?: boolean; queue?: boolean; hfConfigured?: boolean; e2bConfigured?: boolean };
       version?: string;
       buildId?: string;
     };
     const kvConnected = Boolean(body.bindings?.kv);
     const queueConnected = Boolean(body.bindings?.queue);
     const hfConfigured = Boolean(body.bindings?.hfConfigured);
+    const e2bConfigured = Boolean(body.bindings?.e2bConfigured);
     const healthy = Boolean((body.ok ?? body.success) && kvConnected && queueConnected);
 
     return {
@@ -49,6 +54,7 @@ export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealth
       kvConnected,
       queueConnected,
       hfConfigured,
+      e2bConfigured,
       version: body.version || "1.0.0",
       buildId: body.buildId || "dev",
     };
@@ -59,6 +65,7 @@ export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealth
       kvConnected: false,
       queueConnected: false,
       hfConfigured: false,
+      e2bConfigured: false,
       version: "unknown",
       buildId: "unknown",
       error: err instanceof Error ? err.message : "Health probe failed",

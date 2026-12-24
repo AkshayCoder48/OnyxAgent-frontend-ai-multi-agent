@@ -1,10 +1,10 @@
 "use client";
 
 import { registerTool } from "./registry";
-import { getE2BClient } from "@/lib/workspace/client";
+import { getE2BClient } from "@/lib/e2b/client";
 import {
   chatSandboxForCtx,
-} from "@/lib/workspace/sandbox-rotation";
+} from "@/lib/e2b/sandbox-rotation";
 import { bumpWorkspaceVersion } from "./workspace-snapshot";
 import { zipSync } from "fflate";
 
