@@ -79,7 +79,7 @@
  * beyond passing the constructed client around.
  */
 
-import type { E2BClient } from "@/lib/e2b/client";
+import type { E2BClient } from "@/lib/workspace/client";
 import {
   OnyxBaseKV,
   OnyxBaseError,

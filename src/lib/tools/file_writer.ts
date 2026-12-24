@@ -1,11 +1,11 @@
 "use client";
 
 import { registerTool, type ToolContext } from "./registry";
-import type { E2BClient } from "@/lib/e2b/client";
+import type { E2BClient } from "@/lib/workspace/client";
 import {
   chatSandboxForCtx,
   type ResolvedSandbox,
-} from "@/lib/e2b/sandbox-rotation";
+} from "@/lib/workspace/sandbox-rotation";
 import { bumpWorkspaceVersion } from "./workspace-snapshot";
 import { analyzeMarkupIntegrity, isMarkupPath } from "./markup-integrity";
 

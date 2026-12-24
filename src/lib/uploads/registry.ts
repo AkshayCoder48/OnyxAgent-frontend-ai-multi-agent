@@ -31,7 +31,7 @@
 import { fileService } from "@/lib/services";
 import { db } from "@/lib/db";
 import { useAuthStore } from "@/stores";
-import { getE2BClient, type E2BClient } from "@/lib/e2b/client";
+import { getE2BClient, type E2BClient } from "@/lib/workspace/client";
 import {
   readFile as opfsReadFile,
   deleteFile as opfsDeleteFile,

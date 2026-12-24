@@ -1,8 +1,8 @@
 "use client";
 
 import { registerTool } from "./registry";
-import type { E2BClient } from "@/lib/e2b/client";
-import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
+import type { E2BClient } from "@/lib/workspace/client";
+import { chatSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
 
 /**
  * Security audit tool — scans the user's workspace for common security issues.

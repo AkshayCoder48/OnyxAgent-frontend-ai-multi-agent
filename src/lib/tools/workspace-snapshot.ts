@@ -42,8 +42,8 @@
  *     content for our purposes).
  */
 
-import { getE2BClient, type E2BClient } from "@/lib/e2b/client";
-import { resolveSandboxApiKey } from "@/lib/e2b/sandbox-rotation";
+import { getE2BClient, type E2BClient } from "@/lib/workspace/client";
+import { resolveSandboxApiKey } from "@/lib/workspace/sandbox-rotation";
 import type { ToolContext } from "./registry";
 import * as opfs from "@/lib/storage/opfs";
 

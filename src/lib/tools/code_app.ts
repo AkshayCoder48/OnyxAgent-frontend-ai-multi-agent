@@ -1,7 +1,7 @@
 "use client";
 
 import { registerTool } from "./registry";
-import { codeSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
+import { codeSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
 import { bumpWorkspaceVersion } from "./workspace-snapshot";
 import {
   getScaffold,

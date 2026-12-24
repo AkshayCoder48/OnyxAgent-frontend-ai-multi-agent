@@ -38,7 +38,6 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { extractClientIp } from "@/lib/search/ddg-egress";
-import { gateServerEnvKey } from "@/lib/server-key-gate";
 import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 import {
   unifiedSearch,
@@ -137,12 +136,7 @@ export async function GET(req: NextRequest) {
 
   // E2B egress key: BYOK header first, then the GATED server key (same
   // lane the old image/video searches used — no anonymous operator quota).
-  const e2bApiKey =
-    (req.headers.get("x-e2b-key") ?? "").trim().slice(0, 200) ||
-    (process.env.E2B_API_KEY?.trim() && gateServerEnvKey(req).allowed
-      ? (process.env.E2B_API_KEY as string).trim()
-      : "") ||
-    "";
+  const e2bApiKey = (req.headers.get("x-sandbox-mode") ?? "").trim() ? "workspace" : "";
 
   const clientIp = extractClientIp(req.headers) ?? undefined;
 

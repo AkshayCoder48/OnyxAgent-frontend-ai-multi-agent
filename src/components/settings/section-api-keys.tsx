@@ -27,6 +27,7 @@ import { resolveOnyxBaseUrl, OnyxBaseKV } from "@/lib/onyxbase/kv-client";
 import { apiComposioConnect, looksLikeComposioKey } from "@/lib/composio/browser";
 import { cn } from "@/lib/utils";
 
+import { CloudflareKeySection } from "./cloudflare-key-section";
 import {
   PlatformLogo,
   resolvePlatformMark,
@@ -192,7 +193,6 @@ export function SectionApiKeys() {
   const [values, setValues] = React.useState<Record<string, string>>({});
   const [revealed, setRevealed] = React.useState<Record<string, boolean>>({});
   const [busy, setBusy] = React.useState<Record<string, boolean>>({});
-  const [testingE2B, setTestingE2B] = React.useState(false);
   const [testingOnyxBase, setTestingOnyxBase] = React.useState(false);
   const [testingHf, setTestingHf] = React.useState(false);
   const [savingHfRepo, setSavingHfRepo] = React.useState(false);
@@ -269,77 +269,6 @@ export function SectionApiKeys() {
   // performs — the settings flags are always hydrated).
   const pollinationsConnected = !!(settings as { pollinations_connected?: boolean } | null)?.pollinations_connected
     || pollinations.connectionStatus === "connected";
-
-  // ── E2B ─────────────────────────────────────────────────────────────────
-  async function saveE2B() {
-    const key = (values.e2b ?? "").trim();
-    if (!key) return;
-    if (!userId) return;
-    setRowBusy("e2b", true);
-    try {
-      await setSandboxKey(key);
-      // The legacy plaintext localStorage copy is NO LONGER written (it
-      // contradicted the "encrypted, never exposed" promise above); the
-      // vault is the only source of truth. getDecryptedSandboxKey still
-      // READS a legacy copy for users who saved one before this change.
-      try {
-        const { evictAllE2BClients } = await import("@/lib/e2b/client");
-        evictAllE2BClients();
-      } catch { /* next turn re-reads the key anyway */ }
-      setValue("e2b", "");
-      toast.success("E2B Sandbox key saved");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save");
-    } finally {
-      setRowBusy("e2b", false);
-    }
-  }
-
-  /** CLEAR the E2B key (audit fix: there was no way to ever remove it —
-   *  setSandboxKey(null) had zero callers, and the old plaintext
-   *  localStorage copy outlived every vault wipe). Clears the vault value
-   *  AND the legacy localStorage fallback so a rotated-out key can never
-   *  silently resurrect. */
-  async function clearE2B() {
-    if (!userId) return;
-    setRowBusy("e2b", true);
-    try {
-      await setSandboxKey(null);
-      if (typeof window !== "undefined") window.localStorage.removeItem("e2b_api_key");
-      try {
-        const { evictAllE2BClients } = await import("@/lib/e2b/client");
-        evictAllE2BClients();
-      } catch { /* next turn re-reads the key anyway */ }
-      toast.success("E2B Sandbox key cleared");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to clear");
-    } finally {
-      setRowBusy("e2b", false);
-    }
-  }
-
-  async function testE2B() {
-    if (!userId) return;
-    setTestingE2B(true);
-    try {
-      let apiKey = (values.e2b ?? "").trim();
-      if (!apiKey) apiKey = (await settingsService.getDecryptedSandboxKey(userId)) ?? "";
-      if (!apiKey) {
-        toast.error("No key to test yet");
-        return;
-      }
-      const { E2BClient } = await import("@/lib/e2b/client");
-      const items = await E2BClient.listSandboxes(apiKey);
-      toast.success(`E2B key valid · ${items.length} running sandbox${items.length === 1 ? "" : "es"}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Connection failed";
-      toast.error(/auth|401|403|invalid/i.test(msg) ? "Invalid E2B key — check it at e2b.dev" : msg, {
-        icon: <XCircle className="size-4" />,
-      });
-    } finally {
-      setTestingE2B(false);
-    }
-  }
 
   // ── Pollinations ────────────────────────────────────────────────────────
   async function savePollinations() {
@@ -439,6 +368,11 @@ export function SectionApiKeys() {
       clearHfRepoCaches();
       const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
       invalidateHfProvider();
+      void fetch("/api/cloudflare/deployment", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId, hfToken: token }),
+      }).catch(() => {});
       setValue("hf", "");
       toast.success("Hugging Face token saved");
     } catch (err) {
@@ -482,6 +416,11 @@ export function SectionApiKeys() {
       clearHfRepoCaches();
       const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
       invalidateHfProvider();
+      void fetch("/api/cloudflare/deployment", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId, hfRepo: repo }),
+      }).catch(() => {});
       setValue("hfRepo", "");
       toast.success(repo ? "Snapshot repo updated" : "Snapshot repo reset to the default");
     } catch (err) {
@@ -583,47 +522,11 @@ export function SectionApiKeys() {
 
       <SectionCard
         title="Platform & app keys"
-        description="Sandbox (incl. detached background runs), media, cloud storage, integrations and search — with the platform each key belongs to."
+        description="Cloudflare Workers (autonomous background execution), media, cloud storage, integrations and search — with the platform each key belongs to."
       >
         <ul className="divide-y divide-border">
-          {/* ── E2B ── */}
-          <KeyRow
-            platform="e2b"
-            title="E2B Sandbox"
-            href="https://e2b.dev"
-            badge={<StatusBadge state={flags.e2b ? "connected" : "off"} />}
-            description="Runs Python, terminal commands and the workspace filesystem in the remote sandbox — including detached background runs that keep working after you close the app."
-          >
-            <KeyInput
-              id="api-key-e2b"
-              label="E2B sandbox API key"
-              value={values.e2b ?? ""}
-              onChange={(v) => setValue("e2b", v)}
-              revealed={!!revealed.e2b}
-              onToggleReveal={() => toggleReveal("e2b")}
-              placeholder={flags.e2b ? "•••••••• (saved) — enter a new key to replace" : "e2b_…"}
-            />
-            <Button size="sm" onClick={() => void saveE2B()} disabled={busy.e2b || !(values.e2b ?? "").trim()}>
-              {spin("e2b")} Save
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => void testE2B()} disabled={testingE2B}>
-              {testingE2B ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Plug className="mr-0.5 size-3.5" />}
-              Test
-            </Button>
-            {flags.e2b ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-destructive hover:text-destructive"
-                onClick={() => void clearE2B()}
-                disabled={busy.e2b}
-                title="Remove the stored E2B key from the vault and legacy storage"
-              >
-                {busy.e2b ? <Loader2 className="mr-0.5 size-3.5 animate-spin" /> : <Trash2 className="mr-0.5 size-3.5" />}
-                Clear
-              </Button>
-            ) : null}
-          </KeyRow>
+          {/* ── Cloudflare Workers & Queues ── */}
+          <CloudflareKeySection userId={userId} hfRepo={(settings as { hf_repo?: string | null } | null)?.hf_repo ?? null} />
 
           {/* ── Pollinations ── */}
           {/* AUDIT FIX: the status badge + Disconnect affordance are derived

@@ -27,8 +27,8 @@
  *      (localStorage-persisted → survives refresh).
  */
 
-import { getE2BClient } from "@/lib/e2b/client";
-import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
+import { getE2BClient } from "@/lib/workspace/client";
+import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
 import { useAuthStore } from "@/stores";
 import {
   findPreviewSession,

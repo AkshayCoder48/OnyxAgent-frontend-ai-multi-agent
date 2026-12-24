@@ -25,8 +25,8 @@
 import { handleBrowserToolCall, type BrowserToolCall } from "./browser-tool-bridge";
 import type { AgentEventProcessor } from "./event-processor";
 import type { SandboxStreamEvent } from "./sandbox-stream-events";
-import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
+import { getE2BClient } from "@/lib/workspace/client";
 
 export interface BridgeDispatchContext {
   userId: string;

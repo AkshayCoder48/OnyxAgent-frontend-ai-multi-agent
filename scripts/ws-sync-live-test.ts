@@ -34,7 +34,7 @@ import {
   POINTER_KEY,
   type SyncOptions,
 } from "../src/lib/onyxbase/workspace-sync";
-import type { E2BClient } from "../src/lib/e2b/client";
+import type { E2BClient } from "../src/lib/workspace/client";
 
 const KEY = process.argv[2];
 if (!KEY || !KEY.startsWith("kv_live_")) {

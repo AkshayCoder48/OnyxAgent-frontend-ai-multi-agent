@@ -24,7 +24,7 @@ import { FILE_TOOLS } from "@/lib/agent-tool-steps";
 import { resolveEffectiveToolCall } from "@/lib/agent/tool-umbrella";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getE2BClient } from "@/lib/workspace/client";
 import { settingsService } from "@/lib/services";
 import { useAuthStore, useConversationStore, useFilePreviewStore } from "@/stores";
 import { extOf, isEditablePreviewKind, previewKind } from "./file-preview-card";

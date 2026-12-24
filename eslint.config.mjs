@@ -26,6 +26,7 @@ const eslintConfig = [
       // too: linting a 2.8MB line is pure overhead.
       "public/master-skill/",
       "build-inputs/",
+      "cloudflare/dist/",
       "src/lib/agent/master-skills-zip.ts",
     ],
   },

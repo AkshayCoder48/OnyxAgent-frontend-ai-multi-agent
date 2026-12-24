@@ -1266,7 +1266,7 @@ export async function uploadSkillToSandbox(
     // Sandbox mode is always "shared" — all conversations share one sandbox.
     const sandboxMode = "shared" as const;
 
-    const { getE2BClient } = await import("@/lib/e2b/client");
+    const { getE2BClient } = await import("@/lib/workspace/client");
     const client = getE2BClient(sandboxKey, null, sandboxMode);
     const sandboxPath = `/home/user/skills/${skillName}/SKILL.md`;
     await client.writeFile(sandboxPath, skillMdContent);

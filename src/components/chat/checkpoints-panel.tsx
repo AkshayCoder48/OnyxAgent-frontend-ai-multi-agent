@@ -58,7 +58,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import type { E2BClient } from "@/lib/e2b/client";
+import type { E2BClient } from "@/lib/workspace/client";
 import { useConversationStore, useFilePreviewStore } from "@/stores";
 import {
   buildSnapshotZip,

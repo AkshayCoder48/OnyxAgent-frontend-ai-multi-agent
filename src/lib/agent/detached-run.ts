@@ -38,9 +38,9 @@
 
 import { nanoid } from "nanoid";
 import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
-import type { AgentStatusResponse, SandboxHistoryMessage } from "@/lib/e2b/client";
-import { getE2BClient } from "@/lib/e2b/client";
-import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
+import type { AgentStatusResponse, SandboxHistoryMessage } from "@/lib/workspace/client";
+import { getE2BClient } from "@/lib/workspace/client";
+import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
 import { getDB, type DetachedRunRow } from "@/lib/db";
 import type { ChatMessage, MessagePart, ToolCall } from "@/types/chat";
 import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
@@ -544,7 +544,7 @@ export async function startDetachedRun(
       runId,
       sandboxId: null,
       error:
-        "No E2B sandbox key configured. Add one in Settings → API Keys (or set E2B_API_KEY on the server) to use background runs.",
+        "Cloudflare Workers infrastructure is not connected. Add your Cloudflare API Token and Account ID in Settings → API Keys → Cloudflare.",
     };
   }
 
@@ -981,9 +981,9 @@ export function openAgentEventStream(
     try {
       // Network diagnostics: every (re)open of the live event stream is
       // noted — a reconnect storm shows up instantly in __onyxNetStats().
-      const { noteNet } = await import("@/lib/e2b/net-log");
+      const { noteNet } = await import("@/lib/workspace/net-log");
       noteNet("sse_open", 0, 0, 0);
-      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;
       const params = new URLSearchParams({
@@ -998,7 +998,7 @@ export function openAgentEventStream(
       // of the whole run. Clean network drops rely on the browser's native
       // EventSource reconnect, which sends Last-Event-ID automatically.
       if (lastId >= 0) params.set("after", String(lastId));
-      es = new EventSource(`/api/sandbox?${params.toString()}`);
+      es = new EventSource(`/api/cloudflare/jobs/events?${params.toString()}`);
       es.addEventListener("agent", (e) => {
         retryDelayMs = 1500; // events are flowing — reset the backoff floor
         try {
@@ -1124,7 +1124,7 @@ export function execGetToStatusResponse(
     metaState === "recovering" || metaState === "reconnecting"
       ? rawStage && /recover|restor/i.test(rawStage)
         ? rawStage
-        : "Sandbox interrupted — recovering your workspace..."
+        : "Background Worker checkpointing — resuming from last state..."
       : metaState === "cancel_requested"
         ? "Cancelling safely..."
         : heartbeatStale && rawStage !== "queued"
@@ -1259,9 +1259,9 @@ export function openExecEventStream(
   const open = async () => {
     if (closed) return;
     try {
-      const { noteNet } = await import("@/lib/e2b/net-log");
+      const { noteNet } = await import("@/lib/workspace/net-log");
       noteNet("sse_open", 0, 0, 0);
-      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;
       const sid = currentSandboxId();
@@ -1273,9 +1273,9 @@ export function openExecEventStream(
       });
       if (sid) params.set("sandboxId", sid);
       if (lastId >= 0) params.set("after", String(lastId));
-      const headers: Record<string, string> = { "x-e2b-key": key };
+      const headers: Record<string, string> = { "x-onyx-user-id": input.userId };
       if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
-      const resp = await fetch(`/api/sandbox?${params.toString()}`, {
+      const resp = await fetch(`/api/cloudflare/jobs/events?${params.toString()}`, {
         headers,
         signal: undefined,
       });
@@ -1440,7 +1440,7 @@ export async function adoptDetachedRun(
   if (!client) {
     return {
       status: "failed",
-      error: "E2B key unavailable — cannot reach the sandbox to sync the run.",
+      error: "Cloudflare Worker deployment unavailable — cannot reach background job.",
       cancelled: false,
     };
   }
@@ -2293,7 +2293,7 @@ async function landDetachedRun(
         } else {
           const full = await client.agentStatus({ includeHistory: true });
           history = full.history ?? [];
-          sandboxTodos = full.sandboxTodos;
+          sandboxTodos = full.sandboxTodos ?? null;
           const cand =
             normalizeTsMs(full.status?.finished_at) ??
             normalizeTsMs(full.status?.last_update);

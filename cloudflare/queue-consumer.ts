@@ -1,0 +1,69 @@
+import type { ExecutionContext, MessageBatch, QueueJobMessage, WorkerEnv } from "./types";
+import {
+  appendJobEvents,
+  getJobRecord,
+  hasProcessedQueueMessage,
+  markProcessedQueueMessage,
+  transitionJobStatus,
+} from "./job-manager";
+import { processQueueJobMessage } from "./job-processor";
+
+const MAX_QUEUE_RETRIES = 4;
+
+export async function handleQueueBatch(
+  batch: MessageBatch<QueueJobMessage>,
+  env: WorkerEnv,
+  _ctx: ExecutionContext,
+): Promise<void> {
+  for (const msg of batch.messages) {
+    const body = msg.body;
+    if (!body?.jobId) {
+      msg.ack();
+      continue;
+    }
+
+    try {
+      const alreadyDone = await hasProcessedQueueMessage(env, body.jobId, msg.id);
+      if (alreadyDone) {
+        msg.ack();
+        continue;
+      }
+
+      const outcome = await processQueueJobMessage(env, body, msg.id);
+      if (outcome === "acked") {
+        await markProcessedQueueMessage(env, body.jobId, msg.id);
+        msg.ack();
+      } else {
+        msg.retry({ delaySeconds: Math.min(30, Math.pow(2, msg.attempts)) });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const job = await getJobRecord(env, body.jobId).catch(() => null);
+      if (msg.attempts >= MAX_QUEUE_RETRIES) {
+        if (job) {
+          const failedJob = await transitionJobStatus(env, job, "FAILED", {
+            error: `Job exhausted ${MAX_QUEUE_RETRIES} retries: ${message}`,
+            completedAt: Date.now(),
+          });
+          await appendJobEvents(env, failedJob, [
+            { type: "error", data: { message } },
+            { type: "done", data: { status: "FAILED", error: message } },
+          ]);
+        }
+        if (env.AGENT_DLQ) {
+          await env.AGENT_DLQ.send({ ...body, attempt: msg.attempts }).catch(() => {});
+        }
+        await markProcessedQueueMessage(env, body.jobId, msg.id).catch(() => {});
+        msg.ack();
+      } else {
+        if (job) {
+          await transitionJobStatus(env, job, "RETRYING", {
+            error: message,
+            attempt: msg.attempts + 1,
+          }).catch(() => {});
+        }
+        msg.retry({ delaySeconds: Math.min(60, Math.pow(2, msg.attempts + 1)) });
+      }
+    }
+  }
+}

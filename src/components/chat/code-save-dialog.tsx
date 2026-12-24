@@ -169,7 +169,7 @@ export function SaveCodeDialog({
           setFoldersLoaded(true);
           return;
         }
-        const { getE2BClient } = await import("@/lib/e2b/client");
+        const { getE2BClient } = await import("@/lib/workspace/client");
         const client = getE2BClient(apiKey, null, "shared");
         const entries = await client.listFiles(".");
         if (cancelled) return;
@@ -230,7 +230,7 @@ export function SaveCodeDialog({
       } else {
         const apiKey = await settingsService.getDecryptedSandboxKey(user.id);
         if (!apiKey) throw new Error("No sandbox workspace key found.");
-        const { getE2BClient } = await import("@/lib/e2b/client");
+        const { getE2BClient } = await import("@/lib/workspace/client");
         const client = getE2BClient(apiKey, null, "shared");
         const path = location === "/" ? fullName : `${location}/${fullName}`;
         await client.writeFile(path, code);

@@ -9,7 +9,6 @@ import { TooltipProvider } from "@/components/ui";
 import { GlobalErrorCapture } from "@/components/dev/global-error-capture";
 import { applyPersistedAppearance } from "@/lib/appearance";
 import { applyPersistedStreamingAnim } from "@/lib/streaming-motion";
-import { SandboxLifecycleSync } from "@/lib/e2b/lifecycle-client";
 import { useAuthStore } from "@/stores/auth-store";
 import { isLegacyClassicUrl } from "@/lib/agent/provider-url";
 import { hydrateModelPrefFromRows } from "@/lib/agent/model-pref";
@@ -277,7 +276,7 @@ export function Providers({ children }: ProvidersProps) {
             workspace sandboxes (full state: filesystem + RAM) on app exit;
             the next open auto-resumes them via Sandbox.connect. Sandboxes
             hosting a live detached runner are skipped (detached-active). */}
-        <SandboxLifecycleSync />
+        
         {/* AUTO WORKSPACE RETRIEVE (PRD §8): when the shared sandbox comes
             back empty/reset after a restart, the latest valid snapshot is
             restored automatically before the user has to ask. */}

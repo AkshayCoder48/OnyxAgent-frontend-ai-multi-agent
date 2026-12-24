@@ -1,7 +1,7 @@
 "use client";
 
 import { registerTool } from "./registry";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getE2BClient } from "@/lib/workspace/client";
 
 /**
  * search_documents — grep-based document search across the user's workspace.

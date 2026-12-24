@@ -13,7 +13,7 @@
 
 import { db, type WorkspaceSnapshotRow } from "@/lib/db";
 import { writeFile, removeDir } from "@/lib/storage/opfs";
-import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
+import { chatSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
 import {
   MAX_SNAPSHOT_FILES,
   MAX_SNAPSHOT_TOTAL_BYTES,

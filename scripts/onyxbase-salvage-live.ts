@@ -17,7 +17,7 @@ import {
   retrieveWorkspace,
   WORKSPACE_ID,
 } from "../src/lib/onyxbase/workspace-sync";
-import type { E2BClient } from "../src/lib/e2b/client";
+import type { E2BClient } from "../src/lib/workspace/client";
 
 const KEY = process.env.ONYXBASE_KEY;
 if (!KEY) {

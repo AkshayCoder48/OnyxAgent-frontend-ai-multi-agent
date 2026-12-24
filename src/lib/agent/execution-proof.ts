@@ -13,7 +13,7 @@
  * API keys, bearer tokens, or credentials can NEVER appear in diagnostics.
  */
 import { create } from "zustand";
-import type { SandboxAgentStatus } from "@/lib/e2b/client";
+import type { SandboxAgentStatus } from "@/lib/workspace/client";
 import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
 import {
   normalizeLifecycleState,

@@ -1,7 +1,7 @@
 "use client";
 
 import { registerTool } from "./registry";
-import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
+import { chatSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
 import { bumpWorkspaceVersion } from "./workspace-snapshot";
 
 // E2B Python sandbox — modules available in the code-interpreter template.

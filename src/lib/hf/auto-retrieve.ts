@@ -41,7 +41,7 @@ import {
 import { resolveHfWorkspace } from "./workspace-creds";
 import { setPersistStatus } from "./persist-status";
 import { markPersistedClean } from "./auto-persist";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getE2BClient } from "@/lib/workspace/client";
 import { classifyWorkspaceState } from "@/lib/hf/local-state";
 
 /** Per-boot (per-tab) guard — one attempt per page session. */

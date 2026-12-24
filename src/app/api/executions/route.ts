@@ -1,67 +1,57 @@
-import type { NextRequest } from "next/server";
-import { NextResponse } from "next/server";
-import { execCreate, execList } from "@/lib/e2b/exec-controller";
-import { execRouteParams, connectSandbox, resolveApiKey } from "@/lib/e2b/exec-rest";
-import { Sandbox } from "@e2b/code-interpreter";
+import { NextResponse, type NextRequest } from "next/server";
+import { executionManager, type ExecutionJobInput } from "@/lib/execution";
+import { authorizeCloudflareRequest, safeErrorResponse } from "../cloudflare/_shared";
 
-/**
- * POST /api/executions — CREATE (fire-and-forget): persist the execution
- * record (full association tuple) BEFORE dispatch, spawn the detached
- * runner inside the addressed E2B sandbox, and return the immediate
- * acknowledgement {executionId, status:"queued"|"running"}. Never waits
- * for the agent. (Primary creation stays on /api/sandbox's exec_create —
- * same controller — when a fresh sandbox must be minted; this facade
- * addresses an existing sandbox by id.)
- */
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
 export async function POST(req: NextRequest) {
-  let body: Record<string, unknown>;
   try {
-    body = (await req.json()) as Record<string, unknown>;
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
-  // Gated (server-key-gate): BYOK passes through; the operator env key only
-  // serves same-origin / app-token / local callers.
-  const apiKey = resolveApiKey(body.apiKey, req);
-  if (!apiKey) return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
-  const sandboxId = typeof body.sandboxId === "string" ? body.sandboxId : null;
-  const config = body.config;
-  if (!config || typeof config !== "object") {
-    return NextResponse.json({ error: "Missing config" }, { status: 400 });
-  }
-  if (!sandboxId) {
-    return NextResponse.json(
-      { error: "sandboxId required for facade creation (the primary exec_create mints fresh sandboxes)" },
-      { status: 400 },
+    const body = (await req.json()) as Record<string, unknown>;
+    const auth = authorizeCloudflareRequest(
+      req,
+      typeof body.userId === "string" ? body.userId : null,
     );
-  }
-  let sandbox: import("@e2b/code-interpreter").Sandbox;
-  try {
-    sandbox = await Sandbox.connect(sandboxId, { apiKey });
-  } catch (e) {
-    return NextResponse.json(
-      { error: `Cannot reach sandbox: ${e instanceof Error ? e.message : String(e)}` },
-      { status: 502 },
+    if (!auth.ok) return auth.response;
+
+    const config = (body.config && typeof body.config === "object" ? body.config : body) as Record<
+      string,
+      unknown
+    >;
+    const submitRes = await executionManager.submitJob({
+      jobId: typeof body.executionId === "string" ? body.executionId : undefined,
+      userId: auth.userId,
+      conversationId: String(config.conversation_id ?? config.conversationId ?? ""),
+      workspaceId: String(body.sandboxId ?? config.workspaceId ?? `${auth.userId}__shared`),
+      executionMode: "background",
+      userMessage: String(config.prompt ?? config.userMessage ?? ""),
+      systemPrompt: typeof config.system_prompt === "string" ? config.system_prompt : undefined,
+      provider: {
+        chatUrl: String(config.chat_url ?? (config.provider as ExecutionJobInput["provider"] | undefined)?.chatUrl ?? ""),
+        apiKey: typeof config.api_key === "string" ? config.api_key : (config.provider as ExecutionJobInput["provider"] | undefined)?.apiKey,
+        model: String(config.model ?? (config.provider as ExecutionJobInput["provider"] | undefined)?.model ?? ""),
+      },
+    });
+    return auth.attachCookie(
+      NextResponse.json({
+        ...submitRes,
+        executionId: submitRes.jobId,
+        status: submitRes.status.toLowerCase(),
+      }),
     );
+  } catch (err) {
+    return safeErrorResponse(err, [], 400);
   }
-  const executionId =
-    typeof body.executionId === "string" ? body.executionId : undefined;
-  const result = await execCreate(sandbox, { executionId, config: config as Record<string, unknown> });
-  return NextResponse.json({
-    executionId: result.executionId,
-    sandboxId: result.sandboxId,
-    status: result.queued === true ? "queued" : result.started === false ? "failed" : "running",
-    ...result,
-  });
 }
 
-/** GET /api/executions?conversationId=... — list executions for a chat. */
 export async function GET(req: NextRequest) {
-  const p = execRouteParams(req);
-  if (!p.apiKey) return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
-  const conversationId = req.nextUrl.searchParams.get("conversationId");
-  const sandbox = await connectSandbox(p);
-  if (!sandbox) return NextResponse.json({ error: "Missing or unreachable sandboxId" }, { status: 400 });
-  const result = await execList(sandbox, { conversationId: conversationId ?? undefined, limit: 50 });
-  return NextResponse.json(result);
+  try {
+    const auth = authorizeCloudflareRequest(req, req.nextUrl.searchParams.get("userId"));
+    if (!auth.ok) return auth.response;
+    const conversationId = req.nextUrl.searchParams.get("conversationId");
+    const jobs = await executionManager.listJobs(auth.userId, conversationId);
+    return auth.attachCookie(NextResponse.json({ executions: jobs }));
+  } catch (err) {
+    return safeErrorResponse(err);
+  }
 }

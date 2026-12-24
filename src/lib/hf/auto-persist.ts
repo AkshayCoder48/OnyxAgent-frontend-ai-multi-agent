@@ -25,7 +25,7 @@
 import { getWorkspaceFsVersion } from "@/lib/tools/workspace-snapshot";
 import { pushWorkspaceSnapshot, type HfPushResult, type PushSource } from "./workspace-snapshots";
 import { resolveHfWorkspace, stampHfLastPushed } from "./workspace-creds";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getE2BClient } from "@/lib/workspace/client";
 import {
   setPersistStatus,
   shouldToastFailure,

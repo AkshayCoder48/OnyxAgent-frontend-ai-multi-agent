@@ -9,6 +9,7 @@ import {
   KeyRound,
   Palette,
   Plug,
+  Cloud,
   Server,
   Settings as SettingsIcon,
   ShieldCheck,
@@ -188,9 +189,9 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       {
         id: "sandbox",
-        label: "Sandbox",
-        description: "Start a new sandbox, terminate old ones",
-        icon: Server,
+        label: "Cloudflare Workers",
+        description: "Worker deployment, queues, and background jobs",
+        icon: Cloud,
       },
       {
         id: "approvals",

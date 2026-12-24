@@ -53,6 +53,7 @@
     "mock-llm",
     "build-inputs",
     "public/master-skill",
-    "public/skill-repos"
+    "public/skill-repos",
+    "cloudflare/dist/**"
   ]
 }

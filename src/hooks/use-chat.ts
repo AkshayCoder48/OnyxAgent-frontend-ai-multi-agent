@@ -837,7 +837,7 @@ export function useChat(options: UseChatOptions = {}) {
       // No E2B key → honest FALLBACK to the in-browser loop (a sandbox run
       // needs a sandbox). The toggle stays on; adding a key in Settings →
       // API Keys makes the next send detached again.
-      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
       const e2bKey = await getEffectiveE2BKey(userId);
       if (!e2bKey) {
         toast.warning("No E2B sandbox key — running in this tab instead", {
@@ -930,7 +930,7 @@ export function useChat(options: UseChatOptions = {}) {
       let started: Awaited<ReturnType<typeof startDetachedRun>>;
       try {
         const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
-        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/e2b/headless-agent");
+        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/workspace/headless-constants");
         let bridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
         try {
           bridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
@@ -1262,7 +1262,7 @@ export function useChat(options: UseChatOptions = {}) {
       // works without a sandbox.
       if (fileIds && fileIds.length > 0) {
         try {
-          const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+          const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
           const e2bKey = await getEffectiveE2BKey(userId);
           if (e2bKey) {
             const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
@@ -1338,7 +1338,7 @@ export function useChat(options: UseChatOptions = {}) {
       // honestly (the gateway has no browser-CORS lane).
       let detachedMode = useDetachedRunStore.getState().detachedMode;
       if (!detachedMode) {
-        const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+        const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
         const e2bKey = await getEffectiveE2BKey(userId);
         if (e2bKey) {
           detachedMode = true;
@@ -1347,7 +1347,7 @@ export function useChat(options: UseChatOptions = {}) {
             type: "error",
             data: {
               message:
-                "No AI provider and no sandbox key configured. Zero-config runs execute inside the E2B sandbox — add an E2B key in Settings → API Keys (or set E2B_API_KEY on the server), or configure an AI provider in Settings → Agent Settings.",
+                "No AI provider and no Cloudflare Worker connected. Connect Cloudflare in Settings → API Keys → Cloudflare or configure an AI provider in Settings → Agent Settings.",
             },
           });
           executionHub.finishExecution(execution.id, "failed");

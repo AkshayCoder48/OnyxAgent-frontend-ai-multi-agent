@@ -23,7 +23,7 @@
  */
 
 import { registerTool } from "./registry";
-import { chatSandboxForCtx } from "@/lib/e2b/sandbox-rotation";
+import { chatSandboxForCtx } from "@/lib/workspace/sandbox-rotation";
 import { bumpWorkspaceVersion, getWorkspaceFsVersion } from "./workspace-snapshot";
 import {
   pushWorkspaceSnapshot,

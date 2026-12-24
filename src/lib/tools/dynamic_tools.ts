@@ -87,7 +87,7 @@ function buildHandler(
       try {
         // Write the tool source + args to a temp file and exec
         const code = `${pythonSource}\n\nimport json\n_result = run(**json.loads('${JSON.stringify(args).replace(/'/g, "\\'")}'))\nprint(json.dumps(_result if not isinstance(_result, str) else _result))`;
-        const { getE2BClient } = await import("@/lib/e2b/client");
+        const { getE2BClient } = await import("@/lib/workspace/client");
         // Custom python tools are user-level surfaces (available in agent
         // chats too), NOT per-chat Code tools — they run in the SHARED
         // sandbox. (The 2nd argument is the CONVERSATION id; the old

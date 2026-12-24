@@ -30,8 +30,8 @@
 import { nanoid } from "nanoid";
 import { getDB, type ScheduledTaskRow } from "@/lib/db";
 import { markSchedActive, clearSchedActive, schedActiveIds } from "@/lib/agent/detached-active";
-import { getE2BClient } from "@/lib/e2b/client";
-import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
+import { getE2BClient } from "@/lib/workspace/client";
+import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
 import { listUsableProviders, chatCompletionsUrl } from "@/lib/agent/provider-resolution";
 import { kiloAnonProvider } from "@/lib/agent/kilo-anon";
 import { computeNextRun, validateSchedule, describeSchedule, type ScheduleSpec } from "@/lib/scheduler/schedule-spec";

@@ -1,0 +1,102 @@
+export type BackgroundJobStatus =
+  | "CREATED"
+  | "QUEUED"
+  | "STARTING"
+  | "RUNNING"
+  | "CHECKPOINTING"
+  | "PAUSED"
+  | "RETRYING"
+  | "FAILED"
+  | "CANCELLED"
+  | "RECOVERING"
+  | "COMPLETED";
+
+export const TERMINAL_JOB_STATUSES: ReadonlySet<string> = new Set([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+]);
+
+export function isTerminalJobStatus(status: string | null | undefined): boolean {
+  return Boolean(status && TERMINAL_JOB_STATUSES.has(status.toUpperCase()));
+}
+
+export interface ExecutionProviderInput {
+  chatUrl: string;
+  apiKey?: string;
+  model: string;
+  fallbackModels?: string[];
+  temperature?: number;
+}
+
+export interface ExecutionJobInput {
+  jobId?: string;
+  userId: string;
+  conversationId: string;
+  workspaceId: string;
+  executionMode?: "background" | "foreground";
+  userMessage: string;
+  systemPrompt?: string;
+  history?: Array<{ role: string; content: string }>;
+  provider: ExecutionProviderInput;
+  toolsEnabled?: boolean;
+  maxRounds?: number;
+  hfRepo?: string | null;
+}
+
+export interface ExecutionJobEvent {
+  seq: number;
+  type: string;
+  timestamp: number;
+  data: Record<string, unknown>;
+}
+
+export interface ExecutionJobRecord {
+  id: string;
+  userId: string;
+  deploymentId: string;
+  conversationId: string;
+  workspaceId: string;
+  executionMode: string;
+  objective: string;
+  status: BackgroundJobStatus;
+  checkpointId: string;
+  checkpointSeq: number;
+  attempts: number;
+  currentRound: number;
+  hfSnapshotBefore: string | null;
+  hfSnapshotAfter: string | null;
+  error: string | null;
+  result?: {
+    content: string;
+    thinking: string;
+    toolCalls: Array<{
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+      result: string;
+      status: "completed" | "error";
+    }>;
+    todos: Array<{ id: string; title: string; status: string }>;
+    modifiedFiles: string[];
+    hfSnapshotId: string | null;
+  } | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface ExecutionSubmitResult {
+  accepted: boolean;
+  jobId: string;
+  status: string;
+  job: ExecutionJobRecord;
+}
+
+export interface ExecutionAdapter {
+  submitJob(input: ExecutionJobInput): Promise<ExecutionSubmitResult>;
+  getJobStatus(userId: string, jobId: string): Promise<ExecutionJobRecord | null>;
+  getJobEvents(userId: string, jobId: string, afterSeq?: number): Promise<ExecutionJobEvent[]>;
+  cancelJob(userId: string, jobId: string): Promise<{ ok: boolean; status: string }>;
+  resumeJob(userId: string, jobId: string): Promise<{ accepted: boolean; status: string }>;
+}

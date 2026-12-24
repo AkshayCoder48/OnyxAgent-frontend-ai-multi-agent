@@ -16,7 +16,7 @@ import {
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { getFileUrl, loadFileUrl } from "@/lib/file-api";
-import { getE2BClient } from "@/lib/e2b/client";
+import { getE2BClient } from "@/lib/workspace/client";
 import { settingsService } from "@/lib/services";
 import { useAuthStore, useConversationStore } from "@/stores";
 import { isSandboxPreview, useFilePreviewStore } from "@/stores/file-preview-store";

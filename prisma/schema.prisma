@@ -95,3 +95,70 @@ model PreviewSession {
 
   @@index([workspaceId])
 }
+
+/// Per-user autonomously provisioned Cloudflare infrastructure (PRD Parts 3 & 11).
+model CloudflareDeployment {
+  id                     String   @id @default(cuid())
+  userId                 String   @unique
+  accountId              String
+  encryptedApiToken      String
+  workerName             String   @unique
+  workerUrl              String
+  kvNamespaceId          String
+  queueName              String   @unique
+  dlqName                String   @default("")
+  deploymentVersion      String   @default("1.0.0")
+  buildId                String   @default("")
+  deploymentStatus       String   @default("PROVISIONING") // PROVISIONING | CONNECTED | DEGRADED | DISCONNECTED | ERROR
+  healthStatus           String   @default("unknown")      // healthy | degraded | unreachable | unknown
+  encryptedWorkerSecret  String
+  encryptedHfToken       String   @default("")
+  hfRepo                 String   @default("")
+  lastError              String   @default("")
+  lastDeployedAt         DateTime?
+  lastHealthCheckAt      DateTime?
+  lastSuccessfulJobAt    DateTime?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+}
+
+/// Persistent background execution jobs executed via Cloudflare Queues (PRD Parts 4, 7 & 11).
+model BackgroundJob {
+  id                String   @id
+  userId            String
+  deploymentId      String
+  conversationId    String
+  workspaceId       String
+  executionMode     String   @default("background")
+  objective         String   @default("")
+  status            String   @default("CREATED") // CREATED | QUEUED | STARTING | RUNNING | CHECKPOINTING | PAUSED | RETRYING | RECOVERING | COMPLETED | FAILED | CANCELLED
+  checkpointId      String   @default("")
+  checkpointSeq     Int      @default(0)
+  attempts          Int      @default(0)
+  maxAttempts       Int      @default(5)
+  hfSnapshotBefore  String   @default("")
+  hfSnapshotAfter   String   @default("")
+  resultPayload     String   @default("")
+  error             String   @default("")
+  lastEventSeq      Int      @default(0)
+  lastProgressAt    DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  completedAt       DateTime?
+
+  @@index([userId, conversationId])
+  @@index([userId, status])
+}
+
+/// Durable execution events for live progress & browser reconnection (PRD Part 7.1 & 11).
+model JobEvent {
+  id        String   @id @default(cuid())
+  jobId     String
+  sequence  Int
+  type      String
+  payload   String   @default("{}")
+  timestamp DateTime @default(now())
+
+  @@unique([jobId, sequence])
+  @@index([jobId, sequence])
+}
