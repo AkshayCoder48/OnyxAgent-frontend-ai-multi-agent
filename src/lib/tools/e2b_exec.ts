@@ -99,7 +99,7 @@ registerTool(
 
 registerTool(
   "run_terminal",
-  "Run a shell command in the E2B sandbox. Supports shell operators (|, &&, ;, >). 120-second foreground budget, 256 KB output cap. Output streams in real time. Files in the workspace are already in the sandbox — no upload step needed. Commands that outlive the 120-second budget are AUTOMATICALLY moved to a detached background job in the SAME sandbox (own session + log file, survives the app closing, fresh 24h sandbox window) — the tool then returns task_id + log_path. You can also pass background=true up front for jobs you know are long; poll a background job with run_terminal: tail -n 60 <log_path> — the last line __ONYX_BG_EXIT__:<code> marks completion.",
+  "Run a shell command in the E2B sandbox. The sandbox has FULL outbound internet access — curl/wget/git/npm/pip can reach any public URL. Use it to DOWNLOAD files the user links (curl -L -o <name> <url>; set -A 'Mozilla/5.0' for picky hosts; background=true for large files). Supports shell operators (|, &&, ;, >). 120-second foreground budget, 256 KB output cap. Output streams in real time. Files in the workspace are already in the sandbox — no upload step needed. Commands that outlive the 120-second budget are AUTOMATICALLY moved to a detached background job in the SAME sandbox (own session + log file, survives the app closing, fresh 24h sandbox window) — the tool then returns task_id + log_path. You can also pass background=true up front for jobs you know are long; poll a background job with run_terminal: tail -n 60 <log_path> — the last line __ONYX_BG_EXIT__:<code> marks completion.",
   {
     type: "object",
     properties: {

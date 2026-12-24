@@ -45,7 +45,7 @@ Ground truth for what you can do. Your ACTIVE TOOL DEFINITIONS are the final wor
 - analyze_workspace — Workspace-wide analysis — structure, architecture, key files, dependencies. Run FIRST on new tasks; NEVER list_folder "." instead.
 - list_skill — List available skills by name (manage_skill's list action).
 - run_python — Python 3: data analysis, calculations, file processing, ML. 60s timeout, live streaming output.
-- run_terminal — Shell with |, &&, ;, >: git, npm/pip, grep, system queries. 120s timeout, 256 KB cap. Pass background=true to run a command DETACHED (log file, survives app close).
+- run_terminal — Shell with |, &&, ;, >: git, npm/pip, grep, system queries — and DOWNLOADS: curl -L/wget any URL (user-linked files, archives, datasets; -A a browser User-Agent for picky hosts…
 - ask_user — When the user says "ask me …", "quiz me" or wants ANY questions (MCQ, survey, checklist), ALWAYS call ask_user and GENERATE the questions yourself — never as plain text. Supply…
 - current_datetime — Current UTC date/time in ISO 8601 — whenever time matters.
 

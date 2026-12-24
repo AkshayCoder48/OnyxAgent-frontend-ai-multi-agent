@@ -197,7 +197,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
             toggle();
           }
         }}
-        className="flex min-h-9 w-full cursor-pointer select-none items-center gap-2 rounded-xl border border-border bg-card/60 px-2.5 py-1.5 text-left shadow-sm transition-colors glass-chip-hover hover:border-border hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        className="flex min-h-9 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
         {live ? (
           // LIVE GLYPH (user directive 2026-12-20): the glowing pulse circle
@@ -220,9 +220,10 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         >
           {summary}
         </span>
-        {/* Disclosure affordance (audit): the chevron rides in its own
-            bordered chip instead of floating unanchored at the row's far
-            right — the row now reads as an expandable summary card. */}
+        {/* Disclosure affordance (user directive 2026-12-24: the row itself
+            is a FLAT summary line — no card rectangle behind it; only the
+            chevron keeps its small chip so the row still reads as
+            expandable). */}
         <span
           className={cn(
             "bg-background/70 ml-auto flex size-5 shrink-0 items-center justify-center rounded-full border border-border",
