@@ -490,12 +490,6 @@ function AssistantMessageActions({
   // apply visual state ONLY after a write actually succeeded (the same
   // "never confirm an action that didn't happen" discipline RatingButtons
   // uses).
-  // (2026-12-21 hacker-audit) N+1 FIX: hydrateMessageRows ALREADY carries
-  // `user_rating` on every message (services/index.ts:778) — this effect
-  // re-read it from Dexie per settled message, so a 300-message
-  // conversation fired ~150 sequential IndexedDB queries on every visit.
-  // The hydrated field is now the seed; the Dexie read is only a fallback
-  // for legacy rows that predate rating hydration.
   React.useEffect(() => {
     const hydrated = message.user_rating;
     if (hydrated !== undefined) {
@@ -623,6 +617,15 @@ function AssistantMessageActions({
     return () => window.removeEventListener("keydown", onKey);
   }, [moreOpen]);
 
+  // SEND TIMESTAMP (audit: "messages show no send timestamps") — the
+  // wall-clock HH:MM next to the run-duration chip, from the same
+  // message.timestamp the DateSeparators use.
+  const timeLabel = React.useMemo(() => {
+    const t = message.timestamp;
+    if (!t || Number.isNaN(t.getTime())) return null;
+    return t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }, [message.timestamp]);
+
   return (
     <div className="relative -ml-1">
       <MessageActions
@@ -630,6 +633,7 @@ function AssistantMessageActions({
         reaction={reaction}
         regenerating={regenerating}
         durationLabel={durationLabel}
+        timeLabel={timeLabel}
         onCopy={() => {
           if (text) void copy(text);
         }}
@@ -803,11 +807,11 @@ function DeleteFromHereButton({
       title={armed ? "Click again to delete this message and everything after it" : "Delete from here"}
       className={cn(
         ghostButtonClass,
-        "h-7 gap-1 px-1.5",
+        "h-8 gap-1 px-1.5",
         armed && "text-red-600 dark:text-red-400",
       )}
     >
-      <Trash2 className="h-3.5 w-3.5" aria-hidden />
+      <Trash2 className="h-4 w-4" aria-hidden />
       {armed && <span className="text-[11px] font-medium">Delete from here?</span>}
     </button>
   );
@@ -829,8 +833,22 @@ function UserMessageActions({
     () => stripUploadTags(message.content || "").trim(),
     [message.content],
   );
+  // SEND TIMESTAMP (audit: user bubbles carry no time at all).
+  const timeLabel = React.useMemo(() => {
+    const t = message.timestamp;
+    if (!t || Number.isNaN(t.getTime())) return null;
+    return t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }, [message.timestamp]);
   return (
-    <div data-slot="user-message-actions" className="-mr-1 flex items-center gap-0.5">
+    <div data-slot="user-message-actions" className="-mr-1 flex items-center gap-1">
+      {timeLabel ? (
+        <span
+          title={`Sent at ${timeLabel}`}
+          className="text-muted-foreground/70 mr-1 inline-flex h-8 items-center px-0.5 font-mono text-[11px] tabular-nums select-none"
+        >
+          {timeLabel}
+        </span>
+      ) : null}
       <button
         type="button"
         onClick={() => {
@@ -840,16 +858,16 @@ function UserMessageActions({
         title={copied ? "Copied" : "Copy"}
         className={cn(
           ghostButtonClass,
-          "h-7 w-7",
+          "h-8 w-8",
           copied && "text-emerald-600 dark:text-emerald-400",
         )}
       >
         <span key={copied ? "check" : "copy"} className={iconSwapClass}>
           <span className={iconSwapInClass}>
             {copied ? (
-              <Check className="h-3.5 w-3.5" aria-hidden />
+              <Check className="h-4 w-4" aria-hidden />
             ) : (
-              <Copy className="h-3.5 w-3.5" aria-hidden />
+              <Copy className="h-4 w-4" aria-hidden />
             )}
           </span>
         </span>
@@ -859,9 +877,9 @@ function UserMessageActions({
         onClick={onStartEdit}
         aria-label="Edit message"
         title="Edit & resubmit"
-        className={cn(ghostButtonClass, "h-7 w-7")}
+        className={cn(ghostButtonClass, "h-8 w-8")}
       >
-        <Pencil className="h-3.5 w-3.5" aria-hidden />
+        <Pencil className="h-4 w-4" aria-hidden />
       </button>
       {onDeleteFromMessage && (
         <DeleteFromHereButton messageId={message.id} onDelete={onDeleteFromMessage} />

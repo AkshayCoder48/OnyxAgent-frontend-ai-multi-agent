@@ -132,26 +132,29 @@ export function StreamingAnimPicker() {
       </div>
 
       {/* PREVIEW — the real engine markup (.wf spans) under the selected
-          animation's attribute. key={playKey} remounts for a clean replay. */}
+          animation's attribute. key={playKey} remounts for a clean replay.
+          The selected label + Replay ride an attached header row so they
+          read as PART of the preview, not floating between sections. */}
       <div
         data-stream-anim={selected ?? undefined}
-        className="bg-foreground/[0.03] min-h-[86px] rounded-xl border border-dashed p-4 text-sm leading-[1.9] tracking-tight"
+        className="bg-foreground/[0.03] overflow-hidden rounded-xl border border-dashed"
       >
-        <PreviewWords key={playKey} words={words} />
-      </div>
-
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-muted-foreground text-xs" aria-live="polite">
-          Selected: <span className="text-foreground font-medium">{selectedLabel}</span>
-        </p>
-        <button
-          type="button"
-          onClick={() => setPlayKey((k) => k + 1)}
-          className="border-border hover:bg-accent/50 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
-        >
-          <RotateCcw className="size-3" aria-hidden />
-          Replay
-        </button>
+        <div className="flex items-center justify-between gap-2 border-b rounded-lg bg-muted/30 px-3 py-2">
+          <p className="text-muted-foreground text-xs" aria-live="polite">
+            Preview · <span className="text-foreground font-medium">{selectedLabel}</span>
+          </p>
+          <button
+            type="button"
+            onClick={() => setPlayKey((k) => k + 1)}
+            className="border-border hover:bg-accent/50 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
+          >
+            <RotateCcw className="size-3" aria-hidden />
+            Replay
+          </button>
+        </div>
+        <div className="min-h-[86px] p-4 text-sm leading-[1.9] tracking-tight">
+          <PreviewWords key={playKey} words={words} />
+        </div>
       </div>
 
       {/* OPTIONS — Default + the lab's 24 reveals, grouped by motion

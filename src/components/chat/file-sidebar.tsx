@@ -20,7 +20,7 @@ import {
   Search,
   ServerOff,
   Upload,
-  CloudDownload,
+  HardDriveDownload,
   CloudUpload,
   FileText,
   FileCode,
@@ -189,19 +189,24 @@ function parentOf(path: string): string | null {
 }
 
 function e2bFilesToListing(path: string, files: E2BFile[]): WorkspaceListing {
-  const entries: WorkspaceEntry[] = files.map((f) => {
-    // Extract the name from the path (the API doesn't return a separate name field).
-    const name = f.path.split("/").filter(Boolean).pop() ?? f.path;
-    // The E2B API returns type as "directory" or "file". Treat anything that
-    // isn't exactly "file" as a directory (defensive — handles "FILE_TYPE_DIRECTORY"
-    // and other enum variants that might slip through).
-    const isDir = f.type !== "file";
-    return {
-      name,
-      type: (isDir ? "dir" : "file") as "file" | "dir",
-      size: f.size ?? 0,
-    };
-  });
+  const entries: WorkspaceEntry[] = files
+    .map((f) => {
+      // Extract the name from the path (the API doesn't return a separate name field).
+      const name = f.path.split("/").filter(Boolean).pop() ?? f.path;
+      // The E2B API returns type as "directory" or "file". Treat anything that
+      // isn't exactly "file" as a directory (defensive — handles "FILE_TYPE_DIRECTORY"
+      // and other enum variants that might slip through).
+      const isDir = f.type !== "file";
+      return {
+        name,
+        type: (isDir ? "dir" : "file") as "file" | "dir",
+        size: f.size ?? 0,
+      };
+    })
+    // Root dotfiles (.cache, .onyx, .bashrc, …) are sandbox plumbing, not
+    // user content — keep them out of the listing ("uploads" is not a
+    // dotfile and stays visible).
+    .filter((e) => !e.name.startsWith("."));
   // Stable order: dirs first, then files, alphabetical within each group.
   entries.sort((a, b) => {
     if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
@@ -829,14 +834,16 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               </span>
             ) : null}
           </div>
-          <div className="ml-auto flex items-center gap-1">
+          {/* Toolbar — every button is a labeled 32px control (icon + short
+              text on md+; the panel header row wraps, so nothing clips). */}
+          <div className="ml-auto flex flex-wrap items-center gap-1">
             {/* Push Workspace — manual checkpoint to Hugging Face (PRD §2) */}
             <Button
               size="sm"
               variant="ghost"
               onClick={() => void handlePushWorkspace()}
               disabled={!client || aiWorking || !!pushStage}
-              className="h-8 w-8 p-0"
+              className="h-8 gap-1.5 px-2"
               title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : pushStage ?? "Push Workspace — save a verified snapshot to Hugging Face"}
               aria-label="Push Workspace"
             >
@@ -845,22 +852,26 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               ) : (
                 <CloudUpload className="h-4 w-4" />
               )}
+              <span className="hidden md:inline text-[11px] font-medium">Push</span>
             </Button>
-            {/* Retrieve Workspace — restore the latest snapshot (PRD §2) */}
+            {/* Retrieve Workspace — restore the latest snapshot (PRD §2).
+                HardDriveDownload (not another cloud glyph) so Push vs Pull
+                read apart at a glance. */}
             <Button
               size="sm"
               variant="ghost"
               onClick={() => void handleRetrieveWorkspace()}
               disabled={!client || aiWorking || !!retrieveStage}
-              className="h-8 w-8 p-0"
+              className="h-8 gap-1.5 px-2"
               title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : retrieveStage ?? "Retrieve Workspace — restore the latest snapshot from Hugging Face"}
               aria-label="Retrieve Workspace"
             >
               {retrieveStage ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <CloudDownload className="h-4 w-4" />
+                <HardDriveDownload className="h-4 w-4" />
               )}
+              <span className="hidden md:inline text-[11px] font-medium">Pull</span>
             </Button>
             {/* New folder button — opens the inline creation row */}
             <Button
@@ -868,11 +879,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               variant="ghost"
               onClick={() => { setCreatingFolder((v) => !v); setNewFolderName(""); }}
               disabled={!client || creatingFolderBusy || aiWorking}
-              className="h-8 w-8 p-0"
+              className="h-8 gap-1.5 px-2"
               title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : "New folder"}
               aria-label="New folder"
             >
               <FolderPlus className="h-4 w-4" />
+              <span className="hidden md:inline text-[11px] font-medium">New folder</span>
             </Button>
             {/* Upload button — opens the native file selector */}
             <Button
@@ -880,7 +892,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               variant="ghost"
               onClick={() => sidebarFileInputRef.current?.click()}
               disabled={uploadingToSidebar || aiWorking}
-              className="h-8 w-8 p-0"
+              className="h-8 gap-1.5 px-2"
               title={aiWorking ? WORKSPACE_LOCKED_MESSAGE : "Upload file"}
               aria-label="Upload file"
             >
@@ -889,6 +901,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               ) : (
                 <Upload className="h-4 w-4" />
               )}
+              <span className="hidden md:inline text-[11px] font-medium">Upload</span>
             </Button>
             {/* Three-dot menu — Checkpoints entry (PRD §6) */}
             <DropdownMenu>
@@ -896,11 +909,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-8 w-8 p-0"
+                  className="h-8 gap-1.5 px-2"
                   title="More options"
                   aria-label="More options"
                 >
                   <MoreVertical className="h-4 w-4" />
+                  <span className="hidden md:inline text-[11px] font-medium">More</span>
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
@@ -915,11 +929,12 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
               variant="ghost"
               onClick={() => fetchListing(currentPath)}
               disabled={loading}
-              className="h-8 w-8 p-0"
+              className="h-8 gap-1.5 px-2"
               title="Refresh"
               aria-label="Refresh file list"
             >
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
+              <span className="hidden md:inline text-[11px] font-medium">Refresh</span>
             </Button>
             <MobileFilesCloseButton />
           </div>
@@ -951,15 +966,17 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
             className="h-7 pl-7 text-xs"
           />
         </div>
-        {/* Breadcrumb */}
+        {/* Breadcrumb — at the workspace root the lone Home icon becomes a
+            labeled "Workspace" chip so the current location actually reads. */}
         <div className="flex items-center gap-1 text-xs text-muted-foreground overflow-x-auto scrollbar-thin">
           <button
             onClick={() => navigateTo(".")}
             title="Root folder"
             aria-label="Root folder"
-            className="hover:text-foreground transition-colors shrink-0"
+            className="flex items-center gap-1 hover:text-foreground transition-colors shrink-0"
           >
             <Home className="h-3 w-3" />
+            {currentPath === "." && <span>Workspace</span>}
           </button>
           {currentPath !== "." &&
             currentPath
@@ -1026,8 +1043,10 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
         if (uploads.length === 0 && !search) {
           return (
             <div className="border-b border-border px-3 py-2">
+              {/* No Upload glyph on the static section header — an ↑ arrow
+                  there reads as a clickable affordance. */}
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                <Upload className="h-3 w-3" /> Uploads
+                Uploads
               </div>
               <p className="mt-1 text-[10px] text-muted-foreground/80 leading-relaxed">
                 Files you upload in chat or here persist here — visible to you and the AI across refreshes.
@@ -1040,7 +1059,7 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
           <div className="border-b border-border">
             <div className="flex items-center justify-between px-3 pt-2 pb-1">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
-                <Upload className="h-3 w-3 text-primary" /> Uploads
+                Uploads
                 <span className="rounded-full bg-muted px-1.5 text-[9px] font-semibold text-muted-foreground">
                   {filteredUploads.length}
                 </span>
@@ -1220,6 +1239,9 @@ export function FileSidebar({ onRefreshKey }: { onRefreshKey?: string }) {
                   >
                     <Folder className="h-3.5 w-3.5 shrink-0 text-blue-500" />
                     <span className="truncate">{entry.name}</span>
+                    {/* Metadata column placeholder — folder rows line up with
+                        file rows (which show a size here). */}
+                    <span className="text-muted-foreground text-[10px] shrink-0 ml-auto pr-1">—</span>
                   </button>
                   <FileItemMenu
                     entry={entry}
@@ -1510,7 +1532,7 @@ function FileItemMenu({
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
         <button
-          className="px-2 py-1 text-muted-foreground hover:text-foreground"
+          className="mr-1 flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
           title="More options"
         >
           <MoreVertical className="h-3.5 w-3.5" />
@@ -1557,7 +1579,7 @@ function UploadItemMenu({
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
         <button
-          className="px-2 py-1 text-muted-foreground hover:text-foreground"
+          className="mr-1 flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
           title="More options"
         >
           <MoreVertical className="h-3.5 w-3.5" />

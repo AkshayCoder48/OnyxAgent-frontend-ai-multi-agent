@@ -54,6 +54,10 @@ export interface MessageActionsProps
    *  The row renders only on settled turns, so the chip is always the
    *  frozen total. Hidden when empty (no time data → no chip). */
   durationLabel?: string | null;
+  /** Optional wall-clock send time ("14:32") shown after the duration
+   *  chip — messages otherwise carry no timestamp at all (audit:
+   *  "messages show no send timestamps"). Muted + tabular. */
+  timeLabel?: string | null;
   /** Called when the copy button is pressed. */
   onCopy: () => void;
   /** Called with the next reaction; null when the active one is pressed again. */
@@ -69,6 +73,7 @@ export function MessageActions({
   reaction,
   regenerating,
   durationLabel,
+  timeLabel,
   onCopy,
   onReactionChange,
   onRegenerate,
@@ -79,7 +84,7 @@ export function MessageActions({
   return (
     <div
       data-slot="message-actions"
-      className={cn("flex items-center gap-0.5", className)}
+      className={cn("flex items-center gap-1", className)}
       {...props}
     >
       {durationLabel ? (
@@ -87,10 +92,19 @@ export function MessageActions({
           data-slot="message-duration"
           aria-label={`Generation took ${durationLabel}`}
           title="Time this response took"
-          className="text-muted-foreground/80 mr-1.5 inline-flex h-7 items-center px-1 font-mono text-[11px] tabular-nums select-none"
+          className="text-muted-foreground/80 mr-1 inline-flex h-8 items-center px-1 font-mono text-[11px] tabular-nums select-none"
         >
           <Clock3 className="mr-1 h-3 w-3" aria-hidden />
           {durationLabel}
+        </span>
+      ) : null}
+      {timeLabel ? (
+        <span
+          data-slot="message-time"
+          title={`Sent at ${timeLabel}`}
+          className="text-muted-foreground/70 mr-1 inline-flex h-8 items-center px-0.5 font-mono text-[11px] tabular-nums select-none"
+        >
+          {timeLabel}
         </span>
       ) : null}
       <button
@@ -100,7 +114,7 @@ export function MessageActions({
         title={copied ? "Copied" : "Copy"}
         className={cn(
           ghostButtonClass,
-          "h-7 w-7",
+          "h-8 w-8",
           copied && "text-emerald-600 dark:text-emerald-400",
         )}
       >
@@ -109,9 +123,9 @@ export function MessageActions({
         <span key={copied ? "check" : "copy"} className={iconSwapClass}>
           <span className={iconSwapInClass}>
             {copied ? (
-              <Check className="h-3.5 w-3.5" aria-hidden />
+              <Check className="h-4 w-4" aria-hidden />
             ) : (
-              <Copy className="h-3.5 w-3.5" aria-hidden />
+              <Copy className="h-4 w-4" aria-hidden />
             )}
           </span>
         </span>
@@ -125,12 +139,12 @@ export function MessageActions({
         title="Helpful"
         className={cn(
           ghostButtonClass,
-          "h-7 w-7",
+          "h-8 w-8",
           reaction === "up" && "text-primary hover:text-primary",
         )}
       >
         <ThumbsUp
-          className={cn("h-3.5 w-3.5", reaction === "up" && "fill-primary/25")}
+          className={cn("h-4 w-4", reaction === "up" && "fill-primary/25")}
           aria-hidden
         />
       </button>
@@ -143,12 +157,12 @@ export function MessageActions({
         title="Not helpful"
         className={cn(
           ghostButtonClass,
-          "h-7 w-7",
+          "h-8 w-8",
           reaction === "down" && "text-primary hover:text-primary",
         )}
       >
         <ThumbsDown
-          className={cn("h-3.5 w-3.5", reaction === "down" && "fill-primary/25")}
+          className={cn("h-4 w-4", reaction === "down" && "fill-primary/25")}
           aria-hidden
         />
       </button>
@@ -161,12 +175,12 @@ export function MessageActions({
         disabled={regenerating}
         className={cn(
           ghostButtonClass,
-          "h-7 w-7",
+          "h-8 w-8",
           regenerating && "text-primary",
         )}
       >
         <RotateCcw
-          className={cn("h-3.5 w-3.5", regenerating && "animate-spin")}
+          className={cn("h-4 w-4", regenerating && "animate-spin")}
           aria-hidden
         />
       </button>
@@ -177,9 +191,9 @@ export function MessageActions({
         aria-label="More response actions"
         aria-haspopup="menu"
         title="More"
-        className={cn(ghostButtonClass, "h-7 w-7")}
+        className={cn(ghostButtonClass, "h-8 w-8")}
       >
-        <MoreHorizontal className="h-3.5 w-3.5" aria-hidden />
+        <MoreHorizontal className="h-4 w-4" aria-hidden />
       </button>
     </div>
   );

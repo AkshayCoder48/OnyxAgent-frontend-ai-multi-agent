@@ -33,7 +33,6 @@ const PROMPTS = [
 ];
 
 const FEATURES = [
-  { icon: Code2, label: "22 Tools · 50+ Actions" },
   { icon: Wrench, label: "Code Runner" },
   { icon: FileSearch, label: "File System" },
   { icon: Globe, label: "Web Search" },
@@ -57,14 +56,17 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
        to OnyxAgent" logo sat above the unreachable region and was never
        visible on phones. With an auto-margin wrapper the content centers
        when it fits and scrolls FROM THE TOP when it doesn't. */
-    <div className="mx-auto h-full w-full max-w-2xl overflow-y-auto scrollbar-thin px-3 py-4 sm:px-4 sm:py-8">
+    <div className="mx-auto flex h-full w-full max-w-2xl flex-col overflow-y-auto scrollbar-thin px-3 py-4 sm:px-4 sm:py-8">
       <div className="m-auto flex w-full flex-col items-center">
         {/* The orb's idle presence (PRD §10) — reacts to typing in the
             composer (user_typing state) and hidden entirely when the
             personality opts out of chat orbs. Decorative. */}
         <PersonalityOrb size={44} className="mb-3 sm:mb-4" />
 
-        {/* Title — "Welcome to" + decorated OnyxAgent logo text */}
+        {/* Title — "Welcome to" + decorated OnyxAgent logo text. The
+            trailing ", Name" is explicitly reset to the sans UI voice:
+            without it the comma inherited the logo's serif styling and
+            read as part of the wordmark (audit: typographic seam). */}
         <h2 className="text-center text-xl font-bold tracking-tight sm:text-2xl md:text-3xl">
           {firstName ? (
             <>
@@ -72,7 +74,7 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
               <span className="onyx-logo-text text-xl sm:text-2xl md:text-3xl">
                 <span className="onyx-logo-o">O</span>nyx<span className="onyx-logo-agent">Agent</span>
               </span>
-              {`, ${firstName}`}
+              <span className="font-sans not-italic">, {firstName}</span>
             </>
           ) : (
             <>
@@ -91,13 +93,15 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
           conversation or pick a prompt below.
         </p>
 
-        {/* Feature badges — compact on phones (part of the "other things
-            are large" crowding that hid the logo). */}
+        {/* Feature badges — informational chips, NOT buttons: no border,
+          no card fill, no hover affordance — the old bordered pills read
+          as clickable controls (audit). The "22 tools" count is already
+          stated in the subtitle; the duplicate badge is gone. */}
         <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 sm:mt-6 sm:gap-2">
           {FEATURES.map((f) => (
             <div
               key={f.label}
-              className="flex items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground sm:px-3 sm:py-1 sm:text-xs"
+              className="text-muted-foreground bg-muted/40 flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium sm:px-3 sm:py-1 sm:text-xs"
             >
               <f.icon className="h-3 w-3" />
               {f.label}
@@ -127,11 +131,13 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
             </button>
           ))}
         </div>
+      </div>
 
-        {/* Footer */}
-        <div className="mt-3 flex items-center justify-center gap-2 text-[11px] text-muted-foreground sm:mt-6 sm:text-xs">
-          <span>Powered by Onyx AI Framework</span>
-        </div>
+      {/* Footer — ANCHORED to the bottom of the scroll area: sibling of the
+          m-auto center block (mt-auto), so it sits at the end of the column
+          when content fits instead of floating mid-screen under the cards. */}
+      <div className="mt-auto flex shrink-0 items-center justify-center gap-2 pt-6 pb-2 text-[11px] text-muted-foreground sm:text-xs">
+        <span>Powered by Onyx AI Framework</span>
       </div>
     </div>
   );

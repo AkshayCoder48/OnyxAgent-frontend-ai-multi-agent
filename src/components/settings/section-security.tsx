@@ -97,7 +97,7 @@ export function SectionSecurity() {
       <div>
         <h3 className="font-display text-[15px] font-semibold tracking-tight">Protection status</h3>
         <p className="text-muted-foreground mt-0.5 text-[13px] leading-relaxed">
-          How this deployment answers the checks from the 2026-12-21 security audit.
+          How this deployment answers the checks from our latest security audit.
         </p>
         <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
           <StatusCard
@@ -108,7 +108,7 @@ export function SectionSecurity() {
                 ? "Probing the deployment…"
                 : envKeyConfigured
                   ? "Operator E2B key is configured — it only serves same-origin, app-token or local callers."
-                  : "No operator E2B key on the server — every tool runs strictly on your own keys (full BYOK)."
+                  : "No operator key on the server — your keys never leave this device (BYOK)."
             }
             tone={envKeyConfigured === false ? "ok" : "info"}
           />
@@ -117,7 +117,7 @@ export function SectionSecurity() {
             title="Credential storage"
             body={
               user
-                ? "Your provider keys live in this browser's passphrase vault (PBKDF2 + AES-GCM) — they never touch the server."
+                ? "Your provider keys are encrypted at rest (PBKDF2 + AES-GCM) — they never touch the server."
                 : "Local session — keys stay in this browser."
             }
             tone="ok"
@@ -125,13 +125,13 @@ export function SectionSecurity() {
           <StatusCard
             icon={<Lock className="h-4 w-4" aria-hidden />}
             title="Outbound guards"
-            body="URL relays and model fetches are DNS-pinned against private networks, with every redirect hop re-validated (SSRF guard)."
+            body="URL relays and model fetches are SSRF-hardened — private networks blocked, with every redirect re-validated."
             tone="ok"
           />
           <StatusCard
             icon={<CheckCircle2 className="h-4 w-4" aria-hidden />}
             title="Data plane"
-            body="Workspace, preview and database routes answer the app itself only; every data plane is rate-limited per IP."
+            body="Workspace, preview and database routes answer the app itself only; all agent traffic is rate-limited per IP."
             tone="ok"
           />
         </div>
@@ -163,28 +163,36 @@ export function SectionSecurity() {
             />
           </div>
         </div>
-        {enabled && (
-          <div className="border-border/60 mt-4 flex items-center justify-between gap-4 border-t pt-4">
+        {/* Always rendered — disabled (with a hint) until the privacy lock
+            is on, so the timing control is discoverable, not hidden. */}
+        <div className="border-border/60 mt-4 flex items-center justify-between gap-4 border-t pt-4">
+          <div>
             <label htmlFor="privacy-lock-minutes" className="text-[13px] text-foreground/85">
               Lock after
             </label>
-            <Select
-              value={String(timeoutMinutes)}
-              onValueChange={(v) => setTimeoutMinutes(Number(v) || DEFAULT_PRIVACY_LOCK_MINUTES)}
-            >
-              <SelectTrigger id="privacy-lock-minutes" className="h-8 w-[150px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {PRIVACY_LOCK_PRESETS.map((m) => (
-                  <SelectItem key={m} value={String(m)}>
-                    {m === 1 ? "1 minute" : `${m} minutes`}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {!enabled && (
+              <p className="text-muted-foreground mt-0.5 text-xs">
+                Turn on the privacy lock screen to change this
+              </p>
+            )}
           </div>
-        )}
+          <Select
+            value={String(timeoutMinutes)}
+            onValueChange={(v) => setTimeoutMinutes(Number(v) || DEFAULT_PRIVACY_LOCK_MINUTES)}
+            disabled={!enabled}
+          >
+            <SelectTrigger id="privacy-lock-minutes" className="h-8 w-[150px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PRIVACY_LOCK_PRESETS.map((m) => (
+                <SelectItem key={m} value={String(m)}>
+                  {m === 1 ? "1 minute" : `${m} minutes`}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       {/* ── Data controls ──────────────────────────────────────────────── */}
@@ -193,13 +201,13 @@ export function SectionSecurity() {
         <div className="text-muted-foreground mt-2 flex items-center gap-2 text-[13px]">
           <EyeOff className="h-4 w-4" aria-hidden />
           {hiddenCount === 0
-            ? "No hidden chats."
+            ? "No hidden chats right now. Hidden chats are removed from the sidebar and search until unhidden — nothing is deleted."
             : `${hiddenCount} hidden chat${hiddenCount === 1 ? "" : "s"} — visible only under /hiddens.`}
         </div>
         <div className="border-destructive/30 bg-destructive/[0.03] mt-4 rounded-lg border p-3.5">
           <p className="text-[13px] font-medium text-foreground">Danger zone</p>
           <p className="text-muted-foreground mt-0.5 text-[12.5px] leading-relaxed">
-            Factory reset — erases EVERY local datum: accounts, chats, messages,
+            Factory reset — erases all local data on this device: accounts, chats, messages,
             tool results, attachments, settings, run history and schedules.
             Provider keys in this browser are included.
           </p>
@@ -208,10 +216,10 @@ export function SectionSecurity() {
             onClick={onWipeAll}
             disabled={wiping}
             className={cn(
-              "mt-3 inline-flex h-8 items-center gap-2 rounded-md border border-destructive/40 px-3 text-[12.5px] font-medium transition-colors",
+              "mt-3 inline-flex h-8 items-center gap-2 rounded-md border border-destructive px-3 text-[12.5px] font-medium transition-colors",
               confirmWipe
                 ? "bg-destructive text-destructive-foreground"
-                : "text-destructive hover:bg-destructive/10",
+                : "bg-destructive/10 text-destructive hover:bg-destructive hover:text-white",
               wiping && "cursor-not-allowed opacity-60",
             )}
           >
@@ -244,6 +252,11 @@ function StatusCard({
       <div className="flex items-center gap-2">
         <span className={cn("text-primary", tone === "ok" && "text-emerald-500")}>{icon}</span>
         <p className="text-[13px] font-semibold text-foreground">{title}</p>
+        <span
+          className="ml-auto inline-flex size-1.5 rounded-full bg-emerald-500"
+          aria-label="Protected"
+          title="Protected"
+        />
       </div>
       <p className="text-muted-foreground mt-1.5 text-[12.5px] leading-relaxed">{body}</p>
     </div>

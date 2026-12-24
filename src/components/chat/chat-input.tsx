@@ -54,6 +54,9 @@ interface ChatInputProps {
    *  personalized keyboard learning / autocomplete / autocorrect / spellcheck.
    *  False/omitted in normal saved chats (existing behavior unchanged). */
   privateKeyboard?: boolean;
+  /** Composer placeholder. "Message OnyxAgent…" on a brand-new empty chat,
+   *  "Reply to OnyxAgent…" once a conversation exists. */
+  placeholder?: string;
 }
 
 /**
@@ -97,6 +100,7 @@ export const ChatInput = memo(function ChatInput({
   onTemperatureChange,
   onThinkingEffortChange,
   privateKeyboard = false,
+  placeholder = "Reply to OnyxAgent… or type / for commands",
 }: ChatInputProps) {
   const privateKeyboardProps = useMemo(
     () => getPrivateKeyboardProps(Boolean(privateKeyboard)),
@@ -468,10 +472,10 @@ export const ChatInput = memo(function ChatInput({
           value={message}
           onChange={(e) => setMessage(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Reply to OnyxAgent… or type / for commands"
+          placeholder={placeholder}
           disabled={disabled}
           rows={1}
-          aria-label="Reply to OnyxAgent… or type / for commands"
+          aria-label={placeholder}
           {...privateKeyboardProps}
           className="prompt-mirror-scroll relative mb-height placeholder:text-muted-foreground/60 min-h-[40px] w-full resize-none scrollbar-thin bg-transparent py-2.5 text-sm leading-relaxed text-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 sm:text-[15px]"
         />

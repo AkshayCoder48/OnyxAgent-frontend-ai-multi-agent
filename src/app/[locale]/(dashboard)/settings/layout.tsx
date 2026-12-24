@@ -76,7 +76,7 @@ const SETTINGS_GROUPS: { id: string; label: string; tabs: PageTab[] }[] = [
       // time-machine control room — list/verify/restore/merge/delete
       // snapshots, clean orphan blobs, stop auto-push.
       { label: "Snapshots & blobs", href: ROUTES.SETTINGS_SNAPSHOTS, icon: Layers },
-      { label: "Integrations", href: ROUTES.SETTINGS_INTEGRATIONS, icon: Plug },
+      { label: "Platforms", href: ROUTES.SETTINGS_INTEGRATIONS, icon: Plug },
       { label: "Appearance", href: ROUTES.SETTINGS_APPEARANCE, icon: Palette },
       // Security & Privacy Center (2026-12-21): protection posture,
       // privacy lock screen, data controls.
@@ -107,7 +107,7 @@ function GroupedSettingsTabs() {
   }, [pathname]);
 
   return (
-    <div className="relative border-b border-border">
+    <div className="relative sticky top-0 z-20 border-b border-border bg-background pb-1">
       {/* Edge fades — subtle scroll cues (PRD §8.2); the scroll bar itself
           is hidden, so these are the only affordance. */}
       <div
@@ -123,9 +123,17 @@ function GroupedSettingsTabs() {
         aria-label="Settings sections"
         className="flex w-full items-end gap-x-5 overflow-x-auto overscroll-x-contain [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
       >
-        {SETTINGS_GROUPS.map((group) => (
+        {SETTINGS_GROUPS.map((group, groupIndex) => (
           <div key={group.id} className="flex shrink-0 items-end">
-            <span className="text-muted-foreground/70 mr-2.5 mb-2.5 hidden select-none font-mono text-[9px] font-medium tracking-[0.16em] uppercase sm:inline-block">
+            {/* Thin vertical divider between groups — separates AGENT /
+                EXTENSIONS / WORKSPACE visually without extra chrome. */}
+            {groupIndex > 0 && (
+              <span
+                aria-hidden
+                className="mx-1 hidden h-4 w-px self-center bg-border sm:block"
+              />
+            )}
+            <span className="text-muted-foreground/80 mr-2.5 mb-2.5 hidden select-none font-mono text-[9px] font-medium tracking-[0.16em] uppercase sm:inline-block">
               {group.label}
               <span className="text-border mx-1.5">·</span>
             </span>
@@ -176,7 +184,6 @@ export default function SettingsLayout({ children }: { children: ReactNode }) {
           </Link>
         </div>
         <PageHeader
-          eyebrow="Settings"
           title="Settings"
           description="Manage your agent, extensions, and workspace — grouped so similar settings live together."
         />

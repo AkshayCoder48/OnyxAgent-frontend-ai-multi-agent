@@ -6,6 +6,7 @@ import {
   ChevronDown,
   CircleAlert,
   CircleCheck,
+  CircleX,
   Copy,
   Info,
   Search,
@@ -39,7 +40,16 @@ const LEVEL_ICONS: Record<LogLevel, typeof CircleAlert> = {
 function formatTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const now = new Date();
+  // Not today — prefix the short date so persisted ring-buffer entries
+  // aren't mistaken for today's ("Dec 24 · 08:27:07").
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isToday) return time;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} · ${time}`;
 }
 
 /** Flatten entries to plain text — the "Copy all" payload for bug reports. */
@@ -59,27 +69,68 @@ export function logsToPlainText(logs: LogEntry[]): string {
     .join("\n\n");
 }
 
+/** Structured event codes the bg-run lane logs (UI-STABILIZATION PRD
+ *  §12.2: failed runs land at ERROR level). The raw message is a bare code
+ *  (+ optional remainder after a separator) — render a human label instead
+ *  of the cryptic SCREAMING_SNAKE string. */
+const TASK_EVENTS: Record<string, { label: string; tone: "failed" | "completed" }> = {
+  TASK_FAILED: { label: "Task failed", tone: "failed" },
+  TASK_COMPLETED: { label: "Task completed", tone: "completed" },
+};
+
+/** Match a leading machine code — "TASK_FAILED", "BG-RUN …", "TASK_X: …". */
+const EVENT_CODE_RE = /^(BG-RUN|TASK_[A-Z_]+)(?:[\s:—-]+(.*))?$/;
+
+function parseEventMessage(
+  message: string,
+): { label: string; rest: string; tone: "failed" | "completed" | null } | null {
+  const m = EVENT_CODE_RE.exec(message.trim());
+  const code = m?.[1];
+  if (!code) return null;
+  const known = TASK_EVENTS[code];
+  return {
+    label: known?.label ?? code,
+    rest: (m?.[2] ?? "").trim(),
+    tone: known?.tone ?? null,
+  };
+}
+
 function LogEntryCard({ entry }: { entry: LogEntry }) {
   const [open, setOpen] = useState(false);
   const Icon = LEVEL_ICONS[entry.level];
+  const event = parseEventMessage(entry.message);
+  // Task rows swap the generic level glyph for the outcome icon (destructive
+  // ✕ / emerald ✓) so a failed background run reads at a glance.
+  const RowIcon = event?.tone === "failed" ? CircleX : event?.tone === "completed" ? CircleCheck : Icon;
   const contextPairs = Object.entries(entry.context ?? {}).filter(
     ([, v]) => v !== undefined && v !== null && v !== "",
   );
 
   return (
-    <div className="border-border/70 bg-card hover:bg-accent/40 rounded-lg border transition-colors">
+    <div
+      className={cn(
+        "rounded-lg border transition-colors",
+        event?.tone === "failed"
+          ? "border-destructive/30 bg-destructive/[0.04] hover:bg-destructive/[0.08]"
+          : event?.tone === "completed"
+            ? "border-emerald-500/30 bg-emerald-500/[0.04] hover:bg-emerald-500/[0.08]"
+            : "border-border/70 bg-card hover:bg-accent/40",
+      )}
+    >
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         className="flex w-full items-start gap-2 p-2.5 text-left"
       >
-        <Icon
+        <RowIcon
           className={cn(
             "mt-0.5 h-3.5 w-3.5 shrink-0",
-            entry.level === "error" && "text-destructive",
-            entry.level === "warn" && "text-amber-500",
-            entry.level === "info" && "text-muted-foreground",
+            event?.tone === "failed" && "text-destructive",
+            event?.tone === "completed" && "text-emerald-600 dark:text-emerald-400",
+            !event?.tone && entry.level === "error" && "text-destructive",
+            !event?.tone && entry.level === "warn" && "text-amber-500",
+            !event?.tone && entry.level === "info" && "text-muted-foreground",
           )}
           aria-hidden
         />
@@ -90,7 +141,26 @@ function LogEntryCard({ entry }: { entry: LogEntry }) {
             <span className="text-foreground/70 uppercase">{entry.source}</span>
           </p>
           <p className="mt-0.5 line-clamp-3 text-[13px] leading-snug break-words">
-            {entry.message}
+            {event ? (
+              <>
+                <span
+                  className={cn(
+                    "font-medium",
+                    event.tone === "failed" && "text-destructive",
+                    event.tone === "completed" && "text-emerald-600 dark:text-emerald-400",
+                  )}
+                >
+                  {event.label}
+                </span>
+                {event.rest && (
+                  <span className="text-muted-foreground ml-1.5 font-mono text-[11px]">
+                    {event.rest}
+                  </span>
+                )}
+              </>
+            ) : (
+              entry.message
+            )}
           </p>
         </div>
         <ChevronDown
@@ -227,7 +297,7 @@ export function LogsViewer({
               variant="ghost"
               size="sm"
               onClick={copyAll}
-              className="text-muted-foreground hover:text-foreground h-7 px-2 text-xs"
+              className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2 text-[11px]"
               title="Copy all entries as text"
             >
               <Copy className="h-3.5 w-3.5" />
@@ -240,10 +310,11 @@ export function LogsViewer({
                 clear();
                 toast.success("Logs cleared");
               }}
-              className="text-muted-foreground hover:text-foreground h-7 px-2 text-xs"
+              className="text-muted-foreground hover:text-destructive h-7 gap-1.5 px-2 text-[11px]"
               title="Clear all entries"
             >
               <Trash2 className="h-3.5 w-3.5" />
+              <span>Clear</span>
             </Button>
             {onClose && (
               <Button
@@ -287,7 +358,7 @@ export function LogsViewer({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search logs…"
-            className="h-8 pl-8 text-xs"
+            className="bg-background h-8 pl-8 text-xs"
             aria-label="Search logs"
           />
         </div>
@@ -308,6 +379,13 @@ export function LogsViewer({
         ) : (
           filtered.map((entry) => <LogEntryCard key={entry.id} entry={entry} />)
         )}
+      </div>
+
+      {/* Footer summary — mirrors the Files / Platforms panels' bottom line. */}
+      <div className="border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
+        {logs.length} {logs.length === 1 ? "entry" : "entries"}
+        {counts.error > 0 ? ` · ${counts.error} error${counts.error === 1 ? "" : "s"}` : ""}
+        {counts.warn > 0 ? ` · ${counts.warn} warning${counts.warn === 1 ? "" : "s"}` : ""}
       </div>
     </div>
   );

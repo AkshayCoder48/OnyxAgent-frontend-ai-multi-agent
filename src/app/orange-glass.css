@@ -465,7 +465,13 @@ div.fixed.inset-y-0.bg-background {
 [role="dialog"] > * { position: relative; z-index: 1; }
 
 [data-radix-popper-content-wrapper] > * {
-  background: var(--glass-float-fill);
+  /* OPAQUE MENU GLASS (audit: "underlying chat text bleeds through the
+     semi-transparent background"): menus are dense text surfaces — the old
+     float fill (12% white on dark canvases) let the chat behind read
+     through. The SOLID fill (canvas-lifted, 0.97 alpha) stays
+     theme-independent while being fully readable; the popper blur keeps
+     the glass sheen on the 3% that remains. */
+  background: var(--glass-solid-fill);
   border: 1px solid var(--glass-border);
   -webkit-backdrop-filter: var(--og-bf-pop);
   backdrop-filter: var(--og-bf-pop);
@@ -483,11 +489,15 @@ div.fixed.inset-y-0.bg-background {
 
 /* ---- 5 · Buttons (§8.1) ----------------------------------------------
    Primary CTA: the orange gradient, ALWAYS 135deg, with its halo.
-   Secondary/outline: grade A control glass. Ghost stays quiet. */
+   Secondary/outline: grade A control glass. Ghost stays quiet.
+   CONTRAST-AWARE INK (audit: "Save buttons render pale pink with white
+   text, looking permanently disabled"): the label follows the appearance
+   engine's --color-primary-foreground (dark ink on light user glows,
+   white on dark ones) instead of hardcoded #ffffff. */
 button.bg-primary,
 a.bg-primary {
   background: linear-gradient(135deg, var(--acc-hi), var(--acc));
-  color: #fff;
+  color: var(--color-primary-foreground, #ffffff);
   border: 1px solid transparent;
   box-shadow: 0 6px 16px var(--acc-glow), inset 0 1px 0 rgba(255,255,255,.35);
   transition: box-shadow .18s ease, filter .18s ease;
@@ -499,6 +509,22 @@ a.bg-primary:hover {
 }
 button.bg-primary:active,
 a.bg-primary:active { filter: brightness(.96); }
+
+/* DISABLED PRIMARY (audit: "the send button renders in a full active
+   state even when the composer is empty"): the glow halo + saturation
+   are reserved for INTERACTIVE CTAs — a disabled primary keeps the fill
+   (recognizable) but goes matte, flat-shadowed and unfocused, so empty
+   vs ready reads at a glance under every accent. */
+button.bg-primary:disabled,
+a.bg-primary:disabled,
+button.bg-primary:disabled:hover,
+a.bg-primary:disabled:hover {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--acc-hi) 55%, var(--color-background)), color-mix(in srgb, var(--acc) 55%, var(--color-background)));
+  color: color-mix(in srgb, var(--color-primary-foreground, #ffffff) 70%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18);
+  filter: none;
+  cursor: not-allowed;
+}
 
 /* Badge-family surfaces carrying the primary fill (div, not button):
    tinted badge, not a CTA (§8.2). */

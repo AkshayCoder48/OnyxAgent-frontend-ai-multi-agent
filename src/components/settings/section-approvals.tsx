@@ -174,19 +174,29 @@ function ApprovalModeCard({ userId }: { userId: string }) {
             <p className="text-xs font-semibold text-foreground/90">
               {cat.label}
               <span className="ml-1.5 font-normal text-muted-foreground">
-                ({APPROVAL_MODE_TOOLS[cat.id].length} tools)
+                ({APPROVAL_MODE_TOOLS[cat.id].length}{" "}
+                {APPROVAL_MODE_TOOLS[cat.id].length === 1 ? "tool" : "tools"})
               </span>
             </p>
             <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
               {cat.description}
             </p>
+            {/* The tier's actual tools — small, muted, wrapped (audit fix 12):
+                shows exactly which registry entries the preset gates, using
+                the UI-only display names (no raw identifiers). */}
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              {APPROVAL_MODE_TOOLS[cat.id].map((t) => toolDisplayName(t)).join(
+                ", ",
+              )}
+            </p>
           </div>
         ))}
       </div>
       <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground">
-        Tuning an individual tool below or picking "Always for this tool" on a
-        card customizes the set — the switch then shows the customized state
-        until you re-toggle it.
+        Adjusting an individual tool below or picking "Always for this tool"
+        on a card (you&apos;ll see Allow once / Always for this tool / Deny
+        when a tool asks) customizes the set — the mode switch then shows the
+        customized state until you reset it.
       </p>
     </SectionCard>
   );
@@ -343,7 +353,9 @@ function PolicyEditor({ userId }: { userId: string }) {
                     : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                 )}
               >
-                {g === "all" ? "All" : GROUP_LABELS[g]}
+                {g === "all"
+                  ? `All (${filtered.length})`
+                  : `${GROUP_LABELS[g]} (${grouped[g].length})`}
               </button>
             ))}
           </div>
@@ -377,7 +389,7 @@ function PolicyEditor({ userId }: { userId: string }) {
             No tools match your search.
           </div>
         ) : (
-          <div className="max-h-[28rem] space-y-5 overflow-y-auto scrollbar-thin pr-1">
+          <div className="space-y-5">
             {(Object.keys(grouped) as ToolGroup[]).map((group) => {
               const items = grouped[group];
               if (items.length === 0) return null;
@@ -393,6 +405,8 @@ function PolicyEditor({ userId }: { userId: string }) {
                         explicit ?? defaultPermissionFor(tool.name, null);
                       const value: PolicySelectValue = explicit ?? "default";
                       const isSaving = saving === tool.name;
+                      const description =
+                        toolDisplayDescription(tool.description) || "No description";
                       return (
                         <div
                           key={tool.name}
@@ -424,9 +438,11 @@ function PolicyEditor({ userId }: { userId: string }) {
                                 {explicit ? PERMISSION_LABELS[explicit] : `Default · ${PERMISSION_LABELS[effective]}`}
                               </Badge>
                             </div>
-                            <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
-                              {toolDisplayDescription(tool.description) ||
-                                "No description"}
+                            <p
+                              className="mt-0.5 line-clamp-1 break-words text-[11px] text-muted-foreground"
+                              title={description}
+                            >
+                              {description}
                             </p>
                           </div>
                           <Select
@@ -645,7 +661,7 @@ function AskBeforeExecCard() {
           <p className="text-xs text-muted-foreground">
             {active
               ? "Applies globally — persisted across refreshes and synchronized with the /askbeforeexec command."
-              : "Turn it on to review and edit each tool call's arguments (Execute / Cancel / Reset) before anything runs."}
+              : "Turn it on to review and edit each tool call's arguments before anything runs — you'll see Execute / Cancel / Reset when confirming arguments."}
           </p>
         </div>
         <div className="flex items-center gap-3">

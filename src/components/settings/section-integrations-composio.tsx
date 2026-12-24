@@ -18,6 +18,7 @@
  */
 
 import * as React from "react";
+import Link from "next/link";
 import { toast } from "sonner";
 import {
   Blocks,
@@ -26,7 +27,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  KeyRound,
   Link2,
   Loader2,
   Plug,
@@ -56,6 +56,7 @@ import { MoreOptions } from "@/components/settings/more-options";
 import { GlassSquircleIcon } from "@/components/chat/tool-results/composio-branding";
 import { useSettings } from "@/hooks/use-data";
 import { useAuth } from "@/hooks";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import {
   apiComposioConnectPlatform,
   apiComposioConnections,
@@ -132,6 +133,7 @@ export function SectionIntegrationsComposio() {
   // user + vault before we touch the encrypted key (same reason as the
   // Cloud Workspace section).
   const { user } = useAuth();
+  const locale = useAppLocale();
   const userId = user?.id;
 
   const hasStoredKey = !!settings?.composio_api_key_present;
@@ -546,9 +548,14 @@ export function SectionIntegrationsComposio() {
               >
                 composio.dev
                 <ExternalLink className="size-3" />
-              </a>{" "}
-              (Settings → Project Settings → API Keys). Your key is encrypted with AES-GCM and stored in your
-              browser only.
+              </a>. Your key is encrypted with AES-GCM and stored in your
+              browser only.{" "}
+              <Link
+                href={`/${locale}/settings/api-keys`}
+                className="text-primary underline font-medium"
+              >
+                Manage the key in API Keys →
+              </Link>
             </AlertDescription>
           </Alert>
 
@@ -556,19 +563,9 @@ export function SectionIntegrationsComposio() {
             KEY INPUT MOVED (task 2026-11-14): the Composio key lives in
             Settings → API Keys (verified connect + session creation there).
             This page keeps the live status, platform catalog and per-platform
-            connections.
+            connections. (The old in-page migration notice is gone — it was
+            stale for new users.)
           */}
-          <div className="text-muted-foreground flex items-start gap-3 settings-nested border border-dashed">
-            <KeyRound className="text-foreground/70 mt-0.5 size-4 shrink-0" />
-            <div className="min-w-0">
-              <p className="text-sm font-medium">The key moved to Settings → API Keys</p>
-              <p className="mt-0.5 text-xs leading-relaxed">
-                {hasStoredKey
-                  ? "A verified key + session are stored. Replace or clear them in the API Keys tab."
-                  : "No key stored yet. Connect in the API Keys tab — verification and session creation run there."}
-              </p>
-            </div>
-          </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {connected && (
@@ -789,8 +786,9 @@ export function SectionIntegrationsComposio() {
         <MoreOptions>
           <SectionCard title="Session & connection management" description="Advanced Composio controls.">
               <div className="space-y-4">
-                {/* Session details */}
-                <div className="rounded-lg border bg-muted/30 p-3">
+                {/* Session details — flattened into the card body (no nested
+                    sub-box). */}
+                <div>
                   <span className="text-xs font-medium text-muted-foreground">Tool-router session</span>
                   {status?.session ? (
                     <>
@@ -813,9 +811,10 @@ export function SectionIntegrationsComposio() {
                   </p>
                 </div>
 
-                {/* Reconnect-all links */}
+                {/* Reconnect-all links — flattened into the card body (no
+                    nested sub-box). */}
                 {reconnectLinks.length > 0 && (
-                  <div className="settings-nested border">
+                  <div>
                     <span className="text-xs font-medium text-muted-foreground">Fresh authorization links</span>
                     <ul className="mt-2 space-y-1.5">
                       {reconnectLinks.map((l) => (

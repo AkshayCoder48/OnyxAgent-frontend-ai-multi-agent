@@ -625,7 +625,7 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
     if (!resp.ok) {
       const detail = await resp.text().catch(() => "");
       throw Object.assign(
-        new Error(`HuggingFace commit failed (${resp.status}): ${detail.slice(0, 200)}`),
+        new Error(`Hugging Face commit failed (${resp.status}): ${detail.slice(0, 200)}`),
         {
           status: resp.status,
           retryAfterMs: parseRetryAfterMs(resp.headers.get("retry-after")),
@@ -658,7 +658,7 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
     if (!resp.ok) {
       const detail = await resp.text().catch(() => "");
       throw Object.assign(
-        new Error(`HuggingFace delete commit failed (${resp.status}): ${detail.slice(0, 200)}`),
+        new Error(`Hugging Face delete commit failed (${resp.status}): ${detail.slice(0, 200)}`),
         {
           status: resp.status,
           retryAfterMs: parseRetryAfterMs(resp.headers.get("retry-after")),
@@ -678,7 +678,7 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
     );
     if (resp.status === 404) return null;
     if (!resp.ok) {
-      throw new Error(`HuggingFace fetch failed (${resp.status})`);
+      throw new Error(`Hugging Face fetch failed (${resp.status})`);
     }
     // Objects are stored as base64 text (see textRecord). Decode, with a
     // round-trip guard so legacy plain-text objects still read correctly.
@@ -700,7 +700,7 @@ export class HuggingFaceDatasetBackupAdapter implements WorkspaceBackupStorageAd
         cache: "no-store",
       });
       if (!resp.ok) {
-        throw new Error(`HuggingFace tree listing failed (${resp.status})`);
+        throw new Error(`Hugging Face tree listing failed (${resp.status})`);
       }
       const items = (await resp.json()) as Array<{ path: string; type: string }>;
       for (const item of items) {

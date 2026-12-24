@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { CHAT_IMPORT_ACCEPT, importChatFileToDb } from "@/lib/import/chat-import";
@@ -18,6 +18,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useChatSidebarStore, useConversationStore, useAuthStore, useChatStore } from "@/stores";
@@ -50,14 +51,16 @@ import {
   Menu,
   MessageSquareDashed,
   PanelLeftOpen,
-  ScrollText,
   Save,
+  ScrollText,
+  Settings,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { executionHub } from "@/lib/agent/execution-hub";
 import { shouldProtectTemporaryDiscard } from "@/lib/chat/privacy";
 import { useActiveProject } from "@/lib/projects/store";
+import { useAppLocale } from "@/hooks/use-app-locale";
 import {
   ProjectHeaderActions,
   ProjectHeaderBackButton,
@@ -107,10 +110,10 @@ const CONV_SIDEBAR_DEFAULT_WIDTH = 256;
 /** Persisted width prefs of the docked panels — mirrors the DockedPanel
  * props below (storageKey/defaultWidth), used by the auto-rail math. */
 const PANEL_WIDTH_PREFS = {
-  platforms: { storageKey: "platforms-sidebar-width", defaultWidth: 360 },
-  files: { storageKey: "file-sidebar-width", defaultWidth: 320 },
-  timeline: { storageKey: "timeline-sidebar-width", defaultWidth: 340 },
-  logs: { storageKey: "logs-sidebar-width", defaultWidth: 420 },
+  platforms: { storageKey: "platforms-sidebar-width", defaultWidth: 380 },
+  files: { storageKey: "file-sidebar-width", defaultWidth: 380 },
+  timeline: { storageKey: "timeline-sidebar-width", defaultWidth: 380 },
+  logs: { storageKey: "logs-sidebar-width", defaultWidth: 380 },
   preview: { storageKey: "file-preview-sidebar-width", defaultWidth: 460 },
 } as const;
 
@@ -165,6 +168,8 @@ export function ChatWorkspace() {
   // leaves project context, a null selection keeps it (project empty state).
   useProjectSelectionSync();
   const activeProject = useActiveProject();
+  const router = useRouter();
+  const locale = useAppLocale();
 
   // Files / timeline panels — the user's last right-panel choice, closed by
   // default. The DockedPanel container renders each as a docked column on
@@ -343,7 +348,7 @@ export function ChatWorkspace() {
   );
 
   // Composio gate — the Platforms chat sidebar exists ONLY while a Composio
-  // API key is stored (Settings → Integrations). `composio_api_key_present`
+  // API key is stored (Settings → Platforms). `composio_api_key_present`
   // is a non-secret flag on the settings row (the key itself is encrypted in
   // the vault and never leaves it except as the transient proxy header).
   const { settings } = useSettings();
@@ -610,7 +615,7 @@ export function ChatWorkspace() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="animate-press fluid-chip text-muted-foreground hover:text-foreground relative h-9 w-9 p-0"
+                  className="animate-press text-muted-foreground hover:text-foreground hover:bg-foreground/5 relative h-9 w-9 p-0"
                   title="Chat options"
                   aria-label="Open chat options"
                   aria-haspopup="menu"
@@ -696,14 +701,23 @@ export function ChatWorkspace() {
                     <span className="flex-1">Close Temporary Chat</span>
                   </DropdownMenuItem>
                 )}
-                {/* Import chat from Markdown, PDF, DOCX, TXT, or JSON. */}
+                {/* Import chat from Markdown, PDF, DOCX, TXT, or JSON.
+                    TWO-LINE ITEM: the formats are a muted subtitle on its
+                    own line (top-aligned icon) instead of cramming them
+                    into the label where they wrapped arbitrarily. */}
                 <DropdownMenuItem
                   onClick={() => importChatInputRef.current?.click()}
-                  className="gap-2.5"
+                  className="flex-col items-start gap-0.5 py-2"
                 >
-                  <FileUp className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="flex-1">Import chat (MD / PDF / DOCX)</span>
+                  <FileUp className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1">
+                    <span className="block text-sm leading-tight">Import chat</span>
+                    <span className="text-muted-foreground block text-[11px] leading-tight">MD / PDF / DOCX / TXT / JSON</span>
+                  </span>
                 </DropdownMenuItem>
+                {/* Panels section — visually separated from the chat-level
+                    actions above so the two groups never read as one list. */}
+                <DropdownMenuSeparator className="bg-border" />
                 {/* Composio Platforms — only while a Composio key is stored. */}
                 {composioConnected && (
                   <DropdownMenuItem
@@ -743,6 +757,17 @@ export function ChatWorkspace() {
                   <span className="flex-1">Files</span>
                   {filesOpen && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />}
                 </DropdownMenuItem>
+                {/* SETTINGS — the ⋮ menu was a dead end for reaching
+                    Settings (the rail gear only exists in the EXPANDED
+                    sidebar); this closes the loop from an active chat. */}
+                <DropdownMenuSeparator className="bg-border" />
+                <DropdownMenuItem
+                  onClick={() => router.push(`/${locale}/settings/config`)}
+                  className="gap-2.5"
+                >
+                  <Settings className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1">Settings</span>
+                </DropdownMenuItem>
                 {/* DATABASE / LIVE PREVIEW — deliberately NOT in this menu
                     (user directive: "remove live preview and database
                     buttons from the three-dot modal"). The panels still
@@ -770,7 +795,7 @@ export function ChatWorkspace() {
         open={platformsOpen}
         onClose={closeSidePanel}
         storageKey="platforms-sidebar-width"
-        defaultWidth={360}
+        defaultWidth={380}
         minWidth={280}
         maxWidth={640}
         sheetClassName="w-[90vw] max-w-sm"
@@ -784,7 +809,7 @@ export function ChatWorkspace() {
         open={filesOpen}
         onClose={closeSidePanel}
         storageKey="file-sidebar-width"
-        defaultWidth={320}
+        defaultWidth={380}
         minWidth={240}
         maxWidth={600}
         sheetClassName="w-[85vw] max-w-sm"
@@ -823,7 +848,7 @@ export function ChatWorkspace() {
         open={logsOpen}
         onClose={closeSidePanel}
         storageKey="logs-sidebar-width"
-        defaultWidth={420}
+        defaultWidth={380}
         minWidth={320}
         maxWidth={720}
         sheetClassName="w-[92vw] sm:max-w-md"

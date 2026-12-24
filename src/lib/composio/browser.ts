@@ -178,7 +178,9 @@ export async function apiComposioToolkits(
     ok: true,
     items: raw.items.map((t) => ({
       slug: t.slug,
-      name: t.name,
+      // Display-name override: the platform rebranded — Composio still
+      // returns "Twitter" for the slug, but users know it as X.
+      name: t.slug === "twitter" ? "X" : t.name,
       description: t.meta?.description ?? null,
       logo: t.meta?.logo ?? null,
       appUrl: t.meta?.app_url ?? null,

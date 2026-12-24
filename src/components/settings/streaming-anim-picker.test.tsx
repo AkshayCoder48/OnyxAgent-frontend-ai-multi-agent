@@ -50,13 +50,14 @@ describe("StreamingAnimPicker (motion lab options)", () => {
   });
 
   it("picking an animation applies html[data-stream-anim] + persists", () => {
-    const { getByText } = render(<StreamingAnimPicker />);
+    const { getByText, container } = render(<StreamingAnimPicker />);
     fireEvent.click(getByText("Blur Wave"));
     expect(document.documentElement.dataset.streamAnim).toBe("a12");
     expect(readPersistedStreamingAnim()).toBe("a12");
     expect(localStorage.getItem(STREAMING_ANIM_STORAGE_KEY)).toBe("a12");
-    // The preview pane switches to the selected animation's attribute.
-    expect(getByText("Selected:").textContent).toContain("Blur Wave");
+    // The preview pane header switches to the selected animation's label.
+    const header = container.querySelector('[aria-live="polite"]');
+    expect(header?.textContent).toContain("Blur Wave");
   });
 
   it("Default chip clears the override (back to the mixed settle)", () => {

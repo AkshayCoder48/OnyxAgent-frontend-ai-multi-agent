@@ -370,8 +370,8 @@ export default function SkillsSettingsPage() {
             <Wrench className="mx-auto h-8 w-8 text-muted-foreground mb-3" />
             <p className="font-medium">No skills installed yet</p>
             <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
-              Browse the catalog below and click <em>Install</em>, or upload a
-              SKILL.md / .zip file from the section below.
+              Browse the catalog and click <em>Install</em>, or upload a
+              SKILL.md / .zip file below.
             </p>
           </div>
         ) : (
@@ -382,7 +382,10 @@ export default function SkillsSettingsPage() {
                 <div className="min-w-0 flex-1">
                   <p className="font-medium text-sm">{s.name}</p>
                   {s.description ? (
-                    <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
+                    <p
+                      className="text-xs text-muted-foreground mt-0.5 line-clamp-2"
+                      title={s.description}
+                    >
                       {s.description}
                     </p>
                   ) : null}
@@ -412,19 +415,12 @@ export default function SkillsSettingsPage() {
 
       <SettingsSectionCard
         title="Master skill library (built-in)"
-        description="OnyxAgent ships with a 55-skill master library — design, documents, video, web scraping, Three.js games & web dev, mental wellbeing and more. It is attached to every sandbox automatically at startup: nothing to install, the AI just reads the index at /home/user/skills/MASTER-INDEX.md and the skill it needs."
+        description="OnyxAgent ships with a 55-skill master library — design, documents, video, web scraping, Three.js games & web dev, mental wellbeing and more. It is bundled into every sandbox automatically; the AI reads the library index and picks the skill it needs."
       >
         <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 text-sm">
           <p className="flex items-center gap-2 font-medium">
             <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-            Always available — no installation needed
-          </p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            The full library (55 skills incl. anthropics official skills, just-scrape,
-            ECC, api-anything, silk-design, everything-ai, addhumanity, the merged
-            threejs-game-webdev skill and your uploaded collection) is bundled inside the app
-            and extracted to <code>/home/user/skills/</code> on every sandbox start.
-            The AI reads <code>MASTER-INDEX.md</code> to pick skills by name.
+            Always available — nothing to install.
           </p>
         </div>
       </SettingsSectionCard>
@@ -482,11 +478,17 @@ export default function SkillsSettingsPage() {
         )}
 
         {catalog.kind === "ready" && catalog.usedFallback && (
-          <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
+          <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-50 p-3 text-xs text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
             <AlertTriangle className="inline h-3.5 w-3.5 mr-1 -mt-0.5" />
             Couldn&apos;t reach the SkillsMP API — showing a small fallback list.
             Click <RefreshCw className="inline h-3 w-3 mx-0.5" /> to retry; install
-            buttons will still try the real SkillsMP download URL.
+            buttons will still try the real SkillsMP download URL.{" "}
+            <Link
+              href={`/${locale}/settings/api-keys`}
+              className="font-medium underline"
+            >
+              Manage API keys →
+            </Link>
           </div>
         )}
 
@@ -541,7 +543,7 @@ export default function SkillsSettingsPage() {
                             )}
                           </div>
                           {c.description ? (
-                            <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
+                            <p className="text-xs text-muted-foreground mt-0.5">
                               {c.description}
                             </p>
                           ) : null}
@@ -681,13 +683,13 @@ export default function SkillsSettingsPage() {
           </p>
           <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
             The .zip may either contain <code>SKILL.md</code> at its root or a
-            single top-level folder containing <code>SKILL.md</code>. YAML
-            front-matter (<code>name:</code>, <code>description:</code>) is
-            parsed automatically.
+            single top-level folder containing <code>SKILL.md</code>. SKILL.md
+            files are parsed automatically — the name and description at the
+            top of the file is all that&apos;s needed.
           </p>
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             className="mt-3"
             disabled={uploading || !opfsAvailable || !e2bAvailable}
             onClick={() => fileInputRef.current?.click()}

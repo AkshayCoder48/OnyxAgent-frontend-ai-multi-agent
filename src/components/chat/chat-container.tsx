@@ -1635,6 +1635,11 @@ function ChatUI({
               <ChatInput
                 key={conversationId ?? "new-chat"}
                 onSend={sendMessage}
+                placeholder={
+                  messages.length === 0
+                    ? "Message OnyxAgent… or type / for commands"
+                    : "Reply to OnyxAgent… or type / for commands"
+                }
                 disabled={
                   !isConnected ||
                   !!(pendingQuestions && pendingQuestions.length)

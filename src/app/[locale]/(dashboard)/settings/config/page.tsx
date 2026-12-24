@@ -1,10 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   FileUp,
   Loader2,
   Pencil,
@@ -42,6 +45,7 @@ import { MoreOptions } from "@/components/settings/more-options";
 import { ProviderDiagnosticsDialog } from "@/components/settings/provider-diagnostics";
 import { useAuth } from "@/hooks";
 import { aiProviderService } from "@/lib/services";
+import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/utils";
 import type { AIProviderRow } from "@/lib/db";
 
@@ -329,10 +333,6 @@ export default function ConfigSettingsPage() {
               Add your first AI provider to start chatting. Any OpenAI-compatible
               endpoint works — OpenAI, Groq, Together, OpenRouter, Ollama, vLLM, LM Studio, etc.
             </p>
-            <Button onClick={startCreate} className="mt-4" size="sm">
-              <Plus className="h-4 w-4 mr-1.5" />
-              Add provider
-            </Button>
           </div>
         ) : (
           <div className="space-y-3">
@@ -382,9 +382,15 @@ export default function ConfigSettingsPage() {
         description="The browser tool runs CloakBrowser 0.6.5 (stealth Chromium) — keyless by default. Setting the optional CloakBrowser key in API keys upgrades it to the latest Pro binary."
       >
         <p className="text-muted-foreground text-sm">
-          Nothing to configure: the engine installs and runs automatically
-          inside your sandbox and renders real pixels — screenshots,
-          recording and real scrolling all work without any switches.
+          Nothing to configure — the engine installs and runs automatically in
+          your sandbox. Add the optional key in{" "}
+          <Link
+            href={ROUTES.SETTINGS_API_KEYS}
+            className="text-primary font-medium hover:underline"
+          >
+            API Keys
+          </Link>{" "}
+          to upgrade to the latest Pro binary.
         </p>
       </SectionCard>
 
@@ -559,6 +565,7 @@ function ProviderEditor({
 }) {
   const [newModel, setNewModel] = useState("");
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
 
   /** Auto-expand the advanced area when the edited provider already carries
    *  non-default advanced values, so nothing is silently hidden. */
@@ -640,7 +647,7 @@ function ProviderEditor({
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
-        <FormField label="Display name" htmlFor="provider-name">
+        <FormField label="Display name" htmlFor="provider-name" required>
           <Input
             id="provider-name"
             placeholder="OpenAI / Groq / My Ollama"
@@ -648,10 +655,15 @@ function ProviderEditor({
             onChange={(e) => onChange({ ...draft, name: e.target.value })}
           />
         </FormField>
-        <FormField label="Base URL" htmlFor="provider-base-url">
+        <FormField
+          label="Base URL"
+          htmlFor="provider-base-url"
+          required
+          description="Any OpenAI-compatible endpoint works (e.g. http://localhost:11434)"
+        >
           <Input
             id="provider-base-url"
-            placeholder="https://api.openai.com/v1 or http://localhost:11434"
+            placeholder="https://api.openai.com/v1"
             value={draft.base_url}
             onChange={(e) => onChange({ ...draft, base_url: e.target.value })}
           />
@@ -663,18 +675,33 @@ function ProviderEditor({
         htmlFor="provider-api-key"
         description="Leave blank for local providers (Ollama, vLLM, LM Studio). Stored encrypted."
       >
-        <Input
-          id="provider-api-key"
-          type="password"
-          placeholder={editing ? "•••••••• (leave blank to keep existing)" : "sk-…"}
-          value={draft.api_key}
-          onChange={(e) => onChange({ ...draft, api_key: e.target.value })}
-        />
+        <div id="provider-api-key-field" className="relative">
+          <Input
+            id="provider-api-key"
+            type={showApiKey ? "text" : "password"}
+            placeholder={editing ? "•••••••• (leave blank to keep existing)" : "sk-…"}
+            value={draft.api_key}
+            onChange={(e) => onChange({ ...draft, api_key: e.target.value })}
+            autoComplete="off"
+            className="pr-10"
+          />
+          <button
+            type="button"
+            onClick={() => setShowApiKey((v) => !v)}
+            aria-label={showApiKey ? "Hide API key" : "Show API key"}
+            className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 transition-colors"
+          >
+            {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          </button>
+        </div>
       </FormField>
 
       <div>
         <div className="flex items-center justify-between">
-          <label htmlFor="provider-model-input" className="text-sm font-medium">Models</label>
+          <label htmlFor="provider-model-input" className="text-sm font-medium">
+            Models
+            <span className="text-destructive ml-0.5" aria-hidden="true">*</span>
+          </label>
           <Button
             type="button"
             size="sm"
@@ -967,7 +994,10 @@ function ProviderEditor({
         <Button variant="ghost" onClick={onCancel} disabled={saving}>
           Cancel
         </Button>
-        <Button onClick={onSave} disabled={saving}>
+        <Button
+          onClick={onSave}
+          disabled={saving || !draft.name.trim() || !draft.base_url.trim() || draft.models.length === 0}
+        >
           {saving && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
           {editing ? "Save changes" : "Add provider"}
         </Button>
@@ -1063,6 +1093,13 @@ function DataManagementSection() {
 
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span>
+          Export downloads all your data (conversations, tool calls, files, settings, skills) as a JSON backup.
+          Import restores JSON backups or imports chats directly from Markdown (.md), PDF (.pdf), Word (.docx), or text files.
+        </span>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" onClick={handleExport} disabled={exporting}>
           {exporting ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <Download className="h-4 w-4 mr-1.5" />}
@@ -1091,13 +1128,6 @@ function DataManagementSection() {
           onChange={handleImportChat}
           className="hidden"
         />
-      </div>
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-        <span>
-          Export downloads all your data (conversations, tool calls, files, settings, skills) as a JSON backup.
-          Import restores JSON backups or imports chats directly from Markdown (.md), PDF (.pdf), Word (.docx), or text files.
-        </span>
       </div>
     </div>
   );

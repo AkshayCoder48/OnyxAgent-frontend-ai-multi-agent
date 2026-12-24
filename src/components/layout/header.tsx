@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { Feather, MessageSquare, type LucideIcon } from "lucide-react";
+import { Feather, MessageSquare, Settings, type LucideIcon } from "lucide-react";
 import { useActiveRoute } from "@/lib/active-route";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/utils";
@@ -54,6 +54,26 @@ export function Header() {
               </Link>
             ))}
           </nav>
+        </div>
+
+        {/* Right actions (audit: "the header strip carried no Settings
+            button or profile trigger"): the gear is the persistent,
+            viewport-wide entry to Settings. */}
+        <div className="flex items-center gap-1">
+          <Link
+            href={ROUTES.SETTINGS}
+            aria-current={isActive(ROUTES.SETTINGS) ? "page" : undefined}
+            className={cn(
+              "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium transition-colors",
+              isActive(ROUTES.SETTINGS)
+                ? "bg-foreground/5 text-foreground"
+                : "text-muted-foreground hover:text-foreground hover:bg-foreground/5",
+            )}
+            title="Settings"
+            aria-label="Settings"
+          >
+            <Settings className="h-4 w-4" aria-hidden />
+          </Link>
         </div>
       </div>
     </header>

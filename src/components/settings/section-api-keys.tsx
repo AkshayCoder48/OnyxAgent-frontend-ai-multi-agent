@@ -81,7 +81,7 @@ function StatusBadge({
       )}
     >
       {state === "connected" && <CheckCircle2 className="size-3" />}
-      {label ?? (state === "connected" ? "connected" : state === "partial" ? "attention" : "not set")}
+      {label ?? (state === "connected" ? "connected" : state === "partial" ? "attention" : "Not set")}
     </span>
   );
 }
@@ -160,7 +160,7 @@ function KeyRow({
                 href={href}
                 target="_blank"
                 rel="noreferrer"
-                className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-xs underline underline-offset-2"
+                className="text-primary inline-flex items-center gap-0.5 text-xs font-medium hover:underline"
               >
                 get a key <ExternalLink className="size-3" />
               </a>
@@ -642,7 +642,7 @@ export function SectionApiKeys() {
                     ? (settings as { pollinations_method?: string } | null)?.pollinations_method === "oauth"
                       ? "connected via OAuth"
                       : "connected with key"
-                    : "not set"
+                    : "Not set"
                 }
               />
             }
@@ -792,13 +792,15 @@ export function SectionApiKeys() {
                 placeholder={settings?.hf_repo ? `Current: ${settings.hf_repo} — blank resets to default` : "username/onyxagent-workspace (the default)"}
               />
               {/* AUDIT FIX: saving an EMPTY value is how you reset to the
-                  default repo — the old disabled-on-empty button left a
-                  typo'd repo id permanently stuck. */}
+                  default repo — so the button stays clickable whenever a
+                  CUSTOM repo is saved (blank field = reset). It is disabled
+                  only when the field is empty AND no custom repo is stored
+                  (saving then would be a no-op). */}
               <Button
                 size="sm"
                 variant="outline"
                 onClick={() => void saveHfRepo()}
-                disabled={savingHfRepo || !userId}
+                disabled={savingHfRepo || !userId || (!(values.hfRepo ?? "").trim() && !settings?.hf_repo)}
                 title={(values.hfRepo ?? "").trim() ? "Save this repo id" : "Reset to the default repo"}
               >
                 {savingHfRepo ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}{" "}
@@ -814,12 +816,17 @@ export function SectionApiKeys() {
                 <p className="text-muted-foreground text-[11px] leading-snug">
                   Commits the workspace to Hugging Face after each task. Turn off to save only via push_workspace.
                 </p>
+                {!flags.hf && (
+                  <p className="mt-0.5 text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+                    Add a Hugging Face token first
+                  </p>
+                )}
               </div>
               <Switch
                 aria-label="Auto-save workspace to Hugging Face"
                 checked={autoPersist}
                 onCheckedChange={(v) => void toggleAutoPersist(v)}
-                disabled={savingAutoPersist}
+                disabled={savingAutoPersist || !flags.hf}
               />
             </div>
             {/* AUTO-RETRIEVE ON APP START (Autonomous Cloud Agent PRD §8):
@@ -833,12 +840,17 @@ export function SectionApiKeys() {
                 <p className="text-muted-foreground text-[11px] leading-snug">
                   Restores the latest snapshot into the sandbox after a restart (only when the sandbox is empty/reset — newer local work is never overwritten).
                 </p>
+                {!flags.hf && (
+                  <p className="mt-0.5 text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+                    Add a Hugging Face token first
+                  </p>
+                )}
               </div>
               <Switch
                 aria-label="Auto-retrieve workspace on app start"
                 checked={autoRetrieve}
                 onCheckedChange={(v) => void toggleAutoRetrieve(v)}
-                disabled={savingAutoRetrieve}
+                disabled={savingAutoRetrieve || !flags.hf}
               />
             </div>
           </KeyRow>
@@ -858,7 +870,7 @@ export function SectionApiKeys() {
               onChange={(v) => setValue("composio", v)}
               revealed={!!revealed.composio}
               onToggleReveal={() => toggleReveal("composio")}
-              placeholder={flags.composio ? "•••••••• (saved) — enter a new key to replace" : "Your Composio project API key"}
+              placeholder={flags.composio ? "•••••••• (saved) — enter a new key to replace" : "Your Composio project key"}
             />
             <Button
               size="sm"
@@ -880,39 +892,6 @@ export function SectionApiKeys() {
                 <Trash2 className="mr-0.5 size-3.5" /> Clear
               </Button>
             )}
-          </KeyRow>
-
-          {/* ── LangSearch ── */}
-          <KeyRow
-            platform="langsearch"
-            title="LangSearch"
-            href="https://langsearch.com"
-            badge={<StatusBadge state={flags.langsearch ? "connected" : "off"} label={flags.langsearch ? "connected" : "optional"} />}
-            description="Not used by search since 2026-12-22 — the unified search tool runs Yandex → Miklium → DuckDuckGo and no longer reads this key. Kept so your saved value stays intact."
-          >
-            <KeyInput
-              id="api-key-langsearch"
-              label="LangSearch API key"
-              value={values.langsearch ?? ""}
-              onChange={(v) => setValue("langsearch", v)}
-              revealed={!!revealed.langsearch}
-              onToggleReveal={() => toggleReveal("langsearch")}
-              placeholder={flags.langsearch ? "•••••••• (saved) — enter a new key to replace" : "sk-…"}
-            />
-            <Button
-              size="sm"
-              onClick={() =>
-                userId &&
-                void saveSimple(
-                  "langsearch",
-                  (k) => settingsService.setLangSearchKey(userId, k),
-                  "LangSearch key saved",
-                )
-              }
-              disabled={busy.langsearch || !(values.langsearch ?? "").trim()}
-            >
-              {spin("langsearch")} Save
-            </Button>
           </KeyRow>
 
           {/* ── SkillsMP ── */}
@@ -957,6 +936,46 @@ export function SectionApiKeys() {
                 <Trash2 className="mr-0.5 size-3.5" /> Clear
               </Button>
             )}
+          </KeyRow>
+
+          {/* ── LangSearch (deprecated) ── */}
+          <KeyRow
+            platform="langsearch"
+            title="LangSearch"
+            href="https://langsearch.com"
+            badge={
+              <>
+                <StatusBadge state={flags.langsearch ? "connected" : "off"} label={flags.langsearch ? "connected" : "optional"} />
+                <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                  Deprecated
+                </Badge>
+              </>
+            }
+            description="Not used by search since 2026-12-22 — the unified search tool runs Yandex → Miklium → DuckDuckGo and no longer reads this key. Kept so your saved value stays intact."
+          >
+            <KeyInput
+              id="api-key-langsearch"
+              label="LangSearch API key"
+              value={values.langsearch ?? ""}
+              onChange={(v) => setValue("langsearch", v)}
+              revealed={!!revealed.langsearch}
+              onToggleReveal={() => toggleReveal("langsearch")}
+              placeholder={flags.langsearch ? "•••••••• (saved) — enter a new key to replace" : "sk-…"}
+            />
+            <Button
+              size="sm"
+              onClick={() =>
+                userId &&
+                void saveSimple(
+                  "langsearch",
+                  (k) => settingsService.setLangSearchKey(userId, k),
+                  "LangSearch key saved",
+                )
+              }
+              disabled={busy.langsearch || !(values.langsearch ?? "").trim()}
+            >
+              {spin("langsearch")} Save
+            </Button>
           </KeyRow>
         </ul>
       </SectionCard>

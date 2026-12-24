@@ -197,7 +197,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
             toggle();
           }
         }}
-        className="flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        className="flex min-h-9 w-full cursor-pointer select-none items-center gap-2 rounded-xl border border-border bg-card/60 px-2.5 py-1.5 text-left shadow-sm transition-colors glass-chip-hover hover:border-border hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
         {live ? (
           // LIVE GLYPH (user directive 2026-12-20): the glowing pulse circle
@@ -220,13 +220,22 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         >
           {summary}
         </span>
-        <ChevronRight
+        {/* Disclosure affordance (audit): the chevron rides in its own
+            bordered chip instead of floating unanchored at the row's far
+            right — the row now reads as an expandable summary card. */}
+        <span
           className={cn(
-            "text-muted-foreground/80 ml-auto h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-out",
-            panelOpen && "rotate-90",
+            "bg-background/70 ml-auto flex size-5 shrink-0 items-center justify-center rounded-full border border-border",
           )}
-          aria-hidden
-        />
+        >
+          <ChevronRight
+            className={cn(
+              "text-muted-foreground/80 h-3 w-3 transition-transform duration-200 ease-out",
+              panelOpen && "rotate-90",
+            )}
+            aria-hidden
+          />
+        </span>
       </div>
       <CollapsePanel
         open={panelOpen}

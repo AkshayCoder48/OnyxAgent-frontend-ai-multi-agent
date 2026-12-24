@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /**
@@ -62,7 +63,10 @@ export interface LinkPreviewProps {
   imageAlt?: string;
   /** Publisher name in the site row. Defaults to the URL host. */
   siteName?: string;
-  /** 16px site icon; falls back to the site initial when missing or broken. */
+  /** 16px site icon; falls back to a neutral globe glyph when missing or
+   *  broken — the old bare-letter fallback ("G" tiles from Google-hosted
+   *  favicons) read as an unexplained letter icon beside the message
+   *  actions (audit). */
   favicon?: string;
   /** "card" — image above the body (default); "compact" — leading 64px thumbnail. */
   layout?: "card" | "compact";
@@ -96,7 +100,6 @@ export function LinkPreview({
   const host = parsed?.hostname ?? null;
   const resolvedTitle = title ?? host ?? href;
   const resolvedSite = siteName ?? host ?? href;
-  const siteInitial = resolvedSite.trim().charAt(0).toUpperCase() || "?";
 
   // Broken media is remembered per-src, so swapping in a new src re-attempts.
   const [brokenImageSrc, setBrokenImageSrc] = React.useState<string | null>(null);
@@ -149,9 +152,9 @@ export function LinkPreview({
           ) : (
             <span
               aria-hidden="true"
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] bg-muted font-mono text-[9px] font-semibold text-muted-foreground"
+              className="text-muted-foreground flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] bg-muted"
             >
-              {siteInitial}
+              <Globe className="h-2.5 w-2.5" />
             </span>
           )}
           <span className="truncate">{resolvedSite}</span>

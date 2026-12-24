@@ -105,7 +105,7 @@ describe("/settings slash command fallback (Task 53)", () => {
     render(React.createElement(ChatContainer));
     // The composer textarea is the command surface; type /settings and
     // Enter — the palette's top hit is the settings command.
-    const textarea = await screen.findByLabelText(/Reply to OnyxAgent/);
+    const textarea = await screen.findByLabelText(/OnyxAgent… or type/);
     fireEvent.change(textarea, { target: { value: "/settings" } });
     fireEvent.submit(textarea.form ?? textarea);
     // The fallback pushed the route-based settings page.
@@ -115,7 +115,7 @@ describe("/settings slash command fallback (Task 53)", () => {
   it("openSettings WITH the prop still prefers the overlay (the AppShell mount)", async () => {
     const onOpenSettings = vi.fn();
     render(React.createElement(ChatContainer, { onOpenSettings }));
-    const textarea = await screen.findByLabelText(/Reply to OnyxAgent/);
+    const textarea = await screen.findByLabelText(/OnyxAgent… or type/);
     fireEvent.change(textarea, { target: { value: "/settings" } });
     fireEvent.submit(textarea.form ?? textarea);
     expect(onOpenSettings).toHaveBeenCalled();

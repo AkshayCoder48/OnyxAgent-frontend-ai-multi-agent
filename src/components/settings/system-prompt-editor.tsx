@@ -109,7 +109,7 @@ export function SystemPromptEditor({
         value={value}
         onChange={(e) => onValueChange(e.target.value)}
         disabled={!enabled}
-        placeholder="Leave empty to use the built-in Onyx prompt, insert the default and tweak it, or import a .md / .txt file."
+        placeholder="Leave empty to use the built-in Onyx prompt — or insert the default and tweak it."
         className="bg-background focus:border-primary/50 min-h-[140px] w-full resize-y settings-nested border font-mono text-xs leading-relaxed outline-none transition-colors disabled:opacity-60"
       />
       <input
@@ -130,7 +130,7 @@ export function SystemPromptEditor({
             type="button"
             onClick={() => onValueChange(ONYX_AI_SYSTEM_PROMPT)}
             disabled={!enabled}
-            className="text-muted-foreground hover:text-foreground text-xs underline-offset-2 transition-colors hover:underline disabled:opacity-50"
+            className="text-foreground/70 hover:text-foreground text-xs underline-offset-2 transition-colors hover:underline disabled:opacity-50"
           >
             Insert default prompt
           </button>
@@ -138,7 +138,7 @@ export function SystemPromptEditor({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={!enabled || importing}
-            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-xs underline-offset-2 transition-colors hover:underline disabled:opacity-50"
+            className="text-foreground/70 hover:text-foreground inline-flex items-center gap-1 text-xs underline-offset-2 transition-colors hover:underline disabled:opacity-50"
           >
             {importing ? (
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -148,7 +148,7 @@ export function SystemPromptEditor({
             Import .md / .txt
           </button>
         </div>
-        <span className="text-muted-foreground text-xs tabular-nums">
+        <span className="text-foreground/70 text-xs tabular-nums">
           {value.length.toLocaleString()} chars · no cap
         </span>
       </div>
@@ -164,14 +164,22 @@ export function SystemPromptSection() {
   const [enabled, setEnabled] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [hydrated, setHydrated] = React.useState(false);
+  /** The prompt as last loaded/saved — the baseline for the dirty check on
+   *  the Save button (no dead saves of an unchanged prompt). */
+  const [savedPrompt, setSavedPrompt] = React.useState("");
+  const [savedEnabled, setSavedEnabled] = React.useState(false);
 
   React.useEffect(() => {
     if (settings && !hydrated) {
       setValue(settings.system_prompt ?? "");
       setEnabled(settings.system_prompt_enabled);
+      setSavedPrompt(settings.system_prompt ?? "");
+      setSavedEnabled(settings.system_prompt_enabled);
       setHydrated(true);
     }
   }, [settings, hydrated]);
+
+  const isDirty = value !== savedPrompt || enabled !== savedEnabled;
 
   async function handleSave() {
     setSaving(true);
@@ -184,6 +192,11 @@ export function SystemPromptSection() {
         system_prompt_enabled: enabled && !!trimmed,
       };
       await update(patch);
+      // Re-baseline so the Save button reflects the just-persisted state.
+      setValue(trimmed || "");
+      setSavedPrompt(trimmed || "");
+      setEnabled(enabled && !!trimmed);
+      setSavedEnabled(enabled && !!trimmed);
       toast.success("System prompt saved");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save system prompt");
@@ -206,7 +219,7 @@ export function SystemPromptSection() {
             <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…
           </span>
         ) : null}
-        <Button size="sm" onClick={handleSave} disabled={saving || loading}>
+        <Button size="sm" onClick={handleSave} disabled={saving || loading || !isDirty}>
           {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
           Save prompt
         </Button>

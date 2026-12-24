@@ -107,6 +107,10 @@ export default function SnapshotsSettingsPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [autoPush, setAutoPush] = useState(true);
   const [autoRetrieve, setAutoRetrieve] = useState(true);
+  // Whether a Hugging Face token is stored (same presence flag the API Keys
+  // tab gates its snapshot toggles on) — the push/retrieve automation below
+  // is impossible without it.
+  const [hfTokenPresent, setHfTokenPresent] = useState(false);
   const [fusionPolicy, setFusionPolicy] = useState<ConflictPolicy>("latest");
   const [fusionBusy, setFusionBusy] = useState(false);
 
@@ -124,6 +128,7 @@ export default function SnapshotsSettingsPage() {
       setStats(s);
       setAutoPush(settings.auto_workspace_persist !== false);
       setAutoRetrieve(settings.auto_workspace_retrieve !== false);
+      setHfTokenPresent(settings.hf_token_present === true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load snapshots");
     } finally {
@@ -338,6 +343,10 @@ export default function SnapshotsSettingsPage() {
     () => snapshots.filter((s) => selected.has(s.id)).reduce((n, s) => n + s.total_bytes, 0),
     [snapshots, selected],
   );
+  // Blob GC is pointless with nothing stored — disable while stats are all
+  // zero (or not yet loaded).
+  const statsAllZero =
+    !stats || (stats.snapshots === 0 && stats.files === 0 && stats.bytes === 0 && stats.blobDirs === 0);
 
   if (loading) {
     return (
@@ -370,6 +379,7 @@ export default function SnapshotsSettingsPage() {
                 setAutoPush(v);
                 void persistToggle("auto_workspace_persist", v);
               }}
+              disabled={!hfTokenPresent}
               aria-label="Toggle automatic snapshot push"
             />
           </div>
@@ -388,10 +398,17 @@ export default function SnapshotsSettingsPage() {
                 setAutoRetrieve(v);
                 void persistToggle("auto_workspace_retrieve", v);
               }}
+              disabled={!hfTokenPresent}
               aria-label="Toggle automatic workspace retrieval"
             />
           </div>
         </div>
+        {!hfTokenPresent && (
+          <p className="flex items-start gap-1.5 px-4 pb-4 text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+            <AlertTriangle className="mt-px h-3 w-3 shrink-0" aria-hidden />
+            Requires a Hugging Face token (Settings → API Keys) — snapshots back up to your workspace.
+          </p>
+        )}
       </SectionCard>
 
       <SectionCard
@@ -581,9 +598,14 @@ export default function SnapshotsSettingsPage() {
 
       <SectionCard
         title="Blob storage"
-        description="Snapshots store file blobs in the browser's private OPFS storage."
+        description="Snapshots store file blobs in your browser's private storage."
         action={
-          <Button variant="outline" size="sm" onClick={() => void gcBlobs()} disabled={busy !== null}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void gcBlobs()}
+            disabled={busy !== null || statsAllZero}
+          >
             {busy === "gc" ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
             ) : (
@@ -595,12 +617,12 @@ export default function SnapshotsSettingsPage() {
       >
         <div className="grid grid-cols-2 gap-4 p-4 sm:grid-cols-4">
           {[
-            { label: "Snapshots", value: String(stats?.snapshots ?? snapshots.length) },
-            { label: "Files stored", value: String(stats?.files ?? 0) },
-            { label: "Total size", value: formatBytes(stats?.bytes ?? 0) },
+            { label: "Snapshots", value: stats ? String(stats.snapshots) : "—" },
+            { label: "Files stored", value: stats ? String(stats.files) : "—" },
+            { label: "Total size", value: stats ? formatBytes(stats.bytes) : "—" },
             {
-              label: "Blob dirs (incl. orphans)",
-              value: String(stats?.blobDirs ?? 0),
+              label: "Blob dirs",
+              value: stats ? String(stats.blobDirs) : "—",
               hint:
                 (stats?.blobDirs ?? 0) > (stats?.snapshots ?? 0)
                   ? `${(stats?.blobDirs ?? 0) - (stats?.snapshots ?? 0)} orphan dir(s) — run Clean orphan blobs`

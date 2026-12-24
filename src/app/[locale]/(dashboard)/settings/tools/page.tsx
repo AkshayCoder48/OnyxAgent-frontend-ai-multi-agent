@@ -145,18 +145,6 @@ export default function ToolsSettingsPage() {
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div>
-        <h1 className="text-2xl font-semibold flex items-center gap-2">
-          <Wrench className="h-6 w-6" />
-          Available tools
-        </h1>
-        <p className="text-muted-foreground mt-1">
-          Available tools are functions the AI can call. Define them as HTTP
-          webhooks or Python snippets — the AI picks them up automatically on
-          the next chat turn.
-        </p>
-      </div>
-
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -193,7 +181,7 @@ export default function ToolsSettingsPage() {
                 No built-in tools match your search.
               </div>
             ) : (
-              <div className="grid gap-3 max-h-96 overflow-y-auto scrollbar-thin pr-1">
+              <div className="grid gap-3">
                 {filteredBuiltin.map((tool) => (
                   <Card
                     key={tool.name}
@@ -235,11 +223,6 @@ export default function ToolsSettingsPage() {
                               "No description"}
                           </p>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <Badge variant="secondary" className="text-[10px]">
-                            built-in
-                          </Badge>
-                        </div>
                       </div>
                     </CardContent>
                   </Card>
@@ -257,8 +240,8 @@ export default function ToolsSettingsPage() {
                 <Wrench className="mx-auto h-8 w-8 text-muted-foreground mb-3" />
                 <p className="font-medium">No tools yet</p>
                 <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
-                  Click <em>New tool</em> above to define your first tool. Tools
-                  can be HTTP webhooks or Python snippets the AI calls
+                  Use the <em>New tool</em> button to define your first tool.
+                  Tools can be HTTP webhooks or Python snippets the AI calls
                   automatically when your task matches.
                 </p>
               </div>

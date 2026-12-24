@@ -1141,6 +1141,20 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
           >
             <MessageSquareDashed className="h-4 w-4" aria-hidden />
           </Button>
+          {/* Settings gear (audit: "no visible entry point to Settings" —
+              the rail had expand/new/temporary only; the gear existed solely
+              in the EXPANDED pane + mobile drawer). mt-auto pins it to the
+              rail base like the account row does in the expanded pane. */}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground mt-auto h-10 w-10 p-0"
+            onClick={() => router.push(`/${locale}/settings`)}
+            title="Settings"
+            aria-label="Settings"
+          >
+            <Settings className="h-4 w-4" aria-hidden />
+          </Button>
         </div>
 
         {/* Resize handle on the right edge — only while expanded (the rail

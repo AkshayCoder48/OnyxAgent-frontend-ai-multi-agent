@@ -126,7 +126,7 @@ export const BUILTIN_COMMANDS: SlashCommand[] = [
   {
     name: "image",
     description:
-      "Generate an image directly from a prompt (no text-model call): /image a red dragon on a cliff",
+      "Generate an image directly from a prompt (no text-model call): e.g. `/image a red dragon on a cliff`.",
     aliases: ["img"],
     takesArgs: true,
     action: {

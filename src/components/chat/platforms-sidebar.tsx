@@ -429,14 +429,17 @@ export function PlatformsSidebar() {
 
   return (
     <div className="bg-card flex h-full min-h-0 flex-col" aria-label="Composio platforms">
-      {/* Header */}
-      <div className="border-border space-y-2 border-b px-3 py-3">
-        <div className="flex items-center justify-between gap-2">
+      {/* Header. fluid-bar matches the Files / Error logs header tinting.
+          The close × is pinned to the header's top-right corner on EVERY
+          viewport (the desktop panel previously had no visible close); the
+          refresh control sits LEFT of it as the title row's last control. */}
+      <div className="fluid-bar border-border relative space-y-2 border-b px-3 py-3">
+        <div className="flex items-center justify-between gap-2 pr-9">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold">
             <Blocks className="h-4 w-4" aria-hidden />
             Platforms
             {totalItems != null && (
-              <span className="text-muted-foreground text-[11px] font-normal">
+              <span className="text-foreground/70 text-[11px] font-medium">
                 · {activeConnections} connected
               </span>
             )}
@@ -459,7 +462,7 @@ export function PlatformsSidebar() {
                 size="sm"
                 variant="ghost"
                 onClick={closeMobilePanel}
-                className="text-muted-foreground hover:text-foreground h-8 w-8 p-0 md:hidden"
+                className="text-muted-foreground hover:text-foreground absolute top-2 right-2 h-8 w-8 p-0"
                 title="Close Platforms"
                 aria-label="Close Platforms"
               >
@@ -481,11 +484,12 @@ export function PlatformsSidebar() {
           />
         </div>
 
-        {/* Sort + connection filter */}
-        <div className="flex items-center gap-1.5">
+        {/* Sort + connection filter — wraps instead of jamming when the
+            panel narrows; the sort trigger can shrink (min-w-0) first. */}
+        <div className="flex flex-wrap items-center gap-2">
           <Select value={sort} onValueChange={(v) => setSort(v as SortChoice)}>
             <SelectTrigger
-              className="text-muted-foreground h-8 flex-1 gap-1 text-xs"
+              className="text-muted-foreground h-8 min-w-0 flex-1 gap-1 text-xs"
               aria-label="Sort platforms"
             >
               <SelectValue />
@@ -640,6 +644,12 @@ export function PlatformsSidebar() {
           </ul>
         )}
       </div>
+
+      {/* Footer summary — mirrors the Files panel's bottom line. */}
+      <div className="border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
+        {toolkits.length} platforms
+        {activeConnections > 0 ? ` · ${activeConnections} connected` : ""}
+      </div>
     </div>
   );
 }
@@ -683,63 +693,77 @@ function PlatformRow({
       <div className="flex items-center gap-2.5">
         {toolkit.logo ? (
           // Remote Composio CDN logos (many domains) — plain img by design.
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={toolkit.logo}
-            alt=""
-            aria-hidden
-            className="size-8 shrink-0 rounded-md bg-white object-contain p-0.5"
-            loading="lazy"
-            referrerPolicy="no-referrer"
-          />
+          // The tile wrapper (not baked-in CDN styling) owns the shape, so
+          // every logo renders as the same bordered square regardless of what
+          // the CDN asset ships.
+          <span className="border bg-muted/40 flex size-8 shrink-0 items-center justify-center rounded-lg p-1">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={toolkit.logo}
+              alt=""
+              aria-hidden
+              className="size-full object-contain"
+              loading="lazy"
+              referrerPolicy="no-referrer"
+            />
+          </span>
         ) : (
-          <span className="bg-muted text-muted-foreground flex size-8 shrink-0 items-center justify-center rounded-md">
-            <Blocks className="size-4" aria-hidden />
+          <span className="border bg-muted/40 flex size-8 shrink-0 items-center justify-center rounded-lg p-1">
+            <Blocks className="text-muted-foreground size-4" aria-hidden />
           </span>
         )}
         <div className="min-w-0 flex-1">
           <p className="truncate text-[13px] font-medium">{toolkit.name}</p>
           <p className="text-muted-foreground truncate text-[11px]">
-            {toolkit.noAuth ? "no auth needed" : `${toolkit.toolsCount} tools`}
+            {`${toolkit.toolsCount} tools${toolkit.noAuth ? " · no auth" : ""}`}
           </p>
         </div>
-        {/* Right action: Open (connected + app url) / Connecting / Connect */}
+        {/* Right action: Open (connected + app url) / Connecting / Connect.
+            Fixed-width slot — connected rows (badge) and disconnected rows
+            (button) would otherwise shift the whole right column between
+            states as the list updates. */}
         {state === "connected" ? (
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex w-[110px] shrink-0 items-center justify-end">
+            {/* The external-link affordance lives INSIDE the badge so the
+                compact slot stays one visual unit. */}
             <Badge variant="outline" className={cn("gap-1 text-[10px]", rowStateBadgeClasses(state))}>
-              <CheckCircle2 className="size-3" aria-hidden />
+              <CheckCircle2 className="size-2.5" aria-hidden />
               {rowStateLabel(state)}
+              {toolkit.appUrl && (
+                <a
+                  href={toolkit.appUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="transition-opacity hover:opacity-70"
+                  aria-label={`Open ${toolkit.name}`}
+                  title={`Open ${toolkit.name}`}
+                >
+                  <ExternalLink className="size-2.5" aria-hidden />
+                </a>
+              )}
             </Badge>
-            {toolkit.appUrl && (
-              <a
-                href={toolkit.appUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="text-muted-foreground hover:text-foreground transition-colors"
-                aria-label={`Open ${toolkit.name}`}
-                title={`Open ${toolkit.name}`}
-              >
-                <ExternalLink className="size-3.5" aria-hidden />
-              </a>
-            )}
           </div>
         ) : state === "connecting" ? (
-          <Button size="sm" variant="outline" className="h-7 shrink-0 gap-1 px-2 text-[11px]" disabled>
-            <Loader2 className="size-3 animate-spin" aria-hidden />
-            {label}
-          </Button>
+          <div className="flex w-[110px] shrink-0 items-center justify-end">
+            <Button size="sm" variant="outline" className="h-7 gap-1 px-2 text-[11px]" disabled>
+              <Loader2 className="size-3 animate-spin" aria-hidden />
+              {label}
+            </Button>
+          </div>
         ) : (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 shrink-0 gap-1 px-2 text-[11px]"
-            onClick={onConnect}
-            disabled={busy}
-            aria-label={`Connect ${toolkit.name}`}
-          >
-            {busy ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Plug className="size-3" aria-hidden />}
-            {label}
-          </Button>
+          <div className="flex w-[110px] shrink-0 items-center justify-end">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1 px-2 text-[11px]"
+              onClick={onConnect}
+              disabled={busy}
+              aria-label={`Connect ${toolkit.name}`}
+            >
+              {busy ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Plug className="size-3" aria-hidden />}
+              {label}
+            </Button>
+          </div>
         )}
       </div>
 

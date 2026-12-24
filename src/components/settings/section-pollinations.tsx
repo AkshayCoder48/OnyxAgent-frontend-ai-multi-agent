@@ -23,6 +23,7 @@
  */
 
 import * as React from "react";
+import Link from "next/link";
 import { toast } from "sonner";
 import {
   AtSign,
@@ -44,6 +45,7 @@ import {
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { ROUTES } from "@/lib/constants";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -358,7 +360,7 @@ function ModelSelect({
             <MiniBadge tone="gray">CUSTOM ID</MiniBadge>
           </span>
         ) : (
-          <span className="text-muted-foreground text-sm">Pick a model…</span>
+          <span className="text-muted-foreground text-sm">Auto — picked from the live catalog</span>
         )}
       </SelectTrigger>
       <SelectContent className="max-h-80">
@@ -410,7 +412,7 @@ function CustomModelIdInput({
     try {
       await usePollinationsStore.getState().setDefaultModel(modality, id);
       toast.success(`${label} default set to custom model`, {
-        description: `${id} — used as-is; validated against the live catalogue at generation time.`,
+        description: `${id} — used as-is; validated against the live catalog at generation time.`,
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not save the custom model id.");
@@ -451,16 +453,18 @@ function CustomModelIdInput({
         disabled={applying}
         maxLength={160}
       />
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 px-2.5"
-        disabled={applying || !draft.trim()}
-        onClick={() => void apply()}
-        aria-label={`Save custom model id for ${label}`}
-      >
-        {applying ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
-      </Button>
+      {draft.trim() ? (
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 px-2.5"
+          disabled={applying}
+          onClick={() => void apply()}
+          aria-label={`Save custom model id for ${label}`}
+        >
+          {applying ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+        </Button>
+      ) : null}
       {isCustomActive ? (
         <Button
           size="sm"
@@ -744,14 +748,14 @@ export function SectionPollinations() {
         <AlertDescription>
           Image, video, audio, 3D and text generation through Pollinations.ai, paid with Pollen credits. Free
           models are marked and cost 0 Pollen; everything else estimates its Pollen cost and asks you to
-          confirm before generating. Docs:{" "}
+          confirm before generating.{" "}
           <a
             href={DOCS_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4"
           >
-            gen.pollinations.ai/docs <ExternalLink className="size-3" />
+            Docs <ExternalLink className="size-3" />
           </a>
         </AlertDescription>
       </Alert>
@@ -759,7 +763,7 @@ export function SectionPollinations() {
       {/* ── 1. Connection ────────────────────────────────────────────────── */}
       <SectionCard
         title="Connection"
-        description="Connect your Pollinations account via OAuth. API keys live in Settings → API Keys — encrypted (AES-GCM) and stored only in your browser."
+        description="Connect your Pollinations account via OAuth. API keys live in Settings → API Keys — encrypted and stored only in your browser."
         action={<ConnectionPill status={connectionStatus} method={connectionMeta?.method} />}
       >
         <div className="space-y-4">
@@ -873,10 +877,13 @@ export function SectionPollinations() {
               Settings → API Keys with every other credential. OAuth (the
               account-level flow) stays here.
             */}
-            <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
+            <Link
+              href={ROUTES.SETTINGS_API_KEYS}
+              className="text-muted-foreground hover:text-foreground hover:bg-accent inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium transition-colors"
+            >
               <KeyRound className="size-3.5" />
               API key: Settings → API Keys
-            </span>
+            </Link>
             {(connected || connectionStatus === "expired") && (
               <Button
                 type="button"
@@ -970,7 +977,7 @@ export function SectionPollinations() {
       {/* ── 3. Model defaults (live catalogue) ───────────────────────────── */}
       <SectionCard
         title="Model defaults"
-        description="The default model per modality, picked from the live catalogue — free models first, marked as recommended."
+        description="The default model per modality, picked from the live catalog — free models first, marked as recommended."
         action={
           <Button
             variant="ghost"
@@ -990,14 +997,14 @@ export function SectionPollinations() {
               ? timeAgo(modelsFetchedAt) === "just now"
                 ? "fetched live just now"
                 : `fetched live ${timeAgo(modelsFetchedAt)}`
-              : "fetching the live catalogue…"}
+              : "fetching the live catalog…"}
             {" — need one that isn't listed? Enter a custom model ID under any category below; it is used as-is and validated at generation time."}
           </p>
 
           {modelsError && (
             <Alert variant="destructive">
               <XCircle className="size-4" />
-              <AlertTitle>Could not load the model catalogue</AlertTitle>
+              <AlertTitle>Could not load the model catalog</AlertTitle>
               <AlertDescription className="flex flex-col gap-2">
                 <span>{modelsError}</span>
                 <Button
@@ -1081,90 +1088,107 @@ export function SectionPollinations() {
           label="Image default size"
           description="Width × height in pixels (256–2048)."
           control={
-            <div className="flex items-center gap-2">
-              <NumberField
-                value={prefs.imageWidth}
-                min={256}
-                max={2048}
-                onCommit={(v) => setPrefs({ imageWidth: v })}
-                ariaLabel="Default image width"
-              />
-              <span className="text-muted-foreground">×</span>
-              <NumberField
-                value={prefs.imageHeight}
-                min={256}
-                max={2048}
-                onCommit={(v) => setPrefs({ imageHeight: v })}
-                ariaLabel="Default image height"
-              />
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Width (px)</span>
+                <NumberField
+                  value={prefs.imageWidth}
+                  min={256}
+                  max={2048}
+                  onCommit={(v) => setPrefs({ imageWidth: v })}
+                  ariaLabel="Default image width"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Height (px)</span>
+                <NumberField
+                  value={prefs.imageHeight}
+                  min={256}
+                  max={2048}
+                  onCommit={(v) => setPrefs({ imageHeight: v })}
+                  ariaLabel="Default image height"
+                />
+              </div>
             </div>
           }
         />
         <SettingsRow
-          label="Video default duration"
+          label="Video defaults"
           description="Seconds of generated video (1–30) and the default resolution."
           control={
-            <div className="flex items-center gap-2">
-              <NumberField
-                value={prefs.videoDuration}
-                min={1}
-                max={30}
-                onCommit={(v) => setPrefs({ videoDuration: v })}
-                ariaLabel="Default video duration in seconds"
-              />
-              <Select
-                value={prefs.videoResolution}
-                onValueChange={(v) => setPrefs({ videoResolution: v })}
-              >
-                <SelectTrigger className="w-28" aria-label="Default video resolution">
-                  {prefs.videoResolution}
-                </SelectTrigger>
-                <SelectContent>
-                  {VIDEO_RESOLUTIONS.map((r) => (
-                    <SelectItem key={r} value={r}>
-                      {r}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Duration (s)</span>
+                <NumberField
+                  value={prefs.videoDuration}
+                  min={1}
+                  max={30}
+                  onCommit={(v) => setPrefs({ videoDuration: v })}
+                  ariaLabel="Default video duration in seconds"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Resolution</span>
+                <Select
+                  value={prefs.videoResolution}
+                  onValueChange={(v) => setPrefs({ videoResolution: v })}
+                >
+                  <SelectTrigger className="w-28" aria-label="Default video resolution">
+                    {prefs.videoResolution}
+                  </SelectTrigger>
+                  <SelectContent>
+                    {VIDEO_RESOLUTIONS.map((r) => (
+                      <SelectItem key={r} value={r}>
+                        {r}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
           }
         />
         <SettingsRow
           label="Audio defaults"
-          description="Voice for speech generation (live catalogue voices + the standard OpenAI set) and the output format."
+          description="Voice for speech generation (live catalog voices + the standard OpenAI set) and the output format."
           control={
-            <div className="flex flex-wrap items-center gap-2">
-              <Select
-                value={prefs.audioVoice}
-                onValueChange={(v) => setPrefs({ audioVoice: v })}
-              >
-                <SelectTrigger className="w-36" aria-label="Default audio voice">
-                  {prefs.audioVoice}
-                </SelectTrigger>
-                <SelectContent className="max-h-72">
-                  {voiceOptions.map((v) => (
-                    <SelectItem key={v} value={v}>
-                      {v}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Select
-                value={prefs.audioFormat}
-                onValueChange={(v) => setPrefs({ audioFormat: v as PollinationsPrefs["audioFormat"] })}
-              >
-                <SelectTrigger className="w-28" aria-label="Default audio format">
-                  {prefs.audioFormat}
-                </SelectTrigger>
-                <SelectContent>
-                  {AUDIO_FORMATS.map((f) => (
-                    <SelectItem key={f} value={f}>
-                      {f}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Voice</span>
+                <Select
+                  value={prefs.audioVoice}
+                  onValueChange={(v) => setPrefs({ audioVoice: v })}
+                >
+                  <SelectTrigger className="w-36" aria-label="Default audio voice">
+                    {prefs.audioVoice}
+                  </SelectTrigger>
+                  <SelectContent className="max-h-72">
+                    {voiceOptions.map((v) => (
+                      <SelectItem key={v} value={v}>
+                        {v}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-muted-foreground text-[11px] font-medium">Format</span>
+                <Select
+                  value={prefs.audioFormat}
+                  onValueChange={(v) => setPrefs({ audioFormat: v as PollinationsPrefs["audioFormat"] })}
+                >
+                  <SelectTrigger className="w-28" aria-label="Default audio format">
+                    {prefs.audioFormat}
+                  </SelectTrigger>
+                  <SelectContent>
+                    {AUDIO_FORMATS.map((f) => (
+                      <SelectItem key={f} value={f}>
+                        {f}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
           }
         />
@@ -1181,7 +1205,7 @@ export function SectionPollinations() {
         />
         <SettingsRow
           label="Safety filter"
-          description="Official Pollinations safety filters applied to every generation."
+          description="When on, the official Pollinations safety filters are applied to every generation."
           control={
             <Select
               value={prefs.safe || "off"}
@@ -1205,7 +1229,7 @@ export function SectionPollinations() {
       {/* ── 5. Logs ──────────────────────────────────────────────────────── */}
       <SectionCard
         title="Logs"
-        description="Local activity history with the estimates shown at confirmation time, plus provider-reported usage."
+        description="Generation activity from this app — the same events shown in the Error logs chat panel."
       >
         <div className="space-y-4">
           {activityLog.length === 0 ? (

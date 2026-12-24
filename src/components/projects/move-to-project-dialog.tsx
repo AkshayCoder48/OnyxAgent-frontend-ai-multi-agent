@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from "react";
 import { Check, FolderInput, FolderPlus, Loader2, MessageSquare } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -71,8 +73,8 @@ export function MoveToProjectDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-sm gap-0 overflow-hidden p-0" data-testid="move-to-project-dialog">
         <DialogHeader className="border-border/70 border-b px-5 py-4 text-left">
-          <div className="flex items-center gap-2.5">
-            <span className="bg-muted text-foreground/80 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
+          <div className="flex items-start gap-2.5">
+            <span className="bg-muted text-foreground/80 mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
               <FolderInput className="h-4 w-4" aria-hidden />
             </span>
             <div className="min-w-0">
@@ -158,6 +160,20 @@ export function MoveToProjectDialog({
             })
           )}
         </div>
+
+        {/* FOOTER (audit: the modal had no Cancel — the only exit was the
+            corner ×). Explicit footer action matching Export conversation. */}
+        <DialogFooter className="border-border/70 border-t px-5 py-3.5 sm:flex-row sm:justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={movingTarget !== null}
+            className="h-9 w-full sm:w-auto"
+          >
+            Cancel
+          </Button>
+        </DialogFooter>
       </DialogContent>
       {/* Nested create flow — the new project lands in the shared projects
           store, so the list above re-renders live; refresh on close covers

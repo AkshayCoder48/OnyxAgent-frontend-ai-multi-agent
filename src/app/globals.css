@@ -110,8 +110,14 @@
      JetBrains Mono stays for code. Self-hosted via Fontsource (imported
      at the top of this file). */
   --font-display: "DM Sans Variable", "DM Sans", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-body: "DM Sans Variable", "DM Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-accent: "DM Sans Variable", "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  /* SYMBOL FALLBACK (audit: "the ↔ arrow renders in a mismatched fallback
+     font"): the Fontsource latin subsets ship ↑/↓ but NOT ↔ (U+2194), so
+     the glyph fell through to a random system font mid-sentence. DejaVu
+     Sans (present on every Linux/Android system, harmlessly skipped on
+     macOS/Windows) carries the full arrows block and bridges the gap
+     BEFORE the generic fallbacks take over. */
+  --font-body: "DM Sans Variable", "DM Sans", "DejaVu Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-accent: "DM Sans Variable", "DM Sans", "DejaVu Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
   /* Motion */
@@ -2665,21 +2671,24 @@ html.theme-transitioning .animate-backdrop {
 }
 
 /* ==================== Terra editorial prose ============================
-   Ordered-list numerals in Fraunces terracotta + terracotta bullet dots,
-   so assistant answers read as typeset editorial copy. Applied to the chat
-   markdown scopes (`.prose-sm` / `.prose-sm-static`). */
+   Ordered-list numerals keep the Fraunces editorial voice, but BULLETS
+   are muted (audit: brand-red marker dots sat clashing next to
+   brand-red inline-code chips — same ink twice, side by side). The
+   markers also vertically center against the first text line via
+   the standard list-item baseline. */
 .prose-sm ol > li::marker,
 .prose-sm-static ol > li::marker,
 .assistant-prose ol > li::marker {
   font-family: var(--font-display), "Fraunces", Georgia, serif;
   font-weight: 600;
   font-style: italic;
-  color: var(--color-brand);
+  color: var(--color-muted-foreground);
 }
 .prose-sm ul > li::marker,
 .prose-sm-static ul > li::marker,
 .assistant-prose ul > li::marker {
-  color: var(--color-brand);
+  color: var(--color-muted-foreground);
+  line-height: inherit;
 }
 .assistant-name {
   font-family: var(--font-display), "Fraunces", Georgia, serif;

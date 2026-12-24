@@ -181,8 +181,24 @@ export async function collectExportPreview(
     fileCount: (m.files ?? []).filter((f) => f.filename).length,
   });
 
+  // EXPORT TITLE (audit: the prefilled Title ended in a literal "…" —
+  // the sidebar's 60-char display title leaked into the export). Derive
+  // a FULL, word-boundary title from the first user message (capped at the
+  // dialog input's own 200-char maxLength, no ellipsis) so the exported
+  // document heading starts complete; the stored conversation title is
+  // only the fallback.
+  const firstUser = messages.find((m) => m.role === "user");
+  const deriveTitle = (): string => {
+    const collapsed = (firstUser?.content ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!collapsed) return row.title?.trim() || "Conversation";
+    if (collapsed.length <= 200) return collapsed;
+    return collapsed.slice(0, 200).replace(/\s+\S*$/, "");
+  };
+
   return {
-    title: row.title?.trim() || "Conversation",
+    title: deriveTitle(),
     messageCount: messages.length,
     firstMessages: messages.slice(0, 2).map(toPreview),
     hasToolRecords: messages.some(

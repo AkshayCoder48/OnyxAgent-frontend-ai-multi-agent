@@ -25,7 +25,6 @@ import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { MoreOptions } from "@/components/settings/more-options";
 import { StreamingAnimPicker } from "@/components/settings/streaming-anim-picker";
 import { resetStreamingAnim } from "@/lib/streaming-motion";
 import { useCursorStore } from "@/stores/cursor-store";
@@ -45,17 +44,17 @@ import {
  * Appearance — the ONE appearance surface (Appearance PRD §1 + 2026-12-23
  * PRD §7/§8).
  *
- *  · Background: the canvas colour picker (§1.2) — default keeps the
+ *  · Background: the canvas color picker (§1.2) — default keeps the
  *    black + orange identity; every pick is contrast-validated by
  *    @/lib/appearance so text/icons/borders always read (§2). The app
  *    THEME now follows the background's luminance automatically (light
  *    canvas → light components; dark canvas → dark) — there is no
  *    separate theme picker anymore (2026-12-23 §7).
- *  · Background glow: the accent/glow-source colour.
+ *  · Background glow: the accent/glow-source color.
  *  · Orb glow intensity (§8): 0–100% slider scaling the background's
  *    ambient glow washes.
  *  · Reset appearance (§1.3): restores the default background, component
- *    colours and font size in place.
+ *    colors and font size in place.
  *
  * The old brand-preset grid, the 50-scheme picker AND the light/dark/system
  * theme grid are gone.
@@ -87,7 +86,7 @@ const CANVAS_SWATCHES: { label: string; hex: string }[] = [
 
 /** Curated glow-source swatches — the brand orange first, then a few
  *  hues that read well as accents, then a row of LIGHT accents (2026-11-14
- *  directive: "add more light colours to select"). The glow colour IS the
+ *  directive: "add more light colors to select"). The glow color IS the
  *  accent: picking one retints the glow washes AND every accent-driven
  *  element (buttons, bubbles, switches, rings) — the canvas and component
  *  surfaces stay contrast-derived from the background. Light accents get
@@ -193,7 +192,7 @@ export function SectionAppearance() {
   }
 
   function handleHexDraftCommit() {
-    // Blur/Enter: revert INVALID drafts to the committed colour (the valid
+    // Blur/Enter: revert INVALID drafts to the committed color (the valid
     // case already committed live in handleHexDraftChange).
     if (!isValidHex(hexDraft)) {
       setHexDraft(background ?? DEFAULT_BACKGROUND);
@@ -208,7 +207,7 @@ export function SectionAppearance() {
   // LIVE SYNC (UI-stabilization PRD §11.5): the moment the draft is a
   // COMPLETE valid hex, commit it — the native picker, the preview and the
   // applied theme all update in the same tick. The two controls can no
-  // longer display different colours (the old commit-on-blur left the hex
+  // longer display different colors (the old commit-on-blur left the hex
   // field showing an uncommitted value while the picker showed the applied
   // one). Invalid intermediate input is simply not committed.
   function handleHexDraftChange(raw: string) {
@@ -260,7 +259,7 @@ export function SectionAppearance() {
         <div>
           <h3 className="text-sm font-semibold">Background</h3>
           <p className="text-muted-foreground text-xs">
-            The app canvas colour. Text, icons and borders adapt automatically to stay readable.
+            The app canvas color. Text, icons and borders adapt automatically to stay readable.
           </p>
         </div>
 
@@ -283,29 +282,30 @@ export function SectionAppearance() {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Native colour picker — proper picker, immediate apply. */}
+            {/* Native color picker — a compact swatch button, immediate
+                apply. Rides ONE row with the hex input (no duplicate
+                boxes): [swatch][hex]. */}
             <label
-              className="relative inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium transition-colors hover:bg-accent/50"
-              title="Pick a background colour"
+              className="relative inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-border transition-colors hover:bg-accent/50"
+              title="Pick a background color"
             >
               <span
                 aria-hidden
-                className="h-4 w-4 rounded-full border border-foreground/15"
+                className="size-4 rounded-full border border-foreground/15 ring-1 ring-inset ring-border"
                 style={{
                   background: isDefaultBg ? DEFAULT_BACKGROUND : (background ?? DEFAULT_BACKGROUND),
                 }}
               />
-              Pick colour
               <input
                 type="color"
                 value={isDefaultBg ? DEFAULT_BACKGROUND : (background ?? DEFAULT_BACKGROUND)}
                 onChange={(e) => handleBackground(e.target.value)}
                 className="absolute inset-0 cursor-pointer opacity-0"
-                aria-label="Background colour picker"
+                aria-label="Background color picker"
               />
             </label>
 
-            {/* Hex entry for exact colours. */}
+            {/* Hex entry for exact colors. */}
             <input
               type="text"
               value={hexDraft}
@@ -319,7 +319,7 @@ export function SectionAppearance() {
               }}
               spellCheck={false}
               maxLength={7}
-              aria-label="Background hex colour"
+              aria-label="Background hex color"
               className="border-input bg-background/40 h-9 w-[92px] rounded-lg border px-2.5 font-mono text-xs lowercase"
             />
           </div>
@@ -351,7 +351,7 @@ export function SectionAppearance() {
               >
                 <span
                   aria-hidden
-                  className="size-4 rounded-full border border-foreground/15"
+                  className="size-4 rounded-full border border-foreground/15 ring-1 ring-inset ring-border"
                   style={{ background: sw.hex }}
                 />
                 {sw.label}
@@ -363,16 +363,16 @@ export function SectionAppearance() {
 
         <p className="text-muted-foreground/70 text-[11px] leading-relaxed">
           Applies instantly and persists across sessions. Components keep their own
-          contrast-aware surfaces — your colour never repaints buttons or icons.
+          contrast-aware surfaces — your color never repaints buttons or icons.
         </p>
       </section>
 
-      {/* ── Background glow (the glow-source colour picker, 2026-11-14) ── */}
+      {/* ── Background glow (the glow-source color picker, 2026-11-14) ── */}
       <section className="space-y-3">
         <div>
           <h3 className="text-sm font-semibold">Background glow</h3>
           <p className="text-muted-foreground text-xs">
-            The glow-source colour — it tints the canvas glow washes AND every
+            The glow-source color — it tints the canvas glow washes AND every
             accent element (buttons, links, chat bubbles, switches, rings).
             Default: Onyx orange.
           </p>
@@ -399,25 +399,28 @@ export function SectionAppearance() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Native color picker — a compact swatch button, immediate
+                apply. Rides ONE row with the hex input (no duplicate
+                boxes): [swatch][hex]. */}
             <label
-              className="relative inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium transition-colors hover:bg-accent/50"
-              title="Pick a glow colour"
+              className="relative inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-border transition-colors hover:bg-accent/50"
+              title="Pick a glow color"
             >
               <span
                 aria-hidden
-                className="h-4 w-4 rounded-full border border-foreground/15"
+                className="size-4 rounded-full border border-foreground/15 ring-1 ring-inset ring-border"
                 style={{ background: `radial-gradient(circle, #fff2 20%, transparent), ${glow ?? DEFAULT_GLOW}` }}
               />
-              Pick colour
               <input
                 type="color"
                 value={glow ?? DEFAULT_GLOW}
                 onChange={(e) => handleGlow(e.target.value)}
                 className="absolute inset-0 cursor-pointer opacity-0"
-                aria-label="Glow colour picker"
+                aria-label="Glow color picker"
               />
             </label>
 
+            {/* Hex entry for exact colors. */}
             <input
               type="text"
               value={glowDraft}
@@ -431,7 +434,7 @@ export function SectionAppearance() {
               }}
               spellCheck={false}
               maxLength={7}
-              aria-label="Glow hex colour"
+              aria-label="Glow hex color"
               className="border-input bg-background/40 h-9 w-[92px] rounded-lg border px-2.5 font-mono text-xs lowercase"
             />
           </div>
@@ -492,7 +495,7 @@ export function SectionAppearance() {
           <p className="text-muted-foreground text-xs">
             How strongly the background orb glows — its bloom, blur and ambient
             light across the app canvas. Applies instantly, persists across
-            refreshes, works with every background colour.
+            refreshes, works with every background color.
           </p>
         </div>
 
@@ -562,12 +565,35 @@ export function SectionAppearance() {
         </div>
       </section>
 
+      {/* ── Font size (interface scaling) ── */}
+      <section className="space-y-3">
+        <div>
+          <h3 className="text-sm font-semibold">Font size</h3>
+          <p className="text-muted-foreground text-xs">
+            Scales the entire interface. Defaults to <code>base</code> (16&nbsp;px).
+          </p>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="font-size">Size</Label>
+          <Select value={fontSize} onValueChange={handleFont}>
+            <SelectTrigger id="font-size" className="w-full sm:w-[200px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="sm">Small (14 px)</SelectItem>
+              <SelectItem value="base">Base (16 px)</SelectItem>
+              <SelectItem value="lg">Large (18 px)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </section>
+
       {/* ── Reset appearance (PRD §1.3) ── */}
       <section className="space-y-3">
         <div>
           <h3 className="text-sm font-semibold">Reset appearance</h3>
           <p className="text-muted-foreground text-xs">
-            Restore the default background, component colours and text size.
+            Restore the default background, component colors and text size.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -588,31 +614,6 @@ export function SectionAppearance() {
           </button>
         </div>
       </section>
-
-      {/* ── Advanced: interface scaling ── */}
-      <MoreOptions defaultOpen={fontSize !== "base"}>
-        <section className="space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold">Font size</h3>
-            <p className="text-muted-foreground text-xs">
-              Scales the entire interface. Defaults to <code>base</code> (16&nbsp;px).
-            </p>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="font-size">Size</Label>
-            <Select value={fontSize} onValueChange={handleFont}>
-              <SelectTrigger id="font-size" className="w-full sm:w-[200px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="sm">Small (14 px)</SelectItem>
-                <SelectItem value="base">Base (16 px)</SelectItem>
-                <SelectItem value="lg">Large (18 px)</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </section>
-      </MoreOptions>
 
       {/* Orb customization removed (user directive 2026-11-14) — the orb
           keeps its default reactions everywhere; the settings block and its
@@ -723,7 +724,10 @@ function StreamingCursorSettings() {
         <span className="text-muted-foreground">Working…</span>
         <span className="text-foreground/80 ml-2">
           Writing the answer
-          {mounted ? <StreamCursor /> : null}
+          {/* Preview caret — token color (bg-primary) + a smooth, always-on
+              CSS blink (animate-pulse) so it stays clearly visible on every
+              accent; width/shape come from StreamCursor (≥1.5px beam). */}
+          {mounted ? <StreamCursor className="animate-pulse" /> : null}
         </span>
       </div>
     </section>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -23,6 +23,20 @@ import { BUILTIN_COMMAND_LIST, isBuiltinEnabled, useSlashCommands } from "@/hook
 import type { UserSlashCommandRecord } from "@/lib/slash-commands-api";
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** Renders `backtick` segments as inline mono code — the built-in command
+ *  descriptions use them for usage examples (e.g. `/image a red dragon`). */
+function renderInlineCode(text: string): ReactNode[] {
+  return text.split("`").map((segment, i) =>
+    i % 2 === 1 ? (
+      <code key={i} className="rounded bg-muted px-1 font-mono text-[11px]">
+        {segment}
+      </code>
+    ) : (
+      <span key={i}>{segment}</span>
+    ),
+  );
+}
 
 export function SlashCommandsManager() {
   const {
@@ -154,12 +168,14 @@ export function SlashCommandsManager() {
                       /{cmd.name}
                     </code>
                     {cmd.action.kind === "client" && (
-                      <span className="text-foreground/45 font-mono text-[10px] tracking-wider uppercase">
+                      <span className="rounded-sm border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-foreground/70 uppercase">
                         local
                       </span>
                     )}
                   </div>
-                  <p className="text-foreground/65 mt-1 text-xs">{cmd.description}</p>
+                  <p className="text-foreground/65 mt-1 text-xs">
+                    {renderInlineCode(cmd.description)}
+                  </p>
                 </div>
                 <Switch
                   checked={enabled}
@@ -192,6 +208,7 @@ export function SlashCommandsManager() {
           <EmptyState
             title="No custom commands yet"
             description="Create one to send a long prompt with a few keystrokes."
+            cta={{ label: "New command", onClick: openCreate }}
           />
         ) : (
           <ul className="border-foreground/10 divide-foreground/8 divide-y rounded-xl border">

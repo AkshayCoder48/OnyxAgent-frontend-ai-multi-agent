@@ -643,9 +643,13 @@ const SHARED_COMPONENTS = {
       // cyan/terracotta/emerald/amber/orange/rose + light/dark themes).
       // The old hardcoded #0e7490 / #67e8f9 pair stayed cyan under EVERY
       // brand — the "highlighted text is always cyan" bug.
+      // BOX-DECORATION-CLONE (audit: "inline code pills break across lines
+      // mid-pill"): when a multi-word tag (e.g. `text-shadow`) wraps,
+      // each fragment keeps its full pill background + padding instead of
+      // a torn half-open pill.
       return (
         <code
-          className="bg-secondary text-primary rounded px-1.5 py-0.5 font-mono text-[0.85em]"
+          className="bg-secondary text-primary rounded px-1.5 py-0.5 font-mono text-[0.85em] [box-decoration-break:clone] [-webkit-box-decoration-break:clone]"
           {...props}
         >
           {children}

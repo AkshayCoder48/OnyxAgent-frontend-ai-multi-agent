@@ -44,6 +44,9 @@ export default function EnvSettingsPage() {
   const [form, setForm] = useState({ ...EMPTY_FORM });
   const [editingName, setEditingName] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  // Reveal toggle for the FORM's secret value input (mirrors the stored-row
+  // pattern below).
+  const [formValueRevealed, setFormValueRevealed] = useState(false);
 
   const load = useCallback(async () => {
     if (!user) return;
@@ -160,7 +163,7 @@ export default function EnvSettingsPage() {
 
   const handleDelete = async (v: EnvVar) => {
     if (!user) return;
-    if (!confirm(`Delete env var ${v.name}?`)) return;
+    if (!confirm(`Delete variable ${v.name}?`)) return;
     try {
       const next = vars.filter((x) => x.name !== v.name);
       await persistVars(next);
@@ -178,24 +181,13 @@ export default function EnvSettingsPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold flex items-center gap-2">
-          <KeyRound className="h-6 w-6" />
-          Environment variables
-        </h1>
-        <p className="text-muted-foreground mt-1">
-          Secret values the AI can read at chat time. These are stored encrypted
-          in your local vault — the agent runtime decrypts them on demand when
-          running tools on your behalf.
-        </p>
-      </div>
-
       <SettingsSectionCard
-        title={editingName ? `Edit ${editingName}` : "Add an env var"}
+        title="Environment variables"
         description="Use UPPER_SNAKE_CASE names. Secret values are encrypted at rest and only revealed when you toggle the eye icon."
       >
         <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <h3 className="font-semibold">{editingName ? `Edit ${editingName}` : "Add a variable"}</h3>
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_140px_minmax(0,2fr)]">
             <div className="space-y-1.5">
               <Label htmlFor="env-name" className="text-xs uppercase">
                 Name
@@ -230,22 +222,44 @@ export default function EnvSettingsPage() {
                 <option value="plain">Plain (visible)</option>
               </select>
             </div>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="env-value" className="text-xs uppercase">
-              Value
-            </Label>
-            <Input
-              id="env-value"
-              value={form.value}
-              onChange={(e) => setForm((f) => ({ ...f, value: e.target.value }))}
-              placeholder={editingName ? "Enter new value to replace" : "Enter value"}
-              type={form.is_secret ? "password" : "text"}
-              className="font-mono"
-            />
+            <div className="space-y-1.5">
+              <Label htmlFor="env-value" className="text-xs uppercase">
+                Value
+              </Label>
+              <div className="relative">
+                <Input
+                  id="env-value"
+                  value={form.value}
+                  onChange={(e) => setForm((f) => ({ ...f, value: e.target.value }))}
+                  placeholder={editingName ? "Enter new value to replace" : "Enter value"}
+                  type={form.is_secret && !formValueRevealed ? "password" : "text"}
+                  className="font-mono pr-11"
+                />
+                {form.is_secret && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="absolute top-1/2 right-1.5 h-7 w-7 -translate-y-1/2 p-0"
+                    onClick={() => setFormValueRevealed((r) => !r)}
+                    title={formValueRevealed ? "Hide" : "Reveal"}
+                    aria-label={formValueRevealed ? "Hide value" : "Reveal value"}
+                  >
+                    {formValueRevealed ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
           <div className="flex items-center gap-2">
-            <Button onClick={handleSave} disabled={saving}>
+            <Button
+              onClick={handleSave}
+              disabled={saving || !form.name.trim() || !form.value.trim()}
+            >
               {saving ? (
                 <>
                   <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> Saving…
@@ -253,7 +267,7 @@ export default function EnvSettingsPage() {
               ) : (
                 <>
                   <Plus className="h-4 w-4 mr-1.5" />
-                  {editingName ? "Update var" : "Add var"}
+                  {editingName ? "Update variable" : "Add variable"}
                 </>
               )}
             </Button>
@@ -267,21 +281,26 @@ export default function EnvSettingsPage() {
       </SettingsSectionCard>
 
       <SettingsSectionCard
-        title="Your env vars"
+        title="Your variables"
         description="Stored encrypted in your local vault."
       >
-        <div className="mb-3 flex items-center justify-end">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void load()}
-            disabled={loading}
-            className="h-7 text-xs"
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5 mr-1", loading && "animate-spin")} />
-            Refresh
-          </Button>
-        </div>
+        {/* Refresh only when there is something to refresh (audit: a lone
+            Refresh floating over an empty vault reads like a broken
+            control). */}
+        {vars.length > 0 && (
+          <div className="mb-3 flex items-center justify-end">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void load()}
+              disabled={loading}
+              className="h-7 text-xs"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5 mr-1", loading && "animate-spin")} />
+              Refresh
+            </Button>
+          </div>
+        )}
         {loading ? (
           <div className="flex items-center gap-2 p-6 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading…
@@ -289,9 +308,9 @@ export default function EnvSettingsPage() {
         ) : vars.length === 0 ? (
           <div className="rounded-xl border border-dashed border-foreground/15 p-8 text-center">
             <KeyRound className="mx-auto h-8 w-8 text-muted-foreground mb-3" />
-            <p className="font-medium">No env vars set</p>
+            <p className="font-medium">No variables set yet</p>
             <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
-              Add your first env var above. The agent will be able to read it
+              Add your first variable above. The agent will be able to read it
               at chat time when running tools on your behalf.
             </p>
           </div>

@@ -268,6 +268,16 @@ export const ChatControls = memo(function ChatControls({
     return "Default";
   }, [isAutoRouter, selectedModel, providers]);
 
+  // NAMESPACE-SAFE SHORT LABEL: community-style model ids read
+  // "owner/repo/model" — truncating the RIGHT end (default `truncate`)
+  // hides the actual model name behind the namespace. Keep the final
+  // segments ("repo/model") so the identifier users verify stays
+  // visible; the full id remains in the title attr + the popover rows.
+  const shortModelLabel = useMemo(() => {
+    const segs = modelLabel.split("/");
+    return segs.length >= 3 ? segs.slice(-2).join("/") : modelLabel;
+  }, [modelLabel]);
+
   const hasOverrides =
     isAutoRouter || (selectedModel != null && selectedModel !== "") || settingsOverridden;
 
@@ -287,7 +297,12 @@ export const ChatControls = memo(function ChatControls({
           )}
         >
           <Cpu className="text-primary h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span className="min-w-0 max-w-[36vw] truncate sm:max-w-[220px]">{modelLabel}</span>
+          <span
+            className="min-w-0 max-w-[42vw] truncate sm:max-w-[300px]"
+            title={modelLabel}
+          >
+            {shortModelLabel}
+          </span>
           {settingsOverridden && (
             <span aria-hidden className="bg-primary inline-block h-1 w-1 shrink-0 rounded-full" />
           )}

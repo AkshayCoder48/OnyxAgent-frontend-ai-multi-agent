@@ -329,8 +329,8 @@ export function ExportDialog({
                       <span className="text-xs font-semibold">{f.label}</span>
                       <span className="text-[10px] leading-tight">{f.hint}</span>
                       {selected && (
-                        <span className="bg-primary text-primary-foreground absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full">
-                          <Check className="size-2.5" aria-hidden="true" />
+                        <span className="bg-primary text-primary-foreground absolute top-2 right-2 flex size-5 items-center justify-center rounded-full shadow-sm ring-2 ring-background">
+                          <Check className="size-3" aria-hidden="true" />
                         </span>
                       )}
                     </button>
@@ -391,6 +391,14 @@ export function ExportDialog({
                   onCheckedChange={(v) => setOption("includeToolCalls", v)}
                   disabled={busy}
                 />
+                {options.includeToolCalls && preview && !previewLoading && (
+                  <p className="text-muted-foreground mb-1 flex items-center gap-1.5 pl-0.5 text-xs">
+                    <Terminal className="size-3 shrink-0" aria-hidden="true" />
+                    {preview.hasToolRecords
+                      ? "Tool activity from this conversation will be included."
+                      : "No tool activity recorded in this conversation."}
+                  </p>
+                )}
                 <ToggleRow
                   label="Code blocks"
                   checked={options.includeCode}
@@ -404,14 +412,6 @@ export function ExportDialog({
                   disabled={busy}
                 />
               </div>
-              {options.includeToolCalls && preview && !previewLoading && (
-                <p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-xs">
-                  <Terminal className="size-3 shrink-0" aria-hidden="true" />
-                  {preview.hasToolRecords
-                    ? "Tool activity from this conversation will be included."
-                    : "No tool activity recorded in this conversation."}
-                </p>
-              )}
             </div>
 
             <Separator />
@@ -488,8 +488,9 @@ export function ExportDialog({
                           {m.contentPreview || "(empty message)"}
                         </p>
                         {m.hasCode && (
-                          <p className="bg-background mt-1 rounded border px-1.5 py-0.5 font-mono text-[10px]">
-                            {options.includeCode ? "``` code block ```" : "[Code block omitted]"}
+                          <p className="bg-background text-muted-foreground mt-1 inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px]">
+                            <span className="bg-muted-foreground/40 inline-block h-2 w-2 rounded-[2px]" aria-hidden />
+                            {options.includeCode ? "Code block" : "Code block omitted"}
                           </p>
                         )}
                         {m.toolCount > 0 && options.includeToolCalls && (
