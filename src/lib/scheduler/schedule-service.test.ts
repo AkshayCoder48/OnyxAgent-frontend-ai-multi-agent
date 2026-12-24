@@ -38,6 +38,22 @@ vi.mock("@/lib/e2b/client", () => ({
 vi.mock("@/lib/e2b/env-key", () => ({
   getEffectiveE2BKey: async () => "test_e2b_key",
 }));
+// The scheduler's background lane resolves its client + key through the
+// Cloudflare workspace seam (follow-up PRD: scheduled tasks orchestrate on
+// the user's Worker) — mirror the e2b mocks there.
+vi.mock("@/lib/workspace/client", () => ({
+  getE2BClient: () => ({
+    schedRegister: schedRegisterMock,
+    schedHistory: schedHistoryMock,
+    schedInbox: schedInboxMock,
+    schedTick: schedTickMock,
+    schedList: schedListMock,
+  }),
+}));
+vi.mock("@/lib/workspace/env-key", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/env-key")>()),
+  getEffectiveE2BKey: async () => "test_e2b_key",
+}));
 
 import { db } from "@/lib/db";
 import { scheduleService } from "@/lib/scheduler/schedule-service";

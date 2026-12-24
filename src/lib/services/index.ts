@@ -1994,6 +1994,12 @@ export interface UserSettings {
    *  empty/default — never overwriting newer local work). Stored under
    *  `extra.auto_workspace_retrieve`. */
   auto_workspace_retrieve?: boolean;
+  /** E2B status hints (2026-12-24 follow-up PRD — the API Keys row's
+   *  "sandbox availability" + "last successful connection" display).
+   *  Written by the E2B row's Test button; cleared when the key is
+   *  cleared. Stored under `extra`. */
+  e2b_last_ok_at?: string | null;
+  e2b_sandbox_count?: number | null;
   /** @deprecated Framework selection was removed — the app ALWAYS uses
    *  Onyx AI (OnyxAgent's native agent framework). Legacy field kept only
    *  so stored values ("onyx_ai", or "pydantic_ai"/"langchain"/… from
@@ -2114,6 +2120,8 @@ export const settingsService = {
       // Default ON (undefined → true): auto Git commits after each task;
       // the user opted out explicitly when false.
       auto_workspace_persist: row.extra?.auto_workspace_persist !== false,
+      e2b_last_ok_at: (row.extra?.e2b_last_ok_at as string | null | undefined) ?? null,
+      e2b_sandbox_count: (row.extra?.e2b_sandbox_count as number | null | undefined) ?? null,
       // Default ON (undefined → true): restore the latest snapshot into
       // the shared sandbox on app start (skipped when the sandbox already
       // holds work — never clobbers newer local changes).
@@ -2201,6 +2209,14 @@ export const settingsService = {
     // boot when enabled.
     if (patch.auto_workspace_retrieve !== undefined) {
       update.extra = { ...(update.extra ?? row.extra ?? {}), auto_workspace_retrieve: patch.auto_workspace_retrieve };
+    }
+    // E2B status hints (2026-12-24 follow-up PRD): last successful key
+    // validation + running sandbox count — the API Keys E2B row badge.
+    if (patch.e2b_last_ok_at !== undefined) {
+      update.extra = { ...(update.extra ?? row.extra ?? {}), e2b_last_ok_at: patch.e2b_last_ok_at };
+    }
+    if (patch.e2b_sandbox_count !== undefined) {
+      update.extra = { ...(update.extra ?? row.extra ?? {}), e2b_sandbox_count: patch.e2b_sandbox_count };
     }
     // Composio session id (plain, not a secret — authorizes nothing without
     // the vault-encrypted API key).

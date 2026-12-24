@@ -6,7 +6,7 @@ import { sandboxUploadPath } from "@/lib/uploads/registry";
 import { claimRecoveryLease, releaseRecoveryLease } from "./exec-recovery-manager";
 
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
-const ROUTE = read("src/app/api/sandbox/route.ts");
+const ROUTE = read("src/app/api/e2b/sandbox/route.ts");
 const HEADLESS = read("src/lib/e2b/headless-agent.ts");
 const DETACHED_RUN = read("src/lib/agent/detached-run.ts");
 const USE_CHAT = read("src/hooks/use-chat.ts");
@@ -76,7 +76,7 @@ describe("AI Runner Stability PRD — Settings: Start a New Sandbox", () => {
   });
 
   it("the Settings section + confirm dialog + client slot clearing exist", () => {
-    const section = read("src/components/settings/section-sandbox.tsx");
+    const section = read("src/components/settings/e2b-sandbox-panel.tsx");
     expect(section).toContain("fresh_sandbox");
     expect(section).toContain("ConfirmDialog");
     expect(section).toContain("clearSandboxIdSlots");

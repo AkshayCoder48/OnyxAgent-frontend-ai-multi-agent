@@ -132,7 +132,7 @@ describe("pause model — the frontend never cancels, pausing never probes", () 
     expect(USE_CHAT).not.toContain("execResume");
     expect(USE_CHAT).not.toContain("const pauseExecution");
     expect(USE_CHAT).not.toContain("const resumeExecution");
-    const route = read("src/app/api/sandbox/route.ts");
+    const route = read("src/app/api/e2b/sandbox/route.ts");
     expect(route).not.toContain('case "pause"');
     expect(route).not.toContain('case "exec_pause"');
     // The E2B sandbox is never frozen at creation either.

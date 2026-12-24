@@ -21,7 +21,7 @@ import {
 
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
 const USE_CHAT = read("src/hooks/use-chat.ts");
-const ROUTE = read("src/app/api/sandbox/route.ts");
+const ROUTE = read("src/app/api/e2b/sandbox/route.ts");
 const CLIENT = read("src/lib/e2b/client.ts");
 const DETACHED = read("src/lib/agent/detached-run.ts");
 const PROCESSOR = read("src/lib/agent/event-processor.ts");

@@ -32,7 +32,7 @@ const ROTATION = readFileSync(
   "utf8",
 );
 const ROUTE = readFileSync(
-  new URL("../../../app/api/sandbox/route.ts", import.meta.url),
+  new URL("../../../app/api/e2b/sandbox/route.ts", import.meta.url),
   "utf8",
 );
 const LIFECYCLE = readFileSync(

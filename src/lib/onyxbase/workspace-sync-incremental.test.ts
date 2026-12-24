@@ -152,7 +152,7 @@ describe("pushWorkspace — sandbox-side hashing (the 5 MB/s regression)", () =>
   });
 
   it("the hashed walk is preferred; the unhashed walk is the fallback", async () => {
-    const ROUTE = read("src/app/api/sandbox/route.ts");
+    const ROUTE = read("src/app/api/e2b/sandbox/route.ts");
     expect(ROUTE).toContain('case "walk_files_hashed"');
     expect(ROUTE).toContain("sha256sum");
     const SYNC = read("src/lib/onyxbase/workspace-sync.ts");
@@ -195,7 +195,7 @@ describe("net-log — bounded, aggregating, zero-dependency", () => {
 
 describe("wiring — downloads + tool cadence", () => {
   it("the route serves ONE streamed binary download (zip, tar.gz fallback) with safe paths", () => {
-    const ROUTE = read("src/app/api/sandbox/route.ts");
+    const ROUTE = read("src/app/api/e2b/sandbox/route.ts");
     expect(ROUTE).toContain(`url.searchParams.get("download") === "1"`);
     expect(ROUTE).toContain("zip -r -q /tmp/onyx_dl.zip .");
     expect(ROUTE).toContain("tar -czf /tmp/onyx_dl.tar.gz");

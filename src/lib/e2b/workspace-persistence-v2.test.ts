@@ -345,7 +345,7 @@ describe("Reliability fixes — source contracts (bridge, runner, orchestration)
     expect(tool).toContain("sessionId: ctx.conversationId");
     const sched = read("src/lib/e2b/workspace-checkpoint-scheduler.ts");
     expect(sched).toContain("scheduleSnapshotGcIfDue");
-    const route = read("src/app/api/sandbox/route.ts");
+    const route = read("src/app/api/e2b/sandbox/route.ts");
     expect(route).toContain("scheduleSnapshotGcIfDue");
   });
 });

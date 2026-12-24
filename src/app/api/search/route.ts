@@ -136,7 +136,15 @@ export async function GET(req: NextRequest) {
 
   // E2B egress key: BYOK header first, then the GATED server key (same
   // lane the old image/video searches used — no anonymous operator quota).
-  const e2bApiKey = (req.headers.get("x-sandbox-mode") ?? "").trim() ? "workspace" : "";
+  // Restored 2026-12-24 follow-up PRD: the x-e2b-key BYOK contract (the
+  // migration's "workspace" placeholder literal broke the sandbox egress
+  // target wiring entirely).
+  const e2bApiKey =
+    (req.headers.get("x-e2b-key") ?? "").trim().slice(0, 200) ||
+    (process.env.E2B_API_KEY?.trim() && gateServerEnvKey(req).allowed
+      ? (process.env.E2B_API_KEY as string).trim()
+      : "") ||
+    "";
 
   const clientIp = extractClientIp(req.headers) ?? undefined;
 

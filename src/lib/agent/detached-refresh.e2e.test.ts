@@ -166,6 +166,37 @@ vi.mock("@/lib/e2b/client", () => ({
 vi.mock("@/lib/e2b/env-key", () => ({
   getEffectiveE2BKey: async () => "test_e2b_key",
 }));
+// The detached lane now resolves its client + key through the Cloudflare
+// workspace seam (follow-up PRD: background orchestration runs on the
+// user's Worker). Mirror the e2b mocks there so the same REAL
+// exec-controller chain runs behind them.
+vi.mock("@/lib/workspace/client", () => ({
+  getE2BClient: () => {
+    const sb = CURRENT.sandbox!;
+    return {
+      async execCreate(executionId: string, config: Record<string, unknown>) {
+        const { execCreate } = await import("@/lib/e2b/exec-controller");
+        return await execCreate(withCommands(sb) as never, { executionId, config });
+      },
+      async execGet(executionId: string, opts?: { includeHistory?: boolean }) {
+        const { execGet } = await import("@/lib/e2b/exec-controller");
+        return await execGet(withCommands(sb) as never, { executionId, includeHistory: opts?.includeHistory });
+      },
+      async execEvents(executionId: string, after = -1) {
+        const { execEvents } = await import("@/lib/e2b/exec-controller");
+        return await execEvents(withCommands(sb) as never, { executionId, after });
+      },
+      async execCancel(executionId: string) {
+        const { execCancel } = await import("@/lib/e2b/exec-controller");
+        return await execCancel(withCommands(sb) as never, { executionId });
+      },
+    };
+  },
+}));
+vi.mock("@/lib/workspace/env-key", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/env-key")>()),
+  getEffectiveE2BKey: async () => "test_e2b_key",
+}));
 
 import { conversationService } from "@/lib/services";
 import {

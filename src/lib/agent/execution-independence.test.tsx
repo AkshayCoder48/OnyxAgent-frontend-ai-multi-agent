@@ -33,7 +33,7 @@ import {
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
 const USE_CHAT = read("src/hooks/use-chat.ts");
 const RUNNER = read("src/lib/e2b/headless-agent.ts");
-const ROUTE = read("src/app/api/sandbox/route.ts");
+const ROUTE = read("src/app/api/e2b/sandbox/route.ts");
 const EXEC_CONTROLLER = read("src/lib/e2b/exec-controller.ts");
 const LIFECYCLE = read("src/lib/e2b/lifecycle-client.ts");
 const EXECUTION_HUB = read("src/lib/agent/execution-hub.ts");

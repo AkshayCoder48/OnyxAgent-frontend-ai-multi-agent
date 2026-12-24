@@ -1019,7 +1019,7 @@ describe("Onyx Agent — E2B Sandbox Auto-Stop & AI Orchestration Recovery PRD",
     expect(ckptSteps.has("iteration_completed")).toBe(true);
 
     // Static verification of route.ts lifecycle guards (keepalive never calls evictCacheEntry/sandbox.kill)
-    const routeSrc = fs.readFileSync(path.resolve(__dirname, "../../app/api/sandbox/route.ts"), "utf8");
+    const routeSrc = fs.readFileSync(path.resolve(__dirname, "../../app/api/e2b/sandbox/route.ts"), "utf8");
     const keepaliveStart = routeSrc.indexOf('case "keepalive":');
     const keepaliveNextCase = routeSrc.indexOf('case "', keepaliveStart + 20);
     const keepaliveCodeOnly = routeSrc

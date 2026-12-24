@@ -18,6 +18,13 @@ import { openAgentEventStream } from "./detached-run";
 vi.mock("@/lib/e2b/env-key", () => ({
   getEffectiveE2BKey: async () => "test_key",
 }));
+// The detached lane resolves its key through the Cloudflare workspace seam
+// (follow-up PRD: background orchestration runs on the user's Worker) —
+// mirror the e2b mock there.
+vi.mock("@/lib/workspace/env-key", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/env-key")>()),
+  getEffectiveE2BKey: async () => "test_key",
+}));
 
 type Listener = (e: { data?: string }) => void;
 

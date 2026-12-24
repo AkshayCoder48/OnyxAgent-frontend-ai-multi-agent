@@ -23,6 +23,13 @@ import { execGetToStatusResponse, openExecEventStream } from "./detached-run";
 vi.mock("@/lib/e2b/env-key", () => ({
   getEffectiveE2BKey: async () => "test_e2b_key",
 }));
+// The detached lane resolves its key through the Cloudflare workspace seam
+// (follow-up PRD: background orchestration runs on the user's Worker) —
+// mirror the e2b mock there.
+vi.mock("@/lib/workspace/env-key", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/env-key")>()),
+  getEffectiveE2BKey: async () => "test_e2b_key",
+}));
 
 const SOURCE = readFileSync(resolve(process.cwd(), "src/lib/agent/detached-run.ts"), "utf8");
 
@@ -136,8 +143,10 @@ describe("openExecEventStream — the exec-scoped fetch bridge", () => {
     await new Promise((r) => setTimeout(r, 120));
     close();
     expect(events.map((e) => e.i)).toEqual([1, 2]);
-    // The E2B key is in the HEADER — never in the URL (the legacy leak).
-    expect(calls[0]?.headers["x-e2b-key"]).toBe("test_e2b_key");
+    // The user id rides in the HEADER — never any credential in the URL
+    // (the cloudflare-jobs lane authenticates via x-onyx-user-id; the old
+    // x-e2b-key header went with the pre-orchestration lane).
+    expect(calls[0]?.headers["x-onyx-user-id"]).toBe("u");
     expect(calls[0]?.url).toContain("exec=x_1");
     expect(calls[0]?.url).not.toContain("test_e2b_key");
     await new Promise((r) => setTimeout(r, 60));
