@@ -50,7 +50,13 @@ export function resolveAuthorizedUserId(
 
   if (cookieUserId) {
     if (cleanExplicit && cleanExplicit !== cookieUserId) {
-      return { ok: false, error: "Forbidden: session user mismatch" };
+      // The explicit (authenticated) user id is the stronger signal. A
+      // stale onyx_cf_uid cookie from an earlier anonymous attempt
+      // ("local-owner") used to lock the user out of EVERY Cloudflare
+      // route with a permanent 401 "session user mismatch" — the
+      // provision UI showed it as a stuck "Validating Credentials" step
+      // with no error detail. Trust the explicit id and rotate the cookie.
+      return { ok: true, userId: cleanExplicit, shouldSetCookie: true };
     }
     return { ok: true, userId: cookieUserId, shouldSetCookie: false };
   }

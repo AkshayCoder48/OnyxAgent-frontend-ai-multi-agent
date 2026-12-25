@@ -54,7 +54,16 @@ export async function provisionCloudflareInfrastructure(opts: {
     emit({ stage: "validate_credentials", message: "Validating Cloudflare API token and permissions", ok: true });
     const perms = await client.verifyPermissions();
     if (!perms.valid) {
-      const msg = perms.error || "Cloudflare permission validation failed";
+      // Never swallow the specifics: the raw missing[] list was dropped
+      // here before, so a permission failure showed only a generic
+      // "validation failed" in the UI.
+      const detail = [
+        perms.error,
+        perms.missing.length ? `missing permissions: ${perms.missing.join(", ")}` : null,
+      ]
+        .filter(Boolean)
+        .join(" — ");
+      const msg = detail || "Cloudflare permission validation failed";
       emit({ stage: "failed", message: msg, ok: false });
       return { ok: false, deployment: await getDeploymentStatusPublic(opts.userId), error: msg };
     }

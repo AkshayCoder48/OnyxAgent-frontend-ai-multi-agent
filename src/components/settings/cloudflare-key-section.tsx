@@ -163,6 +163,20 @@ export function CloudflareKeySection({
         }),
       });
 
+      // Non-OK responses (e.g. a 401 from the auth gate or a route crash)
+      // return plain JSON, not an NDJSON stream — reading them as a stream
+      // left stage 0 spinning at "Validating Credentials" with only a
+      // generic toast. Surface the real error on the failing step instead.
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        const msg = data?.error || `Provisioning request failed (HTTP ${res.status})`;
+        setStages((prev) =>
+          prev.map((s, idx) => (idx === 0 ? { ...s, status: "error", detail: msg } : s)),
+        );
+        toast.error(msg, { icon: <XCircle className="size-4" /> });
+        return;
+      }
+
       const reader = res.body?.getReader();
       if (!reader) throw new Error("Missing streaming response from provisioning API");
 
@@ -208,6 +222,10 @@ export function CloudflareKeySection({
             }
           } else if (ev.type === "result") {
             finalResult = ev;
+          } else if (!ev.type && ev.error) {
+            // Un-NDJSON error body (raw JSON from a failed route) — treat
+            // it as the final failure so it is shown instead of ignored.
+            finalResult = { ok: false, error: ev.error };
           }
         }
       }
