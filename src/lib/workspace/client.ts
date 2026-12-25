@@ -175,6 +175,12 @@ export class WorkspaceClient {
     timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
   ): Promise<T> {
     const netT0 = Date.now();
+    // Stateless routes: attach the browser-vault worker context so the
+    // server can reach the user's Cloudflare Worker without any
+    // server-side deployment state (BYOK — no DATABASE_URL).
+    const { getVaultWorkerContext } = await import("./env-key");
+    const { useAuthStore } = await import("@/stores");
+    const worker = await getVaultWorkerContext(useAuthStore.getState().user?.id ?? undefined);
     const res = await fetch("/api/sandbox", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -183,6 +189,7 @@ export class WorkspaceClient {
         sandboxId: this._workspaceId,
         conversationId: this.conversationId,
         sandboxMode: this.mode,
+        ...(worker ? { worker } : {}),
         action,
         args,
       }),

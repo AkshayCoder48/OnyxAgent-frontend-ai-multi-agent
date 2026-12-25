@@ -1,4 +1,8 @@
-import { prisma } from "@/lib/prisma/client";
+import {
+  type CloudflareDeploymentRecord,
+  type PublicDeploymentView,
+  toPublicDeploymentView,
+} from "./deployment-record";
 
 export interface WorkerHealthResult {
   reachable: boolean;
@@ -73,24 +77,53 @@ export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealth
   }
 }
 
-export async function refreshDeploymentHealth(userId: string): Promise<WorkerHealthResult | null> {
-  const row = await prisma.cloudflareDeployment.findUnique({ where: { userId } });
-  if (!row || !row.workerUrl) return null;
-
-  const health = await checkWorkerHealth(row.workerUrl);
-  await prisma.cloudflareDeployment.update({
-    where: { userId },
-    data: {
-      healthStatus: health.status,
-      lastHealthCheckAt: new Date(),
-      deploymentStatus:
-        health.status === "healthy"
-          ? "CONNECTED"
-          : row.deploymentStatus === "DISCONNECTED"
-            ? "DISCONNECTED"
-            : "DEGRADED",
-      lastError: health.error ?? "",
-    },
-  });
+/**
+ * Health probe with warm-up retries. A freshly enabled workers.dev URL
+ * answers HTTP 404 for a few seconds after `Enable Worker URL` — a single
+ * probe right after deploy raced that window and failed provisioning with
+ * "Worker /health returned HTTP 404" even though the Worker was fine.
+ * Retry on a short ladder (~1.5s → 2.5s → 4s, capped 4s) for up to ~25s.
+ */
+export async function checkWorkerHealthWithRetry(
+  workerUrl: string,
+  maxAttempts = 8,
+): Promise<WorkerHealthResult> {
+  let health = await checkWorkerHealth(workerUrl);
+  for (let attempt = 1; !health.reachable && attempt < maxAttempts; attempt++) {
+    await new Promise((r) => setTimeout(r, Math.min(1500 + attempt * 1000, 4000)));
+    health = await checkWorkerHealth(workerUrl);
+  }
   return health;
+}
+
+/**
+ * Live health probe of the user's Worker. STATELESS: takes the vault record
+ * the client sent, returns the fresh health plus the record/view updates for
+ * the caller to persist browser-side — no server-side database involved.
+ */
+export async function refreshDeploymentHealth(
+  record: CloudflareDeploymentRecord | null,
+): Promise<{
+  health: WorkerHealthResult | null;
+  record: CloudflareDeploymentRecord | null;
+  deployment: PublicDeploymentView;
+}> {
+  if (!record || !record.workerUrl) {
+    return { health: null, record: null, deployment: toPublicDeploymentView(null) };
+  }
+
+  const health = await checkWorkerHealth(record.workerUrl);
+  const updated: CloudflareDeploymentRecord = {
+    ...record,
+    healthStatus: health.status,
+    lastHealthCheckAt: new Date().toISOString(),
+    deploymentStatus:
+      health.status === "healthy"
+        ? "CONNECTED"
+        : record.deploymentStatus === "DISCONNECTED"
+          ? "DISCONNECTED"
+          : "DEGRADED",
+    lastError: health.error ?? "",
+  };
+  return { health, record: updated, deployment: toPublicDeploymentView(updated) };
 }

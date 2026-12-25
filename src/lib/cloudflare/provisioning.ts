@@ -1,17 +1,17 @@
-import { prisma } from "@/lib/prisma/client";
-import { ensureCloudflareSchema } from "@/lib/prisma/ensure-cloudflare-schema";
 import { cleanupProvisionedResources, type ProvisionedResourceTracker } from "./cleanup-manager";
 import { CloudflareApiClient } from "./client";
 import {
-  generateResourceIds,
-  getDeploymentStatusPublic,
-  getDeploymentWithSecrets,
+  type CloudflareDeploymentRecord,
+  type ExistingResourceNames,
+  DISCONNECTED_DEPLOYMENT_VIEW,
+  toPublicDeploymentView,
   type PublicDeploymentView,
-} from "./deployment-manager";
-import { checkWorkerHealth } from "./health-monitor";
+} from "./deployment-record";
+import { generateResourceIds } from "./deployment-manager";
+import { checkWorkerHealthWithRetry } from "./health-monitor";
 import { ensureKvNamespace } from "./kv-manager";
 import { attachWorkerConsumerToQueue, ensureQueues } from "./queue-manager";
-import { encryptSecret, generateWorkerAuthSecret, redactSecrets } from "./secret-manager";
+import { generateWorkerAuthSecret, redactSecrets } from "./secret-manager";
 import { deployWorkerAndEnableUrl } from "./worker-deployer";
 
 export type ProvisionStageName =
@@ -33,6 +33,14 @@ export interface ProvisionProgressEvent {
   detail?: Record<string, unknown>;
 }
 
+/**
+ * Provision (or re-provision) the user's dedicated Cloudflare Worker, KV
+ * namespace and queues. STATELESS: the resulting deployment record is
+ * RETURNED to the caller (the client persists it in its encrypted browser
+ * vault) — the server keeps no copy, because BYOK deployments run without
+ * DATABASE_URL and a server-side Prisma write used to crash provisioning
+ * with "Environment variable not found: DATABASE_URL".
+ */
 export async function provisionCloudflareInfrastructure(opts: {
   userId: string;
   apiToken: string;
@@ -42,8 +50,16 @@ export async function provisionCloudflareInfrastructure(opts: {
   /** E2B API key injected as the Worker's E2B_API_KEY secret (follow-up
    *  PRD: background orchestration executes through E2B sandboxes). */
   e2bApiKey?: string;
+  /** Current vault record's resource names/secrets — re-provisioning
+   *  reuses them so resources are upgraded in place, not duplicated. */
+  existing?: ExistingResourceNames | null;
   onProgress?: (ev: ProvisionProgressEvent) => void;
-}): Promise<{ ok: boolean; deployment: PublicDeploymentView; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  record: CloudflareDeploymentRecord | null;
+  deployment: PublicDeploymentView;
+  error?: string;
+}> {
   const emit = opts.onProgress ?? (() => {});
   const cleanToken = opts.apiToken.trim();
   const cleanAccount = opts.accountId.trim().toLowerCase();
@@ -51,12 +67,6 @@ export async function provisionCloudflareInfrastructure(opts: {
   const tracker: ProvisionedResourceTracker = {};
 
   try {
-    // Self-heal the DB schema before anything touches it — instances whose
-    // DATABASE_URL predates the orchestration tables used to die with P2021
-    // "table CloudflareDeployment does not exist" mid-provision (see
-    // ensure-cloudflare-schema.ts).
-    await ensureCloudflareSchema();
-
     // Stage 1: Validate credentials & required Cloudflare permissions
     emit({ stage: "validate_credentials", message: "Validating Cloudflare API token and permissions", ok: true });
     const perms = await client.verifyPermissions();
@@ -72,18 +82,15 @@ export async function provisionCloudflareInfrastructure(opts: {
         .join(" — ");
       const msg = detail || "Cloudflare permission validation failed";
       emit({ stage: "failed", message: msg, ok: false });
-      return { ok: false, deployment: await getDeploymentStatusPublic(opts.userId), error: msg };
+      return { ok: false, record: null, deployment: { ...DISCONNECTED_DEPLOYMENT_VIEW }, error: msg };
     }
 
-    // Stage 2: Unique per-user identifiers. Emit BEFORE the DB read: a
-    // failure in findUnique used to land while stage 1 was still the
-    // active step, so the UI showed the red X on "Validating Credentials"
-    // even though the credentials had validated fine.
+    // Stage 2: Unique per-user identifiers (reuse the vault record's names
+    // when re-provisioning, so resources are upgraded in place).
     const ids = generateResourceIds(opts.userId);
-    const existing = await prisma.cloudflareDeployment.findUnique({ where: { userId: opts.userId } });
-    const workerName = existing?.workerName || ids.workerName;
-    const queueName = existing?.queueName || ids.queueName;
-    const dlqName = existing?.dlqName || ids.dlqName;
+    const workerName = opts.existing?.workerName || ids.workerName;
+    const queueName = opts.existing?.queueName || ids.queueName;
+    const dlqName = opts.existing?.dlqName || ids.dlqName;
     emit({
       stage: "generate_identifiers",
       message: "Prepared isolated Cloudflare resource identifiers",
@@ -102,20 +109,10 @@ export async function provisionCloudflareInfrastructure(opts: {
     if (queuesRes.createdMain) tracker.createdMainQueueId = queuesRes.mainQueue.queue_id;
     if (queuesRes.createdDlq) tracker.createdDlqId = queuesRes.dlq.queue_id;
 
-    // Preserve existing secrets if upgrading/repairing, else generate fresh
-    let workerAuthSecret = generateWorkerAuthSecret();
-    let effectiveHfToken = opts.hfToken?.trim() || "";
-    if (existing) {
-      try {
-        workerAuthSecret =
-          (await getDeploymentWithSecrets(opts.userId))?.workerAuthSecret || workerAuthSecret;
-        if (!effectiveHfToken && existing.encryptedHfToken) {
-          effectiveHfToken = (await getDeploymentWithSecrets(opts.userId))?.hfToken || "";
-        }
-      } catch {
-        // use new secret if decrypt fails
-      }
-    }
+    // Preserve the existing Worker signing secret when re-provisioning so
+    // pending signed requests keep working; generate fresh otherwise.
+    const workerAuthSecret = opts.existing?.workerAuthSecret || generateWorkerAuthSecret();
+    const effectiveHfToken = opts.hfToken?.trim() || opts.existing?.hfToken || "";
 
     // Stage 5-7: Build metadata, upload Worker bundle, enable workers.dev URL & queue consumer
     emit({ stage: "upload_worker", message: "Uploading compiled Cloudflare Worker bundle", ok: true });
@@ -144,68 +141,44 @@ export async function provisionCloudflareInfrastructure(opts: {
       detail: { workerUrl: deployed.workerUrl },
     });
 
-    // Stage 8: Verify real Worker /health endpoint
+    // Stage 8: Verify real Worker /health endpoint. workers.dev URLs answer
+    // 404 for a few seconds right after being enabled — retry through that
+    // warm-up window instead of failing the whole provisioning on a race.
     emit({ stage: "verify_infrastructure", message: "Running live health check against deployed Worker", ok: true });
-    let health = await checkWorkerHealth(deployed.workerUrl);
-    if (!health.reachable) {
-      await new Promise((r) => setTimeout(r, 1500));
-      health = await checkWorkerHealth(deployed.workerUrl);
-    }
+    const health = await checkWorkerHealthWithRetry(deployed.workerUrl);
 
     const status = health.status === "healthy" ? "CONNECTED" : "DEGRADED";
-    const now = new Date();
-    await prisma.cloudflareDeployment.upsert({
-      where: { userId: opts.userId },
-      create: {
-        userId: opts.userId,
-        accountId: cleanAccount,
-        encryptedApiToken: encryptSecret(cleanToken),
-        workerName,
-        workerUrl: deployed.workerUrl,
-        kvNamespaceId: kvRes.namespace.id,
-        queueName,
-        dlqName,
-        deploymentVersion: deployed.version,
-        buildId: deployed.buildId,
-        deploymentStatus: status,
-        healthStatus: health.status,
-        encryptedWorkerSecret: encryptSecret(workerAuthSecret),
-        encryptedHfToken: effectiveHfToken ? encryptSecret(effectiveHfToken) : "",
-        hfRepo: (opts.hfRepo ?? existing?.hfRepo ?? "").trim(),
-        lastError: health.error ?? "",
-        lastDeployedAt: now,
-        lastHealthCheckAt: now,
-      },
-      update: {
-        accountId: cleanAccount,
-        encryptedApiToken: encryptSecret(cleanToken),
-        workerName,
-        workerUrl: deployed.workerUrl,
-        kvNamespaceId: kvRes.namespace.id,
-        queueName,
-        dlqName,
-        deploymentVersion: deployed.version,
-        buildId: deployed.buildId,
-        deploymentStatus: status,
-        healthStatus: health.status,
-        encryptedWorkerSecret: encryptSecret(workerAuthSecret),
-        encryptedHfToken: effectiveHfToken ? encryptSecret(effectiveHfToken) : "",
-        hfRepo: (opts.hfRepo ?? existing?.hfRepo ?? "").trim(),
-        lastError: health.error ?? "",
-        lastDeployedAt: now,
-        lastHealthCheckAt: now,
-      },
-    });
+    const now = new Date().toISOString();
+    // The record the CLIENT persists in its encrypted browser vault.
+    const record: CloudflareDeploymentRecord = {
+      accountId: cleanAccount,
+      apiToken: cleanToken,
+      workerAuthSecret,
+      workerName,
+      workerUrl: deployed.workerUrl,
+      kvNamespaceId: kvRes.namespace.id,
+      queueName,
+      dlqName,
+      hfToken: effectiveHfToken,
+      hfRepo: (opts.hfRepo ?? opts.existing?.hfRepo ?? "").trim(),
+      deploymentVersion: deployed.version,
+      buildId: deployed.buildId,
+      deploymentStatus: status,
+      healthStatus: health.status,
+      lastError: health.error ?? "",
+      lastDeployedAt: now,
+      lastHealthCheckAt: now,
+      lastSuccessfulJobAt: opts.existing?.lastSuccessfulJobAt ?? null,
+    };
 
-    const view = await getDeploymentStatusPublic(opts.userId);
     if (status !== "CONNECTED") {
       const errMsg = health.error || "Worker deployed but health verification failed";
       emit({ stage: "failed", message: errMsg, ok: false });
-      return { ok: false, deployment: view, error: errMsg };
+      return { ok: false, record, deployment: toPublicDeploymentView(record), error: errMsg };
     }
 
     emit({ stage: "completed", message: "Cloudflare infrastructure connected and operational", ok: true });
-    return { ok: true, deployment: view };
+    return { ok: true, record, deployment: toPublicDeploymentView(record) };
   } catch (err) {
     const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), [
       cleanToken,
@@ -214,46 +187,19 @@ export async function provisionCloudflareInfrastructure(opts: {
     ]);
     await cleanupProvisionedResources(client, tracker).catch(() => {});
     emit({ stage: "failed", message: safeMsg, ok: false });
-    await prisma.cloudflareDeployment
-      .updateMany({
-        where: { userId: opts.userId },
-        data: { deploymentStatus: "ERROR", lastError: safeMsg },
-      })
-      .catch(() => {});
-    // The failure-path status read must never break the response stream —
-    // a P2021 here used to abort the NDJSON pipe ("failed to pipe response"),
-    // so the UI never received a result envelope after the failed event.
-    let failedView: PublicDeploymentView;
-    try {
-      failedView = await getDeploymentStatusPublic(opts.userId);
-    } catch {
-      failedView = {
-        connected: false,
-        id: null,
-        accountId: null,
-        workerName: null,
-        workerUrl: null,
-        kvNamespaceId: null,
-        queueName: null,
-        dlqName: null,
-        deploymentVersion: null,
-        buildId: null,
-        deploymentStatus: "ERROR",
-        healthStatus: "unknown",
-        hfConfigured: false,
-        hfRepo: null,
-        lastError: safeMsg,
-        lastDeployedAt: null,
-        lastHealthCheckAt: null,
-        lastSuccessfulJobAt: null,
-      };
-    }
-    return { ok: false, deployment: failedView, error: safeMsg };
+    return {
+      ok: false,
+      record: null,
+      deployment: { ...DISCONNECTED_DEPLOYMENT_VIEW, deploymentStatus: "ERROR", lastError: safeMsg },
+      error: safeMsg,
+    };
   }
 }
 
+/** Re-upload the Worker bundle for an already-provisioned deployment.
+ * STATELESS: takes the current vault record, returns the updated one. */
 export async function redeployUserWorker(opts: {
-  userId: string;
+  record: CloudflareDeploymentRecord;
   rotateWorkerSecret?: boolean;
   newApiToken?: string;
   newHfToken?: string | null;
@@ -262,113 +208,123 @@ export async function redeployUserWorker(opts: {
    *  E2B_API_KEY secret cannot be read back from Cloudflare, so every
    *  deploy-triggering action from the client carries it when configured). */
   newE2BApiKey?: string | null;
-}): Promise<{ ok: boolean; deployment: PublicDeploymentView; error?: string }> {
-  const ctx = await getDeploymentWithSecrets(opts.userId);
-  if (!ctx) {
-    return {
-      ok: false,
-      deployment: await getDeploymentStatusPublic(opts.userId),
-      error: "Cloudflare deployment is not configured for this user",
-    };
-  }
-
-  const effectiveApiToken = opts.newApiToken?.trim() || ctx.apiToken;
+}): Promise<{
+  ok: boolean;
+  record: CloudflareDeploymentRecord | null;
+  deployment: PublicDeploymentView;
+  error?: string;
+}> {
+  const base = opts.record;
+  const effectiveApiToken = opts.newApiToken?.trim() || base.apiToken;
   const effectiveWorkerSecret = opts.rotateWorkerSecret
     ? generateWorkerAuthSecret()
-    : ctx.workerAuthSecret;
+    : base.workerAuthSecret;
   const effectiveHfToken =
-    opts.newHfToken === null ? "" : opts.newHfToken !== undefined ? opts.newHfToken.trim() : ctx.hfToken;
+    opts.newHfToken === null ? "" : opts.newHfToken !== undefined ? opts.newHfToken.trim() : base.hfToken;
   const effectiveHfRepo =
-    opts.newHfRepo !== undefined ? (opts.newHfRepo ?? "").trim() : ctx.row.hfRepo;
+    opts.newHfRepo !== undefined ? (opts.newHfRepo ?? "").trim() : base.hfRepo;
 
-  const client = new CloudflareApiClient(effectiveApiToken, ctx.row.accountId);
+  const client = new CloudflareApiClient(effectiveApiToken, base.accountId);
   try {
     const deployed = await deployWorkerAndEnableUrl(client, {
-      workerName: ctx.row.workerName,
-      kvNamespaceId: ctx.row.kvNamespaceId,
-      queueName: ctx.row.queueName,
-      dlqName: ctx.row.dlqName || undefined,
+      workerName: base.workerName,
+      kvNamespaceId: base.kvNamespaceId,
+      queueName: base.queueName,
+      dlqName: base.dlqName || undefined,
       workerAuthSecret: effectiveWorkerSecret,
       hfToken: effectiveHfToken || undefined,
       e2bApiKey: opts.newE2BApiKey?.trim() || undefined,
     });
 
-    const health = await checkWorkerHealth(deployed.workerUrl);
-    const now = new Date();
-    await prisma.cloudflareDeployment.update({
-      where: { userId: opts.userId },
-      data: {
-        encryptedApiToken: encryptSecret(effectiveApiToken),
-        encryptedWorkerSecret: encryptSecret(effectiveWorkerSecret),
-        encryptedHfToken: effectiveHfToken ? encryptSecret(effectiveHfToken) : "",
-        hfRepo: effectiveHfRepo,
-        workerUrl: deployed.workerUrl,
-        deploymentVersion: deployed.version,
-        buildId: deployed.buildId,
-        healthStatus: health.status,
-        deploymentStatus: health.status === "healthy" ? "CONNECTED" : "DEGRADED",
-        lastError: health.error ?? "",
-        lastDeployedAt: now,
-        lastHealthCheckAt: now,
-      },
-    });
-    return { ok: health.status === "healthy", deployment: await getDeploymentStatusPublic(opts.userId), error: health.error };
+    const health = await checkWorkerHealthWithRetry(deployed.workerUrl);
+    const now = new Date().toISOString();
+    const updated: CloudflareDeploymentRecord = {
+      ...base,
+      apiToken: effectiveApiToken,
+      workerAuthSecret: effectiveWorkerSecret,
+      hfToken: effectiveHfToken,
+      hfRepo: effectiveHfRepo,
+      workerUrl: deployed.workerUrl,
+      deploymentVersion: deployed.version,
+      buildId: deployed.buildId,
+      healthStatus: health.status,
+      deploymentStatus: health.status === "healthy" ? "CONNECTED" : "DEGRADED",
+      lastError: health.error ?? "",
+      lastDeployedAt: now,
+      lastHealthCheckAt: now,
+    };
+    return {
+      ok: health.status === "healthy",
+      record: updated,
+      deployment: toPublicDeploymentView(updated),
+      error: health.error,
+    };
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), [
       effectiveApiToken,
       effectiveHfToken,
     ]);
-    await prisma.cloudflareDeployment.update({
-      where: { userId: opts.userId },
-      data: { lastError: msg, deploymentStatus: "ERROR" },
-    });
-    return { ok: false, deployment: await getDeploymentStatusPublic(opts.userId), error: msg };
+    return {
+      ok: false,
+      record: null,
+      deployment: { ...toPublicDeploymentView(base), deploymentStatus: "ERROR", lastError: msg },
+      error: msg,
+    };
   }
 }
 
+/** Re-run provisioning for an existing deployment (stateless — the current
+ *  vault record supplies the token, account and resource names; `userId`
+ *  derives the KV title, so it must be the same id the original provision
+ *  ran with). */
 export async function repairUserInfrastructure(
   userId: string,
-  opts?: { e2bApiKey?: string | null },
+  record: CloudflareDeploymentRecord,
+  opts?: { e2bApiKey?: string | null; hfRepo?: string | null },
 ) {
-  const ctx = await getDeploymentWithSecrets(userId);
-  if (!ctx) {
-    return {
-      ok: false,
-      deployment: await getDeploymentStatusPublic(userId),
-      error: "No saved Cloudflare deployment to repair",
-    };
-  }
   return provisionCloudflareInfrastructure({
     userId,
-    apiToken: ctx.apiToken,
-    accountId: ctx.row.accountId,
-    hfToken: ctx.hfToken || undefined,
-    hfRepo: ctx.row.hfRepo || undefined,
+    apiToken: record.apiToken,
+    accountId: record.accountId,
+    hfToken: record.hfToken || undefined,
+    hfRepo: opts?.hfRepo ?? (record.hfRepo || undefined),
     e2bApiKey: opts?.e2bApiKey?.trim() || undefined,
+    existing: {
+      workerName: record.workerName,
+      queueName: record.queueName,
+      dlqName: record.dlqName,
+      hfRepo: record.hfRepo,
+      hfToken: record.hfToken,
+      workerAuthSecret: record.workerAuthSecret,
+      lastSuccessfulJobAt: record.lastSuccessfulJobAt,
+    },
   });
 }
 
+/** Delete the remote Cloudflare resources of a deployment and tell the
+ * caller it's safe to clear the vault record (the client clears it —
+ * there is no server-side row to delete anymore). */
 export async function disconnectCloudflareDeployment(opts: {
-  userId: string;
+  record: CloudflareDeploymentRecord | null;
   deleteRemote?: boolean;
 }): Promise<{ ok: boolean; cleaned: string[]; errors: string[] }> {
-  const ctx = await getDeploymentWithSecrets(opts.userId);
-  if (!ctx) return { ok: true, cleaned: [], errors: [] };
+  const record = opts.record;
+  if (!record) return { ok: true, cleaned: [], errors: [] };
 
   let cleaned: string[] = [];
   let errors: string[] = [];
 
-  if (opts.deleteRemote && ctx.apiToken) {
+  if (opts.deleteRemote && record.apiToken) {
     try {
-      const client = new CloudflareApiClient(ctx.apiToken, ctx.row.accountId);
+      const client = new CloudflareApiClient(record.apiToken, record.accountId);
       const queues = await client.listQueues().catch(() => []);
-      const mainQ = queues.find((q) => q.queue_name === ctx.row.queueName);
-      const dlqQ = ctx.row.dlqName ? queues.find((q) => q.queue_name === ctx.row.dlqName) : undefined;
+      const mainQ = queues.find((q) => q.queue_name === record.queueName);
+      const dlqQ = record.dlqName ? queues.find((q) => q.queue_name === record.dlqName) : undefined;
       const res = await cleanupProvisionedResources(client, {
-        createdWorkerName: ctx.row.workerName,
+        createdWorkerName: record.workerName,
         createdMainQueueId: mainQ?.queue_id,
         createdDlqId: dlqQ?.queue_id,
-        createdKvNamespaceId: ctx.row.kvNamespaceId,
+        createdKvNamespaceId: record.kvNamespaceId,
       });
       cleaned = res.cleaned;
       errors = res.errors;
@@ -377,6 +333,5 @@ export async function disconnectCloudflareDeployment(opts: {
     }
   }
 
-  await prisma.cloudflareDeployment.delete({ where: { userId: opts.userId } });
   return { ok: errors.length === 0, cleaned, errors };
 }

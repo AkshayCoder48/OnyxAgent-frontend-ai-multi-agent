@@ -19,6 +19,12 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
+    if (!body.worker?.workerUrl || !body.worker?.workerAuthSecret) {
+      return NextResponse.json(
+        { error: "Cloudflare Worker infrastructure is not connected. Connect Cloudflare in Settings → API Keys first." },
+        { status: 400 },
+      );
+    }
 
     const result = await executionManager.submitJob({
       ...body,

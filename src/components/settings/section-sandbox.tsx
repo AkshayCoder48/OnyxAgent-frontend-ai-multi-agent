@@ -16,6 +16,10 @@ import { Badge, Button } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
 import { E2BSandboxPanel } from "@/components/settings/e2b-sandbox-panel";
 import { useAuth } from "@/hooks";
+import {
+  type CloudflareDeploymentRecord,
+  toPublicDeploymentView,
+} from "@/lib/cloudflare/deployment-record";
 
 interface DeploymentStatusView {
   connected: boolean;
@@ -48,19 +52,29 @@ function CloudflareInfrastructurePanel() {
   const [repairing, setRepairing] = React.useState(false);
   const [deployment, setDeployment] = React.useState<DeploymentStatusView | null>(null);
   const [jobs, setJobs] = React.useState<BackgroundJobSummary[]>([]);
+  // Vault record (source of truth — the server keeps no deployment state).
+  const recordRef = React.useRef<CloudflareDeploymentRecord | null>(null);
 
   const refresh = React.useCallback(async () => {
     setLoading(true);
     try {
-      const q = userId ? `?userId=${encodeURIComponent(userId)}` : "";
-      const [depRes, jobsRes] = await Promise.all([
-        fetch(`/api/cloudflare/deployment${q}`, { cache: "no-store" }),
-        fetch(`/api/cloudflare/jobs/status${q}`, { cache: "no-store" }),
-      ]);
-      if (depRes.ok) {
-        const d = (await depRes.json()) as { deployment?: DeploymentStatusView };
-        if (d.deployment) setDeployment(d.deployment);
+      let rec: CloudflareDeploymentRecord | null = null;
+      if (userId) {
+        const { settingsService } = await import("@/lib/services");
+        rec = await settingsService.getCloudflareDeployment(userId).catch(() => null);
       }
+      recordRef.current = rec;
+      setDeployment(rec ? (toPublicDeploymentView(rec) as DeploymentStatusView) : null);
+
+      // Job history: stateless POST carrying the worker context.
+      const jobsRes = await fetch("/api/cloudflare/jobs/status", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          userId: userId || undefined,
+          worker: rec ? { workerUrl: rec.workerUrl, workerAuthSecret: rec.workerAuthSecret } : undefined,
+        }),
+      });
       if (jobsRes.ok) {
         const j = (await jobsRes.json()) as { jobs?: BackgroundJobSummary[] };
         if (Array.isArray(j.jobs)) setJobs(j.jobs);
@@ -74,18 +88,17 @@ function CloudflareInfrastructurePanel() {
     void refresh();
   }, [refresh]);
 
-  async function runAction(path: string, setBusy: (v: boolean) => void, okMsg: string, method = "POST") {
+  async function runAction(path: string, setBusy: (v: boolean) => void, okMsg: string) {
     setBusy(true);
     try {
-      const q = userId ? `?userId=${encodeURIComponent(userId)}` : "";
-      const res = await fetch(method === "GET" ? `${path}${q}` : path, {
-        method,
-        ...(method !== "GET"
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ userId: userId || undefined }),
-            }
-          : {}),
+      const rec = recordRef.current;
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          userId: userId || undefined,
+          deployment: rec,
+        }),
       });
       const data = (await res.json()) as { ok?: boolean; error?: string; health?: { status?: string } };
       if (!res.ok || data.ok === false) {
@@ -115,7 +128,7 @@ function CloudflareInfrastructurePanel() {
             <Button
               size="sm"
               variant="outline"
-              onClick={() => void runAction("/api/cloudflare/health", setTesting, "Health check complete", "GET")}
+              onClick={() => void runAction("/api/cloudflare/health", setTesting, "Health check complete")}
               disabled={testing || !deployment?.workerUrl}
             >
               {testing ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <CheckCircle2 className="mr-1 size-3.5" />}

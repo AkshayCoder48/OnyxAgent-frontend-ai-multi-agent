@@ -1017,7 +1017,10 @@ export function openAgentEventStream(
       // of the whole run. Clean network drops rely on the browser's native
       // EventSource reconnect, which sends Last-Event-ID automatically.
       if (lastId >= 0) params.set("after", String(lastId));
-      es = new EventSource(`/api/cloudflare/jobs/events?${params.toString()}`);
+      // The sandbox bridge (NOT /api/cloudflare/jobs/events — that route is
+      // the Cloudflare background-jobs lane and requires jobId; both E2B
+      // adoption lanes were mis-wired to it in d854afe and always 400'd).
+      es = new EventSource(`/api/sandbox?${params.toString()}`);
       es.addEventListener("agent", (e) => {
         retryDelayMs = 1500; // events are flowing — reset the backoff floor
         try {
@@ -1294,7 +1297,8 @@ export function openExecEventStream(
       if (lastId >= 0) params.set("after", String(lastId));
       const headers: Record<string, string> = { "x-onyx-user-id": input.userId };
       if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
-      const resp = await fetch(`/api/cloudflare/jobs/events?${params.toString()}`, {
+      // Sandbox bridge — see the EventSource lane note above.
+      const resp = await fetch(`/api/sandbox?${params.toString()}`, {
         headers,
         signal: undefined,
       });

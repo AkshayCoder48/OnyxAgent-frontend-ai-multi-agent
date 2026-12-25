@@ -1,3 +1,5 @@
+import type { WorkerDeploymentContext } from "../cloudflare/deployment-record";
+
 export type BackgroundJobStatus =
   | "CREATED"
   | "QUEUED"
@@ -46,6 +48,10 @@ export interface ExecutionJobInput {
    *  fallback when its E2B_API_KEY secret is missing (follow-up PRD: E2B
    *  execution must survive Worker secret loss). */
   e2bApiKey?: string;
+  /** Deployment context from the caller's browser vault (workerUrl +
+   *  workerAuthSecret). The server keeps no deployment state — OnyxAgent
+   *  is BYOK-first and runs without DATABASE_URL on the reference deploy. */
+  worker?: WorkerDeploymentContext;
 }
 
 export interface ExecutionJobEvent {
@@ -99,8 +105,25 @@ export interface ExecutionSubmitResult {
 
 export interface ExecutionAdapter {
   submitJob(input: ExecutionJobInput): Promise<ExecutionSubmitResult>;
-  getJobStatus(userId: string, jobId: string): Promise<ExecutionJobRecord | null>;
-  getJobEvents(userId: string, jobId: string, afterSeq?: number): Promise<ExecutionJobEvent[]>;
-  cancelJob(userId: string, jobId: string): Promise<{ ok: boolean; status: string }>;
-  resumeJob(userId: string, jobId: string): Promise<{ accepted: boolean; status: string }>;
+  getJobStatus(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<ExecutionJobRecord | null>;
+  getJobEvents(
+    userId: string,
+    jobId: string,
+    afterSeq?: number,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<ExecutionJobEvent[]>;
+  cancelJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<{ ok: boolean; status: string }>;
+  resumeJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<{ accepted: boolean; status: string }>;
 }

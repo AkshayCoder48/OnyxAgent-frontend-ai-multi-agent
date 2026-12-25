@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { callWorkerSigned, getDeploymentWithSecrets } from "@/lib/cloudflare";
-import { prisma } from "@/lib/prisma/client";
+import { callWorkerSigned } from "@/lib/cloudflare";
+import type { WorkerDeploymentContext } from "@/lib/cloudflare/deployment-record";
 import type { WorkerJobEvent, WorkerJobRecord } from "../../../cloudflare/types";
 import { syncWorkerJobStateToDb } from "./checkpoint-manager";
 import {
@@ -15,36 +15,47 @@ import {
   createBackgroundJob,
   getBackgroundJobForUser,
   mapDbJobToRecord,
+  mapWorkerJobToRecord,
   persistWorkerEventsToDb,
   readDurableJobEvents,
 } from "./job-manager";
 
+/**
+ * Cloudflare background execution — the user's dedicated Worker (with its
+ * KV namespace) is the ORCHESTRATOR and the durable source of truth. The
+ * workerUrl + signing secret arrive with each request from the caller's
+ * browser vault (BYOK: the app server keeps no deployment state, and the
+ * reference Vercel deployment runs without DATABASE_URL). The Prisma
+ * BackgroundJob/JobEvent tables are an OPTIONAL best-effort mirror — every
+ * mirror call no-ops when no database is configured.
+ */
 export class CloudflareExecutionAdapter implements ExecutionAdapter {
   async submitJob(input: ExecutionJobInput): Promise<ExecutionSubmitResult> {
-    const ctx = await getDeploymentWithSecrets(input.userId);
-    if (!ctx || !ctx.row.workerUrl || ctx.row.deploymentStatus === "DISCONNECTED") {
+    const worker = input.worker;
+    if (!worker?.workerUrl || !worker.workerAuthSecret) {
       throw new Error(
         "Cloudflare Worker infrastructure is not connected. Connect Cloudflare in Settings -> API Keys first.",
       );
     }
 
     const jobId = input.jobId || `job_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    // Best-effort app-side mirror; null when no database is configured.
     const dbRow = await createBackgroundJob({
       id: jobId,
       userId: input.userId,
-      deploymentId: ctx.row.id,
+      deploymentId: "browser-vault",
       conversationId: input.conversationId,
       workspaceId: input.workspaceId,
       executionMode: input.executionMode || "background",
       objective: input.userMessage,
     });
 
-    const workerRes = await callWorkerSigned(ctx.row.workerUrl, ctx.workerAuthSecret, "/jobs/submit", {
+    const workerRes = await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/jobs/submit", {
       method: "POST",
       body: JSON.stringify({
         jobId,
         userId: input.userId,
-        deploymentId: ctx.row.id,
+        deploymentId: "browser-vault",
         conversationId: input.conversationId,
         workspaceId: input.workspaceId,
         executionMode: input.executionMode || "background",
@@ -54,7 +65,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
         provider: input.provider,
         toolsEnabled: input.toolsEnabled ?? true,
         maxRounds: input.maxRounds ?? 24,
-        hfRepo: input.hfRepo ?? (ctx.row.hfRepo || null),
+        hfRepo: input.hfRepo ?? null,
         e2bApiKey: input.e2bApiKey || undefined,
       }),
     });
@@ -62,10 +73,11 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
     if (!workerRes.ok) {
       const errText = await workerRes.text().catch(() => "");
       const msg = `Cloudflare Worker rejected job submission (${workerRes.status}): ${errText.slice(0, 200)}`;
-      await prisma.backgroundJob.updateMany({
-        where: { id: jobId, userId: input.userId },
-        data: { status: "FAILED", error: msg, completedAt: new Date() },
-      });
+      await syncWorkerJobStateToDb(input.userId, {
+        jobId,
+        status: "FAILED",
+        error: msg,
+      } as WorkerJobRecord).catch(() => {});
       throw new Error(msg);
     }
 
@@ -77,107 +89,136 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
     };
 
     if (body.job) {
-      await syncWorkerJobStateToDb(input.userId, body.job);
-    } else {
-      await prisma.backgroundJob.updateMany({
-        where: { id: jobId, userId: input.userId },
-        data: { status: "QUEUED" },
-      });
+      await syncWorkerJobStateToDb(input.userId, body.job).catch(() => {});
     }
 
     const updated = (await getBackgroundJobForUser(input.userId, jobId)) ?? dbRow;
+    const status = updated?.status ?? body.status ?? "QUEUED";
+    // When no database mirror exists (BYOK reference deployment), build the
+    // record directly from the Worker's own response.
+    const fallbackWorkerJob: WorkerJobRecord =
+      body.job ?? {
+        jobId,
+        userId: input.userId,
+        deploymentId: "browser-vault",
+        conversationId: input.conversationId,
+        workspaceId: input.workspaceId,
+        objective: input.userMessage,
+        status: (body.status ?? "QUEUED") as WorkerJobRecord["status"],
+        attempt: 1,
+        maxRounds: input.maxRounds ?? 24,
+        currentRound: 0,
+        checkpointId: "",
+        checkpointSeq: 0,
+        lastEventSeq: 0,
+        hfSnapshotBefore: null,
+        hfSnapshotAfter: null,
+        error: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        startedAt: null,
+        completedAt: null,
+        lastProgressAt: Date.now(),
+      };
     return {
       accepted: Boolean(body.accepted),
       jobId,
-      status: updated.status,
-      job: mapDbJobToRecord(updated, body.job?.currentRound ?? 0),
+      status,
+      job: updated
+        ? mapDbJobToRecord(updated, body.job?.currentRound ?? 0)
+        : mapWorkerJobToRecord(fallbackWorkerJob),
     };
   }
 
-  async getJobStatus(userId: string, jobId: string): Promise<ExecutionJobRecord | null> {
+  async getJobStatus(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext,
+  ): Promise<ExecutionJobRecord | null> {
     const dbRow = await getBackgroundJobForUser(userId, jobId);
-    if (!dbRow) return null;
-
-    if (isTerminalJobStatus(dbRow.status)) {
+    if (dbRow && isTerminalJobStatus(dbRow.status)) {
       return mapDbJobToRecord(dbRow);
     }
 
-    const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-    if (!ctx?.row.workerUrl || ctx.row.deploymentStatus === "DISCONNECTED") {
-      return mapDbJobToRecord(dbRow);
-    }
-
-    try {
-      const res = await callWorkerSigned(
-        ctx.row.workerUrl,
-        ctx.workerAuthSecret,
-        `/jobs/status?jobId=${encodeURIComponent(jobId)}`,
-        { method: "GET" },
-      );
-      if (res.ok) {
-        const data = (await res.json()) as { job?: WorkerJobRecord };
-        if (data.job) {
-          await syncWorkerJobStateToDb(userId, data.job);
-          const fresh = (await getBackgroundJobForUser(userId, jobId)) ?? dbRow;
-          return mapDbJobToRecord(fresh, data.job.currentRound);
+    if (worker?.workerUrl && worker.workerAuthSecret) {
+      try {
+        const res = await callWorkerSigned(
+          worker.workerUrl,
+          worker.workerAuthSecret,
+          `/jobs/status?jobId=${encodeURIComponent(jobId)}`,
+          { method: "GET" },
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { job?: WorkerJobRecord };
+          if (data.job) {
+            await syncWorkerJobStateToDb(userId, data.job).catch(() => {});
+            const fresh = await getBackgroundJobForUser(userId, jobId);
+            if (fresh) return mapDbJobToRecord(fresh, data.job.currentRound);
+            return mapWorkerJobToRecord(data.job);
+          }
         }
+      } catch {
+        // fall back to the persisted mirror (may be null without a DB)
       }
-    } catch {
-      // fall back cleanly to persisted Prisma record
     }
 
-    return mapDbJobToRecord(dbRow);
+    return dbRow ? mapDbJobToRecord(dbRow) : null;
   }
 
   async getJobEvents(
     userId: string,
     jobId: string,
     afterSeq = 0,
+    worker?: WorkerDeploymentContext,
   ): Promise<ExecutionJobEvent[]> {
-    const dbRow = await getBackgroundJobForUser(userId, jobId);
-    if (!dbRow) return [];
-
-    if (!isTerminalJobStatus(dbRow.status)) {
-      const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-      if (ctx?.row.workerUrl && ctx.row.deploymentStatus !== "DISCONNECTED") {
-        try {
-          const res = await callWorkerSigned(
-            ctx.row.workerUrl,
-            ctx.workerAuthSecret,
-            `/jobs/events?jobId=${encodeURIComponent(jobId)}&after=${afterSeq}`,
-            { method: "GET" },
-          );
-          if (res.ok) {
-            const payload = (await res.json()) as {
-              job?: WorkerJobRecord;
-              events?: WorkerJobEvent[];
-            };
-            if (payload.events?.length) {
-              await persistWorkerEventsToDb(jobId, payload.events);
-            }
-            if (payload.job) {
-              await syncWorkerJobStateToDb(userId, payload.job);
-            }
+    if (worker?.workerUrl && worker.workerAuthSecret) {
+      try {
+        const res = await callWorkerSigned(
+          worker.workerUrl,
+          worker.workerAuthSecret,
+          `/jobs/events?jobId=${encodeURIComponent(jobId)}&after=${afterSeq}`,
+          { method: "GET" },
+        );
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            job?: WorkerJobRecord;
+            events?: WorkerJobEvent[];
+          };
+          if (payload.events?.length) {
+            await persistWorkerEventsToDb(jobId, payload.events);
           }
-        } catch {
-          // return durable events already synced
+          if (payload.job) {
+            await syncWorkerJobStateToDb(userId, payload.job).catch(() => {});
+          }
+          if (payload.events?.length) {
+            return payload.events.map((ev) => ({
+              seq: ev.seq,
+              type: ev.type,
+              timestamp: ev.timestamp,
+              data: (ev.data ?? {}) as Record<string, unknown>,
+            }));
+          }
         }
+      } catch {
+        // fall back to durable mirror events below
       }
     }
 
     return readDurableJobEvents(jobId, afterSeq);
   }
 
-  async cancelJob(userId: string, jobId: string): Promise<{ ok: boolean; status: string }> {
+  async cancelJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext,
+  ): Promise<{ ok: boolean; status: string }> {
     const dbRow = await getBackgroundJobForUser(userId, jobId);
-    if (!dbRow) return { ok: false, status: "not_found" };
 
-    const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-    if (ctx?.row.workerUrl && ctx.row.deploymentStatus !== "DISCONNECTED") {
+    if (worker?.workerUrl && worker.workerAuthSecret) {
       try {
         const res = await callWorkerSigned(
-          ctx.row.workerUrl,
-          ctx.workerAuthSecret,
+          worker.workerUrl,
+          worker.workerAuthSecret,
           "/jobs/cancel",
           {
             method: "POST",
@@ -187,7 +228,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
         if (res.ok) {
           const data = (await res.json()) as { job?: WorkerJobRecord };
           if (data.job) {
-            await syncWorkerJobStateToDb(userId, data.job);
+            await syncWorkerJobStateToDb(userId, data.job).catch(() => {});
             return { ok: true, status: data.job.status };
           }
         }
@@ -196,25 +237,27 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
       }
     }
 
-    await prisma.backgroundJob.updateMany({
-      where: { id: jobId, userId },
-      data: { status: "CANCELLED", completedAt: new Date() },
-    });
+    if (!dbRow && !worker?.workerUrl) return { ok: false, status: "not_found" };
+    await syncWorkerJobStateToDb(userId, {
+      jobId,
+      status: "CANCELLED",
+      completedAt: Date.now(),
+    } as WorkerJobRecord).catch(() => {});
     return { ok: true, status: "CANCELLED" };
   }
 
-  async resumeJob(userId: string, jobId: string): Promise<{ accepted: boolean; status: string }> {
-    const dbRow = await getBackgroundJobForUser(userId, jobId);
-    if (!dbRow) throw new Error("Job not found");
-
-    const ctx = await getDeploymentWithSecrets(userId);
-    if (!ctx?.row.workerUrl || ctx.row.deploymentStatus === "DISCONNECTED") {
+  async resumeJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext,
+  ): Promise<{ accepted: boolean; status: string }> {
+    if (!worker?.workerUrl || !worker.workerAuthSecret) {
       throw new Error("Cloudflare infrastructure unavailable");
     }
 
     const res = await callWorkerSigned(
-      ctx.row.workerUrl,
-      ctx.workerAuthSecret,
+      worker.workerUrl,
+      worker.workerAuthSecret,
       "/jobs/resume",
       {
         method: "POST",
@@ -228,12 +271,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
 
     const payload = (await res.json()) as { accepted: boolean; status: string; job?: WorkerJobRecord };
     if (payload.job) {
-      await syncWorkerJobStateToDb(userId, payload.job);
-    } else {
-      await prisma.backgroundJob.updateMany({
-        where: { id: jobId, userId },
-        data: { status: "QUEUED", attempts: dbRow.attempts + 1 },
-      });
+      await syncWorkerJobStateToDb(userId, payload.job).catch(() => {});
     }
     return { accepted: Boolean(payload.accepted), status: payload.job?.status || "QUEUED" };
   }

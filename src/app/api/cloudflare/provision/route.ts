@@ -18,6 +18,9 @@ export async function POST(req: NextRequest) {
       hfRepo?: string;
       e2bApiKey?: string;
       stream?: boolean;
+      /** Current vault record's names/secrets so re-provisioning upgrades
+       *  resources in place instead of duplicating them. */
+      existing?: Record<string, string | null | undefined>;
     };
     const auth = authorizeCloudflareRequest(req, body.userId);
     if (!auth.ok) return auth.response;
@@ -26,6 +29,18 @@ export async function POST(req: NextRequest) {
     hfToken = (body.hfToken ?? "").trim();
     e2bApiKey = (body.e2bApiKey ?? "").trim();
     const accountId = (body.accountId ?? "").trim();
+    const existing =
+      body.existing && typeof body.existing === "object" && (body.existing.workerName || body.existing.queueName)
+        ? (body.existing as {
+            workerName?: string;
+            queueName?: string;
+            dlqName?: string;
+            hfRepo?: string;
+            hfToken?: string;
+            workerAuthSecret?: string;
+            lastSuccessfulJobAt?: string | null;
+          })
+        : null;
 
     if (body.stream) {
       const encoder = new TextEncoder();
@@ -41,6 +56,7 @@ export async function POST(req: NextRequest) {
             hfToken: hfToken || undefined,
             hfRepo: body.hfRepo,
             e2bApiKey: e2bApiKey || undefined,
+            existing,
             onProgress: (ev) => send({ type: "progress", ...ev }),
           });
           send({ type: "result", ...result });
@@ -61,6 +77,7 @@ export async function POST(req: NextRequest) {
       hfToken: hfToken || undefined,
       hfRepo: body.hfRepo,
       e2bApiKey: e2bApiKey || undefined,
+      existing,
     });
     const res = NextResponse.json(result, { status: result.ok ? 200 : 400 });
     return auth.attachCookie(res);

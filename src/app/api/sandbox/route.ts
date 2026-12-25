@@ -16,8 +16,9 @@ import { NextResponse, type NextRequest } from "next/server";
 import { zipSync } from "fflate";
 import {
   callWorkerSigned,
-  getDeploymentStatusPublic,
-  getDeploymentWithSecrets,
+  DISCONNECTED_DEPLOYMENT_VIEW,
+  parseWorkerContext,
+  type WorkerDeploymentContext,
 } from "@/lib/cloudflare";
 import { executionManager, isTerminalJobStatus, recoverJobIfStalled } from "@/lib/execution";
 import { authorizeCloudflareRequest } from "../cloudflare/_shared";
@@ -97,27 +98,25 @@ function walkLocalEntries(
 }
 
 async function syncWriteToCloudflare(
-  userId: string,
+  worker: WorkerDeploymentContext | null,
   workspaceId: string,
   relPath: string,
   content: string,
 ): Promise<void> {
-  const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-  if (!ctx?.row.workerUrl || ctx.row.deploymentStatus !== "CONNECTED") return;
-  await callWorkerSigned(ctx.row.workerUrl, ctx.workerAuthSecret, "/workspace/files", {
+  if (!worker) return;
+  await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/workspace/files", {
     method: "POST",
     body: JSON.stringify({ workspaceId, path: relPath, content }),
   }).catch(() => {});
 }
 
 async function syncDeleteToCloudflare(
-  userId: string,
+  worker: WorkerDeploymentContext | null,
   workspaceId: string,
   relPath: string,
 ): Promise<void> {
-  const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-  if (!ctx?.row.workerUrl || ctx.row.deploymentStatus !== "CONNECTED") return;
-  await callWorkerSigned(ctx.row.workerUrl, ctx.workerAuthSecret, "/workspace/files", {
+  if (!worker) return;
+  await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/workspace/files", {
     method: "DELETE",
     body: JSON.stringify({ workspaceId, path: relPath }),
   }).catch(() => {});
@@ -209,13 +208,14 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const deployment = await getDeploymentStatusPublic(auth.userId);
+  // No server-side deployment state anymore (BYOK — the record lives in
+  // the browser vault). This status endpoint can only report the shape;
+  // connected clients read their vault via the Settings UI.
   return auth.attachCookie(
     NextResponse.json({
-      ok: deployment.connected,
+      ok: false,
       provider: "cloudflare",
-      deployment,
-      hasEnvKey: deployment.connected,
+      deployment: DISCONNECTED_DEPLOYMENT_VIEW,
     }),
   );
 }
@@ -240,6 +240,11 @@ export async function POST(req: NextRequest) {
   if (!auth.ok) return auth.response;
 
   const userId = auth.userId;
+  // Stateless: the browser-vault worker context rides along with the
+  // action so serverless functions can reach the user's Worker.
+  const worker = parseWorkerContext(
+    typeof body.worker === "object" && body.worker !== null ? (body.worker as Record<string, unknown>) : null,
+  );
   const workspaceId =
     (typeof body.sandboxId === "string" && body.sandboxId.trim()) ||
     safeWorkspaceId(userId, conversationId, mode);
@@ -298,11 +303,10 @@ export async function POST(req: NextRequest) {
             NextResponse.json({ sandboxId: workspaceId, content: readFileSync(target, "utf8") }),
           );
         }
-        const ctx = await getDeploymentWithSecrets(userId).catch(() => null);
-        if (ctx?.row.workerUrl && ctx.row.deploymentStatus === "CONNECTED") {
+        if (worker) {
           const cfRes = await callWorkerSigned(
-            ctx.row.workerUrl,
-            ctx.workerAuthSecret,
+            worker.workerUrl,
+            worker.workerAuthSecret,
             `/workspace/files?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(rel)}`,
           ).catch(() => null);
           if (cfRes?.ok) {
@@ -344,7 +348,7 @@ export async function POST(req: NextRequest) {
         const target = resolveConfinedPath(wsRoot, rel);
         mkdirSync(path.dirname(target), { recursive: true });
         writeFileSync(target, content, "utf8");
-        void syncWriteToCloudflare(userId, workspaceId, rel, content);
+        void syncWriteToCloudflare(worker, workspaceId, rel, content);
         return auth.attachCookie(NextResponse.json({ ok: true, sandboxId: workspaceId }));
       }
       case "batch_write": {
@@ -356,7 +360,7 @@ export async function POST(req: NextRequest) {
           const target = resolveConfinedPath(wsRoot, rel);
           mkdirSync(path.dirname(target), { recursive: true });
           writeFileSync(target, f.content ?? "", "utf8");
-          void syncWriteToCloudflare(userId, workspaceId, rel, f.content ?? "");
+          void syncWriteToCloudflare(worker, workspaceId, rel, f.content ?? "");
         }
         return auth.attachCookie(NextResponse.json({ ok: true, sandboxId: workspaceId, count: files.length }));
       }
@@ -376,7 +380,7 @@ export async function POST(req: NextRequest) {
         const rel = normalizeRelPath(args.path ?? "");
         const target = resolveConfinedPath(wsRoot, rel);
         if (existsSync(target)) rmSync(target, { recursive: true, force: true });
-        void syncDeleteToCloudflare(userId, workspaceId, rel);
+        void syncDeleteToCloudflare(worker, workspaceId, rel);
         return auth.attachCookie(NextResponse.json({ ok: true, sandboxId: workspaceId }));
       }
       case "mkdir": {
@@ -421,7 +425,7 @@ export async function POST(req: NextRequest) {
           const target = resolveConfinedPath(wsRoot, rel);
           mkdirSync(path.dirname(target), { recursive: true });
           writeFileSync(target, f.content ?? "", "utf8");
-          void syncWriteToCloudflare(userId, workspaceId, rel, f.content ?? "");
+          void syncWriteToCloudflare(worker, workspaceId, rel, f.content ?? "");
         }
         return auth.attachCookie(NextResponse.json({ ok: true, sandboxId: workspaceId, restored: files.length }));
       }
@@ -494,6 +498,7 @@ export async function POST(req: NextRequest) {
           // the Worker can drive the E2B sandbox even without its
           // E2B_API_KEY secret (independent recovery paths).
           e2bApiKey: typeof cfg.e2b_api_key === "string" ? cfg.e2b_api_key : undefined,
+          worker: worker ?? undefined,
         });
         return auth.attachCookie(
           NextResponse.json({
@@ -507,7 +512,7 @@ export async function POST(req: NextRequest) {
       }
       case "exec_get": {
         const executionId = String(args.executionId ?? "");
-        const job = await executionManager.getJobStatus(userId, executionId);
+        const job = await executionManager.getJobStatus(userId, executionId, worker);
         if (!job) {
           return auth.attachCookie(
             NextResponse.json({
@@ -567,18 +572,18 @@ export async function POST(req: NextRequest) {
       case "exec_events": {
         const executionId = String(args.executionId ?? "");
         const after = Number(args.after ?? 0) || 0;
-        const events = await executionManager.getJobEvents(userId, executionId, after);
+        const events = await executionManager.getJobEvents(userId, executionId, after, worker);
         const maxSeq = events.length ? events[events.length - 1]!.seq : after;
         return auth.attachCookie(NextResponse.json({ events, seq: maxSeq, next_seq: maxSeq }));
       }
       case "exec_cancel": {
         const executionId = String(args.executionId ?? "");
-        const cancelled = await executionManager.cancelJob(userId, executionId);
+        const cancelled = await executionManager.cancelJob(userId, executionId, worker);
         return auth.attachCookie(NextResponse.json(cancelled));
       }
       case "exec_recover": {
         const executionId = String(args.executionId ?? "");
-        const res = await recoverJobIfStalled(userId, executionId);
+        const res = await recoverJobIfStalled(userId, executionId, worker);
         return auth.attachCookie(NextResponse.json(res));
       }
       case "exec_list": {
@@ -589,7 +594,7 @@ export async function POST(req: NextRequest) {
       case "exec_operations":
       case "exec_diagnostics": {
         const executionId = String(args.executionId ?? "");
-        const events = await executionManager.getJobEvents(userId, executionId, 0);
+        const events = await executionManager.getJobEvents(userId, executionId, 0, worker);
         return auth.attachCookie(NextResponse.json({ operations: events, sandboxId: workspaceId }));
       }
       case "agent_deploy":

@@ -23,6 +23,10 @@ import {
 } from "lucide-react";
 import { Badge, Button, Input } from "@/components/ui";
 import { cn } from "@/lib/utils";
+import {
+  type CloudflareDeploymentRecord,
+  toPublicDeploymentView,
+} from "@/lib/cloudflare/deployment-record";
 import { bustWorkspaceConnectionCache } from "@/lib/workspace/env-key";
 import { PlatformLogo } from "./platform-logos";
 
@@ -88,6 +92,24 @@ export function CloudflareKeySection({
   const [disconnecting, setDisconnecting] = React.useState(false);
   const [deployment, setDeployment] = React.useState<DeploymentStatusView | null>(null);
   const [stages, setStages] = React.useState<ProvisionStageItem[]>([]);
+  // The deployment record (with signing secrets) lives in the BROWSER VAULT
+  // — the app server is stateless for Cloudflare (BYOK deployments run
+  // without DATABASE_URL), so every action re-sends this record.
+  const recordRef = React.useRef<CloudflareDeploymentRecord | null>(null);
+
+  const persistRecord = React.useCallback(async (rec: CloudflareDeploymentRecord | null) => {
+    recordRef.current = rec;
+    setDeployment(rec ? (toPublicDeploymentView(rec) as DeploymentStatusView) : null);
+    if (!rec || !userId) return;
+    try {
+      const { settingsService } = await import("@/lib/services");
+      // Vault write is best-effort; the in-memory copy keeps working this
+      // session even if persistence fails (e.g. vault locked).
+      await settingsService.saveCloudflareDeployment(userId, rec).catch(() => {});
+    } catch {
+      /* import failure — in-memory copy only */
+    }
+  }, [userId]);
 
   // Follow-up PRD (2026-12-24): the Worker's E2B_API_KEY + HF_TOKEN secrets
   // cannot be read back from Cloudflare, so every deploy-triggering action
@@ -109,14 +131,16 @@ export function CloudflareKeySection({
   const loadStatus = React.useCallback(async () => {
     setLoading(true);
     try {
-      const q = userId ? `?userId=${encodeURIComponent(userId)}` : "";
-      const res = await fetch(`/api/cloudflare/deployment${q}`, { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as { deployment?: DeploymentStatusView };
-        if (data.deployment) {
-          setDeployment(data.deployment);
-          if (data.deployment.accountId && !accountId) {
-            setAccountId(data.deployment.accountId);
+      // Source of truth is the browser vault (the server keeps no
+      // deployment state — BYOK deployments run without DATABASE_URL).
+      if (userId) {
+        const { settingsService } = await import("@/lib/services");
+        const rec = await settingsService.getCloudflareDeployment(userId).catch(() => null);
+        if (rec) {
+          recordRef.current = rec;
+          setDeployment(toPublicDeploymentView(rec) as DeploymentStatusView);
+          if (rec.accountId && !accountId) {
+            setAccountId(rec.accountId);
           }
         }
       }
@@ -149,6 +173,7 @@ export function CloudflareKeySection({
 
     try {
       const vault = await readVaultWorkerCredentials();
+      const current = recordRef.current;
       const res = await fetch("/api/cloudflare/provision", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -160,6 +185,19 @@ export function CloudflareKeySection({
           e2bApiKey: vault.e2bApiKey || undefined,
           hfRepo: hfRepo || undefined,
           stream: true,
+          // Re-provisioning reuses the vault record's resource names +
+          // signing secret so resources upgrade in place, not duplicated.
+          existing: current
+            ? {
+                workerName: current.workerName,
+                queueName: current.queueName,
+                dlqName: current.dlqName,
+                hfRepo: current.hfRepo,
+                hfToken: current.hfToken,
+                workerAuthSecret: current.workerAuthSecret,
+                lastSuccessfulJobAt: current.lastSuccessfulJobAt,
+              }
+            : undefined,
         }),
       });
 
@@ -182,7 +220,12 @@ export function CloudflareKeySection({
 
       const decoder = new TextDecoder();
       let buf = "";
-      let finalResult: { ok?: boolean; deployment?: DeploymentStatusView; error?: string } | null = null;
+      let finalResult: {
+        ok?: boolean;
+        record?: CloudflareDeploymentRecord | null;
+        deployment?: DeploymentStatusView;
+        error?: string;
+      } | null = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -197,6 +240,7 @@ export function CloudflareKeySection({
             stage?: string;
             ok?: boolean;
             message?: string;
+            record?: CloudflareDeploymentRecord | null;
             deployment?: DeploymentStatusView;
             error?: string;
           };
@@ -230,7 +274,11 @@ export function CloudflareKeySection({
         }
       }
 
-      if (finalResult?.deployment) setDeployment(finalResult.deployment);
+      // Persist the returned record to the browser vault (the server keeps
+      // no copy — it is the client's source of truth now).
+      if (finalResult?.record) {
+        await persistRecord(finalResult.record);
+      }
       bustWorkspaceConnectionCache();
 
       if (finalResult?.ok) {
@@ -274,14 +322,26 @@ export function CloudflareKeySection({
         return;
       }
 
-      const q = userId ? `?userId=${encodeURIComponent(userId)}` : "";
-      const res = await fetch(`/api/cloudflare/health${q}`, { cache: "no-store" });
+      // Health check of the CONNECTED deployment — stateless: the vault
+      // record rides along so the server can probe the live Worker.
+      const current = recordRef.current;
+      const res = await fetch("/api/cloudflare/health", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId: userId || undefined, deployment: current }),
+      });
       const data = (await res.json()) as {
         connected?: boolean;
         health?: { status?: string; error?: string; e2bConfigured?: boolean } | null;
+        record?: CloudflareDeploymentRecord | null;
         deployment?: DeploymentStatusView;
       };
-      if (data.deployment) {
+      if (data.record) {
+        await persistRecord(data.record);
+        if (data.health?.e2bConfigured !== undefined && deployment) {
+          setDeployment({ ...deployment, e2bConfigured: data.health.e2bConfigured });
+        }
+      } else if (data.deployment) {
         setDeployment({ ...data.deployment, e2bConfigured: data.health?.e2bConfigured });
       }
       bustWorkspaceConnectionCache();
@@ -318,6 +378,9 @@ export function CloudflareKeySection({
         const vault = await readVaultWorkerCredentials();
         if (vault.e2bApiKey) bodyPayload = { ...bodyPayload, e2bApiKey: vault.e2bApiKey };
       }
+      // Stateless routes: the vault record (worker names + signing secret)
+      // rides along with every action.
+      bodyPayload = { ...bodyPayload, deployment: recordRef.current };
       const res = await fetch(endpoint, {
         method,
         headers: { "content-type": "application/json" },
@@ -325,10 +388,23 @@ export function CloudflareKeySection({
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        record?: CloudflareDeploymentRecord | null;
         deployment?: DeploymentStatusView;
         error?: string;
       };
-      if (data.deployment) setDeployment(data.deployment);
+      if (endpoint === "/api/cloudflare/disconnect" && (res.ok || data.ok !== false)) {
+        // Clear the vault record after a successful disconnect.
+        recordRef.current = null;
+        setDeployment(null);
+        if (userId) {
+          const { settingsService } = await import("@/lib/services");
+          await settingsService.clearCloudflareDeployment(userId).catch(() => {});
+        }
+      } else if (data.record) {
+        await persistRecord(data.record);
+      } else if (data.deployment && data.ok !== false) {
+        setDeployment(data.deployment);
+      }
       bustWorkspaceConnectionCache();
       if (!res.ok || data.ok === false) {
         toast.error(data.error || "Operation failed");

@@ -2,6 +2,7 @@ export * from "./auth";
 export * from "./cleanup-manager";
 export * from "./client";
 export * from "./deployment-manager";
+export * from "./deployment-record";
 export * from "./health-monitor";
 export * from "./kv-manager";
 export * from "./provisioning";

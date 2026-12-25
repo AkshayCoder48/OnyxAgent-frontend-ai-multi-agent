@@ -1,4 +1,5 @@
 import { CloudflareExecutionAdapter } from "./cloudflare-execution";
+import type { WorkerDeploymentContext } from "../cloudflare/deployment-record";
 import type {
   ExecutionAdapter,
   ExecutionJobEvent,
@@ -23,20 +24,37 @@ export class ExecutionManager {
     return this.adapter.submitJob(input);
   }
 
-  getJobStatus(userId: string, jobId: string): Promise<ExecutionJobRecord | null> {
-    return this.adapter.getJobStatus(userId, jobId);
+  getJobStatus(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<ExecutionJobRecord | null> {
+    return this.adapter.getJobStatus(userId, jobId, worker);
   }
 
-  getJobEvents(userId: string, jobId: string, afterSeq = 0): Promise<ExecutionJobEvent[]> {
-    return this.adapter.getJobEvents(userId, jobId, afterSeq);
+  getJobEvents(
+    userId: string,
+    jobId: string,
+    afterSeq = 0,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<ExecutionJobEvent[]> {
+    return this.adapter.getJobEvents(userId, jobId, afterSeq, worker);
   }
 
-  cancelJob(userId: string, jobId: string): Promise<{ ok: boolean; status: string }> {
-    return this.adapter.cancelJob(userId, jobId);
+  cancelJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<{ ok: boolean; status: string }> {
+    return this.adapter.cancelJob(userId, jobId, worker);
   }
 
-  resumeJob(userId: string, jobId: string): Promise<{ accepted: boolean; status: string }> {
-    return this.adapter.resumeJob(userId, jobId);
+  resumeJob(
+    userId: string,
+    jobId: string,
+    worker?: WorkerDeploymentContext | null,
+  ): Promise<{ accepted: boolean; status: string }> {
+    return this.adapter.resumeJob(userId, jobId, worker);
   }
 
   async listJobs(userId: string, conversationId?: string | null): Promise<ExecutionJobRecord[]> {

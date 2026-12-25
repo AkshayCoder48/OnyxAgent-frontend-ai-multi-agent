@@ -1,28 +1,12 @@
 import { createHash } from "node:crypto";
-import { prisma } from "@/lib/prisma/client";
-import { ensureCloudflareSchema } from "@/lib/prisma/ensure-cloudflare-schema";
-import { decryptSecret, signWorkerRequestHeaders } from "./secret-manager";
+import { signWorkerRequestHeaders } from "./secret-manager";
 
-export interface PublicDeploymentView {
-  connected: boolean;
-  id: string | null;
-  accountId: string | null;
-  workerName: string | null;
-  workerUrl: string | null;
-  kvNamespaceId: string | null;
-  queueName: string | null;
-  dlqName: string | null;
-  deploymentVersion: string | null;
-  buildId: string | null;
-  deploymentStatus: string;
-  healthStatus: string;
-  hfConfigured: boolean;
-  hfRepo: string | null;
-  lastError: string | null;
-  lastDeployedAt: string | null;
-  lastHealthCheckAt: string | null;
-  lastSuccessfulJobAt: string | null;
-}
+// The deployment record itself lives in the BROWSER VAULT — see
+// deployment-record.ts, which is the shared type surface (also re-exported
+// from the package index). The server-side Prisma copy was removed:
+// OnyxAgent is BYOK-first and the reference Vercel deployment runs without
+// DATABASE_URL, so every server-side Prisma read of the deployment row
+// crashed provisioning with "Environment variable not found: DATABASE_URL".
 
 export function generateResourceIds(userId: string) {
   const shortHash = createHash("sha256")
@@ -38,66 +22,11 @@ export function generateResourceIds(userId: string) {
   };
 }
 
-export async function getDeploymentStatusPublic(userId: string): Promise<PublicDeploymentView> {
-  await ensureCloudflareSchema();
-  const row = await prisma.cloudflareDeployment.findUnique({ where: { userId } });
-  if (!row) {
-    return {
-      connected: false,
-      id: null,
-      accountId: null,
-      workerName: null,
-      workerUrl: null,
-      kvNamespaceId: null,
-      queueName: null,
-      dlqName: null,
-      deploymentVersion: null,
-      buildId: null,
-      deploymentStatus: "DISCONNECTED",
-      healthStatus: "unknown",
-      hfConfigured: false,
-      hfRepo: null,
-      lastError: null,
-      lastDeployedAt: null,
-      lastHealthCheckAt: null,
-      lastSuccessfulJobAt: null,
-    };
-  }
-
-  return {
-    connected: row.deploymentStatus === "CONNECTED",
-    id: row.id,
-    accountId: row.accountId,
-    workerName: row.workerName,
-    workerUrl: row.workerUrl,
-    kvNamespaceId: row.kvNamespaceId,
-    queueName: row.queueName,
-    dlqName: row.dlqName || null,
-    deploymentVersion: row.deploymentVersion,
-    buildId: row.buildId || null,
-    deploymentStatus: row.deploymentStatus,
-    healthStatus: row.healthStatus,
-    hfConfigured: Boolean(row.encryptedHfToken),
-    hfRepo: row.hfRepo || null,
-    lastError: row.lastError || null,
-    lastDeployedAt: row.lastDeployedAt ? row.lastDeployedAt.toISOString() : null,
-    lastHealthCheckAt: row.lastHealthCheckAt ? row.lastHealthCheckAt.toISOString() : null,
-    lastSuccessfulJobAt: row.lastSuccessfulJobAt ? row.lastSuccessfulJobAt.toISOString() : null,
-  };
-}
-
-export async function getDeploymentWithSecrets(userId: string) {
-  await ensureCloudflareSchema();
-  const row = await prisma.cloudflareDeployment.findUnique({ where: { userId } });
-  if (!row) return null;
-  return {
-    row,
-    apiToken: decryptSecret(row.encryptedApiToken),
-    workerAuthSecret: decryptSecret(row.encryptedWorkerSecret),
-    hfToken: row.encryptedHfToken ? decryptSecret(row.encryptedHfToken) : "",
-  };
-}
-
+/**
+ * Signed request from the app server to the user's dedicated Worker.
+ * The workerAuthSecret comes from the deployment record the client sent
+ * with its request — nothing is read from a server-side database.
+ */
 export async function callWorkerSigned(
   workerUrl: string,
   workerAuthSecret: string,

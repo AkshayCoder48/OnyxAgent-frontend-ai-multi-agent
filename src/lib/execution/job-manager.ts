@@ -1,10 +1,18 @@
 import { prisma } from "@/lib/prisma/client";
-import type { WorkerJobEvent } from "../../../cloudflare/types";
+import type { WorkerJobEvent, WorkerJobRecord } from "../../../cloudflare/types";
 import type {
   BackgroundJobStatus,
   ExecutionJobEvent,
   ExecutionJobRecord,
 } from "./execution-interface";
+
+/**
+ * OPTIONAL best-effort server-side mirror of Worker job state. On BYOK
+ * deployments without DATABASE_URL every function here no-ops (returns
+ * null / []) instead of throwing — the Cloudflare Worker (and its KV
+ * namespace) is the durable source of truth; this mirror only exists so
+ * instances that DID configure a database get a read cache.
+ */
 
 function parseJsonSafe<T>(raw: string): T | null {
   if (!raw) return null;
@@ -61,6 +69,31 @@ export function mapDbJobToRecord(
   };
 }
 
+/** Map the Worker's own job record (source of truth) to the app view. */
+export function mapWorkerJobToRecord(wJob: WorkerJobRecord): ExecutionJobRecord {
+  return {
+    id: wJob.jobId,
+    userId: wJob.userId,
+    deploymentId: wJob.deploymentId,
+    conversationId: wJob.conversationId,
+    workspaceId: wJob.workspaceId,
+    executionMode: "background",
+    objective: wJob.objective,
+    status: wJob.status as BackgroundJobStatus,
+    checkpointId: wJob.checkpointId,
+    checkpointSeq: wJob.checkpointSeq,
+    attempts: wJob.attempt,
+    currentRound: wJob.currentRound,
+    hfSnapshotBefore: wJob.hfSnapshotBefore || null,
+    hfSnapshotAfter: wJob.hfSnapshotAfter || null,
+    error: wJob.error || null,
+    result: wJob.result ?? null,
+    createdAt: new Date(wJob.createdAt).toISOString(),
+    updatedAt: new Date(wJob.updatedAt).toISOString(),
+    completedAt: wJob.completedAt ? new Date(wJob.completedAt).toISOString() : null,
+  };
+}
+
 export async function createBackgroundJob(data: {
   id: string;
   userId: string;
@@ -70,34 +103,48 @@ export async function createBackgroundJob(data: {
   executionMode: string;
   objective: string;
 }) {
-  return prisma.backgroundJob.create({
-    data: {
-      id: data.id,
-      userId: data.userId,
-      deploymentId: data.deploymentId,
-      conversationId: data.conversationId,
-      workspaceId: data.workspaceId,
-      executionMode: data.executionMode,
-      objective: data.objective.slice(0, 300),
-      status: "CREATED",
-      attempts: 1,
-      lastProgressAt: new Date(),
-    },
-  });
+  try {
+    return await prisma.backgroundJob.create({
+      data: {
+        id: data.id,
+        userId: data.userId,
+        deploymentId: data.deploymentId,
+        conversationId: data.conversationId,
+        workspaceId: data.workspaceId,
+        executionMode: data.executionMode,
+        objective: data.objective.slice(0, 300),
+        status: "CREATED",
+        attempts: 1,
+        lastProgressAt: new Date(),
+      },
+    });
+  } catch {
+    // No database configured (BYOK reference deployment) — the Worker is
+    // the source of truth; skip the mirror.
+    return null;
+  }
 }
 
 export async function getBackgroundJobForUser(userId: string, jobId: string) {
-  return prisma.backgroundJob.findFirst({
-    where: { id: jobId, userId },
-  });
+  try {
+    return await prisma.backgroundJob.findFirst({
+      where: { id: jobId, userId },
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function listBackgroundJobsForUser(userId: string, limit = 25) {
-  return prisma.backgroundJob.findMany({
-    where: { userId },
-    orderBy: { createdAt: "desc" },
-    take: limit,
-  });
+  try {
+    return await prisma.backgroundJob.findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function listBackgroundJobsForConversation(
@@ -105,11 +152,15 @@ export async function listBackgroundJobsForConversation(
   conversationId: string,
   limit = 10,
 ) {
-  return prisma.backgroundJob.findMany({
-    where: { userId, conversationId },
-    orderBy: { createdAt: "desc" },
-    take: limit,
-  });
+  try {
+    return await prisma.backgroundJob.findMany({
+      where: { userId, conversationId },
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function persistWorkerEventsToDb(
@@ -138,14 +189,18 @@ export async function readDurableJobEvents(
   jobId: string,
   afterSeq = 0,
 ): Promise<ExecutionJobEvent[]> {
-  const rows = await prisma.jobEvent.findMany({
-    where: { jobId, sequence: { gt: afterSeq } },
-    orderBy: { sequence: "asc" },
-  });
-  return rows.map((r) => ({
-    seq: r.sequence,
-    type: r.type,
-    timestamp: r.timestamp.getTime(),
-    data: parseJsonSafe<Record<string, unknown>>(r.payload) ?? {},
-  }));
+  try {
+    const rows = await prisma.jobEvent.findMany({
+      where: { jobId, sequence: { gt: afterSeq } },
+      orderBy: { sequence: "asc" },
+    });
+    return rows.map((r) => ({
+      seq: r.sequence,
+      type: r.type,
+      timestamp: r.timestamp.getTime(),
+      data: parseJsonSafe<Record<string, unknown>>(r.payload) ?? {},
+    }));
+  } catch {
+    return [];
+  }
 }

@@ -34,6 +34,7 @@ import {
   vaultDecrypt,
   requireVault,
 } from "@/lib/crypto/vault";
+import type { CloudflareDeploymentRecord } from "@/lib/cloudflare/deployment-record";
 import { ONYXBASE_LEGACY_BASE_URLS, ONYXBASE_WORKSPACE_ID } from "@/lib/onyxbase/kv-client";
 // SEARCH INDEX (Task 2-b) — every message/conversation persistence site in
 // this service schedules the debounced, fire-and-forget search indexer so
@@ -2408,6 +2409,121 @@ export const settingsService = {
     const extra = { ...(row.extra ?? {}) };
     delete extra.pollinations_api_key_encrypted;
     delete extra.pollinations_meta;
+    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+  },
+
+  // -------------------------------------------------------------------------
+  // Cloudflare Workers & Queues — the deployment record (worker names, URLs,
+  // resource ids + signing secrets) lives HERE in the browser vault, exactly
+  // like the E2B / HF keys. The app server is STATELESS for Cloudflare: it
+  // runs on BYOK deployments without DATABASE_URL, so every /api/cloudflare
+  // route receives this record with each request instead of reading a DB.
+  // -------------------------------------------------------------------------
+
+  /** The user's Cloudflare deployment record, or null when not provisioned.
+   *  Secrets are vault-encrypted at rest and returned decrypted. */
+  async getCloudflareDeployment(userId: string): Promise<CloudflareDeploymentRecord | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const stored = row?.extra?.cloudflare_deployment as
+      | {
+          accountId: string;
+          workerName: string;
+          workerUrl: string;
+          kvNamespaceId: string;
+          queueName: string;
+          dlqName: string;
+          hfRepo: string;
+          deploymentVersion: string;
+          buildId: string;
+          deploymentStatus: string;
+          healthStatus: string;
+          lastError: string;
+          lastDeployedAt: string | null;
+          lastHealthCheckAt: string | null;
+          lastSuccessfulJobAt: string | null;
+          apiTokenEnc?: string;
+          workerSecretEnc?: string;
+          hfTokenEnc?: string;
+        }
+      | undefined;
+    if (!stored || !stored.workerUrl || !stored.apiTokenEnc) return null;
+    try {
+      // Try to restore vault from session if not already unlocked.
+      if (!isVaultUnlocked()) {
+        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+        await restoreVaultFromSession();
+      }
+      return {
+        accountId: stored.accountId,
+        apiToken: await vaultDecrypt(stored.apiTokenEnc),
+        workerAuthSecret: stored.workerSecretEnc ? await vaultDecrypt(stored.workerSecretEnc) : "",
+        workerName: stored.workerName,
+        workerUrl: stored.workerUrl,
+        kvNamespaceId: stored.kvNamespaceId,
+        queueName: stored.queueName,
+        dlqName: stored.dlqName,
+        hfToken: stored.hfTokenEnc ? await vaultDecrypt(stored.hfTokenEnc) : "",
+        hfRepo: stored.hfRepo,
+        deploymentVersion: stored.deploymentVersion,
+        buildId: stored.buildId,
+        deploymentStatus: stored.deploymentStatus,
+        healthStatus: stored.healthStatus,
+        lastError: stored.lastError,
+        lastDeployedAt: stored.lastDeployedAt,
+        lastHealthCheckAt: stored.lastHealthCheckAt,
+        lastSuccessfulJobAt: stored.lastSuccessfulJobAt,
+      };
+    } catch {
+      return null;
+    }
+  },
+
+  /** Persist the deployment record with vault-encrypted secrets. */
+  async saveCloudflareDeployment(userId: string, rec: CloudflareDeploymentRecord): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    const [apiTokenEnc, workerSecretEnc, hfTokenEnc] = await Promise.all([
+      vaultEncrypt(rec.apiToken),
+      vaultEncrypt(rec.workerAuthSecret),
+      rec.hfToken ? vaultEncrypt(rec.hfToken) : Promise.resolve(""),
+    ]);
+    await db.user_settings.update(row!.id, {
+      extra: {
+        ...(row!.extra ?? {}),
+        cloudflare_deployment: {
+          accountId: rec.accountId,
+          workerName: rec.workerName,
+          workerUrl: rec.workerUrl,
+          kvNamespaceId: rec.kvNamespaceId,
+          queueName: rec.queueName,
+          dlqName: rec.dlqName,
+          hfRepo: rec.hfRepo,
+          deploymentVersion: rec.deploymentVersion,
+          buildId: rec.buildId,
+          deploymentStatus: rec.deploymentStatus,
+          healthStatus: rec.healthStatus,
+          lastError: rec.lastError,
+          lastDeployedAt: rec.lastDeployedAt,
+          lastHealthCheckAt: rec.lastHealthCheckAt,
+          lastSuccessfulJobAt: rec.lastSuccessfulJobAt,
+          apiTokenEnc,
+          workerSecretEnc,
+          hfTokenEnc,
+        },
+      },
+      updated_at: nowISO(),
+    });
+  },
+
+  /** Clear the deployment record (after Disconnect). */
+  async clearCloudflareDeployment(userId: string): Promise<void> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) return;
+    const extra = { ...(row.extra ?? {}) };
+    delete extra.cloudflare_deployment;
     await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
   },
 

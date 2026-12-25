@@ -1,17 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getDeploymentStatusPublic, redeployUserWorker } from "@/lib/cloudflare";
+import { parseDeploymentRecord, redeployUserWorker } from "@/lib/cloudflare";
 import { authorizeCloudflareRequest, safeErrorResponse } from "../_shared";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(req: NextRequest) {
-  const auth = authorizeCloudflareRequest(req, req.nextUrl.searchParams.get("userId"));
-  if (!auth.ok) return auth.response;
-  const deployment = await getDeploymentStatusPublic(auth.userId);
-  return auth.attachCookie(NextResponse.json({ deployment }));
-}
-
+/**
+ * Stateless: the deployment record lives in the caller's encrypted browser
+ * vault, so every request carries it. There is no GET anymore — the UI
+ * reads its vault directly (settingsService.getCloudflareDeployment).
+ */
 export async function PATCH(req: NextRequest) {
   let newApiToken = "";
   let newHfToken = "";
@@ -23,6 +21,8 @@ export async function PATCH(req: NextRequest) {
       hfRepo?: string | null;
       e2bApiKey?: string;
       rotateWorkerSecret?: boolean;
+      /** Current vault record (required — supplies worker names + secrets). */
+      deployment?: Record<string, unknown>;
     };
     const auth = authorizeCloudflareRequest(req, body.userId);
     if (!auth.ok) return auth.response;
@@ -30,8 +30,21 @@ export async function PATCH(req: NextRequest) {
     newApiToken = (body.apiToken ?? "").trim();
     if (typeof body.hfToken === "string") newHfToken = body.hfToken.trim();
 
+    const { rec, missing } = parseDeploymentRecord(body.deployment ?? null);
+    if (missing.length) {
+      return auth.attachCookie(
+        NextResponse.json(
+          {
+            ok: false,
+            error: `Cloudflare deployment record is incomplete (missing: ${missing.join(", ")}). Re-provision from Settings → API Keys.`,
+          },
+          { status: 400 },
+        ),
+      );
+    }
+
     const result = await redeployUserWorker({
-      userId: auth.userId,
+      record: rec,
       newApiToken: newApiToken || undefined,
       newHfToken: body.hfToken === null ? null : body.hfToken !== undefined ? newHfToken : undefined,
       newHfRepo: body.hfRepo,
