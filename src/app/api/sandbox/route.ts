@@ -139,7 +139,24 @@ export async function GET(req: NextRequest) {
           while (!req.signal.aborted && Date.now() - started < 55_000) {
             const events = await executionManager.getJobEvents(auth.userId, jobId, cursor);
             for (const ev of events) {
-              controller.enqueue(encoder.encode(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`));
+              // AGENT-EVENT FRAMING (the live-paint fix): emit every event
+              // as `event: agent` with the sandbox-vocabulary payload the
+              // client decoder (openExecEventStream) + processor speak —
+              // the CF-lane adapter translates Worker events, the sandbox
+              // adapter already emits this vocabulary. The old framing
+              // (`event: ${ev.type}`) was ignored by the decoder entirely:
+              // a Cloudflare-lane run painted nothing live for its whole
+              // duration and the bubble sat at "Working…".
+              controller.enqueue(
+                encoder.encode(
+                  `event: agent\nid: ${ev.seq}\ndata: ${JSON.stringify({
+                    type: ev.type,
+                    data: ev.data,
+                    i: ev.seq,
+                    ts: ev.timestamp,
+                  })}\n\n`,
+                ),
+              );
               if (ev.seq > cursor) cursor = ev.seq;
             }
             const job = await executionManager.getJobStatus(auth.userId, jobId);

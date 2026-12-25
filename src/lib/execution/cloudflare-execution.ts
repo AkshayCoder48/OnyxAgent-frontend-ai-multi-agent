@@ -11,6 +11,7 @@ import {
   type ExecutionJobRecord,
   type ExecutionSubmitResult,
 } from "./execution-interface";
+import { translateWorkerEventForClient, type WorkerLaneEvent } from "./worker-event-vocabulary";
 import {
   createBackgroundJob,
   getBackgroundJobForUser,
@@ -191,12 +192,22 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
             await syncWorkerJobStateToDb(userId, payload.job).catch(() => {});
           }
           if (payload.events?.length) {
-            return payload.events.map((ev) => ({
-              seq: ev.seq,
-              type: ev.type,
-              timestamp: ev.timestamp,
-              data: (ev.data ?? {}) as Record<string, unknown>,
-            }));
+            // VOCABULARY TRANSLATION (the stuck-at-working / empty-landing
+            // fix): the Worker emits its own event types (text_delta,
+            // thinking_delta, tool_call, tool_result) while the client's
+            // live bridge, processor and landing assembler all speak the
+            // sandbox vocabulary. Without this mapping a Cloudflare-lane run
+            // painted nothing live and landed with an empty bubble even
+            // though the Worker held a full event log.
+            return payload.events.map((ev) => {
+              const t = translateWorkerEventForClient(ev as WorkerLaneEvent);
+              return {
+                seq: t.seq,
+                type: t.type,
+                timestamp: t.timestamp,
+                data: t.data,
+              } as ExecutionJobEvent;
+            });
           }
         }
       } catch {

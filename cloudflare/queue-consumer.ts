@@ -61,6 +61,21 @@ export async function handleQueueBatch(
             error: message,
             attempt: msg.attempts + 1,
           }).catch(() => {});
+          // HONEST RETRY PROGRESS: without this event the whole retry
+          // window (4 × the model timeout + backoff — minutes) painted
+          // NOTHING in the UI while the bubble sat at "Working…". The
+          // event passes through the vocabulary translation untouched and
+          // is visible in the run's event log.
+          await appendJobEvents(env, job, [
+            {
+              type: "job.retry",
+              data: {
+                attempt: msg.attempts,
+                maxAttempts: MAX_QUEUE_RETRIES,
+                error: message.slice(0, 300),
+              },
+            },
+          ]).catch(() => {});
         }
         msg.retry({ delaySeconds: Math.min(60, Math.pow(2, msg.attempts + 1)) });
       }

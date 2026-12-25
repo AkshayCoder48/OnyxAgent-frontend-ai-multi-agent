@@ -38,23 +38,65 @@ interface ChatCompletionResponse {
   error?: { message?: string };
 }
 
+/**
+ * The anonymous Kilo gateway — the run's LAST-RUNG model fallback. The
+ * reported 2026-12-25 failure: the user's provider (NVIDIA NIM,
+ * moonshotai/kimi-k3.1-pro) aborted every call at the old 90s timeout and
+ * the job died after 4 queue retries with NOTHING to show. The user's ask:
+ * "use kilo code anonymous ai api" — when the user's own provider can't
+ * be reached, the run must still work. Anonymous :free models serve
+ * OpenAI-compatible tool-calling completions with no Authorization header
+ * (verified live from a deployed Worker 2026-12-25).
+ */
+const KILO_ANON_CHAT_URL = "https://ai-gateway.kilo.ai/api/v1/chat/completions";
+const KILO_ANON_MODELS: readonly string[] = [
+  "kilo-auto/free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "scaledown/toolcall:free",
+];
+
+/** Per-call model timeout. The old 90s AbortSignal killed legitimate
+ *  long-form generations (big reasoning models + tool schemas exceed it
+ *  non-streaming); 5 minutes fits the 10-minute slice budget with room
+ *  for the tool phase. */
+const MODEL_CALL_TIMEOUT_MS = 300_000;
+/** Total ladder budget across ALL rungs in one slice — keeps a queue
+ *  delivery (user models + Kilo fallbacks) inside the consumer's
+ *  wall-clock limit; the slice checkpoint system re-enqueues the rest. */
+const MODEL_LADDER_BUDGET_MS = 480_000;
+
 async function callModel(
   submission: WorkerJobSubmission,
   messages: Array<Record<string, unknown>>,
+  note?: (message: string) => Promise<void>,
 ): Promise<ChatCompletionResponse> {
   const models = [submission.provider.model, ...(submission.provider.fallbackModels ?? [])].filter(Boolean);
-  let lastError = "Model request failed";
+  // The ladder: the user's own models first, then the anonymous Kilo
+  // gateway so a dead/misconfigured/slow provider can never end the run
+  // by itself.
+  const rungs: Array<{ url: string; key: string; model: string; anon: boolean }> = [
+    ...models.map((model) => ({
+      url: submission.provider.chatUrl,
+      key: submission.provider.apiKey?.trim() ?? "",
+      model,
+      anon: false,
+    })),
+    ...KILO_ANON_MODELS.map((model) => ({ url: KILO_ANON_CHAT_URL, key: "", model, anon: true })),
+  ];
 
-  for (const model of models) {
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-    };
-    if (submission.provider.apiKey?.trim()) {
-      headers.authorization = `Bearer ${submission.provider.apiKey.trim()}`;
+  let lastError = "Model request failed";
+  const ladderStartedAt = Date.now();
+  for (const rung of rungs) {
+    if (Date.now() - ladderStartedAt > MODEL_LADDER_BUDGET_MS) {
+      throw new Error(
+        `${lastError} (model ladder budget of ${MODEL_LADDER_BUDGET_MS / 1000}s exhausted)`,
+      );
     }
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (rung.key) headers.authorization = `Bearer ${rung.key}`;
 
     const body: Record<string, unknown> = {
-      model,
+      model: rung.model,
       messages,
       stream: false,
       temperature: submission.provider.temperature ?? 0.4,
@@ -64,20 +106,31 @@ async function callModel(
       body.tool_choice = "auto";
     }
 
-    const res = await fetch(submission.provider.chatUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(90_000),
-    });
-
-    if (res.ok) {
-      return (await res.json()) as ChatCompletionResponse;
+    if (rung.anon) {
+      await note?.(
+        `Provider fallback: using the free anonymous Kilo gateway (${rung.model})`,
+      ).catch(() => {});
     }
 
-    const text = await res.text().catch(() => "");
-    lastError = `Provider returned ${res.status}: ${text.slice(0, 240)}`;
-    if (res.status !== 429 && res.status < 500) break;
+    try {
+      const res = await fetch(rung.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS),
+      });
+
+      if (res.ok) {
+        return (await res.json()) as ChatCompletionResponse;
+      }
+
+      const text = await res.text().catch(() => "");
+      lastError = `Provider returned ${res.status}: ${text.slice(0, 240)}`;
+      // Every rung is tried — a 401/400 on the user's provider now falls
+      // through to the anonymous gateway instead of ending the run.
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   throw new Error(lastError);
@@ -222,7 +275,21 @@ export async function processQueueJobMessage(
       round += 1;
       roundsInSlice += 1;
 
-      const completion = await callModel(submission, messages);
+      // The fallback note lands in the job's event log so the run history
+      // shows exactly WHEN and WHY the anonymous gateway took over. The
+      // captured job is non-null from the guard above; `job` may be
+      // reassigned by later transitions but appendJobEvents only needs the
+      // stable jobId.
+      const jobForEvents = job;
+      const completion = await callModel(
+        submission,
+        messages,
+        async (message) => {
+          await appendJobEvents(env, jobForEvents, [
+            { type: "provider.fallback", data: { message } },
+          ]);
+        },
+      );
       const choice = completion.choices?.[0]?.message;
       if (!choice) {
         throw new Error(completion.error?.message || "Model returned no choices");

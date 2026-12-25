@@ -19185,18 +19185,37 @@ var WORKER_TOOL_DEFINITIONS = [
 ];
 
 // cloudflare/job-processor.ts
-async function callModel(submission, messages) {
+var KILO_ANON_CHAT_URL = "https://ai-gateway.kilo.ai/api/v1/chat/completions";
+var KILO_ANON_MODELS = [
+  "kilo-auto/free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "scaledown/toolcall:free"
+];
+var MODEL_CALL_TIMEOUT_MS = 3e5;
+var MODEL_LADDER_BUDGET_MS = 48e4;
+async function callModel(submission, messages, note) {
   const models = [submission.provider.model, ...submission.provider.fallbackModels ?? []].filter(Boolean);
-  let lastError = "Model request failed";
-  for (const model of models) {
-    const headers = {
-      "content-type": "application/json"
-    };
-    if (submission.provider.apiKey?.trim()) {
-      headers.authorization = `Bearer ${submission.provider.apiKey.trim()}`;
-    }
-    const body = {
+  const rungs = [
+    ...models.map((model) => ({
+      url: submission.provider.chatUrl,
+      key: submission.provider.apiKey?.trim() ?? "",
       model,
+      anon: false
+    })),
+    ...KILO_ANON_MODELS.map((model) => ({ url: KILO_ANON_CHAT_URL, key: "", model, anon: true }))
+  ];
+  let lastError = "Model request failed";
+  const ladderStartedAt = Date.now();
+  for (const rung of rungs) {
+    if (Date.now() - ladderStartedAt > MODEL_LADDER_BUDGET_MS) {
+      throw new Error(
+        `${lastError} (model ladder budget of ${MODEL_LADDER_BUDGET_MS / 1e3}s exhausted)`
+      );
+    }
+    const headers = { "content-type": "application/json" };
+    if (rung.key) headers.authorization = `Bearer ${rung.key}`;
+    const body = {
+      model: rung.model,
       messages,
       stream: false,
       temperature: submission.provider.temperature ?? 0.4
@@ -19205,18 +19224,27 @@ async function callModel(submission, messages) {
       body.tools = WORKER_TOOL_DEFINITIONS;
       body.tool_choice = "auto";
     }
-    const res = await fetch(submission.provider.chatUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(9e4)
-    });
-    if (res.ok) {
-      return await res.json();
+    if (rung.anon) {
+      await note?.(
+        `Provider fallback: using the free anonymous Kilo gateway (${rung.model})`
+      ).catch(() => {
+      });
     }
-    const text = await res.text().catch(() => "");
-    lastError = `Provider returned ${res.status}: ${text.slice(0, 240)}`;
-    if (res.status !== 429 && res.status < 500) break;
+    try {
+      const res = await fetch(rung.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS)
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+      const text = await res.text().catch(() => "");
+      lastError = `Provider returned ${res.status}: ${text.slice(0, 240)}`;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
   }
   throw new Error(lastError);
 }
@@ -19332,7 +19360,16 @@ async function processQueueJobMessage(env, queueMsg, queueMessageId) {
       }
       round += 1;
       roundsInSlice += 1;
-      const completion = await callModel(submission, messages);
+      const jobForEvents = job;
+      const completion = await callModel(
+        submission,
+        messages,
+        async (message) => {
+          await appendJobEvents(env, jobForEvents, [
+            { type: "provider.fallback", data: { message } }
+          ]);
+        }
+      );
       const choice = completion.choices?.[0]?.message;
       if (!choice) {
         throw new Error(completion.error?.message || "Model returned no choices");
@@ -19569,6 +19606,17 @@ async function handleQueueBatch(batch, env, _ctx) {
             error: message,
             attempt: msg.attempts + 1
           }).catch(() => {
+          });
+          await appendJobEvents(env, job, [
+            {
+              type: "job.retry",
+              data: {
+                attempt: msg.attempts,
+                maxAttempts: MAX_QUEUE_RETRIES,
+                error: message.slice(0, 300)
+              }
+            }
+          ]).catch(() => {
           });
         }
         msg.retry({ delaySeconds: Math.min(60, Math.pow(2, msg.attempts + 1)) });

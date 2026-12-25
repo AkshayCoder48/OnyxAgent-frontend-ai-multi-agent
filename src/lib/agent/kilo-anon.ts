@@ -28,14 +28,16 @@ export const KILO_ANON_BASE_URL = "https://ai-gateway.kilo.ai/api/v1";
 export const KILO_ANON_DEFAULT_MODEL = "kilo-auto/free";
 
 /**
- * Concrete fallbacks if the virtual tier is unavailable (verified 200 +
- * tool_calls 2026-11-15). The runner's model-fallback loop tries these in
+ * Concrete fallbacks if the virtual tier is unavailable (verified against
+ * GET /api/gateway/models on 2026-12-25 — the old list had two DEAD ids:
+ * baidu/ernie-5.5-flash-preview:free and cohere/north-mini-code:free both
+ * answer model_not_found). The runner's model-fallback loop tries these in
  * order when the primary model 404s/400s.
  */
 export const KILO_ANON_FALLBACK_MODELS: readonly string[] = [
   "nvidia/nemotron-3.5-super-vl:free",
-  "baidu/ernie-5.5-flash-preview:free",
-  "cohere/north-mini-code:free",
+  "scaledown/toolcall:free",
+  "nvidia/nemotron-3.5-lightning:free",
 ] as const;
 
 /** The shape callers pass into startDetachedRun (chat_url / api_key / model). */
