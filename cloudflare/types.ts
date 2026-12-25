@@ -28,10 +28,57 @@ export interface ExecutionContext {
   passThroughOnException(): void;
 }
 
+/**
+ * ── Durable Object (per-job SQLite state) ─────────────────────────────────
+ * THE LATENCY FIX (2026-12-25): the job record + event log used to live in
+ * Workers KV, whose reads are served from per-colo caches for up to 60s.
+ * The client polls /jobs/events from ITS nearest colo while the queue
+ * consumer writes from another — measured live, the ENTIRE finished answer
+ * stayed invisible to the client for ~45-50s and then popped at once
+ * ("instant model takes 1 minute to answer"). A per-job Durable Object
+ * instance is single-threaded + strongly consistent (works on the free
+ * plan, SQLite-backed): writes are visible to every read immediately.
+ * It also makes the job lock atomic (the old KV lock had a read-verify
+ * race). Payloads + checkpoints stay in KV (large values, not polled).
+ */
+export interface DOStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(key: string | string[]): Promise<void>;
+  list<T = unknown>(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+  }): Promise<Map<string, T>>;
+  deleteAll(): Promise<void>;
+  setAlarm(time: number): Promise<void>;
+  getAlarm(): Promise<number | null>;
+}
+
+export interface DOState {
+  storage: DOStorage;
+  id: { name?: string; toString(): string };
+}
+
+export interface DurableObjectStub {
+  fetch(url: string, init?: RequestInit): Promise<Response>;
+}
+
+export interface DurableObjectId {
+  toString(): string;
+}
+
+export interface DurableObjectNamespace {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): DurableObjectStub;
+}
+
 export interface WorkerEnv {
   AGENT_STATE: KVNamespace;
   AGENT_QUEUE: Queue<QueueJobMessage>;
   AGENT_DLQ?: Queue<QueueJobMessage>;
+  /** Per-job Durable Object (strongly consistent job record + event log). */
+  AGENT_JOB_STATE: DurableObjectNamespace;
   WORKER_AUTH_SECRET?: string;
   HF_TOKEN?: string;
   /** E2B sandbox API key — injected at provisioning (follow-up PRD: E2B is
@@ -84,6 +131,11 @@ export interface WorkerJobSubmission {
    *  secret is absent — keeps E2B execution independent of deployment
    *  state, per the follow-up PRD). */
   e2bApiKey?: string;
+  /** The app's public origin — lets the `search` tool drive the SAME
+   *  /api/search engine (Yandex → Miklium → DuckDuckGo) the in-app tool
+   *  uses, so web research works in background jobs (2026-12-25: "no
+   *  tools other than file tools work in background jobs" fix). */
+  appUrl?: string;
 }
 
 export interface QueueJobMessage {

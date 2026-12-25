@@ -526,6 +526,12 @@ export async function POST(req: NextRequest) {
           // the Worker can drive the E2B sandbox even without its
           // E2B_API_KEY secret (independent recovery paths).
           e2bApiKey: typeof cfg.e2b_api_key === "string" ? cfg.e2b_api_key : undefined,
+          // The app's public origin — the Worker's `search` tool calls the
+          // app's own /api/search engine so web research works headless
+          // (the same proxy the E2B lane's runner uses). Server-side:
+          // APP_URL env wins (stable across preview domains), else the
+          // request origin.
+          appUrl: process.env.APP_URL?.trim() || req.nextUrl.origin,
           worker: worker ?? undefined,
         });
         return auth.attachCookie(

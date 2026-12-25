@@ -1,0 +1,288 @@
+import type {
+  DOState,
+  WorkerEnv,
+  WorkerJobEvent,
+  WorkerJobRecord,
+  WorkerJobStatus,
+} from "./types";
+
+/**
+ * AgentJobState — the per-job Durable Object (SQLite-backed, free-plan
+ * compatible). One instance per jobId (env.AGENT_JOB_STATE.idFromName(jobId)).
+ *
+ * WHY THIS EXISTS (2026-12-25 latency fix): the job record + event log
+ * lived in Workers KV. KV reads are served from per-colo caches for up to
+ * 60 seconds — the client polls /jobs/events from ITS nearest colo while
+ * the queue consumer writes from another, so a finished answer stayed
+ * invisible for ~45-50s and then popped all at once. A Durable Object is
+ * single-threaded and strongly consistent: every read sees every write,
+ * immediately, from anywhere. It also makes the job lock + queue-message
+ * dedup genuinely atomic (the KV lock had a read-verify race).
+ *
+ * Protocol: plain JSON POST dispatch over stub.fetch (no RPC classes, no
+ * new dependencies, type-checks under the app's tsc with the local
+ * DOState/DOStorage interfaces in types.ts).
+ *
+ * Storage layout (DO storage KV API, per job instance):
+ *   job                 → WorkerJobRecord (the single record row)
+ *   event:<seq>         → WorkerJobEvent (padded 6-digit seq for ordering)
+ *   meta:lock           → { owner, expiresAt } (atomic single-writer lease)
+ *   meta:cancel         → "1"
+ *   meta:dedup:<msgId>  → "1" (queue message idempotence)
+ *   meta:eventSeq       → highest allocated event seq (counter)
+ *
+ * Lifecycle: terminal transitions arm an alarm 14 days out; the alarm
+ * wipes the instance (the old KV TTL equivalent).
+ */
+
+const JOB_KEY = "job";
+const LOCK_KEY = "meta:lock";
+const CANCEL_KEY = "meta:cancel";
+const DEDUP_PREFIX = "meta:dedup:";
+const EVENT_SEQ_KEY = "meta:eventSeq";
+const EVENT_PREFIX = "event:";
+const MAX_STORED_EVENTS = 600;
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+
+/** Pad the seq for lexicographic ordering (999999 events is plenty). */
+function eventKey(seq: number): string {
+  return `${EVENT_PREFIX}${String(seq).padStart(6, "0")}`;
+}
+
+function lifecycleEventTypeForStatus(status: WorkerJobStatus): string | null {
+  switch (status) {
+    case "CREATED":
+      return "job.created";
+    case "QUEUED":
+      return "job.queued";
+    case "STARTING":
+      return "job.started";
+    case "CHECKPOINTING":
+      return "checkpoint.created";
+    case "COMPLETED":
+      return "job.completed";
+    case "FAILED":
+      return "job.failed";
+    case "CANCELLED":
+      return "job.cancelled";
+    default:
+      return null;
+  }
+}
+
+export class AgentJobState {
+  constructor(private readonly state: DOState, _env: WorkerEnv) {}
+
+  async fetch(request: Request): Promise<Response> {
+    let op = "";
+    try {
+      const body = (await request.json()) as { op?: string } & Record<string, unknown>;
+      op = String(body?.op ?? "");
+      const result = await this.dispatch(op, body);
+      return new Response(JSON.stringify({ ok: true, result }), {
+        headers: { "content-type": "application/json" },
+      });
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          op,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+  }
+
+  async alarm(): Promise<void> {
+    // The 14-day self-destruct (KV TTL equivalent). Arming happens on
+    // terminal transitions; any earlier alarm is a no-op re-arm.
+    await this.state.storage.deleteAll();
+  }
+
+  private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
+    switch (op) {
+      case "getJob":
+        return this.getJob();
+      case "saveJob":
+        return this.saveJob(args.record as WorkerJobRecord);
+      case "transition":
+        return this.transition(
+          args.record as WorkerJobRecord,
+          args.nextStatus as WorkerJobStatus,
+          (args.patch ?? {}) as Partial<WorkerJobRecord>,
+        );
+      case "appendEvents":
+        return this.appendEvents(
+          args.job as WorkerJobRecord,
+          (args.entries ?? []) as Array<{ type: string; data: Record<string, unknown> }>,
+        );
+      case "getEvents":
+        return this.getEvents(Number(args.afterSeq ?? 0));
+      case "acquireLock":
+        return this.acquireLock(String(args.owner ?? ""), Number(args.ttlSeconds ?? 120));
+      case "releaseLock":
+        return this.releaseLock(String(args.owner ?? ""));
+      case "requestCancellation":
+        return this.requestCancellation();
+      case "isCancellationRequested":
+        return this.isCancellationRequested();
+      case "kvGet":
+        return this.kvGet(String(args.key ?? ""));
+      case "kvPut":
+        return this.kvPut(String(args.key ?? ""), args.value, Number(args.ttlSeconds ?? 0));
+      case "kvDelete":
+        return this.kvDelete(String(args.key ?? ""));
+      default:
+        throw new Error(`Unknown DO op: ${op}`);
+    }
+  }
+
+  // ── Job record ─────────────────────────────────────────────────────────
+
+  private async getJob(): Promise<WorkerJobRecord | null> {
+    return (await this.state.storage.get<WorkerJobRecord>(JOB_KEY)) ?? null;
+  }
+
+  private async saveJob(job: WorkerJobRecord): Promise<void> {
+    await this.state.storage.put(JOB_KEY, job);
+  }
+
+  /**
+   * Status transition + lifecycle event, atomic inside the DO. Callers
+   * pass their last-known record; the DO re-reads the stored record and
+   * merges the patch onto THAT (single-threaded = no lost updates).
+   */
+  private async transition(
+    callerRecord: WorkerJobRecord,
+    nextStatus: WorkerJobStatus,
+    patch: Partial<WorkerJobRecord>,
+  ): Promise<WorkerJobRecord> {
+    const stored = (await this.getJob()) ?? callerRecord;
+    const now = Date.now();
+    const updated: WorkerJobRecord = {
+      ...stored,
+      ...patch,
+      status: nextStatus,
+      updatedAt: now,
+      lastProgressAt: now,
+    };
+    await this.saveJob(updated);
+    const eventType = lifecycleEventTypeForStatus(nextStatus);
+    if (eventType) {
+      await this.appendEvents(updated, [
+        {
+          type: eventType,
+          data: {
+            status: nextStatus,
+            attempt: updated.attempt,
+            round: updated.currentRound,
+            checkpointId: updated.checkpointId,
+            ...(updated.error ? { error: updated.error } : {}),
+          },
+        },
+      ]);
+    }
+    if (TERMINAL_STATUSES.has(nextStatus)) {
+      // 14-day retention, then the alarm wipes this per-job instance.
+      await this.state.storage.setAlarm(Date.now() + 14 * 24 * 60 * 60 * 1000);
+    }
+    return updated;
+  }
+
+  // ── Event log ───────────────────────────────────────────────────────────
+
+  private async appendEvents(
+    job: WorkerJobRecord,
+    entries: Array<{ type: string; data: Record<string, unknown> }>,
+  ): Promise<WorkerJobEvent[]> {
+    if (entries.length === 0) return [];
+    const stored = (await this.getJob()) ?? job;
+    let seq = Number((await this.state.storage.get<number>(EVENT_SEQ_KEY)) ?? stored.lastEventSeq);
+    const now = Date.now();
+    const created: WorkerJobEvent[] = entries.map((e) => {
+      seq += 1;
+      return { seq, type: e.type, timestamp: now, data: e.data };
+    });
+    await Promise.all(created.map((e) => this.state.storage.put(eventKey(e.seq), e)));
+    await this.state.storage.put(EVENT_SEQ_KEY, seq);
+    // Keep the record's progress fields fresh in the same atomic step.
+    stored.lastEventSeq = seq;
+    stored.lastProgressAt = now;
+    stored.updatedAt = now;
+    await this.saveJob(stored);
+    // Retention cap (mirrors the old KV slice(-600)).
+    const all = await this.listAllEvents();
+    if (all.length > MAX_STORED_EVENTS) {
+      const excess = all.slice(0, all.length - MAX_STORED_EVENTS);
+      await this.state.storage.delete(excess.map((e) => eventKey(e.seq)));
+    }
+    return created;
+  }
+
+  private async listAllEvents(): Promise<WorkerJobEvent[]> {
+    const map = await this.state.storage.list<WorkerJobEvent>({ prefix: EVENT_PREFIX, limit: 5000 });
+    return [...map.values()].sort((a, b) => a.seq - b.seq);
+  }
+
+  private async getEvents(afterSeq: number): Promise<WorkerJobEvent[]> {
+    const map = await this.state.storage.list<WorkerJobEvent>({
+      prefix: EVENT_PREFIX,
+      startAfter: eventKey(afterSeq),
+      limit: MAX_STORED_EVENTS,
+    });
+    return [...map.values()].sort((a, b) => a.seq - b.seq);
+  }
+
+  // ── Lock / cancellation / dedup (all atomic single-writer state) ───────
+
+  private async acquireLock(owner: string, ttlSeconds: number): Promise<boolean> {
+    const existing = await this.state.storage.get<{ owner: string; expiresAt: number }>(LOCK_KEY);
+    const now = Date.now();
+    if (existing && existing.owner !== owner && existing.expiresAt > now) {
+      return false;
+    }
+    await this.state.storage.put(LOCK_KEY, { owner, expiresAt: now + ttlSeconds * 1000 });
+    return true; // single-threaded DO: no read-verify race
+  }
+
+  private async releaseLock(owner: string): Promise<void> {
+    const existing = await this.state.storage.get<{ owner: string }>(LOCK_KEY);
+    if (!existing || existing.owner === owner) {
+      await this.state.storage.delete(LOCK_KEY);
+    }
+  }
+
+  private async requestCancellation(): Promise<void> {
+    await this.state.storage.put(CANCEL_KEY, "1");
+  }
+
+  private async isCancellationRequested(): Promise<boolean> {
+    return (await this.state.storage.get<string>(CANCEL_KEY)) === "1";
+  }
+
+  // ── Small generic KV (dedup marks etc.; NOT the workspace mirror) ──────
+
+  private async kvGet(key: string): Promise<unknown> {
+    const wrapped = await this.state.storage.get<{ value: unknown; expiresAt: number }>(
+      `kv:${key}`,
+    );
+    if (!wrapped) return null;
+    if (wrapped.expiresAt && wrapped.expiresAt <= Date.now()) {
+      await this.state.storage.delete(`kv:${key}`);
+      return null;
+    }
+    return wrapped.value;
+  }
+
+  private async kvPut(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+    await this.state.storage.put(`kv:${key}`, {
+      value,
+      expiresAt: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : 0,
+    });
+  }
+
+  private async kvDelete(key: string): Promise<void> {
+    await this.state.storage.delete(`kv:${key}`);
+  }
+}

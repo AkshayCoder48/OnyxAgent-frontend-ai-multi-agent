@@ -1,47 +1,49 @@
-import {
-  dedupKey,
-  jobEventsKey,
-  jobKey,
-} from "./checkpoint-manager";
 import type {
+  DurableObjectNamespace,
   WorkerEnv,
   WorkerJobEvent,
   WorkerJobRecord,
   WorkerJobStatus,
 } from "./types";
 
-const JOB_TTL_SECONDS = 60 * 60 * 24 * 14;
+/**
+ * Job record + event log access — now backed by the per-job Durable Object
+ * (see job-state-do.ts for why: KV's 60s per-colo read cache made finished
+ * answers invisible to the polling client for ~45-50s). The exported
+ * signatures are unchanged; every caller (worker.ts, queue-consumer.ts,
+ * job-processor.ts) keeps working.
+ */
+
 const MAX_STORED_EVENTS = 600;
 
-function lifecycleEventTypeForStatus(status: WorkerJobStatus): string | null {
-  switch (status) {
-    case "CREATED":
-      return "job.created";
-    case "QUEUED":
-      return "job.queued";
-    case "STARTING":
-      return "job.started";
-    case "CHECKPOINTING":
-      return "checkpoint.created";
-    case "COMPLETED":
-      return "job.completed";
-    case "FAILED":
-      return "job.failed";
-    case "CANCELLED":
-      return "job.cancelled";
-    default:
-      return null;
+/** One JSON round-trip to the job's Durable Object instance. */
+export async function callJobState<T>(
+  env: WorkerEnv,
+  jobId: string,
+  payload: Record<string, unknown>,
+): Promise<T> {
+  if (!env.AGENT_JOB_STATE) {
+    throw new Error("AGENT_JOB_STATE Durable Object binding missing (redeploy the Worker)");
   }
+  const stub = env.AGENT_JOB_STATE.get(env.AGENT_JOB_STATE.idFromName(jobId));
+  const res = await stub.fetch("https://agent-job-state/", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    headers: { "content-type": "application/json" },
+  });
+  const body = (await res.json()) as { ok: boolean; result?: T; error?: string };
+  if (!body.ok) {
+    throw new Error(body.error ?? `Job-state DO call failed (${JSON.stringify(payload).slice(0, 80)})`);
+  }
+  return body.result as T;
 }
 
 export async function getJobRecord(env: WorkerEnv, jobId: string): Promise<WorkerJobRecord | null> {
-  return env.AGENT_STATE.get<WorkerJobRecord>(jobKey(jobId), "json");
+  return callJobState<WorkerJobRecord | null>(env, jobId, { op: "getJob" });
 }
 
 export async function saveJobRecord(env: WorkerEnv, job: WorkerJobRecord): Promise<void> {
-  await env.AGENT_STATE.put(jobKey(job.jobId), JSON.stringify(job), {
-    expirationTtl: JOB_TTL_SECONDS,
-  });
+  await callJobState(env, job.jobId, { op: "saveJob", record: job });
 }
 
 export async function appendJobEvents(
@@ -50,24 +52,12 @@ export async function appendJobEvents(
   entries: Array<{ type: string; data: Record<string, unknown> }>,
 ): Promise<WorkerJobEvent[]> {
   if (entries.length === 0) return [];
-  const existing = (await env.AGENT_STATE.get<WorkerJobEvent[]>(jobEventsKey(job.jobId), "json")) ?? [];
-  let seq = job.lastEventSeq;
-  const now = Date.now();
-  const created: WorkerJobEvent[] = entries.map((e) => {
-    seq += 1;
-    return { seq, type: e.type, timestamp: now, data: e.data };
+  if (entries.length > MAX_STORED_EVENTS) entries = entries.slice(-MAX_STORED_EVENTS);
+  return callJobState<WorkerJobEvent[]>(env, job.jobId, {
+    op: "appendEvents",
+    job,
+    entries,
   });
-  const merged = [...existing, ...created].slice(-MAX_STORED_EVENTS);
-  job.lastEventSeq = seq;
-  job.lastProgressAt = now;
-  job.updatedAt = now;
-  await Promise.all([
-    env.AGENT_STATE.put(jobEventsKey(job.jobId), JSON.stringify(merged), {
-      expirationTtl: JOB_TTL_SECONDS,
-    }),
-    saveJobRecord(env, job),
-  ]);
-  return created;
 }
 
 export async function getJobEvents(
@@ -75,8 +65,7 @@ export async function getJobEvents(
   jobId: string,
   afterSeq = 0,
 ): Promise<WorkerJobEvent[]> {
-  const events = (await env.AGENT_STATE.get<WorkerJobEvent[]>(jobEventsKey(jobId), "json")) ?? [];
-  return events.filter((e) => e.seq > afterSeq);
+  return callJobState<WorkerJobEvent[]>(env, jobId, { op: "getEvents", afterSeq });
 }
 
 export async function transitionJobStatus(
@@ -85,31 +74,12 @@ export async function transitionJobStatus(
   nextStatus: WorkerJobStatus,
   patch: Partial<WorkerJobRecord> = {},
 ): Promise<WorkerJobRecord> {
-  const now = Date.now();
-  const updated: WorkerJobRecord = {
-    ...job,
-    ...patch,
-    status: nextStatus,
-    updatedAt: now,
-    lastProgressAt: now,
-  };
-  await saveJobRecord(env, updated);
-  const eventType = lifecycleEventTypeForStatus(nextStatus);
-  if (eventType) {
-    await appendJobEvents(env, updated, [
-      {
-        type: eventType,
-        data: {
-          status: nextStatus,
-          attempt: updated.attempt,
-          round: updated.currentRound,
-          checkpointId: updated.checkpointId,
-          ...(updated.error ? { error: updated.error } : {}),
-        },
-      },
-    ]);
-  }
-  return updated;
+  return callJobState<WorkerJobRecord>(env, job.jobId, {
+    op: "transition",
+    record: job,
+    nextStatus,
+    patch,
+  });
 }
 
 export async function hasProcessedQueueMessage(
@@ -117,7 +87,7 @@ export async function hasProcessedQueueMessage(
   jobId: string,
   messageId: string,
 ): Promise<boolean> {
-  const v = await env.AGENT_STATE.get(dedupKey(jobId, messageId), "text");
+  const v = await callJobState<unknown>(env, jobId, { op: "kvGet", key: `dedup:${messageId}` });
   return v === "1";
 }
 
@@ -126,7 +96,10 @@ export async function markProcessedQueueMessage(
   jobId: string,
   messageId: string,
 ): Promise<void> {
-  await env.AGENT_STATE.put(dedupKey(jobId, messageId), "1", {
-    expirationTtl: 60 * 60 * 24 * 7,
+  await callJobState(env, jobId, {
+    op: "kvPut",
+    key: `dedup:${messageId}`,
+    value: "1",
+    ttlSeconds: 60 * 60 * 24 * 7,
   });
 }

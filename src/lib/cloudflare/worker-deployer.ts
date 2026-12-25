@@ -61,6 +61,15 @@ export function buildWorkerMetadata(opts: {
       queue_name: opts.queueName,
     },
     {
+      // THE LATENCY FIX (2026-12-25): strongly-consistent per-job Durable
+      // Object holding the job record + event log (KV's 60s per-colo read
+      // cache made finished answers invisible to the polling client for
+      // ~45-50s). SQLite-backed — free-plan compatible.
+      type: "durable_object_namespace",
+      name: "AGENT_JOB_STATE",
+      class_name: "AgentJobState",
+    },
+    {
       type: "secret_text",
       name: "WORKER_AUTH_SECRET",
       text: opts.workerAuthSecret,
@@ -117,6 +126,14 @@ export function buildWorkerMetadata(opts: {
     // 2026-11-01 accepts the full bundle.
     compatibility_date: "2026-11-01",
     compatibility_flags: ["nodejs_compat"],
+    // Register the AgentJobState Durable Object (SQLite-backed — the
+    // strongly-consistent job record + event log). The REST metadata shape
+    // is { new_tag, steps: [{ new_sqlite_classes }] } (an array here is
+    // rejected with "cannot unmarshal array into Metadata.migrations").
+    migrations: {
+      new_tag: "v1",
+      steps: [{ new_sqlite_classes: ["AgentJobState"] }],
+    },
     bindings,
   };
 }
@@ -140,7 +157,24 @@ export async function deployWorkerAndEnableUrl(
     buildId: bundle.buildId,
   });
 
-  await client.uploadWorkerScript(opts.workerName, bundle.code, metadata);
+  try {
+    await client.uploadWorkerScript(opts.workerName, bundle.code, metadata);
+  } catch (err) {
+    // REDEPLOY OVER AN EXISTING DURABLE OBJECT CLASS: the metadata carries
+    // migration v1 (registers AgentJobState). On a script that ALREADY has
+    // it applied (the user pressed Redeploy Worker before) the API rejects
+    // the re-sent migration with code 10079 "Actor migration tag
+    // precondition failed". Verified live (2026-12-25): re-uploading the
+    // SAME bindings with NO migrations field is accepted and keeps the
+    // existing classes — the correct payload once the class exists.
+    const code = (err as { code?: number }).code;
+    if (code === 10079) {
+      const { migrations: _drop, ...withoutMigrations } = metadata;
+      await client.uploadWorkerScript(opts.workerName, bundle.code, withoutMigrations);
+    } else {
+      throw err;
+    }
+  }
   await client.enableWorkerSubdomain(opts.workerName);
   const { subdomain } = await client.getWorkersSubdomain();
   const workerUrl = `https://${opts.workerName}.${subdomain}.workers.dev`;

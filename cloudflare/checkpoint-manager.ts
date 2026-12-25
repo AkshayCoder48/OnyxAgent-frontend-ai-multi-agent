@@ -1,13 +1,21 @@
+import { callJobState } from "./job-manager";
 import type { WorkerCheckpoint, WorkerEnv } from "./types";
+
+/**
+ * KV key helpers — payloads + checkpoints stay in Workers KV (values can
+ * reach megabytes; they are written once and read by the consumer, never
+ * polled by the client). The lock / cancellation / dedup marks moved to
+ * the per-job Durable Object (atomic + strongly consistent — see
+ * job-state-do.ts).
+ */
 
 export const jobKey = (jobId: string) => `job:${jobId}`;
 export const jobPayloadKey = (jobId: string) => `job_payload:${jobId}`;
-export const jobLockKey = (jobId: string) => `job_lock:${jobId}`;
-export const jobEventsKey = (jobId: string) => `job_events:${jobId}`;
-export const jobCancelKey = (jobId: string) => `job_cancel:${jobId}`;
+export const jobLockKey = (jobId: string) => `job_lock:${jobId}`; // legacy KV lock (unused)
+export const jobEventsKey = (jobId: string) => `job_events:${jobId}`; // legacy KV events (unused)
+export const jobCancelKey = (jobId: string) => `job_cancel:${jobId}`; // legacy KV flag (unused)
 export const checkpointKey = (jobId: string, checkpointId: string) =>
   `job_ckpt:${jobId}:${checkpointId}`;
-export const dedupKey = (jobId: string, msgId: string) => `job_dedup:${jobId}:${msgId}`;
 
 export async function saveCheckpoint(env: WorkerEnv, checkpoint: WorkerCheckpoint): Promise<void> {
   await env.AGENT_STATE.put(
@@ -26,41 +34,31 @@ export async function loadCheckpoint(
   return env.AGENT_STATE.get<WorkerCheckpoint>(checkpointKey(jobId, checkpointId), "json");
 }
 
+/**
+ * Atomic job lock via the DO (single-threaded per job — no read-verify
+ * race; the old KV lock could be double-acquired across colos).
+ */
 export async function acquireJobLock(
   env: WorkerEnv,
   jobId: string,
   owner: string,
   ttlSeconds = 120,
 ): Promise<boolean> {
-  const existing = await env.AGENT_STATE.get<{ owner: string; expiresAt: number }>(
-    jobLockKey(jobId),
-    "json",
-  );
-  const now = Date.now();
-  if (existing && existing.owner !== owner && existing.expiresAt > now) {
-    return false;
-  }
-  await env.AGENT_STATE.put(
-    jobLockKey(jobId),
-    JSON.stringify({ owner, expiresAt: now + ttlSeconds * 1000 }),
-    { expirationTtl: Math.max(60, ttlSeconds) },
-  );
-  const verified = await env.AGENT_STATE.get<{ owner: string }>(jobLockKey(jobId), "json");
-  return verified?.owner === owner;
+  return callJobState<boolean>(env, jobId, {
+    op: "acquireLock",
+    owner,
+    ttlSeconds,
+  });
 }
 
 export async function releaseJobLock(env: WorkerEnv, jobId: string, owner: string): Promise<void> {
-  const existing = await env.AGENT_STATE.get<{ owner: string }>(jobLockKey(jobId), "json");
-  if (existing && existing.owner === owner) {
-    await env.AGENT_STATE.delete(jobLockKey(jobId));
-  }
+  await callJobState(env, jobId, { op: "releaseLock", owner });
 }
 
 export async function requestCancellation(env: WorkerEnv, jobId: string): Promise<void> {
-  await env.AGENT_STATE.put(jobCancelKey(jobId), "1", { expirationTtl: 60 * 60 * 24 });
+  await callJobState(env, jobId, { op: "requestCancellation" });
 }
 
 export async function isCancellationRequested(env: WorkerEnv, jobId: string): Promise<boolean> {
-  const v = await env.AGENT_STATE.get(jobCancelKey(jobId), "text");
-  return v === "1";
+  return callJobState<boolean>(env, jobId, { op: "isCancellationRequested" });
 }

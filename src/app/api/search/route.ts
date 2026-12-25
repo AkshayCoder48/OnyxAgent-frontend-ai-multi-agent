@@ -38,6 +38,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { extractClientIp } from "@/lib/search/ddg-egress";
+import { gateServerEnvKey } from "@/lib/server-key-gate";
 import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit";
 import {
   unifiedSearch,

@@ -68,6 +68,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
         maxRounds: input.maxRounds ?? 24,
         hfRepo: input.hfRepo ?? null,
         e2bApiKey: input.e2bApiKey || undefined,
+        appUrl: input.appUrl || undefined,
       }),
     });
 

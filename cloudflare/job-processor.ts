@@ -206,7 +206,20 @@ export async function processQueueJobMessage(
       }
 
       const initialMessages: Array<Record<string, unknown>> = [
-        ...(submission.systemPrompt ? [{ role: "system", content: submission.systemPrompt }] : []),
+        ...(submission.systemPrompt
+          ? [
+              {
+                role: "system",
+                // BG-LANE TOOLSET ADDENDUM (2026-12-25 "no tools other than
+                // file tools work" fix): the submission's system prompt is
+                // the FULL app prompt — it advertises browser-hosted tools
+                // (image generation, integrations, code preview…) this
+                // headless lane cannot run, so the model called them and got
+                // "not supported" errors. State exactly what THIS lane has.
+                content: `${submission.systemPrompt}\n\nTOOLSET NOTE (Cloudflare background run): in this background lane you have EXACTLY these tools: ${WORKER_TOOL_DEFINITIONS.map((t) => t.function.name).join(", ")}. Anything else the prompt above describes (image/video generation, OCR, integrations, code preview, browser sessions) is browser-only and unavailable here — never call those; say plainly what you used instead. File, terminal, Python and web operations run in the job's E2B Linux sandbox or through the app server.`,
+              },
+            ]
+          : []),
         ...submission.history.map((h) => ({ role: h.role, content: h.content })),
         { role: "user", content: submission.userMessage },
       ];
@@ -438,6 +451,7 @@ export async function processQueueJobMessage(
           modifiedFiles: modifiedFileSet,
           sandboxRef,
           e2bApiKey: submission.e2bApiKey,
+          appUrl: submission.appUrl,
         });
 
         completedToolSet.add(toolCallId);

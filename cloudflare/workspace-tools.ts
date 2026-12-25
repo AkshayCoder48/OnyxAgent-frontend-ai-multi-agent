@@ -53,6 +53,10 @@ export interface WorkerToolContext {
   sandboxRef: { sandboxId: string | null; sandbox: Sandbox | null };
   /** Per-submission E2B key fallback (from the browser vault). */
   e2bApiKey?: string;
+  /** The app's public origin — the search tool drives the app's /api/search
+   *  engine (the same unified Yandex → Miklium → DuckDuckGo ladder the
+   *  in-app tool uses). */
+  appUrl?: string;
 }
 
 /** Get (or create) the job's E2B sandbox, reconnecting when possible. */
@@ -293,6 +297,95 @@ export async function executeWorkerTool(
         const text = (await res.text()).slice(0, 32_000);
         return { result: JSON.stringify({ url, status: res.status, content: text }) };
       }
+      case "search": {
+        // 2026-12-25 ("no tools other than file tools work in background
+        // jobs"): the model's system prompt is the FULL app prompt — it
+        // tells the model to research the web, but this lane never had a
+        // search implementation. Drive the app's own /api/search proxy
+        // (the same unified Yandex → Miklium → DuckDuckGo engine the
+        // in-app tool and the E2B headless runner both use), so web
+        // research works in background jobs with zero extra credentials.
+        const appUrl = (ctx.appUrl ?? "").trim().replace(/\/+$/, "");
+        if (!appUrl) {
+          return {
+            result: JSON.stringify({
+              query: String(args.query ?? ""),
+              type: String(args.type ?? "web"),
+              results: [],
+              count: 0,
+              message:
+                "Search unavailable: this deployment did not send its public app URL with the job. Web research needs the app server reachable.",
+            }),
+          };
+        }
+        const query = String(args.query ?? "").trim();
+        const type = String(args.type ?? "web");
+        if (!query && type !== "reverse_image") {
+          return { result: JSON.stringify({ error: "Query is required" }), isError: true };
+        }
+        const sp = new URLSearchParams({ q: query, type, limit: String(Math.min(Number(args.limit ?? 10) || 10, 50)) });
+        if (args.page) sp.set("page", String(args.page));
+        if (args.imageUrl) sp.set("image", String(args.imageUrl));
+        if (args.domain) sp.set("domain", String(args.domain));
+        if (args.region) sp.set("region", String(args.region));
+        if (args.language) sp.set("language", String(args.language));
+        if (args.sortBy) sp.set("sort_by", String(args.sortBy));
+        if (args.safeSearch !== undefined) sp.set("safe_search", String(args.safeSearch));
+        try {
+          const res = await fetch(`${appUrl}/api/search?${sp.toString()}`, {
+            headers: { accept: "application/json" },
+            signal: AbortSignal.timeout(30_000),
+          });
+          const bodyText = (await res.text()).slice(0, 60_000);
+          if (!res.ok) {
+            return {
+              result: JSON.stringify({ query, type, results: [], count: 0, message: `Search engine returned ${res.status}: ${bodyText.slice(0, 160)}` }),
+            };
+          }
+          return { result: bodyText };
+        } catch (err) {
+          return {
+            result: JSON.stringify({
+              query,
+              type,
+              results: [],
+              count: 0,
+              message: `Search couldn't be reached just now (${err instanceof Error ? err.message : String(err)}). Try again in a moment.`,
+            }),
+          };
+        }
+      }
+      case "datetime": {
+        // The model has no clock — the foreground app has a datetime tool
+        // and the background lane now has the same answer.
+        const now = new Date();
+        const tz = String(args.timezone ?? "UTC");
+        try {
+          const fmt = new Intl.DateTimeFormat("en-GB", {
+            timeZone: tz,
+            dateStyle: "full",
+            timeStyle: "long",
+          });
+          return {
+            result: JSON.stringify({
+              iso: now.toISOString(),
+              timezone: tz,
+              readable: fmt.format(now),
+              epoch_ms: now.getTime(),
+            }),
+          };
+        } catch {
+          return {
+            result: JSON.stringify({
+              iso: now.toISOString(),
+              timezone: "UTC",
+              readable: now.toUTCString(),
+              epoch_ms: now.getTime(),
+              note: `Unknown timezone "${tz}" — returned UTC.`,
+            }),
+          };
+        }
+      }
       case "manage_todo": {
         const action = String(args.action ?? "list");
         if (action === "create") {
@@ -529,6 +622,48 @@ export const WORKER_TOOL_DEFINITIONS = [
       parameters: {
         type: "object",
         properties: {},
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search",
+      description:
+        "Unified external search — ONE tool for every search type. type=web: general web results (titles, URLs, descriptions). type=images: find pictures. type=videos: find videos. type=suggestions: autocomplete. ALWAYS use this for external research; pick the type that matches the ask (pictures need images, videos need videos — never substitute web results).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query (required except for reverse_image)." },
+          type: {
+            type: "string",
+            enum: ["web", "images", "videos", "reverse_image", "suggestions"],
+            description: "What to search: web (pages/information), images, videos, reverse_image (pages holding a picture — pass imageUrl), suggestions.",
+          },
+          limit: { type: "number", description: "Max results (default 10, max 50)" },
+          page: { type: "number", description: "Result page (default 1)" },
+          imageUrl: { type: "string", description: "reverse_image only: a direct public link of the picture." },
+          domain: { type: "string", description: "web only: site to search on (yandex.com default)." },
+          region: { type: "number", description: "web/suggestions: Yandex region id (84 United States)." },
+          language: { type: "string", description: "suggestions only: en (default) or tr." },
+          sortBy: { type: "string", description: "web/videos: best_match (default) or newest_first." },
+          safeSearch: { type: "boolean", description: "true filters adult content; false returns unfiltered results." },
+        },
+        required: ["type"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "datetime",
+      description:
+        "Get the current date and time (the model has no clock — use this whenever 'today', 'now', or relative dates matter). Pass a timezone for local time.",
+      parameters: {
+        type: "object",
+        properties: {
+          timezone: { type: "string", description: "IANA timezone (e.g. Asia/Kolkata, America/New_York). Default UTC." },
+        },
       },
     },
   },

@@ -4,8 +4,15 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
 var __commonJS = (cb, mod) => function __require() {
   return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
@@ -23,6 +30,80 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
+
+// cloudflare/job-manager.ts
+var job_manager_exports = {};
+__export(job_manager_exports, {
+  appendJobEvents: () => appendJobEvents,
+  callJobState: () => callJobState,
+  getJobEvents: () => getJobEvents,
+  getJobRecord: () => getJobRecord,
+  hasProcessedQueueMessage: () => hasProcessedQueueMessage,
+  markProcessedQueueMessage: () => markProcessedQueueMessage,
+  saveJobRecord: () => saveJobRecord,
+  transitionJobStatus: () => transitionJobStatus
+});
+async function callJobState(env, jobId, payload) {
+  if (!env.AGENT_JOB_STATE) {
+    throw new Error("AGENT_JOB_STATE Durable Object binding missing (redeploy the Worker)");
+  }
+  const stub = env.AGENT_JOB_STATE.get(env.AGENT_JOB_STATE.idFromName(jobId));
+  const res = await stub.fetch("https://agent-job-state/", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    headers: { "content-type": "application/json" }
+  });
+  const body = await res.json();
+  if (!body.ok) {
+    throw new Error(body.error ?? `Job-state DO call failed (${JSON.stringify(payload).slice(0, 80)})`);
+  }
+  return body.result;
+}
+async function getJobRecord(env, jobId) {
+  return callJobState(env, jobId, { op: "getJob" });
+}
+async function saveJobRecord(env, job) {
+  await callJobState(env, job.jobId, { op: "saveJob", record: job });
+}
+async function appendJobEvents(env, job, entries) {
+  if (entries.length === 0) return [];
+  if (entries.length > MAX_STORED_EVENTS) entries = entries.slice(-MAX_STORED_EVENTS);
+  return callJobState(env, job.jobId, {
+    op: "appendEvents",
+    job,
+    entries
+  });
+}
+async function getJobEvents(env, jobId, afterSeq = 0) {
+  return callJobState(env, jobId, { op: "getEvents", afterSeq });
+}
+async function transitionJobStatus(env, job, nextStatus, patch = {}) {
+  return callJobState(env, job.jobId, {
+    op: "transition",
+    record: job,
+    nextStatus,
+    patch
+  });
+}
+async function hasProcessedQueueMessage(env, jobId, messageId) {
+  const v = await callJobState(env, jobId, { op: "kvGet", key: `dedup:${messageId}` });
+  return v === "1";
+}
+async function markProcessedQueueMessage(env, jobId, messageId) {
+  await callJobState(env, jobId, {
+    op: "kvPut",
+    key: `dedup:${messageId}`,
+    value: "1",
+    ttlSeconds: 60 * 60 * 24 * 7
+  });
+}
+var MAX_STORED_EVENTS;
+var init_job_manager = __esm({
+  "cloudflare/job-manager.ts"() {
+    "use strict";
+    MAX_STORED_EVENTS = 600;
+  }
+});
 
 // node_modules/platform/platform.js
 var require_platform = __commonJS({
@@ -770,13 +851,9 @@ function redactSecrets(input, env) {
 }
 
 // cloudflare/checkpoint-manager.ts
-var jobKey = (jobId) => `job:${jobId}`;
+init_job_manager();
 var jobPayloadKey = (jobId) => `job_payload:${jobId}`;
-var jobLockKey = (jobId) => `job_lock:${jobId}`;
-var jobEventsKey = (jobId) => `job_events:${jobId}`;
-var jobCancelKey = (jobId) => `job_cancel:${jobId}`;
 var checkpointKey = (jobId, checkpointId) => `job_ckpt:${jobId}:${checkpointId}`;
-var dedupKey = (jobId, msgId) => `job_dedup:${jobId}:${msgId}`;
 async function saveCheckpoint(env, checkpoint) {
   await env.AGENT_STATE.put(
     checkpointKey(checkpoint.jobId, checkpoint.checkpointId),
@@ -789,34 +866,20 @@ async function loadCheckpoint(env, jobId, checkpointId) {
   return env.AGENT_STATE.get(checkpointKey(jobId, checkpointId), "json");
 }
 async function acquireJobLock(env, jobId, owner, ttlSeconds = 120) {
-  const existing = await env.AGENT_STATE.get(
-    jobLockKey(jobId),
-    "json"
-  );
-  const now = Date.now();
-  if (existing && existing.owner !== owner && existing.expiresAt > now) {
-    return false;
-  }
-  await env.AGENT_STATE.put(
-    jobLockKey(jobId),
-    JSON.stringify({ owner, expiresAt: now + ttlSeconds * 1e3 }),
-    { expirationTtl: Math.max(60, ttlSeconds) }
-  );
-  const verified = await env.AGENT_STATE.get(jobLockKey(jobId), "json");
-  return verified?.owner === owner;
+  return callJobState(env, jobId, {
+    op: "acquireLock",
+    owner,
+    ttlSeconds
+  });
 }
 async function releaseJobLock(env, jobId, owner) {
-  const existing = await env.AGENT_STATE.get(jobLockKey(jobId), "json");
-  if (existing && existing.owner === owner) {
-    await env.AGENT_STATE.delete(jobLockKey(jobId));
-  }
+  await callJobState(env, jobId, { op: "releaseLock", owner });
 }
 async function requestCancellation(env, jobId) {
-  await env.AGENT_STATE.put(jobCancelKey(jobId), "1", { expirationTtl: 60 * 60 * 24 });
+  await callJobState(env, jobId, { op: "requestCancellation" });
 }
 async function isCancellationRequested(env, jobId) {
-  const v = await env.AGENT_STATE.get(jobCancelKey(jobId), "text");
-  return v === "1";
+  return callJobState(env, jobId, { op: "isCancellationRequested" });
 }
 
 // cloudflare/hf-sync.ts
@@ -1043,9 +1106,17 @@ async function pushToHuggingFaceSnapshot(env, workspaceId, opts = {}) {
   }
 }
 
-// cloudflare/job-manager.ts
-var JOB_TTL_SECONDS = 60 * 60 * 24 * 14;
-var MAX_STORED_EVENTS = 600;
+// cloudflare/job-state-do.ts
+var JOB_KEY = "job";
+var LOCK_KEY = "meta:lock";
+var CANCEL_KEY = "meta:cancel";
+var EVENT_SEQ_KEY = "meta:eventSeq";
+var EVENT_PREFIX = "event:";
+var MAX_STORED_EVENTS2 = 600;
+var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+function eventKey(seq) {
+  return `${EVENT_PREFIX}${String(seq).padStart(6, "0")}`;
+}
 function lifecycleEventTypeForStatus(status) {
   switch (status) {
     case "CREATED":
@@ -1066,77 +1137,198 @@ function lifecycleEventTypeForStatus(status) {
       return null;
   }
 }
-async function getJobRecord(env, jobId) {
-  return env.AGENT_STATE.get(jobKey(jobId), "json");
-}
-async function saveJobRecord(env, job) {
-  await env.AGENT_STATE.put(jobKey(job.jobId), JSON.stringify(job), {
-    expirationTtl: JOB_TTL_SECONDS
-  });
-}
-async function appendJobEvents(env, job, entries) {
-  if (entries.length === 0) return [];
-  const existing = await env.AGENT_STATE.get(jobEventsKey(job.jobId), "json") ?? [];
-  let seq = job.lastEventSeq;
-  const now = Date.now();
-  const created = entries.map((e) => {
-    seq += 1;
-    return { seq, type: e.type, timestamp: now, data: e.data };
-  });
-  const merged = [...existing, ...created].slice(-MAX_STORED_EVENTS);
-  job.lastEventSeq = seq;
-  job.lastProgressAt = now;
-  job.updatedAt = now;
-  await Promise.all([
-    env.AGENT_STATE.put(jobEventsKey(job.jobId), JSON.stringify(merged), {
-      expirationTtl: JOB_TTL_SECONDS
-    }),
-    saveJobRecord(env, job)
-  ]);
-  return created;
-}
-async function getJobEvents(env, jobId, afterSeq = 0) {
-  const events = await env.AGENT_STATE.get(jobEventsKey(jobId), "json") ?? [];
-  return events.filter((e) => e.seq > afterSeq);
-}
-async function transitionJobStatus(env, job, nextStatus, patch = {}) {
-  const now = Date.now();
-  const updated = {
-    ...job,
-    ...patch,
-    status: nextStatus,
-    updatedAt: now,
-    lastProgressAt: now
-  };
-  await saveJobRecord(env, updated);
-  const eventType = lifecycleEventTypeForStatus(nextStatus);
-  if (eventType) {
-    await appendJobEvents(env, updated, [
-      {
-        type: eventType,
-        data: {
-          status: nextStatus,
-          attempt: updated.attempt,
-          round: updated.currentRound,
-          checkpointId: updated.checkpointId,
-          ...updated.error ? { error: updated.error } : {}
-        }
-      }
-    ]);
+var AgentJobState = class {
+  constructor(state, _env) {
+    this.state = state;
   }
-  return updated;
-}
-async function hasProcessedQueueMessage(env, jobId, messageId) {
-  const v = await env.AGENT_STATE.get(dedupKey(jobId, messageId), "text");
-  return v === "1";
-}
-async function markProcessedQueueMessage(env, jobId, messageId) {
-  await env.AGENT_STATE.put(dedupKey(jobId, messageId), "1", {
-    expirationTtl: 60 * 60 * 24 * 7
-  });
-}
+  async fetch(request) {
+    let op = "";
+    try {
+      const body = await request.json();
+      op = String(body?.op ?? "");
+      const result = await this.dispatch(op, body);
+      return new Response(JSON.stringify({ ok: true, result }), {
+        headers: { "content-type": "application/json" }
+      });
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          op
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+  }
+  async alarm() {
+    await this.state.storage.deleteAll();
+  }
+  async dispatch(op, args) {
+    switch (op) {
+      case "getJob":
+        return this.getJob();
+      case "saveJob":
+        return this.saveJob(args.record);
+      case "transition":
+        return this.transition(
+          args.record,
+          args.nextStatus,
+          args.patch ?? {}
+        );
+      case "appendEvents":
+        return this.appendEvents(
+          args.job,
+          args.entries ?? []
+        );
+      case "getEvents":
+        return this.getEvents(Number(args.afterSeq ?? 0));
+      case "acquireLock":
+        return this.acquireLock(String(args.owner ?? ""), Number(args.ttlSeconds ?? 120));
+      case "releaseLock":
+        return this.releaseLock(String(args.owner ?? ""));
+      case "requestCancellation":
+        return this.requestCancellation();
+      case "isCancellationRequested":
+        return this.isCancellationRequested();
+      case "kvGet":
+        return this.kvGet(String(args.key ?? ""));
+      case "kvPut":
+        return this.kvPut(String(args.key ?? ""), args.value, Number(args.ttlSeconds ?? 0));
+      case "kvDelete":
+        return this.kvDelete(String(args.key ?? ""));
+      default:
+        throw new Error(`Unknown DO op: ${op}`);
+    }
+  }
+  // ── Job record ─────────────────────────────────────────────────────────
+  async getJob() {
+    return await this.state.storage.get(JOB_KEY) ?? null;
+  }
+  async saveJob(job) {
+    await this.state.storage.put(JOB_KEY, job);
+  }
+  /**
+   * Status transition + lifecycle event, atomic inside the DO. Callers
+   * pass their last-known record; the DO re-reads the stored record and
+   * merges the patch onto THAT (single-threaded = no lost updates).
+   */
+  async transition(callerRecord, nextStatus, patch) {
+    const stored = await this.getJob() ?? callerRecord;
+    const now = Date.now();
+    const updated = {
+      ...stored,
+      ...patch,
+      status: nextStatus,
+      updatedAt: now,
+      lastProgressAt: now
+    };
+    await this.saveJob(updated);
+    const eventType = lifecycleEventTypeForStatus(nextStatus);
+    if (eventType) {
+      await this.appendEvents(updated, [
+        {
+          type: eventType,
+          data: {
+            status: nextStatus,
+            attempt: updated.attempt,
+            round: updated.currentRound,
+            checkpointId: updated.checkpointId,
+            ...updated.error ? { error: updated.error } : {}
+          }
+        }
+      ]);
+    }
+    if (TERMINAL_STATUSES.has(nextStatus)) {
+      await this.state.storage.setAlarm(Date.now() + 14 * 24 * 60 * 60 * 1e3);
+    }
+    return updated;
+  }
+  // ── Event log ───────────────────────────────────────────────────────────
+  async appendEvents(job, entries) {
+    if (entries.length === 0) return [];
+    const stored = await this.getJob() ?? job;
+    let seq = Number(await this.state.storage.get(EVENT_SEQ_KEY) ?? stored.lastEventSeq);
+    const now = Date.now();
+    const created = entries.map((e) => {
+      seq += 1;
+      return { seq, type: e.type, timestamp: now, data: e.data };
+    });
+    await Promise.all(created.map((e) => this.state.storage.put(eventKey(e.seq), e)));
+    await this.state.storage.put(EVENT_SEQ_KEY, seq);
+    stored.lastEventSeq = seq;
+    stored.lastProgressAt = now;
+    stored.updatedAt = now;
+    await this.saveJob(stored);
+    const all = await this.listAllEvents();
+    if (all.length > MAX_STORED_EVENTS2) {
+      const excess = all.slice(0, all.length - MAX_STORED_EVENTS2);
+      await this.state.storage.delete(excess.map((e) => eventKey(e.seq)));
+    }
+    return created;
+  }
+  async listAllEvents() {
+    const map = await this.state.storage.list({ prefix: EVENT_PREFIX, limit: 5e3 });
+    return [...map.values()].sort((a, b) => a.seq - b.seq);
+  }
+  async getEvents(afterSeq) {
+    const map = await this.state.storage.list({
+      prefix: EVENT_PREFIX,
+      startAfter: eventKey(afterSeq),
+      limit: MAX_STORED_EVENTS2
+    });
+    return [...map.values()].sort((a, b) => a.seq - b.seq);
+  }
+  // ── Lock / cancellation / dedup (all atomic single-writer state) ───────
+  async acquireLock(owner, ttlSeconds) {
+    const existing = await this.state.storage.get(LOCK_KEY);
+    const now = Date.now();
+    if (existing && existing.owner !== owner && existing.expiresAt > now) {
+      return false;
+    }
+    await this.state.storage.put(LOCK_KEY, { owner, expiresAt: now + ttlSeconds * 1e3 });
+    return true;
+  }
+  async releaseLock(owner) {
+    const existing = await this.state.storage.get(LOCK_KEY);
+    if (!existing || existing.owner === owner) {
+      await this.state.storage.delete(LOCK_KEY);
+    }
+  }
+  async requestCancellation() {
+    await this.state.storage.put(CANCEL_KEY, "1");
+  }
+  async isCancellationRequested() {
+    return await this.state.storage.get(CANCEL_KEY) === "1";
+  }
+  // ── Small generic KV (dedup marks etc.; NOT the workspace mirror) ──────
+  async kvGet(key) {
+    const wrapped = await this.state.storage.get(
+      `kv:${key}`
+    );
+    if (!wrapped) return null;
+    if (wrapped.expiresAt && wrapped.expiresAt <= Date.now()) {
+      await this.state.storage.delete(`kv:${key}`);
+      return null;
+    }
+    return wrapped.value;
+  }
+  async kvPut(key, value, ttlSeconds) {
+    await this.state.storage.put(`kv:${key}`, {
+      value,
+      expiresAt: ttlSeconds > 0 ? Date.now() + ttlSeconds * 1e3 : 0
+    });
+  }
+  async kvDelete(key) {
+    await this.state.storage.delete(`kv:${key}`);
+  }
+};
+
+// cloudflare/worker.ts
+init_job_manager();
 
 // cloudflare/continuation.ts
+init_job_manager();
 var SAFE_SLICE_DURATION_MS = 10 * 6e4;
 var SAFE_ROUNDS_PER_SLICE = 6;
 function shouldContinueInNextSlice(opts) {
@@ -1186,6 +1378,9 @@ async function checkpointAndEnqueueContinuation(env, job, state) {
   );
   return queuedJob;
 }
+
+// cloudflare/job-processor.ts
+init_job_manager();
 
 // node_modules/e2b/dist/index.mjs
 var import_platform = __toESM(require_platform(), 1);
@@ -18950,6 +19145,85 @@ async function executeWorkerTool(name, args, ctx) {
         const text = (await res.text()).slice(0, 32e3);
         return { result: JSON.stringify({ url: url2, status: res.status, content: text }) };
       }
+      case "search": {
+        const appUrl = (ctx.appUrl ?? "").trim().replace(/\/+$/, "");
+        if (!appUrl) {
+          return {
+            result: JSON.stringify({
+              query: String(args.query ?? ""),
+              type: String(args.type ?? "web"),
+              results: [],
+              count: 0,
+              message: "Search unavailable: this deployment did not send its public app URL with the job. Web research needs the app server reachable."
+            })
+          };
+        }
+        const query = String(args.query ?? "").trim();
+        const type = String(args.type ?? "web");
+        if (!query && type !== "reverse_image") {
+          return { result: JSON.stringify({ error: "Query is required" }), isError: true };
+        }
+        const sp = new URLSearchParams({ q: query, type, limit: String(Math.min(Number(args.limit ?? 10) || 10, 50)) });
+        if (args.page) sp.set("page", String(args.page));
+        if (args.imageUrl) sp.set("image", String(args.imageUrl));
+        if (args.domain) sp.set("domain", String(args.domain));
+        if (args.region) sp.set("region", String(args.region));
+        if (args.language) sp.set("language", String(args.language));
+        if (args.sortBy) sp.set("sort_by", String(args.sortBy));
+        if (args.safeSearch !== void 0) sp.set("safe_search", String(args.safeSearch));
+        try {
+          const res = await fetch(`${appUrl}/api/search?${sp.toString()}`, {
+            headers: { accept: "application/json" },
+            signal: AbortSignal.timeout(3e4)
+          });
+          const bodyText = (await res.text()).slice(0, 6e4);
+          if (!res.ok) {
+            return {
+              result: JSON.stringify({ query, type, results: [], count: 0, message: `Search engine returned ${res.status}: ${bodyText.slice(0, 160)}` })
+            };
+          }
+          return { result: bodyText };
+        } catch (err) {
+          return {
+            result: JSON.stringify({
+              query,
+              type,
+              results: [],
+              count: 0,
+              message: `Search couldn't be reached just now (${err instanceof Error ? err.message : String(err)}). Try again in a moment.`
+            })
+          };
+        }
+      }
+      case "datetime": {
+        const now = /* @__PURE__ */ new Date();
+        const tz = String(args.timezone ?? "UTC");
+        try {
+          const fmt = new Intl.DateTimeFormat("en-GB", {
+            timeZone: tz,
+            dateStyle: "full",
+            timeStyle: "long"
+          });
+          return {
+            result: JSON.stringify({
+              iso: now.toISOString(),
+              timezone: tz,
+              readable: fmt.format(now),
+              epoch_ms: now.getTime()
+            })
+          };
+        } catch {
+          return {
+            result: JSON.stringify({
+              iso: now.toISOString(),
+              timezone: "UTC",
+              readable: now.toUTCString(),
+              epoch_ms: now.getTime(),
+              note: `Unknown timezone "${tz}" \u2014 returned UTC.`
+            })
+          };
+        }
+      }
       case "manage_todo": {
         const action = String(args.action ?? "list");
         if (action === "create") {
@@ -19181,6 +19455,46 @@ var WORKER_TOOL_DEFINITIONS = [
         properties: {}
       }
     }
+  },
+  {
+    type: "function",
+    function: {
+      name: "search",
+      description: "Unified external search \u2014 ONE tool for every search type. type=web: general web results (titles, URLs, descriptions). type=images: find pictures. type=videos: find videos. type=suggestions: autocomplete. ALWAYS use this for external research; pick the type that matches the ask (pictures need images, videos need videos \u2014 never substitute web results).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search query (required except for reverse_image)." },
+          type: {
+            type: "string",
+            enum: ["web", "images", "videos", "reverse_image", "suggestions"],
+            description: "What to search: web (pages/information), images, videos, reverse_image (pages holding a picture \u2014 pass imageUrl), suggestions."
+          },
+          limit: { type: "number", description: "Max results (default 10, max 50)" },
+          page: { type: "number", description: "Result page (default 1)" },
+          imageUrl: { type: "string", description: "reverse_image only: a direct public link of the picture." },
+          domain: { type: "string", description: "web only: site to search on (yandex.com default)." },
+          region: { type: "number", description: "web/suggestions: Yandex region id (84 United States)." },
+          language: { type: "string", description: "suggestions only: en (default) or tr." },
+          sortBy: { type: "string", description: "web/videos: best_match (default) or newest_first." },
+          safeSearch: { type: "boolean", description: "true filters adult content; false returns unfiltered results." }
+        },
+        required: ["type"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "datetime",
+      description: "Get the current date and time (the model has no clock \u2014 use this whenever 'today', 'now', or relative dates matter). Pass a timezone for local time.",
+      parameters: {
+        type: "object",
+        properties: {
+          timezone: { type: "string", description: "IANA timezone (e.g. Asia/Kolkata, America/New_York). Default UTC." }
+        }
+      }
+    }
   }
 ];
 
@@ -19303,7 +19617,20 @@ async function processQueueJobMessage(env, queueMsg, queueMessageId) {
         ]);
       }
       const initialMessages = [
-        ...submission.systemPrompt ? [{ role: "system", content: submission.systemPrompt }] : [],
+        ...submission.systemPrompt ? [
+          {
+            role: "system",
+            // BG-LANE TOOLSET ADDENDUM (2026-12-25 "no tools other than
+            // file tools work" fix): the submission's system prompt is
+            // the FULL app prompt — it advertises browser-hosted tools
+            // (image generation, integrations, code preview…) this
+            // headless lane cannot run, so the model called them and got
+            // "not supported" errors. State exactly what THIS lane has.
+            content: `${submission.systemPrompt}
+
+TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACTLY these tools: ${WORKER_TOOL_DEFINITIONS.map((t) => t.function.name).join(", ")}. Anything else the prompt above describes (image/video generation, OCR, integrations, code preview, browser sessions) is browser-only and unavailable here \u2014 never call those; say plainly what you used instead. File, terminal, Python and web operations run in the job's E2B Linux sandbox or through the app server.`
+          }
+        ] : [],
         ...submission.history.map((h) => ({ role: h.role, content: h.content })),
         { role: "user", content: submission.userMessage }
       ];
@@ -19508,7 +19835,8 @@ ${roundThinking}` : roundThinking;
           todos,
           modifiedFiles: modifiedFileSet,
           sandboxRef,
-          e2bApiKey: submission.e2bApiKey
+          e2bApiKey: submission.e2bApiKey,
+          appUrl: submission.appUrl
         });
         completedToolSet.add(toolCallId);
         toolRecords.push({
@@ -19558,6 +19886,7 @@ ${roundThinking}` : roundThinking;
 }
 
 // cloudflare/queue-consumer.ts
+init_job_manager();
 var MAX_QUEUE_RETRIES = 4;
 async function handleQueueBatch(batch, env, _ctx) {
   for (const msg of batch.messages) {
@@ -19633,7 +19962,7 @@ function json(data, status = 200) {
   });
 }
 var worker = {
-  async fetch(request, env, _ctx) {
+  async fetch(request, env, ctx) {
     const url2 = new URL(request.url);
     const path2 = url2.pathname;
     if (path2 === "/health" && request.method === "GET") {
@@ -19702,11 +20031,30 @@ var worker = {
         });
         await saveJobRecord(env, initial);
         const queued = await transitionJobStatus(env, initial, "QUEUED");
-        await env.AGENT_QUEUE.send({
-          jobId: submission.jobId,
-          action: "start",
-          attempt: 1
-        });
+        ctx.waitUntil(
+          processQueueJobMessage(
+            env,
+            { jobId: submission.jobId, action: "start", attempt: 1 },
+            `inline:${submission.jobId}:${Date.now()}`
+          ).catch(async (err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            const record = await getJobRecord(env, submission.jobId).catch(() => null);
+            if (record && !["COMPLETED", "FAILED", "CANCELLED"].includes(record.status)) {
+              const failed = await transitionJobStatus(env, record, "FAILED", {
+                error: message,
+                completedAt: Date.now()
+              }).catch(() => null);
+              if (failed) {
+                const { appendJobEvents: appendJobEvents2 } = await Promise.resolve().then(() => (init_job_manager(), job_manager_exports));
+                await appendJobEvents2(env, failed, [
+                  { type: "error", data: { message } },
+                  { type: "done", data: { status: "FAILED", error: message } }
+                ]).catch(() => {
+                });
+              }
+            }
+          })
+        );
         return json({
           accepted: true,
           jobId: queued.jobId,
@@ -19825,6 +20173,7 @@ var worker = {
 };
 var worker_default = worker;
 export {
+  AgentJobState,
   worker_default as default
 };
 /*! Bundled license information:

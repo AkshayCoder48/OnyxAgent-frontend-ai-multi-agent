@@ -9,7 +9,11 @@ import {
   restoreFromHuggingFaceIfNeeded,
   writeWorkspaceFile,
 } from "./hf-sync";
+// Exported so the bundle carries the Durable Object class (the
+// AGENT_JOB_STATE namespace binding targets it by name).
+export { AgentJobState } from "./job-state-do";
 import { getJobEvents, getJobRecord, saveJobRecord, transitionJobStatus } from "./job-manager";
+import { processQueueJobMessage } from "./job-processor";
 import { handleQueueBatch } from "./queue-consumer";
 import type {
   ExecutionContext,
@@ -28,7 +32,7 @@ function json(data: unknown, status = 200): Response {
 }
 
 const worker = {
-  async fetch(request: Request, env: WorkerEnv, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -103,11 +107,39 @@ const worker = {
         await saveJobRecord(env, initial);
         const queued = await transitionJobStatus(env, initial, "QUEUED");
 
-        await env.AGENT_QUEUE.send({
-          jobId: submission.jobId,
-          action: "start",
-          attempt: 1,
-        });
+        // INSTANT START (2026-12-25 latency fix): run the first attempt
+        // INLINE in this invocation instead of round-tripping through the
+        // queue (measured ~5s of queue delivery before the job even
+        // started — on top of KV's 60s read cache, an instant model took
+        // ~1min to become visible end-to-end). The DO-backed event log
+        // makes every step immediately visible to the polling client.
+        // Continuations, retries and resumed jobs still go through the
+        // queue (durable, non-interactive paths); if this inline task is
+        // killed with the isolate, the app's stalled-run recovery resumes
+        // the job from its checkpoint through the queue.
+        ctx.waitUntil(
+          processQueueJobMessage(
+            env,
+            { jobId: submission.jobId, action: "start", attempt: 1 },
+            `inline:${submission.jobId}:${Date.now()}`,
+          ).catch(async (err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            const record = await getJobRecord(env, submission.jobId).catch(() => null);
+            if (record && !["COMPLETED", "FAILED", "CANCELLED"].includes(record.status)) {
+              const failed = await transitionJobStatus(env, record, "FAILED", {
+                error: message,
+                completedAt: Date.now(),
+              }).catch(() => null);
+              if (failed) {
+                const { appendJobEvents } = await import("./job-manager");
+                await appendJobEvents(env, failed, [
+                  { type: "error", data: { message } },
+                  { type: "done", data: { status: "FAILED", error: message } },
+                ]).catch(() => {});
+              }
+            }
+          }),
+        );
 
         return json({
           accepted: true,

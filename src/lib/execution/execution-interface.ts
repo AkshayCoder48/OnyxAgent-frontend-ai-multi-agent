@@ -48,6 +48,10 @@ export interface ExecutionJobInput {
    *  fallback when its E2B_API_KEY secret is missing (follow-up PRD: E2B
    *  execution must survive Worker secret loss). */
   e2bApiKey?: string;
+  /** The app's public origin — the Worker's `search` tool drives the same
+   *  /api/search engine the in-app tool uses (2026-12-25 "make all tools
+   *  usable in background jobs" fix). */
+  appUrl?: string;
   /** Deployment context from the caller's browser vault (workerUrl +
    *  workerAuthSecret). The server keeps no deployment state — OnyxAgent
    *  is BYOK-first and runs without DATABASE_URL on the reference deploy. */
