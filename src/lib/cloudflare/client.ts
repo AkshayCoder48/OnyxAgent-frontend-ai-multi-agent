@@ -159,6 +159,26 @@ export class CloudflareApiClient {
     });
   }
 
+  /** List a queue's consumers (worker consumers expose their script +
+   *  a distinct consumer_id). Needed before deleting a Worker that is a
+   *  queue consumer — CF error 10064 otherwise blocks the deletion. */
+  async listQueueConsumers(
+    queueId: string,
+  ): Promise<Array<{ consumer_id: string; script?: string; type?: string }>> {
+    return this.request<
+      Array<{ consumer_id: string; script?: string; type?: string }>
+    >(`/accounts/${this.accountId}/queues/${queueId}/consumers`);
+  }
+
+  /** Detach a consumer from a queue. NOTE: `consumerId` is the consumer's
+   *  own id from listQueueConsumers — NOT the worker script name. */
+  async deleteQueueConsumer(queueId: string, consumerId: string): Promise<void> {
+    await this.request(
+      `/accounts/${this.accountId}/queues/${queueId}/consumers/${consumerId}`,
+      { method: "DELETE" },
+    );
+  }
+
   async listWorkerScripts(): Promise<Array<{ id: string }>> {
     return this.request<Array<{ id: string }>>(`/accounts/${this.accountId}/workers/scripts`);
   }

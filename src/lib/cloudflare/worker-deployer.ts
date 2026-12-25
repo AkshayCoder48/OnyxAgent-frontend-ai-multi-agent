@@ -108,7 +108,14 @@ export function buildWorkerMetadata(opts: {
 
   return {
     main_module: "worker.js",
-    compatibility_date: "2024-11-01",
+    // E2B SDK bundle compatibility (2026-12-25): the bundle imports node:fs
+    // + node:os (local-file upload paths the Worker never takes), and those
+    // modules only register in workerd under recent compatibility dates —
+    // with the old 2024-11-01 date the upload was rejected with
+    // "No such module \"node:fs\"" (error 10021) and provisioning failed
+    // at the upload_worker stage. Verified against the live API:
+    // 2026-11-01 accepts the full bundle.
+    compatibility_date: "2026-11-01",
     compatibility_flags: ["nodejs_compat"],
     bindings,
   };
