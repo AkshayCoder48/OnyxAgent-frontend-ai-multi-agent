@@ -521,7 +521,15 @@ export function CloudflareKeySection({
                 variant="ghost"
                 className="text-destructive hover:text-destructive"
                 onClick={() =>
-                  void handleAction("/api/cloudflare/disconnect", setDisconnecting, "Cloudflare disconnected")
+                  // deleteRemote: true — without it the server deleted the
+                  // local deployment row but left the Worker, queues and KV
+                  // namespace orphaned in the user's Cloudflare account.
+                  void handleAction(
+                    "/api/cloudflare/disconnect",
+                    setDisconnecting,
+                    "Cloudflare disconnected & resources cleaned up",
+                    { deleteRemote: true },
+                  )
                 }
                 disabled={disconnecting}
               >

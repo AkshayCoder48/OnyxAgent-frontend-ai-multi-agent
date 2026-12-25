@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma/client";
+import { ensureCloudflareSchema } from "@/lib/prisma/ensure-cloudflare-schema";
 import { cleanupProvisionedResources, type ProvisionedResourceTracker } from "./cleanup-manager";
 import { CloudflareApiClient } from "./client";
 import {
@@ -50,6 +51,12 @@ export async function provisionCloudflareInfrastructure(opts: {
   const tracker: ProvisionedResourceTracker = {};
 
   try {
+    // Self-heal the DB schema before anything touches it — instances whose
+    // DATABASE_URL predates the orchestration tables used to die with P2021
+    // "table CloudflareDeployment does not exist" mid-provision (see
+    // ensure-cloudflare-schema.ts).
+    await ensureCloudflareSchema();
+
     // Stage 1: Validate credentials & required Cloudflare permissions
     emit({ stage: "validate_credentials", message: "Validating Cloudflare API token and permissions", ok: true });
     const perms = await client.verifyPermissions();
@@ -68,9 +75,12 @@ export async function provisionCloudflareInfrastructure(opts: {
       return { ok: false, deployment: await getDeploymentStatusPublic(opts.userId), error: msg };
     }
 
-    // Stage 2: Unique per-user identifiers
-    const existing = await prisma.cloudflareDeployment.findUnique({ where: { userId: opts.userId } });
+    // Stage 2: Unique per-user identifiers. Emit BEFORE the DB read: a
+    // failure in findUnique used to land while stage 1 was still the
+    // active step, so the UI showed the red X on "Validating Credentials"
+    // even though the credentials had validated fine.
     const ids = generateResourceIds(opts.userId);
+    const existing = await prisma.cloudflareDeployment.findUnique({ where: { userId: opts.userId } });
     const workerName = existing?.workerName || ids.workerName;
     const queueName = existing?.queueName || ids.queueName;
     const dlqName = existing?.dlqName || ids.dlqName;
@@ -210,7 +220,35 @@ export async function provisionCloudflareInfrastructure(opts: {
         data: { deploymentStatus: "ERROR", lastError: safeMsg },
       })
       .catch(() => {});
-    return { ok: false, deployment: await getDeploymentStatusPublic(opts.userId), error: safeMsg };
+    // The failure-path status read must never break the response stream —
+    // a P2021 here used to abort the NDJSON pipe ("failed to pipe response"),
+    // so the UI never received a result envelope after the failed event.
+    let failedView: PublicDeploymentView;
+    try {
+      failedView = await getDeploymentStatusPublic(opts.userId);
+    } catch {
+      failedView = {
+        connected: false,
+        id: null,
+        accountId: null,
+        workerName: null,
+        workerUrl: null,
+        kvNamespaceId: null,
+        queueName: null,
+        dlqName: null,
+        deploymentVersion: null,
+        buildId: null,
+        deploymentStatus: "ERROR",
+        healthStatus: "unknown",
+        hfConfigured: false,
+        hfRepo: null,
+        lastError: safeMsg,
+        lastDeployedAt: null,
+        lastHealthCheckAt: null,
+        lastSuccessfulJobAt: null,
+      };
+    }
+    return { ok: false, deployment: failedView, error: safeMsg };
   }
 }
 

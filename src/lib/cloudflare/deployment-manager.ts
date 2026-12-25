@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma/client";
+import { ensureCloudflareSchema } from "@/lib/prisma/ensure-cloudflare-schema";
 import { decryptSecret, signWorkerRequestHeaders } from "./secret-manager";
 
 export interface PublicDeploymentView {
@@ -38,6 +39,7 @@ export function generateResourceIds(userId: string) {
 }
 
 export async function getDeploymentStatusPublic(userId: string): Promise<PublicDeploymentView> {
+  await ensureCloudflareSchema();
   const row = await prisma.cloudflareDeployment.findUnique({ where: { userId } });
   if (!row) {
     return {
@@ -85,6 +87,7 @@ export async function getDeploymentStatusPublic(userId: string): Promise<PublicD
 }
 
 export async function getDeploymentWithSecrets(userId: string) {
+  await ensureCloudflareSchema();
   const row = await prisma.cloudflareDeployment.findUnique({ where: { userId } });
   if (!row) return null;
   return {
