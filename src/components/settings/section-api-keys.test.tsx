@@ -159,7 +159,16 @@ describe("SectionApiKeys — Cloudflare Workers & Queues row", () => {
     expect(await screen.findByText("Not connected")).toBeTruthy();
   });
 
-  it("Connect & Provision unlocks only with BOTH the token and the account id", () => {
+  it("Connect & Provision stays LOCKED until the E2B execution key exists in the vault", async () => {
+    // 2026-12-25 user report: "E2B key not injected" — the provision used to
+    // run with a silently-empty vault key and deploy a keyless Worker. Now
+    // the button is gated on the E2B key being present (read through the
+    // same vault decryption path provisioning uses).
+    let e2bKey: string | null = null;
+    const { settingsService } = await import("@/lib/services");
+    vi.spyOn(settingsService, "getDecryptedSandboxKey").mockImplementation(async () => e2bKey);
+    vi.spyOn(settingsService, "getDecryptedHfBackupToken").mockResolvedValue(null);
+
     render(<SectionApiKeys />);
     const connect = screen.getByRole("button", { name: /Connect & Provision/ });
     expect(connect.hasAttribute("disabled")).toBe(true);
@@ -170,6 +179,19 @@ describe("SectionApiKeys — Cloudflare Workers & Queues row", () => {
     fireEvent.change(screen.getByLabelText("Cloudflare Account ID"), {
       target: { value: "0123456789abcdef0123456789abcdef" },
     });
-    expect(connect.hasAttribute("disabled")).toBe(false);
+    // No E2B key in the vault yet → still locked (missing-key gate).
+    await waitFor(() => {
+      expect(screen.getByText(/E2B key MISSING/)).toBeTruthy();
+    });
+    expect(connect.hasAttribute("disabled")).toBe(true);
+
+    // The key lands in the vault → the poll picks it up → the gate opens.
+    e2bKey = "e2b_vault_key_123";
+    await waitFor(
+      () => {
+        expect(connect.hasAttribute("disabled")).toBe(false);
+      },
+      { timeout: 8000 },
+    );
   });
 });

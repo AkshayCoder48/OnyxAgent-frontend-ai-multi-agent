@@ -67,6 +67,24 @@ export async function provisionCloudflareInfrastructure(opts: {
   const tracker: ProvisionedResourceTracker = {};
 
   try {
+    // GATE — the Worker's execution engine is E2B. Deploying a Worker
+    // without its E2B_API_KEY secret produces a Worker that can never run
+    // a job, and the missing key used to fail SILENTLY (the browser-vault
+    // read returned "" → provision continued → keyless Worker). No key,
+    // no provision: fail loudly before touching the Cloudflare account.
+    if (!opts.e2bApiKey?.trim()) {
+      const msg =
+        "E2B API key missing. Add your E2B Sandbox key in Settings → API Keys (E2B section) first — the Worker needs it as its code-execution engine.";
+      emit({ stage: "validate_credentials", message: msg, ok: false });
+      emit({ stage: "failed", message: msg, ok: false });
+      return {
+        ok: false,
+        record: null,
+        deployment: { ...DISCONNECTED_DEPLOYMENT_VIEW, lastError: msg },
+        error: msg,
+      };
+    }
+
     // Stage 1: Validate credentials & required Cloudflare permissions
     emit({ stage: "validate_credentials", message: "Validating Cloudflare API token and permissions", ok: true });
     const perms = await client.verifyPermissions();
@@ -215,6 +233,20 @@ export async function redeployUserWorker(opts: {
   error?: string;
 }> {
   const base = opts.record;
+  // Same gate as provisioning: a redeploy re-sends the WHOLE binding list,
+  // so a missing E2B key here would silently STRIP the existing Worker's
+  // E2B_API_KEY secret in its new version (secret values can't be read
+  // back from Cloudflare). No key, no redeploy.
+  if (!opts.newE2BApiKey?.trim()) {
+    const msg =
+      "E2B API key missing. Add your E2B Sandbox key in Settings → API Keys first, then redeploy — a redeploy without it would remove the Worker's existing E2B_API_KEY secret.";
+    return {
+      ok: false,
+      record: null,
+      deployment: { ...toPublicDeploymentView(base), lastError: msg },
+      error: msg,
+    };
+  }
   const effectiveApiToken = opts.newApiToken?.trim() || base.apiToken;
   const effectiveWorkerSecret = opts.rotateWorkerSecret
     ? generateWorkerAuthSecret()
@@ -268,6 +300,72 @@ export async function redeployUserWorker(opts: {
       ok: false,
       record: null,
       deployment: { ...toPublicDeploymentView(base), deploymentStatus: "ERROR", lastError: msg },
+      error: msg,
+    };
+  }
+}
+
+/**
+ * Lightweight key sync — push new/changed E2B / HF keys into the EXISTING
+ * Worker via the Cloudflare per-secret PUT (each call creates a new script
+ * version with that secret bound; code, KV, queue bindings and the other
+ * secrets are all preserved). This is the answer to "I added / rotated a key
+ * after provisioning": NO re-upload, NO re-provision, NO delete.
+ * Returns the live health + the updated record for the caller to persist.
+ */
+export async function updateWorkerSecrets(opts: {
+  record: CloudflareDeploymentRecord;
+  e2bApiKey?: string;
+  hfToken?: string;
+}): Promise<{
+  ok: boolean;
+  record: CloudflareDeploymentRecord | null;
+  deployment: PublicDeploymentView;
+  health?: import("./health-monitor").WorkerHealthResult;
+  error?: string;
+}> {
+  const e2b = opts.e2bApiKey?.trim();
+  const hf = opts.hfToken?.trim();
+  const base = opts.record;
+  if (!e2b && !hf) {
+    return {
+      ok: false,
+      record: null,
+      deployment: toPublicDeploymentView(base),
+      error: "No keys provided to sync",
+    };
+  }
+
+  const client = new CloudflareApiClient(base.apiToken, base.accountId);
+  try {
+    if (e2b) {
+      await client.putWorkerSecret(base.workerName, "E2B_API_KEY", e2b);
+    }
+    if (hf) {
+      await client.putWorkerSecret(base.workerName, "HF_TOKEN", hf);
+    }
+
+    const health = await checkWorkerHealthWithRetry(base.workerUrl);
+    const updated: CloudflareDeploymentRecord = {
+      ...base,
+      hfToken: hf || base.hfToken,
+      healthStatus: health.status,
+      deploymentStatus: health.status === "healthy" ? "CONNECTED" : "DEGRADED",
+      lastError: health.error ?? "",
+      lastHealthCheckAt: new Date().toISOString(),
+    };
+    return {
+      ok: health.status === "healthy",
+      record: updated,
+      deployment: toPublicDeploymentView(updated),
+      health,
+    };
+  } catch (err) {
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err), [e2b, hf]);
+    return {
+      ok: false,
+      record: null,
+      deployment: { ...toPublicDeploymentView(base), lastError: msg },
       error: msg,
     };
   }

@@ -92,6 +92,11 @@ export function CloudflareKeySection({
   const [disconnecting, setDisconnecting] = React.useState(false);
   const [deployment, setDeployment] = React.useState<DeploymentStatusView | null>(null);
   const [stages, setStages] = React.useState<ProvisionStageItem[]>([]);
+  // Required-key presence in the browser vault (read through the SAME
+  // decryption path provisioning uses — if this read fails, the gate
+  // blocks instead of silently deploying a keyless Worker).
+  const [vaultKeys, setVaultKeys] = React.useState<{ e2b: boolean; hf: boolean } | null>(null);
+  const [syncingKeys, setSyncingKeys] = React.useState(false);
   // The deployment record (with signing secrets) lives in the BROWSER VAULT
   // — the app server is stateless for Cloudflare (BYOK deployments run
   // without DATABASE_URL), so every action re-sends this record.
@@ -128,6 +133,47 @@ export function CloudflareKeySection({
     }
   }, [userId]);
 
+  const refreshVaultKeys = React.useCallback(async () => {
+    if (!userId) {
+      setVaultKeys(null);
+      return;
+    }
+    try {
+      const { settingsService } = await import("@/lib/services");
+      const [e2b, hf] = await Promise.all([
+        settingsService.getDecryptedSandboxKey(userId).catch(() => null),
+        settingsService.getDecryptedHfBackupToken(userId).catch(() => null),
+      ]);
+      setVaultKeys({
+        e2b: Boolean((e2b ?? "").trim()),
+        hf: Boolean((hf ?? "").trim()),
+      });
+    } catch {
+      setVaultKeys({ e2b: false, hf: false });
+    }
+  }, [userId]);
+
+  React.useEffect(() => {
+    void refreshVaultKeys();
+  }, [refreshVaultKeys]);
+
+  // Re-check when the window/tab regains focus — the user typically saves
+  // the E2B key in the E2B section above and comes straight back here.
+  React.useEffect(() => {
+    const onFocus = () => void refreshVaultKeys();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshVaultKeys]);
+
+  // Same-tab saves: the E2B section lives on THIS page, so focus alone
+  // never fires — while the gate is locked, poll for the key appearing
+  // (cheap vault read; stops the moment the key is present).
+  React.useEffect(() => {
+    if (vaultKeys?.e2b) return;
+    const t = window.setInterval(() => void refreshVaultKeys(), 4000);
+    return () => window.clearInterval(t);
+  }, [vaultKeys?.e2b, refreshVaultKeys]);
+
   const loadStatus = React.useCallback(async () => {
     setLoading(true);
     try {
@@ -162,6 +208,19 @@ export function CloudflareKeySection({
       toast.error("Enter both your Cloudflare API Token and Account ID");
       return;
     }
+    // GATE: a Worker without its E2B execution key can never run a job.
+    // The vault read below is the SAME decryption path the provision
+    // payload uses — verify it here so a locked/failed vault can never
+    // produce a silent keyless deploy (the server enforces the same).
+    const preflight = await readVaultWorkerCredentials();
+    if (!preflight.e2bApiKey.trim()) {
+      void refreshVaultKeys();
+      toast.error(
+        "E2B API key required — save your E2B Sandbox key in the E2B section above first, then retry. The Worker executes background jobs through E2B.",
+        { duration: 7000 },
+      );
+      return;
+    }
 
     setProvisioning(true);
     setStages(
@@ -172,7 +231,8 @@ export function CloudflareKeySection({
     );
 
     try {
-      const vault = await readVaultWorkerCredentials();
+      // Reuse the preflight read (gate above) — one vault decryption.
+      const vault = preflight;
       const current = recordRef.current;
       const res = await fetch("/api/cloudflare/provision", {
         method: "POST",
@@ -418,6 +478,59 @@ export function CloudflareKeySection({
     }
   }
 
+  /**
+   * Push the current vault E2B / HF keys into the EXISTING Worker as
+   * secrets (Cloudflare per-secret PUT → new script version, code + KV +
+   * queue bindings preserved). This is the lightweight alternative to a
+   * re-provision when a key was added or rotated after connecting.
+   */
+  async function handleSyncKeys() {
+    setSyncingKeys(true);
+    try {
+      const vault = await readVaultWorkerCredentials();
+      if (!vault.e2bApiKey.trim()) {
+        void refreshVaultKeys();
+        toast.error("Add your E2B key in Settings → API Keys first — the Worker needs it to execute jobs");
+        return;
+      }
+      const res = await fetch("/api/cloudflare/secrets", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          userId: userId || undefined,
+          deployment: recordRef.current,
+          e2bApiKey: vault.e2bApiKey,
+          hfToken: vault.hfToken || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        record?: CloudflareDeploymentRecord | null;
+        deployment?: DeploymentStatusView;
+        health?: { status?: string; e2bConfigured?: boolean; hfConfigured?: boolean } | null;
+        error?: string;
+      };
+      if (data.record) {
+        await persistRecord(data.record);
+      }
+      if (data.deployment && data.health?.e2bConfigured !== undefined) {
+        setDeployment({ ...data.deployment, e2bConfigured: data.health.e2bConfigured });
+      }
+      if (!res.ok || data.ok === false) {
+        toast.error(data.error || "Key sync failed");
+        return;
+      }
+      const chips: string[] = [];
+      if (data.health?.e2bConfigured) chips.push("E2B execution key live");
+      if (data.health?.hfConfigured) chips.push("HF backup token live");
+      toast.success(chips.length ? `Worker keys updated — ${chips.join(" · ")}` : "Worker keys updated");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Key sync failed");
+    } finally {
+      setSyncingKeys(false);
+    }
+  }
+
   const isConnected = deployment?.connected === true;
   const isHealthy = deployment?.healthStatus === "healthy";
 
@@ -487,7 +600,7 @@ export function CloudflareKeySection({
               type={showToken ? "text" : "password"}
               value={apiToken}
               onChange={(e) => setApiToken(e.target.value)}
-              placeholder={isConnected ? "•••••••• (encrypted on server) — enter to rotate" : "Cloudflare API token"}
+              placeholder={isConnected ? "•••••••• (encrypted in your browser vault) — enter to rotate" : "Cloudflare API token"}
               className="pr-9 text-xs"
               autoComplete="off"
             />
@@ -516,12 +629,52 @@ export function CloudflareKeySection({
           </div>
         </div>
 
+        {/* Vault key prerequisites — provisioning is LOCKED until the E2B
+            execution key exists (a Worker without it can never run a job). */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+          <span
+            className={cn(
+              "inline-flex items-center gap-1",
+              vaultKeys?.e2b
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-amber-600 dark:text-amber-400",
+            )}
+          >
+            {vaultKeys?.e2b ? <CheckCircle2 className="size-3" /> : <AlertTriangle className="size-3" />}
+            E2B key {vaultKeys === null ? "…" : vaultKeys.e2b ? "present" : "MISSING — required"}
+          </span>
+          <span className="text-muted-foreground inline-flex items-center gap-1">
+            {vaultKeys?.hf ? <CheckCircle2 className="size-3" /> : null}
+            HF backup token {vaultKeys?.hf ? "present" : "optional"}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshVaultKeys()}
+            className="text-muted-foreground hover:text-foreground underline underline-offset-2"
+          >
+            Re-check keys
+          </button>
+        </div>
+
         {/* Action buttons */}
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             onClick={() => void handleProvision()}
-            disabled={provisioning || !apiToken.trim() || !accountId.trim()}
+            disabled={
+              provisioning ||
+              !apiToken.trim() ||
+              !accountId.trim() ||
+              vaultKeys?.e2b === false ||
+              vaultKeys === null
+            }
+            title={
+              vaultKeys === null
+                ? "Checking your saved API keys…"
+                : vaultKeys?.e2b === false
+                  ? "Locked: add your E2B key first — the Worker executes background jobs through E2B"
+                  : undefined
+            }
           >
             {provisioning ? (
               <Loader2 className="mr-1.5 size-3.5 animate-spin" />
@@ -591,6 +744,20 @@ export function CloudflareKeySection({
                   <RotateCcw className="mr-1.5 size-3.5" />
                 )}
                 Rotate Secret
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void handleSyncKeys()}
+                disabled={syncingKeys}
+                title="Push the current vault E2B / HF keys into the existing Worker as secrets — no re-provision, no delete"
+              >
+                {syncingKeys ? (
+                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="mr-1.5 size-3.5" />
+                )}
+                Sync Keys to Worker
               </Button>
               <Button
                 size="sm"
@@ -676,7 +843,7 @@ export function CloudflareKeySection({
                 <ShieldCheck className="size-3" />
                 {deployment.e2bConfigured
                   ? "E2B execution connected"
-                  : "E2B key not injected — re-provision with an E2B key"}
+                  : "E2B key not injected — use “Sync Keys to Worker” below"}
               </span>
             </div>
             {deployment.lastError ? (

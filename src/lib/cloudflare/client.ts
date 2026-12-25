@@ -97,6 +97,20 @@ export class CloudflareApiClient {
     return this.request<{ id: string; status: string }>("/user/tokens/verify");
   }
 
+  /** Update (or create) ONE secret on an EXISTING Worker script. Creates a
+   *  new script version with the secret bound — everything else (code, KV,
+   *  queue bindings, other secrets) is preserved. This is the lightweight
+   *  key-rotation path: no re-upload, no re-provision, no delete. */
+  async putWorkerSecret(scriptName: string, name: string, text: string): Promise<void> {
+    await this.request(
+      `/accounts/${this.accountId}/workers/scripts/${scriptName}/secrets`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ name, text, type: "secret_text" }),
+      },
+    );
+  }
+
   async getAccount(): Promise<{ id: string; name: string }> {
     return this.request<{ id: string; name: string }>(`/accounts/${this.accountId}`);
   }
