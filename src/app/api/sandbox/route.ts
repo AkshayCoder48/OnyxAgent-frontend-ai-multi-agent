@@ -21,6 +21,7 @@ import {
   type WorkerDeploymentContext,
 } from "@/lib/cloudflare";
 import { executionManager, isTerminalJobStatus, recoverJobIfStalled } from "@/lib/execution";
+import { cacheWorkerContext, getCachedWorkerContext } from "@/lib/execution/worker-context-cache";
 import { authorizeCloudflareRequest } from "../cloudflare/_shared";
 
 const execAsync = promisify(execCb);
@@ -130,6 +131,12 @@ export async function GET(req: NextRequest) {
   const jobId = req.nextUrl.searchParams.get("exec") || req.nextUrl.searchParams.get("jobId");
 
   if (req.nextUrl.searchParams.get("stream") === "1" && jobId) {
+    // BYOK bridge gap fix: the GET stream has no body to carry the
+    // browser-vault worker record — use the per-user cache the client's
+    // POSTs keep warm (exec_create always precedes the stream). Without
+    // this the bridge read the DB mirror (empty with no DATABASE_URL) and
+    // closed the live view immediately with a bogus done{FAILED}.
+    const workerCtx = getCachedWorkerContext(auth.userId);
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
@@ -137,7 +144,7 @@ export async function GET(req: NextRequest) {
         const started = Date.now();
         try {
           while (!req.signal.aborted && Date.now() - started < 55_000) {
-            const events = await executionManager.getJobEvents(auth.userId, jobId, cursor);
+            const events = await executionManager.getJobEvents(auth.userId, jobId, cursor, workerCtx);
             for (const ev of events) {
               // AGENT-EVENT FRAMING (the live-paint fix): emit every event
               // as `event: agent` with the sandbox-vocabulary payload the
@@ -159,7 +166,7 @@ export async function GET(req: NextRequest) {
               );
               if (ev.seq > cursor) cursor = ev.seq;
             }
-            const job = await executionManager.getJobStatus(auth.userId, jobId);
+            const job = await executionManager.getJobStatus(auth.userId, jobId, workerCtx);
             if (!job || isTerminalJobStatus(job.status)) {
               controller.enqueue(
                 encoder.encode(`event: done\ndata: ${JSON.stringify({ status: job?.status ?? "FAILED", job })}\n\n`),
@@ -262,6 +269,10 @@ export async function POST(req: NextRequest) {
   const worker = parseWorkerContext(
     typeof body.worker === "object" && body.worker !== null ? (body.worker as Record<string, unknown>) : null,
   );
+  // Keep the GET SSE bridge's per-user worker cache warm (see the bridge
+  // comment above): exec_create always precedes the stream, so the bridge
+  // can reach the Worker without a body of its own.
+  cacheWorkerContext(userId, worker);
   const workspaceId =
     (typeof body.sandboxId === "string" && body.sandboxId.trim()) ||
     safeWorkspaceId(userId, conversationId, mode);
