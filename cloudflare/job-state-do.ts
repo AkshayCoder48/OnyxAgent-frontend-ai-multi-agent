@@ -67,6 +67,13 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["COMPLETED", "FAILED", "
 const WATCHDOG_TICK_MS = 90_000;
 const WATCHDOG_STALE_MS = 6 * 60_000;
 const MAX_WATCHDOG_RESUMES = 3;
+/** Processing-lock TTL. Long enough to cover one fully silent model ladder
+ * (a single rung streams up to 5 minutes with NO events — a 120s TTL
+ * expired mid-call and invited watchdog double-resumes); the slice also
+ * renews it at every round boundary. Must stay BELOW WATCHDOG_STALE_MS so
+ * a genuinely dead slice's lock is expired by the time the watchdog
+ * considers a resume. */
+const LOCK_TTL_MS = 300_000;
 
 /** Pad the seq for lexicographic ordering (999999 events is plenty). */
 function eventKey(seq: number): string {
@@ -312,11 +319,17 @@ export class AgentJobState {
     stored.updatedAt = now;
     await this.saveJob(stored);
     // Watchdog: events flowing = a live slice. Re-extend the processing
-    // lock (a long slice otherwise outlives its own 120s TTL and the
-    // watchdog could falsely resume a still-running consumer).
+    // lock (a long slice otherwise outlives its own TTL and the watchdog
+    // could falsely resume a still-running consumer). EXPIRY-CHECKED: the
+    // 2026-12-26 tab-freeze repro showed the old `if (lock)` resurrecting
+    // a DEAD slice's expired lock — the watchdog's own resume transitions
+    // re-armed the zombie, every resumed consumer was refused
+    // (slice.lock.busy ×4 → silent DLQ), and the job cycled
+    // resume→DLQ→resume for ~18 minutes of frozen thinking before the
+    // honest FAILED. Only a LIVE lock may be extended.
     const lock = await this.state.storage.get<{ owner: string; expiresAt: number }>(LOCK_KEY);
-    if (lock) {
-      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + 120_000 });
+    if (lock && lock.expiresAt > now) {
+      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + LOCK_TTL_MS });
     }
     // Retention cap (mirrors the old KV slice(-600)).
     const all = await this.listAllEvents();
@@ -349,6 +362,9 @@ export class AgentJobState {
     if (existing && existing.owner !== owner && existing.expiresAt > now) {
       return false;
     }
+    // Same-owner re-acquire = RENEWAL: a live slice refreshes its own lock
+    // at each round boundary (a round can spend minutes inside one silent
+    // model call with no events to auto-extend the lock).
     await this.state.storage.put(LOCK_KEY, { owner, expiresAt: now + ttlSeconds * 1000 });
     return true; // single-threaded DO: no read-verify race
   }

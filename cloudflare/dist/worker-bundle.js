@@ -865,7 +865,7 @@ async function loadCheckpoint(env, jobId, checkpointId) {
   if (!checkpointId) return null;
   return env.AGENT_STATE.get(checkpointKey(jobId, checkpointId), "json");
 }
-async function acquireJobLock(env, jobId, owner, ttlSeconds = 120) {
+async function acquireJobLock(env, jobId, owner, ttlSeconds = 300) {
   return callJobState(env, jobId, {
     op: "acquireLock",
     owner,
@@ -1125,6 +1125,7 @@ var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["COMPLETED", "FAILED", "CANCELL
 var WATCHDOG_TICK_MS = 9e4;
 var WATCHDOG_STALE_MS = 6 * 6e4;
 var MAX_WATCHDOG_RESUMES = 3;
+var LOCK_TTL_MS = 3e5;
 function eventKey(seq) {
   return `${EVENT_PREFIX}${String(seq).padStart(6, "0")}`;
 }
@@ -1340,8 +1341,8 @@ var AgentJobState = class {
     stored.updatedAt = now;
     await this.saveJob(stored);
     const lock = await this.state.storage.get(LOCK_KEY);
-    if (lock) {
-      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + 12e4 });
+    if (lock && lock.expiresAt > now) {
+      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + LOCK_TTL_MS });
     }
     const all = await this.listAllEvents();
     if (all.length > MAX_STORED_EVENTS2) {
@@ -1412,8 +1413,8 @@ init_job_manager();
 
 // cloudflare/continuation.ts
 init_job_manager();
-var SAFE_SLICE_DURATION_MS = 10 * 6e4;
-var SAFE_ROUNDS_PER_SLICE = 6;
+var SAFE_SLICE_DURATION_MS = 15e4;
+var SAFE_ROUNDS_PER_SLICE = 3;
 function shouldContinueInNextSlice(opts) {
   if (opts.roundsInSlice >= SAFE_ROUNDS_PER_SLICE) return true;
   if (Date.now() - opts.sliceStartedAt >= SAFE_SLICE_DURATION_MS) return true;
@@ -20812,14 +20813,24 @@ async function callModelStreamed(submission, messages, round, coalescer, note) {
 }
 async function processQueueJobMessage(env, queueMsg, queueMessageId) {
   const lockOwner = `${queueMessageId}:${Date.now()}`;
+  const trace = (stage, extra = {}) => appendJobEvents(env, { jobId: queueMsg.jobId }, [
+    { type: "debug", data: { stage, action: queueMsg.action, msgId: queueMessageId, ...extra } }
+  ]).catch(() => void 0);
+  await trace("slice.entry");
   const acquired = await acquireJobLock(env, queueMsg.jobId, lockOwner);
   if (!acquired) {
+    await trace("slice.lock.busy");
     return "retry";
   }
+  await trace("slice.lock.acquired");
   try {
     let job = await getJobRecord(env, queueMsg.jobId);
-    if (!job) return "acked";
+    if (!job) {
+      await trace("slice.record.missing");
+      return "acked";
+    }
     if (job.status === "COMPLETED" || job.status === "CANCELLED" || job.status === "FAILED") {
+      await trace("slice.record.terminal", { status: job.status });
       return "acked";
     }
     if (await isCancellationRequested(env, job.jobId)) {
@@ -20832,21 +20843,28 @@ async function processQueueJobMessage(env, queueMsg, queueMessageId) {
       "json"
     );
     if (!submission) {
+      await trace("slice.payload.missing");
       await transitionJobStatus(env, job, "FAILED", {
         error: "Missing job submission payload in Worker state",
         completedAt: Date.now()
       });
       return "acked";
     }
+    await trace("slice.payload.loaded");
     const sliceStartedAt = Date.now();
     job = await transitionJobStatus(env, job, "STARTING", {
       attempt: queueMsg.attempt,
       startedAt: job.startedAt ?? sliceStartedAt
     });
+    await trace("slice.starting", { status: job.status, round: job.currentRound });
     let checkpoint = queueMsg.action === "continue" ? await loadCheckpoint(env, job.jobId, queueMsg.checkpointId) : null;
     if (!checkpoint && job.checkpointId) {
       checkpoint = await loadCheckpoint(env, job.jobId, job.checkpointId);
     }
+    await trace("slice.checkpoint.loaded", {
+      checkpointId: checkpoint?.checkpointId ?? null,
+      round: checkpoint?.round ?? null
+    });
     if (!checkpoint) {
       const restored = await restoreFromHuggingFaceIfNeeded(
         env,
@@ -20975,6 +20993,10 @@ TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACT
       if (await isCancellationRequested(env, job.jobId)) {
         job = await transitionJobStatus(env, job, "CANCELLED", { completedAt: Date.now() });
         await appendJobEvents(env, job, [{ type: "done", data: { status: "CANCELLED" } }]);
+        return "acked";
+      }
+      if (!await acquireJobLock(env, queueMsg.jobId, lockOwner)) {
+        await trace("slice.lock.lost");
         return "acked";
       }
       if (roundsInSlice > 0 && shouldContinueInNextSlice({ sliceStartedAt, roundsInSlice })) {
@@ -21299,6 +21321,18 @@ async function handleQueueBatch(batch, env, _ctx) {
       msg.ack();
       continue;
     }
+    await appendJobEvents(env, { jobId: body.jobId }, [
+      {
+        type: "debug",
+        data: {
+          stage: "consumer.received",
+          action: body.action ?? "start",
+          msgId: msg.id,
+          attempts: msg.attempts ?? 0,
+          checkpointId: body.checkpointId ?? null
+        }
+      }
+    ]).catch(() => void 0);
     try {
       const alreadyDone = await hasProcessedQueueMessage(env, body.jobId, msg.id);
       if (alreadyDone) {

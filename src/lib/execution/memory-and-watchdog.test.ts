@@ -189,3 +189,64 @@ describe("AgentJobState watchdog alarm", () => {
     expect(storage.data.size).toBe(0); // destructed
   });
 });
+
+// ─── Problem C: the zombie-lock resurrection (2026-12-26 tab-freeze PRD) ──
+// The repro: Cloudflare kills the inline slice at ~2.5-4 min; the DO
+// watchdog resumes it; the watchdog's OWN resume transitions appendEvents,
+// which re-extended the DEAD slice's EXPIRED lock (`if (lock)` — existence
+// only). Every resumed consumer was then refused at acquireJobLock
+// (slice.lock.busy ×4 → silent DLQ), the watchdog re-resumed 6 min later,
+// and the run cycled for ~18 minutes of frozen thinking before the honest
+// FAILED. Two properties must hold:
+//   1. appendEvents NEVER extends an expired lock.
+//   2. after a watchdog resume, the resumed consumer CAN acquire the lock.
+
+describe("AgentJobState zombie-lock resurrection (the eternal-freeze fix)", () => {
+  it("appendEvents does NOT extend an EXPIRED lock — a dead slice's zombie lock stays dead", async () => {
+    const { doInstance, storage } = makeDO({
+      job: { status: "RUNNING", lastProgressAt: Date.now() },
+      lock: { owner: "dead:inline:1", expiresAt: Date.now() - 60_000 }, // expired 60s ago
+    });
+    await (doInstance as unknown as { appendEvents: (j: WorkerJobRecord, e: Array<{ type: string; data: Record<string, unknown> }>) => Promise<unknown> }).appendEvents(
+      storage.data.get("job") as WorkerJobRecord,
+      [{ type: "text_delta", data: { round: 1, text: "hi" } }],
+    );
+    const lock = storage.data.get("meta:lock") as { owner: string; expiresAt: number };
+    // NOT resurrected: still the old, expired deadline.
+    expect(lock.owner).toBe("dead:inline:1");
+    expect(lock.expiresAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("appendEvents DOES extend a LIVE lock (a streaming slice keeps its lock fresh)", async () => {
+    const { doInstance, storage } = makeDO({
+      job: { status: "RUNNING", lastProgressAt: Date.now() },
+      lock: { owner: "slice:1", expiresAt: Date.now() + 30_000 }, // live
+    });
+    await (doInstance as unknown as { appendEvents: (j: WorkerJobRecord, e: Array<{ type: string; data: Record<string, unknown> }>) => Promise<unknown> }).appendEvents(
+      storage.data.get("job") as WorkerJobRecord,
+      [{ type: "text_delta", data: { round: 1, text: "hi" } }],
+    );
+    const lock = storage.data.get("meta:lock") as { owner: string; expiresAt: number };
+    expect(lock.expiresAt).toBeGreaterThan(Date.now() + 60_000); // re-extended
+  });
+
+  it("THE ETERNAL-FREEZE SCENARIO: a watchdog resume over a dead slice's expired lock lets the resumed consumer acquire it", async () => {
+    const { doInstance, storage } = makeDO({
+      job: {
+        status: "RUNNING",
+        checkpointId: "ckpt_1",
+        lastProgressAt: Date.now() - 10 * 60_000, // stale — the watchdog must resume
+      },
+      // the dead inline slice's lock: expired long ago, still in storage
+      lock: { owner: "inline:job_w:1", expiresAt: Date.now() - 8 * 60_000 },
+    });
+    await doInstance.alarm(); // watchdog resume — its own transitions append events
+    const job = storage.data.get("job") as WorkerJobRecord;
+    expect(job.status).toBe("QUEUED"); // resumed
+    // The resumed consumer (a NEW owner) must be able to take the lock —
+    // the old code's resurrection made this acquire FAIL, dead-lettering
+    // every resume.
+    const acquired = await (doInstance as unknown as { dispatch: (op: string, args: Record<string, unknown>) => Promise<unknown> }).dispatch("acquireLock", { owner: "queue-msg:2", ttlSeconds: 300 });
+    expect(acquired).toBe(true);
+  });
+});

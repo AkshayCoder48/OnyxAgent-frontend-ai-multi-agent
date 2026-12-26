@@ -42,7 +42,7 @@ export async function acquireJobLock(
   env: WorkerEnv,
   jobId: string,
   owner: string,
-  ttlSeconds = 120,
+  ttlSeconds = 300,
 ): Promise<boolean> {
   return callJobState<boolean>(env, jobId, {
     op: "acquireLock",

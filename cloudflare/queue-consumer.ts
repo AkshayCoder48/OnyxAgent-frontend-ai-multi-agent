@@ -22,6 +22,25 @@ export async function handleQueueBatch(
       continue;
     }
 
+    // LIFECYCLE TRACE (2026-12-26 tab-freeze PRD): every continuation death
+    // must be visible in the job's event log. The stuck-run repro showed a
+    // checkpoint+queue handoff after which NO slice ever ran again and NO
+    // error existed anywhere — this event marks DELIVERY itself, so "no
+    // delivery" (queue broken) is distinguishable from "delivered and died
+    // in the processor" (the debug:slice.* events below never appear).
+    await appendJobEvents(env, { jobId: body.jobId } as never, [
+      {
+        type: "debug",
+        data: {
+          stage: "consumer.received",
+          action: body.action ?? "start",
+          msgId: msg.id,
+          attempts: msg.attempts ?? 0,
+          checkpointId: body.checkpointId ?? null,
+        },
+      },
+    ]).catch(() => undefined);
+
     try {
       const alreadyDone = await hasProcessedQueueMessage(env, body.jobId, msg.id);
       if (alreadyDone) {

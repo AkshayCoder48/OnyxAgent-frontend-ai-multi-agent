@@ -635,16 +635,31 @@ export async function processQueueJobMessage(
   queueMessageId: string,
 ): Promise<"acked" | "retry"> {
   const lockOwner = `${queueMessageId}:${Date.now()}`;
+  const trace = (stage: string, extra: Record<string, unknown> = {}) =>
+    appendJobEvents(env, { jobId: queueMsg.jobId } as never, [
+      { type: "debug", data: { stage, action: queueMsg.action, msgId: queueMessageId, ...extra } },
+    ]).catch(() => undefined);
+
+  // LIFECYCLE TRACE: the tab-freeze repro showed resumed continuations
+  // dying with ZERO events — these markers pinpoint the exact await that
+  // swallows them (lock contention, missing payload, checkpoint load).
+  await trace("slice.entry");
   const acquired = await acquireJobLock(env, queueMsg.jobId, lockOwner);
   if (!acquired) {
+    await trace("slice.lock.busy");
     return "retry";
   }
+  await trace("slice.lock.acquired");
 
   try {
     let job = await getJobRecord(env, queueMsg.jobId);
-    if (!job) return "acked";
+    if (!job) {
+      await trace("slice.record.missing");
+      return "acked";
+    }
 
     if (job.status === "COMPLETED" || job.status === "CANCELLED" || job.status === "FAILED") {
+      await trace("slice.record.terminal", { status: job.status });
       return "acked";
     }
 
@@ -659,18 +674,21 @@ export async function processQueueJobMessage(
       "json",
     );
     if (!submission) {
+      await trace("slice.payload.missing");
       await transitionJobStatus(env, job, "FAILED", {
         error: "Missing job submission payload in Worker state",
         completedAt: Date.now(),
       });
       return "acked";
     }
+    await trace("slice.payload.loaded");
 
     const sliceStartedAt = Date.now();
     job = await transitionJobStatus(env, job, "STARTING", {
       attempt: queueMsg.attempt,
       startedAt: job.startedAt ?? sliceStartedAt,
     });
+    await trace("slice.starting", { status: job.status, round: job.currentRound });
 
     let checkpoint: WorkerCheckpoint | null =
       queueMsg.action === "continue"
@@ -685,6 +703,10 @@ export async function processQueueJobMessage(
       // rebuilds.
       checkpoint = await loadCheckpoint(env, job.jobId, job.checkpointId);
     }
+    await trace("slice.checkpoint.loaded", {
+      checkpointId: checkpoint?.checkpointId ?? null,
+      round: checkpoint?.round ?? null,
+    });
 
     if (!checkpoint) {
       const restored = await restoreFromHuggingFaceIfNeeded(
@@ -846,6 +868,18 @@ export async function processQueueJobMessage(
       if (await isCancellationRequested(env, job.jobId)) {
         job = await transitionJobStatus(env, job, "CANCELLED", { completedAt: Date.now() });
         await appendJobEvents(env, job, [{ type: "done", data: { status: "CANCELLED" } }]);
+        return "acked";
+      }
+
+      // LOCK RENEWAL (same owner): a round can spend minutes inside ONE
+      // silent model call with no events to auto-extend the processing
+      // lock. Re-acquiring at every round boundary keeps a live slice's
+      // lock fresh across silent phases. If renewal FAILS, another
+      // consumer legitimately owns this run (the watchdog resumed it
+      // after this slice was presumed dead) — continuing would
+      // double-execute: yield immediately and let the owner carry on.
+      if (!(await acquireJobLock(env, queueMsg.jobId, lockOwner))) {
+        await trace("slice.lock.lost");
         return "acked";
       }
 
