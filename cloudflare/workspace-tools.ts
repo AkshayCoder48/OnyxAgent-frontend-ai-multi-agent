@@ -25,6 +25,7 @@ import {
   relPath,
   runCommand,
   runPython,
+  shQuote,
   writeTextFile,
   deleteFile as e2bDeleteFile,
   WORKSPACE_ROOT,
@@ -39,6 +40,7 @@ import {
   saveWorkspaceIndex,
   writeWorkspaceFile,
 } from "./hf-sync";
+import { seedSandboxPrerequisites } from "./sandbox-bootstrap";
 import type { WorkerEnv } from "./types";
 
 export interface WorkerToolContext {
@@ -59,6 +61,48 @@ export interface WorkerToolContext {
   appUrl?: string;
 }
 
+/** Empty-path semantics (the `{ "path": "" } → "Path is required" }
+ * report): listing/inspection operations treat an empty path as the
+ * workspace ROOT; operations that need a concrete target answer with an
+ * actionable error that tells the model exactly what to pass. */
+export function normalizeOptionalPath(raw: string): string {
+  const cleaned = raw.trim();
+  const withoutTrailing = cleaned.replace(/\/+$/, "");
+  if (
+    !cleaned ||
+    !withoutTrailing ||
+    withoutTrailing === "." ||
+    withoutTrailing === "/" ||
+    withoutTrailing === "/home/user"
+  ) {
+    return ".";
+  }
+  return normalizeRelPath(cleaned);
+}
+
+const PATH_REQUIRED_HINT =
+  "path is required — pass a path RELATIVE to the workspace root /home/user, e.g. 'Onyx.md', 'skills/MASTER-INDEX.md', 'reports/q3.md'. To see what exists, call list_folder with path '.' (the workspace root).";
+
+async function resolveCaseInsensitive(
+  sandbox: Sandbox,
+  relPath: string,
+): Promise<string | null> {
+  const slash = relPath.lastIndexOf("/");
+  const dir = slash === -1 ? "." : relPath.slice(0, slash);
+  const name = slash === -1 ? relPath : relPath.slice(slash + 1);
+  if (!name) return null;
+  try {
+    const res = await runCommand(sandbox, {
+      command: `cd ${shQuote(dir)} 2>/dev/null && find . -maxdepth 1 -type f -iname ${shQuote(name)} | head -n 1`,
+      timeoutMs: 15_000,
+    });
+    const hit = res.stdout.trim().replace(/^\.\//, "");
+    return hit || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Get (or create) the job's E2B sandbox, reconnecting when possible. */
 async function getSandbox(ctx: WorkerToolContext): Promise<Sandbox> {
   if (ctx.sandboxRef.sandbox) return ctx.sandboxRef.sandbox;
@@ -75,6 +119,14 @@ async function getSandbox(ctx: WorkerToolContext): Promise<Sandbox> {
     // into the Linux filesystem. Continuation slices skip this (reused).
     await materializeMirrorIntoSandbox(ctx);
   }
+  // THE SIDEBAR PARITY FIX (2026-12-26): the background sandbox must carry
+  // the SAME prerequisites the foreground lane seeds — /home/user/Onyx.md +
+  // the 56-skill master library. Before this, a background agent could
+  // not read Onyx.md or any skill while the sidebar showed them (the two
+  // lanes ran different-content sandboxes). Version-stamped: a reused,
+  // up-to-date sandbox costs two tiny bounded reads; a fresh sandbox
+  // (or a pre-fix one) seeds fully.
+  await seedSandboxPrerequisites(handle.sandbox, { appUrl: ctx.appUrl });
   return handle.sandbox;
 }
 
@@ -142,7 +194,9 @@ export async function executeWorkerTool(
     switch (name) {
       case "list_folder": {
         const sandbox = await getSandbox(ctx);
-        const prefix = normalizeRelPath(String(args.path ?? ".")).replace(/\/+$/, "");
+        // Empty path = the workspace ROOT (the old code threw
+        // "Path is required" — the exact reported failure).
+        const prefix = normalizeOptionalPath(String(args.path ?? ".")).replace(/\/+$/, "");
         const res = await runCommand(sandbox, {
           command: `find ${prefix === "." || prefix === "" ? "." : prefix} -type f -printf '%s\\t%p\\n' | sort -k2 | head -n 400`,
           timeoutMs: 20_000,
@@ -157,11 +211,29 @@ export async function executeWorkerTool(
         };
       }
       case "read_file": {
+        // Validate arguments BEFORE resolving the sandbox — an argument
+        // error must not burn a sandbox creation.
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          return { result: JSON.stringify({ error: PATH_REQUIRED_HINT }), isError: true };
+        }
         const sandbox = await getSandbox(ctx);
-        const path = normalizeRelPath(String(args.path ?? ""));
-        const read = await readTextFile(sandbox, path);
+        const path = normalizeRelPath(rawPath);
+        let read = await readTextFile(sandbox, path);
         if (read === null) {
-          return { result: JSON.stringify({ error: `File not found: ${path}` }), isError: true };
+          // Linux is case-sensitive but models write Onyx.md / ONYX.md /
+          // onyx.md interchangeably — try the case-insensitive sibling
+          // before reporting not-found.
+          const resolved = await resolveCaseInsensitive(sandbox, path);
+          if (resolved && resolved !== path) read = await readTextFile(sandbox, resolved);
+        }
+        if (read === null) {
+          return {
+            result: JSON.stringify({
+              error: `File not found: ${path} — call list_folder with path '.' to see the workspace root (Onyx.md and skills/ live there).`,
+            }),
+            isError: true,
+          };
         }
         // write-through mirror (foreground UI can preview the file)
         try {
@@ -171,9 +243,22 @@ export async function executeWorkerTool(
       }
       case "create_file":
       case "write_file": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          return { result: JSON.stringify({ error: PATH_REQUIRED_HINT }), isError: true };
+        }
         const sandbox = await getSandbox(ctx);
-        const path = normalizeRelPath(String(args.path ?? ""));
+        const path = normalizeRelPath(rawPath);
         const content = String(args.content ?? "");
+        // Parent directories are created automatically ('reports/q3.md'
+        // works without a prior create_folder).
+        const slash = path.lastIndexOf("/");
+        if (slash > 0) {
+          await runCommand(sandbox, {
+            command: `mkdir -p ${shQuote(path.slice(0, slash))}`,
+            timeoutMs: 10_000,
+          }).catch(() => undefined);
+        }
         await writeTextFile(sandbox, path, content);
         ctx.modifiedFiles.add(path);
         try {
@@ -182,11 +267,19 @@ export async function executeWorkerTool(
         return { result: JSON.stringify({ ok: true, path, bytes: content.length }) };
       }
       case "edit_file": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          return { result: JSON.stringify({ error: PATH_REQUIRED_HINT }), isError: true };
+        }
         const sandbox = await getSandbox(ctx);
-        const path = normalizeRelPath(String(args.path ?? ""));
+        const path = normalizeRelPath(rawPath);
         const oldStr = String(args.old_str ?? args.oldText ?? "");
         const newStr = String(args.new_str ?? args.newText ?? "");
-        const existing = await readTextFile(sandbox, path);
+        let existing = await readTextFile(sandbox, path);
+        if (existing === null) {
+          const resolved = await resolveCaseInsensitive(sandbox, path);
+          if (resolved && resolved !== path) existing = await readTextFile(sandbox, resolved);
+        }
         if (existing === null) {
           return { result: JSON.stringify({ error: `File not found: ${path}` }), isError: true };
         }
@@ -202,8 +295,12 @@ export async function executeWorkerTool(
         return { result: JSON.stringify({ ok: true, path }) };
       }
       case "delete_file": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath) {
+          return { result: JSON.stringify({ error: PATH_REQUIRED_HINT }), isError: true };
+        }
         const sandbox = await getSandbox(ctx);
-        const path = normalizeRelPath(String(args.path ?? ""));
+        const path = normalizeRelPath(rawPath);
         await e2bDeleteFile(sandbox, path);
         ctx.modifiedFiles.add(path);
         try {
@@ -212,8 +309,17 @@ export async function executeWorkerTool(
         return { result: JSON.stringify({ ok: true, deleted: path }) };
       }
       case "create_folder": {
+        const rawPath = String(args.path ?? "").trim();
+        if (!rawPath || rawPath === "." || rawPath === "/") {
+          return {
+            result: JSON.stringify({
+              error: "path is required — pass the folder to create, relative to the workspace root /home/user (e.g. 'reports' or 'src/components').",
+            }),
+            isError: true,
+          };
+        }
         const sandbox = await getSandbox(ctx);
-        const path = normalizeRelPath(String(args.path ?? ""));
+        const path = normalizeRelPath(rawPath);
         const res = await runCommand(sandbox, { command: `mkdir -p ${path}`, timeoutMs: 15_000 });
         if (res.exitCode !== 0) {
           return { result: JSON.stringify({ error: res.stderr || "mkdir failed" }), isError: true };
@@ -491,10 +597,16 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "list_folder",
-      description: "List files in a folder of the E2B sandbox workspace.",
+      description:
+        "List files in a folder of the E2B sandbox workspace (the SAME workspace the app's File System sidebar shows). Paths are RELATIVE to the workspace root /home/user. path '' or '.' lists the workspace root, where Onyx.md and skills/ live.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" } },
+        properties: {
+          path: {
+            type: "string",
+            description: "Folder path relative to /home/user. Empty string or '.' = the workspace root. Nested paths like 'skills/anthropic' work too.",
+          },
+        },
       },
     },
   },
@@ -502,10 +614,16 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a file from the E2B sandbox workspace.",
+      description:
+        "Read a UTF-8 text file from the E2B sandbox workspace (the SAME workspace the File System sidebar shows). Paths are RELATIVE to /home/user — the operating manual is 'Onyx.md', the skill index is 'skills/MASTER-INDEX.md'. Case-insensitive fallback: 'ONYX.md' resolves to 'Onyx.md'.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" } },
+        properties: {
+          path: {
+            type: "string",
+            description: "Required. File path relative to /home/user, e.g. 'Onyx.md', 'skills/MASTER-INDEX.md'. To see what exists, call list_folder with path '.'.",
+          },
+        },
         required: ["path"],
       },
     },
@@ -514,10 +632,14 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "write_file",
-      description: "Write or overwrite a workspace file in the E2B sandbox.",
+      description:
+        "Write or overwrite a workspace file in the E2B sandbox. Paths are RELATIVE to the workspace root /home/user (e.g. 'reports/q3.md'). Directories are created automatically.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" }, content: { type: "string" } },
+        properties: {
+          path: { type: "string", description: "Required. File path relative to /home/user, e.g. 'notes.md'." },
+          content: { type: "string" },
+        },
         required: ["path", "content"],
       },
     },
@@ -526,11 +648,12 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "edit_file",
-      description: "Edit a snippet inside an existing workspace file.",
+      description:
+        "Edit a snippet inside an existing workspace file (find-and-replace). Paths are RELATIVE to /home/user.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string" },
+          path: { type: "string", description: "Required. File path relative to /home/user." },
           old_str: { type: "string" },
           new_str: { type: "string" },
         },
@@ -542,10 +665,10 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "delete_file",
-      description: "Delete a workspace file.",
+      description: "Delete a workspace file. Paths are RELATIVE to /home/user.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" } },
+        properties: { path: { type: "string", description: "Required. File path relative to /home/user." } },
         required: ["path"],
       },
     },
@@ -554,10 +677,10 @@ export const WORKER_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "create_folder",
-      description: "Create a folder (mkdir -p) in the workspace.",
+      description: "Create a folder (mkdir -p) in the workspace. Paths are RELATIVE to /home/user.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" } },
+        properties: { path: { type: "string", description: "Required. Folder to create, relative to /home/user (e.g. 'reports')." } },
         required: ["path"],
       },
     },

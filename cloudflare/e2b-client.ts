@@ -84,7 +84,7 @@ export function e2bConfigured(env: WorkerEnv): boolean {
   return Boolean(env.E2B_API_KEY?.trim());
 }
 
-function shQuote(s: string): string {
+export function shQuote(s: string): string {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 

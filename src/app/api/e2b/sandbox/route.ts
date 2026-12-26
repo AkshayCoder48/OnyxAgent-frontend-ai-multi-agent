@@ -34,6 +34,10 @@ import { checkRateLimit, clientIpFrom, tooManyRequests } from "@/lib/rate-limit"
 // section from this file, so the sandbox MUST receive the full document,
 // not a short stub.
 import { ONYX_MD } from "@/lib/agent/onyx-md";
+import {
+  AGENT_MD_VERSION as SHARED_AGENT_MD_VERSION,
+  ONYX_MD_STAMP_PATH as SHARED_ONYX_MD_STAMP_PATH,
+} from "@/lib/agent/onyx-md";
 import { advanceEventCursor } from "@/lib/agent/event-cursor";
 import { MASTER_SKILLS, MASTER_SKILLS_VERSION } from "@/lib/agent/master-skills";
 import { ensureMasterSkillsInBackground } from "@/lib/e2b/attach-master-skills";
@@ -283,15 +287,16 @@ interface CacheEntry {
  *  the cloak-browser SKILL in the master library, run through run_python/run_terminal
  *  (self-healing recipes + the optional Pro key via Settings → API Keys); master library
  *  grew to 56 skills (cloak-browser added). */
-const AGENT_MD_VERSION = 13; // 13: unified `search` tool (Yandex-first chain) replaces web_search/image_search/video_search
-
 /** Where a sandbox records the Onyx.md version it carries (same stamping
  *  pattern as the master-skills version). Cold-start reconnects read this
  *  ~40-byte file instead of blindly rewriting the 44KB Onyx.md on every
  *  serverless instance cold start — that write (plus the agent.md remove)
  *  was paid on EVERY basic command (`ls -la`, `cat …`) whenever the request
- *  landed on a fresh Vercel instance, adding seconds of latency each time. */
-const ONYX_MD_STAMP_PATH = "/home/user/.onyx/onyx-md-version";
+ *  landed on a fresh Vercel instance, adding seconds of latency each time.
+ *  The constant lives in onyx-md.ts — the Cloudflare Worker's background
+ *  sandbox bootstrap stamps the SAME marker (one source of truth). */
+const AGENT_MD_VERSION = SHARED_AGENT_MD_VERSION;
+const ONYX_MD_STAMP_PATH = SHARED_ONYX_MD_STAMP_PATH;
 
 /** Refresh Onyx.md ONLY when the sandbox's stamp is missing or outdated.
  *  Returns true when the document is current (either it already was, or the

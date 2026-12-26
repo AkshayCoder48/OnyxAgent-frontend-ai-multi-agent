@@ -5,6 +5,17 @@
 // the documentation the system prompt promises — including when the repo
 // file isn't readable at runtime (Vercel serverless bundles traced files
 // only).
+/**
+ * Onyx.md content version. Bump when ONYX_MD changes materially. Both
+ * lanes (the app's E2B route AND the Cloudflare Worker's sandbox
+ * bootstrap) stamp this into `.onyx/onyx-md-version` inside the sandbox
+ * and only rewrite the document when the stamp is out of date.
+ */
+export const AGENT_MD_VERSION = 13; // 13: unified `search` tool (Yandex-first chain) replaces web_search/image_search/video_search
+
+/** Where the received Onyx.md version is stamped inside every sandbox. */
+export const ONYX_MD_STAMP_PATH = "/home/user/.onyx/onyx-md-version";
+
 export const ONYX_MD = `# Onyx — Identity & Tool Compendium
 
 ## Who you are: ONYX
