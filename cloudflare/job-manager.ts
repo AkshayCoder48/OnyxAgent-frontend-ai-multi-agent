@@ -41,6 +41,34 @@ export async function callJobState<T>(
   return body.result as T;
 }
 
+/**
+ * Open the per-job DO's LIVE SSE stream (cursor replay + event-driven
+ * broadcast). ONE DO request per subscriber for the whole connection — the
+ * old delivery path read the DO 2× per 150ms while waiting, which exhausted
+ * the Durable Objects free-tier daily quota in a few runs (events then
+ * failed silently mid-run and the finished job landed as one blob).
+ * The returned Response is text/event-stream — pipe its body through.
+ */
+export async function streamJobEvents(
+  env: WorkerEnv,
+  jobId: string,
+  afterSeq: number,
+): Promise<Response> {
+  if (!env.AGENT_JOB_STATE) {
+    throw new Error("AGENT_JOB_STATE Durable Object binding missing (redeploy the Worker)");
+  }
+  const stub = env.AGENT_JOB_STATE.get(env.AGENT_JOB_STATE.idFromName(jobId));
+  const res = await stub.fetch("https://agent-job-state/", {
+    method: "POST",
+    body: JSON.stringify({ op: "sse", afterSeq }),
+    headers: { "content-type": "application/json" },
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Job-state SSE subscription failed (HTTP ${res.status})`);
+  }
+  return res;
+}
+
 export async function getJobRecord(env: WorkerEnv, jobId: string): Promise<WorkerJobRecord | null> {
   return callJobState<WorkerJobRecord | null>(env, jobId, { op: "getJob" });
 }

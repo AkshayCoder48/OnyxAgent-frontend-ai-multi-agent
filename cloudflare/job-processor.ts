@@ -167,7 +167,8 @@ async function callModel(
  * the event log sane — a 20s generation produces ~160 events, not ~1500 —
  * while staying far below human-perceptible latency.
  */
-const STREAM_COALESCE_MS = 120;
+const STREAM_COALESCE_MS = 250;
+const STREAM_COALESCE_MAX_EVENTS = 12;
 
 /** Streaming delta accumulation — one flush per coalescing window. */
 export class StreamEventCoalescer {
@@ -219,6 +220,16 @@ export class StreamEventCoalescer {
     // dropping every delta after the first of each 120ms window: a
     // 1152-char answer streamed only 287 chars of text_delta events.)
     this.pending.push({ type, data });
+    // Early flush: a dense burst (fast token stream) must not sit in the
+    // window — flush the moment the batch grows past the bound.
+    if (this.pending.length >= STREAM_COALESCE_MAX_EVENTS) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      void this.flush();
+      return;
+    }
     if (!this.timer) {
       this.timer = setTimeout(() => {
         this.timer = null;
@@ -326,7 +337,15 @@ export async function streamOneRung(
   round: number,
   coalescer: StreamEventCoalescer,
 ): Promise<StreamedGeneration> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  // `accept: text/event-stream` — some OpenAI-compatible gateways decide the
+  // response shape from the Accept header and answered a stream:true request
+  // with a whole JSON completion (the "full response at once, not even
+  // streamed" report). Declaring the accepted content-type removes the
+  // ambiguity; streaming-capable gateways were unaffected either way.
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
   if (rung.key) headers.authorization = `Bearer ${rung.key}`;
   const body: Record<string, unknown> = {
     model: rung.model,

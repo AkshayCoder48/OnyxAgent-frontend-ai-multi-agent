@@ -139,6 +139,75 @@ export async function GET(req: NextRequest) {
     // closed the live view immediately with a bogus done{FAILED}.
     const workerCtx = getCachedWorkerContext(auth.userId);
     const encoder = new TextEncoder();
+
+    // ── LIVE PIPE (2026-12-26 real-time delivery PRD) ─────────────────────
+    // Preferred path: the Worker's /jobs/stream is the Durable Object's own
+    // SSE — cursor replay + event-driven broadcast, ONE DO request per
+    // 55s window. The old poll loop read the DO 2× per 150ms per subscriber,
+    // which exhausted the Durable Objects free-tier daily quota in a handful
+    // of runs: throttled appends then failed SILENTLY mid-run and finished
+    // jobs landed as one accumulated blob ("full response at once, not
+    // even streamed"). The DO stream speaks the exact frames the client
+    // pump already parses — pipe bytes through untouched.
+    if (workerCtx?.workerUrl && workerCtx.workerAuthSecret) {
+      const cursor0 = Number(req.nextUrl.searchParams.get("after") ?? "0") || 0;
+      try {
+        const upstream = await callWorkerSigned(
+          workerCtx.workerUrl,
+          workerCtx.workerAuthSecret,
+          `/jobs/stream?jobId=${encodeURIComponent(jobId)}&after=${cursor0}`,
+          // Hold the subscription the whole window — a byte-flow signal
+          // (NOT a connect timeout): abort only at the window cap.
+          { method: "GET", signal: AbortSignal.timeout(58_000) },
+        );
+        if (upstream.ok && upstream.body) {
+          const piped = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const reader = upstream.body!.getReader();
+              try {
+                const deadline = Date.now() + 55_000;
+                while (Date.now() < deadline && !req.signal.aborted) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  controller.enqueue(value);
+                }
+              } catch {
+                // upstream blip — the client pump reopens from its cursor
+              } finally {
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* already gone */
+                }
+                try {
+                  controller.close();
+                } catch {
+                  /* already closed */
+                }
+              }
+            },
+            cancel() {
+              void upstream.body!.cancel().catch(() => undefined);
+            },
+          });
+          return auth.attachCookie(
+            new NextResponse(piped as unknown as BodyInit, {
+              status: 200,
+              headers: {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache, no-transform",
+                "x-accel-buffering": "no",
+              },
+            }),
+          );
+        }
+        // 404/5xx → old Worker without /jobs/stream: fall through to the
+        // poll loop below (still correct, just quota-hungry).
+      } catch {
+        // Network blip opening the live pipe — fall through to the poll loop.
+      }
+    }
+
     const stream = new ReadableStream({
       async start(controller) {
         let cursor = Number(req.nextUrl.searchParams.get("after") ?? "0") || 0;

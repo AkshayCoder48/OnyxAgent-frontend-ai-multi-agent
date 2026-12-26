@@ -12,7 +12,7 @@ import {
 // Exported so the bundle carries the Durable Object class (the
 // AGENT_JOB_STATE namespace binding targets it by name).
 export { AgentJobState } from "./job-state-do";
-import { getJobEvents, getJobRecord, saveJobRecord, transitionJobStatus } from "./job-manager";
+import { getJobEvents, getJobRecord, saveJobRecord, streamJobEvents, transitionJobStatus } from "./job-manager";
 import { processQueueJobMessage } from "./job-processor";
 import { handleQueueBatch } from "./queue-consumer";
 import type {
@@ -159,6 +159,32 @@ const worker = {
         if (!job) return json({ error: "Job not found" }, 404);
         const checkpoint = await loadCheckpoint(env, jobId, job.checkpointId);
         return json({ job, checkpoint });
+      }
+
+      if (path === "/jobs/stream" && request.method === "GET") {
+        const jobId = url.searchParams.get("jobId") || "";
+        const after = Number(url.searchParams.get("after") ?? "0") || 0;
+        // LIVE SSE (2026-12-26 real-time delivery PRD): ONE DO request for
+        // the whole subscription — the DO replays everything after the
+        // cursor, then broadcasts appended events directly to this stream.
+        // Replaces the wait-poll loop below (2 DO reads per 150ms), which
+        // exhausted the Durable Objects free-tier daily request quota in a
+        // handful of runs — throttled appends then failed silently mid-run
+        // and finished jobs landed as one accumulated blob. /jobs/events
+        // stays for older app builds and non-streaming readers.
+        try {
+          const sse = await streamJobEvents(env, jobId, after);
+          return new Response(sse.body, {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              "x-accel-buffering": "no",
+            },
+          });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 502);
+        }
       }
 
       if (path === "/jobs/events" && request.method === "GET") {

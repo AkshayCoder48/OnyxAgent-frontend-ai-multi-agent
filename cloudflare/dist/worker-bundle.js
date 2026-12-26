@@ -41,6 +41,7 @@ __export(job_manager_exports, {
   hasProcessedQueueMessage: () => hasProcessedQueueMessage,
   markProcessedQueueMessage: () => markProcessedQueueMessage,
   saveJobRecord: () => saveJobRecord,
+  streamJobEvents: () => streamJobEvents,
   transitionJobStatus: () => transitionJobStatus
 });
 async function callJobState(env, jobId, payload) {
@@ -58,6 +59,21 @@ async function callJobState(env, jobId, payload) {
     throw new Error(body.error ?? `Job-state DO call failed (${JSON.stringify(payload).slice(0, 80)})`);
   }
   return body.result;
+}
+async function streamJobEvents(env, jobId, afterSeq) {
+  if (!env.AGENT_JOB_STATE) {
+    throw new Error("AGENT_JOB_STATE Durable Object binding missing (redeploy the Worker)");
+  }
+  const stub = env.AGENT_JOB_STATE.get(env.AGENT_JOB_STATE.idFromName(jobId));
+  const res = await stub.fetch("https://agent-job-state/", {
+    method: "POST",
+    body: JSON.stringify({ op: "sse", afterSeq }),
+    headers: { "content-type": "application/json" }
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Job-state SSE subscription failed (HTTP ${res.status})`);
+  }
+  return res;
 }
 async function getJobRecord(env, jobId) {
   return callJobState(env, jobId, { op: "getJob" });
@@ -1149,16 +1165,31 @@ function lifecycleEventTypeForStatus(status) {
       return null;
   }
 }
-var AgentJobState = class {
+var SSE_HEARTBEAT_MS = 15e3;
+var AgentJobState = class _AgentJobState {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    /** Live SSE subscribers — appended events are written DIRECTLY to their
+     * streams. This is the 2026-12-26 real-time delivery PRD's core change:
+     * the old delivery path polled the DO 2× per 150ms per subscriber
+     * (~13 requests/s), which alone exhausted the 13k/day Durable Objects
+     * FREE-TIER request quota in a handful of runs — once throttled, event
+     * appends began failing silently mid-run and the finished job landed as
+     * one accumulated blob (the reported "full response at once, not even
+     * streamed"). Event-driven broadcast removes the read polling entirely:
+     * appendEvents is now the ONLY thing that touches the DO during a run. */
+    this.sseSubscribers = /* @__PURE__ */ new Set();
+    this.heartbeatTimer = null;
   }
   async fetch(request) {
     let op = "";
     try {
       const body = await request.json();
       op = String(body?.op ?? "");
+      if (op === "sse") {
+        return this.openSseStream(Number(body?.afterSeq ?? 0));
+      }
       const result = await this.dispatch(op, body);
       return new Response(JSON.stringify({ ok: true, result }), {
         headers: { "content-type": "application/json" }
@@ -1173,6 +1204,111 @@ var AgentJobState = class {
         { status: 200, headers: { "content-type": "application/json" } }
       );
     }
+  }
+  // ── SSE broadcast ────────────────────────────────────────────────────────
+  /** The exact wire format the app bridge + client pump already speak. */
+  static agentFrame(ev) {
+    return `event: agent
+id: ${ev.seq}
+data: ${JSON.stringify({
+      type: ev.type,
+      data: ev.data,
+      i: ev.seq,
+      ts: ev.timestamp
+    })}
+
+`;
+  }
+  writeFrame(sub, text) {
+    try {
+      sub.ctl.enqueue(new TextEncoder().encode(text));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  broadcast(text, seq) {
+    for (const sub of this.sseSubscribers) {
+      if (!this.writeFrame(sub, text)) {
+        this.sseSubscribers.delete(sub);
+      } else if (seq !== null) {
+        sub.lastSeq = seq;
+      }
+    }
+    this.reapHeartbeat();
+  }
+  /** Start the shared heartbeat only while subscribers exist. */
+  reapHeartbeat() {
+    if (this.sseSubscribers.size === 0 && this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    } else if (this.sseSubscribers.size > 0 && !this.heartbeatTimer) {
+      this.heartbeatTimer = setInterval(() => {
+        for (const sub of this.sseSubscribers) {
+          if (!this.writeFrame(sub, `: hb ${Date.now()}
+
+`)) {
+            this.sseSubscribers.delete(sub);
+          }
+        }
+        this.reapHeartbeat();
+      }, SSE_HEARTBEAT_MS);
+    }
+  }
+  /**
+   * Open a live SSE subscription with cursor replay: everything after
+   * afterSeq is written immediately (the reconnection contract — Last-Event-
+   * ID / after), then live events broadcast as they are appended. A
+   * terminal job replays its tail and closes with `done`, so a reconnecting
+   * client still lands correctly.
+   */
+  openSseStream(afterSeq) {
+    const stream2 = new ReadableStream({
+      start: async (ctl) => {
+        const sub = { ctl, lastSeq: afterSeq };
+        this.sseSubscribers.add(sub);
+        this.reapHeartbeat();
+        try {
+          const missed = await this.getEvents(afterSeq);
+          for (const ev of missed) {
+            if (!this.writeFrame(sub, _AgentJobState.agentFrame(ev))) return;
+            sub.lastSeq = ev.seq;
+          }
+          const job = await this.getJob();
+          if (job && TERMINAL_STATUSES.has(job.status)) {
+            if (this.writeFrame(sub, this.doneFrame(job))) {
+              try {
+                sub.ctl.close();
+              } catch {
+              }
+            }
+            this.sseSubscribers.delete(sub);
+            this.reapHeartbeat();
+          }
+        } catch {
+          this.sseSubscribers.delete(sub);
+          this.reapHeartbeat();
+        }
+      },
+      cancel: () => void 0
+      // registration is reaped on the first failed write
+    });
+    return new Response(stream2, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no"
+      }
+    });
+  }
+  doneFrame(job) {
+    return `event: done
+data: ${JSON.stringify({
+      status: job.status,
+      job: { jobId: job.jobId, status: job.status, error: job.error ?? null }
+    })}
+
+`;
   }
   async alarm() {
     const job = await this.getJob();
@@ -1319,6 +1455,18 @@ var AgentJobState = class {
       const destructAt = Date.now() + 14 * 24 * 60 * 60 * 1e3;
       await this.state.storage.put(DESTRUCT_AT_KEY, destructAt);
       await this.state.storage.setAlarm(destructAt);
+      if (this.sseSubscribers.size > 0) {
+        for (const sub of this.sseSubscribers) {
+          if (this.writeFrame(sub, this.doneFrame(updated))) {
+            try {
+              sub.ctl.close();
+            } catch {
+            }
+          }
+          this.sseSubscribers.delete(sub);
+        }
+        this.reapHeartbeat();
+      }
     } else {
       await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
     }
@@ -1340,6 +1488,11 @@ var AgentJobState = class {
     stored.lastProgressAt = now;
     stored.updatedAt = now;
     await this.saveJob(stored);
+    if (this.sseSubscribers.size > 0) {
+      for (const ev of created) {
+        this.broadcast(_AgentJobState.agentFrame(ev), ev.seq);
+      }
+    }
     const lock = await this.state.storage.get(LOCK_KEY);
     if (lock && lock.expiresAt > now) {
       await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + LOCK_TTL_MS });
@@ -20493,7 +20646,8 @@ async function callModel(submission, messages, note, onlyRung) {
   }
   throw new Error(lastError);
 }
-var STREAM_COALESCE_MS = 120;
+var STREAM_COALESCE_MS = 250;
+var STREAM_COALESCE_MAX_EVENTS = 12;
 var StreamEventCoalescer = class {
   constructor(env, job) {
     this.env = env;
@@ -20533,6 +20687,14 @@ var StreamEventCoalescer = class {
     if (type === "thinking_delta") this.roundEmittedThinking = true;
     if (type === "text_delta") this.roundEmittedText = true;
     this.pending.push({ type, data });
+    if (this.pending.length >= STREAM_COALESCE_MAX_EVENTS) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      void this.flush();
+      return;
+    }
     if (!this.timer) {
       this.timer = setTimeout(() => {
         this.timer = null;
@@ -20597,7 +20759,10 @@ async function* sseDataChunks(res) {
   }
 }
 async function streamOneRung(rung, submission, messages, round, coalescer) {
-  const headers = { "content-type": "application/json" };
+  const headers = {
+    "content-type": "application/json",
+    accept: "text/event-stream"
+  };
   if (rung.key) headers.authorization = `Bearer ${rung.key}`;
   const body = {
     model: rung.model,
@@ -21509,6 +21674,23 @@ var worker = {
         if (!job) return json({ error: "Job not found" }, 404);
         const checkpoint = await loadCheckpoint(env, jobId, job.checkpointId);
         return json({ job, checkpoint });
+      }
+      if (path2 === "/jobs/stream" && request.method === "GET") {
+        const jobId = url2.searchParams.get("jobId") || "";
+        const after = Number(url2.searchParams.get("after") ?? "0") || 0;
+        try {
+          const sse = await streamJobEvents(env, jobId, after);
+          return new Response(sse.body, {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              "x-accel-buffering": "no"
+            }
+          });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 502);
+        }
       }
       if (path2 === "/jobs/events" && request.method === "GET") {
         const jobId = url2.searchParams.get("jobId") || "";

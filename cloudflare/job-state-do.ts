@@ -101,14 +101,43 @@ function lifecycleEventTypeForStatus(status: WorkerJobStatus): string | null {
   }
 }
 
+/** SSE heartbeat cadence for live subscribers (comment frames keep proxies
+ * from buffering and detect dead connections; they cost ZERO DO requests). */
+const SSE_HEARTBEAT_MS = 15_000;
+
+interface SseSubscriber {
+  ctl: ReadableStreamDefaultController<Uint8Array>;
+  lastSeq: number;
+}
+
 export class AgentJobState {
+  /** Live SSE subscribers — appended events are written DIRECTLY to their
+   * streams. This is the 2026-12-26 real-time delivery PRD's core change:
+   * the old delivery path polled the DO 2× per 150ms per subscriber
+   * (~13 requests/s), which alone exhausted the 13k/day Durable Objects
+   * FREE-TIER request quota in a handful of runs — once throttled, event
+   * appends began failing silently mid-run and the finished job landed as
+   * one accumulated blob (the reported "full response at once, not even
+   * streamed"). Event-driven broadcast removes the read polling entirely:
+   * appendEvents is now the ONLY thing that touches the DO during a run. */
+  private sseSubscribers = new Set<SseSubscriber>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
   constructor(private readonly state: DOState, private readonly env: WorkerEnv) {}
 
   async fetch(request: Request): Promise<Response> {
+    // SSE SUBSCRIPTION: a POST with {op:"sse", afterSeq} upgrades to a
+    // streaming text/event-stream Response instead of JSON dispatch. The
+    // handler returns the Response immediately (headers ready, body lazy)
+    // so the DO's input gate stays free for appends while the stream
+    // stays open.
     let op = "";
     try {
       const body = (await request.json()) as { op?: string } & Record<string, unknown>;
       op = String(body?.op ?? "");
+      if (op === "sse") {
+        return this.openSseStream(Number(body?.afterSeq ?? 0));
+      }
       const result = await this.dispatch(op, body);
       return new Response(JSON.stringify({ ok: true, result }), {
         headers: { "content-type": "application/json" },
@@ -123,6 +152,111 @@ export class AgentJobState {
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
+  }
+
+  // ── SSE broadcast ────────────────────────────────────────────────────────
+
+  /** The exact wire format the app bridge + client pump already speak. */
+  private static agentFrame(ev: WorkerJobEvent): string {
+    return `event: agent\nid: ${ev.seq}\ndata: ${JSON.stringify({
+      type: ev.type,
+      data: ev.data,
+      i: ev.seq,
+      ts: ev.timestamp,
+    })}\n\n`;
+  }
+
+  private writeFrame(sub: SseSubscriber, text: string): boolean {
+    try {
+      sub.ctl.enqueue(new TextEncoder().encode(text));
+      return true;
+    } catch {
+      return false; // closed/evicted client — drop silently
+    }
+  }
+
+  private broadcast(text: string, seq: number | null): void {
+    for (const sub of this.sseSubscribers) {
+      if (!this.writeFrame(sub, text)) {
+        this.sseSubscribers.delete(sub);
+      } else if (seq !== null) {
+        sub.lastSeq = seq;
+      }
+    }
+    this.reapHeartbeat();
+  }
+
+  /** Start the shared heartbeat only while subscribers exist. */
+  private reapHeartbeat(): void {
+    if (this.sseSubscribers.size === 0 && this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    } else if (this.sseSubscribers.size > 0 && !this.heartbeatTimer) {
+      this.heartbeatTimer = setInterval(() => {
+        for (const sub of this.sseSubscribers) {
+          if (!this.writeFrame(sub, `: hb ${Date.now()}\n\n`)) {
+            this.sseSubscribers.delete(sub);
+          }
+        }
+        this.reapHeartbeat();
+      }, SSE_HEARTBEAT_MS);
+    }
+  }
+
+  /**
+   * Open a live SSE subscription with cursor replay: everything after
+   * afterSeq is written immediately (the reconnection contract — Last-Event-
+   * ID / after), then live events broadcast as they are appended. A
+   * terminal job replays its tail and closes with `done`, so a reconnecting
+   * client still lands correctly.
+   */
+  private openSseStream(afterSeq: number): Response {
+    const stream = new ReadableStream<Uint8Array>({
+      start: async (ctl) => {
+        const sub: SseSubscriber = { ctl, lastSeq: afterSeq };
+        this.sseSubscribers.add(sub);
+        this.reapHeartbeat();
+        try {
+          // Replay everything the subscriber missed, in order.
+          const missed = await this.getEvents(afterSeq);
+          for (const ev of missed) {
+            if (!this.writeFrame(sub, AgentJobState.agentFrame(ev))) return;
+            sub.lastSeq = ev.seq;
+          }
+          // Already-terminal job: close the loop for the reconnecting client.
+          const job = await this.getJob();
+          if (job && TERMINAL_STATUSES.has(job.status)) {
+            if (this.writeFrame(sub, this.doneFrame(job))) {
+              try {
+                sub.ctl.close();
+              } catch {
+                /* already closed */
+              }
+            }
+            this.sseSubscribers.delete(sub);
+            this.reapHeartbeat();
+          }
+        } catch {
+          this.sseSubscribers.delete(sub);
+          this.reapHeartbeat();
+        }
+      },
+      cancel: () => undefined, // registration is reaped on the first failed write
+    });
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no",
+      },
+    });
+  }
+
+  private doneFrame(job: WorkerJobRecord): string {
+    return `event: done\ndata: ${JSON.stringify({
+      status: job.status,
+      job: { jobId: job.jobId, status: job.status, error: job.error ?? null },
+    })}\n\n`;
   }
 
   async alarm(): Promise<void> {
@@ -289,6 +423,22 @@ export class AgentJobState {
       const destructAt = Date.now() + 14 * 24 * 60 * 60 * 1000;
       await this.state.storage.put(DESTRUCT_AT_KEY, destructAt);
       await this.state.storage.setAlarm(destructAt);
+      // Close every live subscriber: the terminal `done` frame is written
+      // AFTER the record + terminal event are durable (the PRD's ordering
+      // rule — persist before broadcast).
+      if (this.sseSubscribers.size > 0) {
+        for (const sub of this.sseSubscribers) {
+          if (this.writeFrame(sub, this.doneFrame(updated))) {
+            try {
+              sub.ctl.close();
+            } catch {
+              /* already closed */
+            }
+          }
+          this.sseSubscribers.delete(sub);
+        }
+        this.reapHeartbeat();
+      }
     } else {
       // Non-terminal → arm the watchdog tick (idempotent re-arm; the
       // alarm re-arms itself while the job stays alive).
@@ -318,6 +468,15 @@ export class AgentJobState {
     stored.lastProgressAt = now;
     stored.updatedAt = now;
     await this.saveJob(stored);
+    // ── LIVE BROADCAST (zero extra DO requests): every appended event is
+    // written directly to the open SSE subscribers. The frames reach the
+    // app bridge the same tick they become durable — replay and live
+    // delivery share one path, so no event can fall between them.
+    if (this.sseSubscribers.size > 0) {
+      for (const ev of created) {
+        this.broadcast(AgentJobState.agentFrame(ev), ev.seq);
+      }
+    }
     // Watchdog: events flowing = a live slice. Re-extend the processing
     // lock (a long slice otherwise outlives its own TTL and the watchdog
     // could falsely resume a still-running consumer). EXPIRY-CHECKED: the
