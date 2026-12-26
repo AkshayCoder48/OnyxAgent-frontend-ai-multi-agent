@@ -52,26 +52,37 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
       objective: input.userMessage,
     });
 
-    const workerRes = await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/jobs/submit", {
-      method: "POST",
-      body: JSON.stringify({
-        jobId,
-        userId: input.userId,
-        deploymentId: "browser-vault",
-        conversationId: input.conversationId,
-        workspaceId: input.workspaceId,
-        executionMode: input.executionMode || "background",
-        userMessage: input.userMessage,
-        systemPrompt: input.systemPrompt,
-        history: input.history ?? [],
-        provider: input.provider,
-        toolsEnabled: input.toolsEnabled ?? true,
-        maxRounds: input.maxRounds ?? 24,
-        hfRepo: input.hfRepo ?? null,
-        e2bApiKey: input.e2bApiKey || undefined,
-        appUrl: input.appUrl || undefined,
-      }),
+    const submitBody = JSON.stringify({
+      jobId,
+      userId: input.userId,
+      deploymentId: "browser-vault",
+      conversationId: input.conversationId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode || "background",
+      userMessage: input.userMessage,
+      systemPrompt: input.systemPrompt,
+      history: input.history ?? [],
+      provider: input.provider,
+      toolsEnabled: input.toolsEnabled ?? true,
+      maxRounds: input.maxRounds ?? 24,
+      hfRepo: input.hfRepo ?? null,
+      e2bApiKey: input.e2bApiKey || undefined,
+      appUrl: input.appUrl || undefined,
     });
+    // One retry: a Worker fresh off an auto-upgrade can 404/500 for a few
+    // seconds while workers.dev propagates the new script across colos —
+    // a one-time blip must not fail the job submit.
+    let workerRes = await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/jobs/submit", {
+      method: "POST",
+      body: submitBody,
+    });
+    if (!workerRes.ok && (workerRes.status === 404 || workerRes.status >= 500)) {
+      await new Promise((r) => setTimeout(r, 1_500));
+      workerRes = await callWorkerSigned(worker.workerUrl, worker.workerAuthSecret, "/jobs/submit", {
+        method: "POST",
+        body: submitBody,
+      });
+    }
 
     if (!workerRes.ok) {
       const errText = await workerRes.text().catch(() => "");

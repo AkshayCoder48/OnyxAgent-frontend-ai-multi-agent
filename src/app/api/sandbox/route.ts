@@ -22,6 +22,7 @@ import {
 } from "@/lib/cloudflare";
 import { executionManager, isTerminalJobStatus, recoverJobIfStalled } from "@/lib/execution";
 import { cacheWorkerContext, getCachedWorkerContext } from "@/lib/execution/worker-context-cache";
+import { ensureWorkerCurrent, workerRecordFromBody } from "@/lib/execution/worker-auto-upgrade";
 import { authorizeCloudflareRequest } from "../cloudflare/_shared";
 
 const execAsync = promisify(execCb);
@@ -520,6 +521,42 @@ export async function POST(req: NextRequest) {
       case "exec_create": {
         const executionId = String(args.executionId ?? "");
         const cfg = (args.config && typeof args.config === "object" ? args.config : {}) as Record<string, unknown>;
+        // WORKER AUTO-UPGRADE (the "1-minute answers + file-tools-only"
+        // root cause): the user's Worker keeps whatever bundle it was
+        // DEPLOYED with — the app never updated it after setup, so every
+        // streaming/tool fix shipped later never reached it. Before a job
+        // is submitted, compare the deployed build (GET /health) with the
+        // bundle this app carries and auto-redeploy stale Workers (the
+        // same flow as Settings → Redeploy, same bindings, secret NOT
+        // rotated). Never blocks the job — an upgrade failure proceeds
+        // on the old code and only flags the response.
+        let workerUpgraded = false;
+        let needsWorkerUpgrade = false;
+        if (worker) {
+          try {
+            const upgrade = await ensureWorkerCurrent({
+              userId,
+              worker,
+              record: workerRecordFromBody(body.workerRecord),
+              e2bApiKey: typeof cfg.e2b_api_key === "string" ? cfg.e2b_api_key : null,
+            });
+            workerUpgraded = upgrade.upgraded;
+            needsWorkerUpgrade = upgrade.needsUpgrade;
+            if (workerUpgraded) {
+              console.log(
+                `[sandbox] exec_create: auto-upgraded stale Cloudflare Worker for user ${userId} → build ${upgrade.buildId}`,
+              );
+            } else if (needsWorkerUpgrade) {
+              console.warn(
+                `[sandbox] exec_create: user ${userId}'s Cloudflare Worker is a stale build (${upgrade.buildId ?? "?"}) and could not auto-upgrade (${upgrade.error ?? "missing full deployment record or E2B key"}) — job submitted on the old code`,
+              );
+            }
+          } catch (err) {
+            console.warn(
+              `[sandbox] exec_create: worker upgrade check failed (${err instanceof Error ? err.message : String(err)}) — proceeding`,
+            );
+          }
+        }
         const submitRes = await executionManager.submitJob({
           jobId: executionId || undefined,
           userId: typeof cfg.user_id === "string" && cfg.user_id ? cfg.user_id : userId,
@@ -561,6 +598,8 @@ export async function POST(req: NextRequest) {
             executionId: submitRes.jobId,
             sandboxId: workspaceId,
             job: submitRes.job,
+            workerUpgraded,
+            needsWorkerUpgrade,
           }),
         );
       }

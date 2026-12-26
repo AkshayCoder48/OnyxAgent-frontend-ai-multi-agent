@@ -178,9 +178,16 @@ export class WorkspaceClient {
     // Stateless routes: attach the browser-vault worker context so the
     // server can reach the user's Cloudflare Worker without any
     // server-side deployment state (BYOK — no DATABASE_URL).
-    const { getVaultWorkerContext } = await import("./env-key");
+    const { getVaultWorkerContext, getVaultWorkerRecord } = await import("./env-key");
     const { useAuthStore } = await import("@/stores");
-    const worker = await getVaultWorkerContext(useAuthStore.getState().user?.id ?? undefined);
+    const uid = useAuthStore.getState().user?.id ?? undefined;
+    const worker = await getVaultWorkerContext(uid);
+    // WORKER AUTO-UPGRADE: the full vault record rides with the ONE action
+    // that launches background jobs — the server compares the deployed
+    // build against its own bundle and auto-redeploys stale Workers (the
+    // "1-minute answers + file-tools-only" report). Never attached to
+    // other actions: the CF token only transits where it's needed.
+    const workerRecord = action === "exec_create" ? await getVaultWorkerRecord(uid) : null;
     const res = await fetch("/api/sandbox", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -190,6 +197,7 @@ export class WorkspaceClient {
         conversationId: this.conversationId,
         sandboxMode: this.mode,
         ...(worker ? { worker } : {}),
+        ...(workerRecord ? { workerRecord } : {}),
         action,
         args,
       }),

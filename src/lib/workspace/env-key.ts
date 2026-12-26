@@ -85,4 +85,40 @@ export async function getVaultWorkerContext(
 export function bustVaultWorkerContextCache(): void {
   _cachedWorkerCtx = null;
   _cachedWorkerAt = 0;
+  _cachedWorkerRecord = null;
+  _cachedWorkerRecordAt = 0;
+}
+
+let _cachedWorkerRecord: { userId: string; rec: Record<string, unknown> | null } | null = null;
+let _cachedWorkerRecordAt = 0;
+
+/**
+ * The FULL browser-vault deployment record (CF token + account +
+ * namespace/queue ids) — attached to exec_create so the app server can
+ * AUTO-REDEPLOY the user's Worker when it runs a stale build (the
+ * "1-minute answers + file-tools-only" root cause: the Worker never
+ * received the app's newer bundles). Cached a minute; the record only
+ * changes on connect/disconnect/redeploy.
+ */
+export async function getVaultWorkerRecord(
+  userId?: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    if (!userId) return null;
+    if (
+      _cachedWorkerRecord &&
+      _cachedWorkerRecord.userId === userId &&
+      Date.now() - _cachedWorkerRecordAt < 60_000
+    ) {
+      return _cachedWorkerRecord.rec;
+    }
+    const { settingsService } = await import("@/lib/services");
+    const rec = await settingsService.getCloudflareDeployment(userId).catch(() => null);
+    const asRecord = rec ? (rec as unknown as Record<string, unknown>) : null;
+    _cachedWorkerRecord = { userId, rec: asRecord };
+    _cachedWorkerRecordAt = Date.now();
+    return asRecord;
+  } catch {
+    return null;
+  }
 }
