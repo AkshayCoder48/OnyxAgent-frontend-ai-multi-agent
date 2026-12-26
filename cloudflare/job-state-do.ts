@@ -41,7 +41,11 @@ const CANCEL_KEY = "meta:cancel";
 const DEDUP_PREFIX = "meta:dedup:";
 const EVENT_SEQ_KEY = "meta:eventSeq";
 const EVENT_PREFIX = "event:";
-const MAX_STORED_EVENTS = 600;
+/** Streaming deltas (one batch per ~120ms window) make the event log
+ * ~10× denser than the old one-delta-per-round log — the cap must cover a
+ * long multi-round run so a mid-run refresh still replays the WHOLE run
+ * from `after=0` (the landing assembler rebuilds from this log). */
+const MAX_STORED_EVENTS = 6000;
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
 /** Pad the seq for lexicographic ordering (999999 events is plenty). */

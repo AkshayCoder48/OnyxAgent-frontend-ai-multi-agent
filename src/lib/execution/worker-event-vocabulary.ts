@@ -70,6 +70,34 @@ export function translateWorkerEventForClient(ev: WorkerLaneEvent): ClientLaneEv
         },
       };
     }
+    case "tool_call_delta": {
+      // Worker (streaming): {round, index, id?, name?, arguments} → client
+      // tool.delta — the processor's tool-argument stream appends to the
+      // card live while the provider is still emitting the call.
+      return {
+        seq,
+        type: "tool.delta",
+        timestamp: ts,
+        data: {
+          call_id: typeof data.id === "string" && data.id ? data.id : `pending-${Number(data.index ?? 0)}`,
+          index: Number(data.index ?? 0),
+          name: typeof data.name === "string" ? data.name : undefined,
+          arguments: String(data.arguments ?? ""),
+        },
+      };
+    }
+    case "round_retry": {
+      // Worker (streaming): a rung failed AFTER partial content landed in
+      // the bubble → provider.request_retry — the processor's §17
+      // idempotence path rewinds this round's partial parts so the next
+      // rung's re-stream cannot duplicate them.
+      return {
+        seq,
+        type: "provider.request_retry",
+        timestamp: ts,
+        data: { round: Number(data.round ?? 0) || undefined },
+      };
+    }
     case "tool_result": {
       // Worker: {id, name, result, status, round} → client: tool.result
       // {call_id, result, ok} — the landing's error detection reads

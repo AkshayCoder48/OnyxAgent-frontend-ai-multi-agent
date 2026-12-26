@@ -31,6 +31,10 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
+function isTerminalJobRecord(job: { status?: string } | null): boolean {
+  return job?.status === "COMPLETED" || job?.status === "FAILED" || job?.status === "CANCELLED";
+}
+
 const worker = {
   async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -160,9 +164,31 @@ const worker = {
       if (path === "/jobs/events" && request.method === "GET") {
         const jobId = url.searchParams.get("jobId") || "";
         const after = Number(url.searchParams.get("after") ?? "0") || 0;
-        const job = await getJobRecord(env, jobId);
+        // REAL-TIME DELIVERY (2026-12-26 streaming PRD): `wait=1` turns the
+        // endpoint into a LONG-POLL — hold the connection open (up to
+        // `timeoutMs`, default 20s, capped at 25s) and return the INSTANT
+        // new events land in the Durable Object or the job goes terminal.
+        // The client bridge no longer needs its own poll interval: each
+        // response carries the next `after` cursor and the cycle repeats.
+        const wait = url.searchParams.get("wait") === "1";
+        const timeoutMs = Math.min(
+          Math.max(Number(url.searchParams.get("timeoutMs") ?? "20000") || 20000, 1000),
+          25000,
+        );
+
+        const read = () => Promise.all([getJobRecord(env, jobId), getJobEvents(env, jobId, after)]);
+
+        let [job, events] = await read();
         if (!job) return json({ error: "Job not found" }, 404);
-        const events = await getJobEvents(env, jobId, after);
+
+        if (wait) {
+          const deadline = Date.now() + timeoutMs;
+          while (events.length === 0 && !isTerminalJobRecord(job) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 150));
+            [job, events] = await read();
+          }
+          return json({ job, events, longPoll: true });
+        }
         return json({ job, events });
       }
 

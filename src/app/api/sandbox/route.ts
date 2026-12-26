@@ -142,18 +142,29 @@ export async function GET(req: NextRequest) {
       async start(controller) {
         let cursor = Number(req.nextUrl.searchParams.get("after") ?? "0") || 0;
         const started = Date.now();
+        // REAL-TIME BRIDGE (2026-12-26 streaming PRD): the loop LONG-POLLS
+        // the Worker — each response returns the INSTANT events land in the
+        // Durable Object (the Worker holds the connection up to 20s), and
+        // the job record rides the SAME response (no separate status call
+        // per cycle — the old fixed 1200ms poll + status round-trip was
+        // the transport's batching window). Old Workers that ignore wait=1
+        // answer instantly: fall back to a short 300ms interval.
+        let longPollSupported = false;
+        let lastEmitAt = Date.now();
         try {
           while (!req.signal.aborted && Date.now() - started < 55_000) {
-            const events = await executionManager.getJobEvents(auth.userId, jobId, cursor, workerCtx);
-            for (const ev of events) {
+            const polled = await executionManager.pollJobEvents(
+              auth.userId,
+              jobId,
+              cursor,
+              workerCtx,
+              20_000,
+            );
+            longPollSupported = polled.longPoll;
+            for (const ev of polled.events) {
               // AGENT-EVENT FRAMING (the live-paint fix): emit every event
               // as `event: agent` with the sandbox-vocabulary payload the
-              // client decoder (openExecEventStream) + processor speak —
-              // the CF-lane adapter translates Worker events, the sandbox
-              // adapter already emits this vocabulary. The old framing
-              // (`event: ${ev.type}`) was ignored by the decoder entirely:
-              // a Cloudflare-lane run painted nothing live for its whole
-              // duration and the bubble sat at "Working…".
+              // client decoder (openExecEventStream) + processor speak.
               controller.enqueue(
                 encoder.encode(
                   `event: agent\nid: ${ev.seq}\ndata: ${JSON.stringify({
@@ -165,15 +176,24 @@ export async function GET(req: NextRequest) {
                 ),
               );
               if (ev.seq > cursor) cursor = ev.seq;
+              lastEmitAt = Date.now();
             }
-            const job = await executionManager.getJobStatus(auth.userId, jobId, workerCtx);
+            const job = polled.job;
             if (!job || isTerminalJobStatus(job.status)) {
               controller.enqueue(
                 encoder.encode(`event: done\ndata: ${JSON.stringify({ status: job?.status ?? "FAILED", job })}\n\n`),
               );
               break;
             }
-            await new Promise((r) => setTimeout(r, 1200));
+            if (Date.now() - lastEmitAt > 15_000) {
+              // SSE heartbeat: keeps proxies from reaping a quiet
+              // connection during long thinking phases.
+              controller.enqueue(encoder.encode(`: heartbeat\n\n`));
+              lastEmitAt = Date.now();
+            }
+            if (!longPollSupported) {
+              await new Promise((r) => setTimeout(r, 300));
+            }
           }
         } finally {
           try {

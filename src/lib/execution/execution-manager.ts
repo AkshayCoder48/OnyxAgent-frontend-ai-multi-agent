@@ -4,6 +4,7 @@ import type {
   ExecutionAdapter,
   ExecutionJobEvent,
   ExecutionJobInput,
+  ExecutionJobPollResult,
   ExecutionJobRecord,
   ExecutionSubmitResult,
 } from "./execution-interface";
@@ -39,6 +40,18 @@ export class ExecutionManager {
     worker?: WorkerDeploymentContext | null,
   ): Promise<ExecutionJobEvent[]> {
     return this.adapter.getJobEvents(userId, jobId, afterSeq, worker);
+  }
+
+  /** Long-poll bridge (2026-12-26 streaming PRD): the response returns
+   * the instant new events land on the Worker — see the adapter. */
+  pollJobEvents(
+    userId: string,
+    jobId: string,
+    afterSeq = 0,
+    worker?: WorkerDeploymentContext | null,
+    waitMs?: number,
+  ): Promise<ExecutionJobPollResult> {
+    return this.adapter.pollJobEvents(userId, jobId, afterSeq, worker, waitMs);
   }
 
   cancelJob(

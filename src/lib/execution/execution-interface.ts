@@ -107,6 +107,17 @@ export interface ExecutionSubmitResult {
   job: ExecutionJobRecord;
 }
 
+export interface ExecutionJobPollResult {
+  events: ExecutionJobEvent[];
+  /** The job record read in the SAME round-trip (the bridge no longer
+   * needs a separate status call per cycle — halves delivery latency). */
+  job: ExecutionJobRecord | null;
+  /** True when the Worker actually held the connection (long-poll). Old
+   * Workers ignore `wait=1` and answer instantly — the bridge then falls
+   * back to a short fixed poll interval. */
+  longPoll: boolean;
+}
+
 export interface ExecutionAdapter {
   submitJob(input: ExecutionJobInput): Promise<ExecutionSubmitResult>;
   getJobStatus(
@@ -120,6 +131,16 @@ export interface ExecutionAdapter {
     afterSeq?: number,
     worker?: WorkerDeploymentContext | null,
   ): Promise<ExecutionJobEvent[]>;
+  /** REAL-TIME BRIDGE (2026-12-26 streaming PRD): long-poll the Worker —
+   * the response returns the INSTANT new events land (or the job goes
+   * terminal), instead of the bridge re-polling on a fixed interval. */
+  pollJobEvents(
+    userId: string,
+    jobId: string,
+    afterSeq?: number,
+    worker?: WorkerDeploymentContext | null,
+    waitMs?: number,
+  ): Promise<ExecutionJobPollResult>;
   cancelJob(
     userId: string,
     jobId: string,

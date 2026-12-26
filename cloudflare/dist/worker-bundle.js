@@ -101,7 +101,7 @@ var MAX_STORED_EVENTS;
 var init_job_manager = __esm({
   "cloudflare/job-manager.ts"() {
     "use strict";
-    MAX_STORED_EVENTS = 600;
+    MAX_STORED_EVENTS = 6e3;
   }
 });
 
@@ -1112,7 +1112,7 @@ var LOCK_KEY = "meta:lock";
 var CANCEL_KEY = "meta:cancel";
 var EVENT_SEQ_KEY = "meta:eventSeq";
 var EVENT_PREFIX = "event:";
-var MAX_STORED_EVENTS2 = 600;
+var MAX_STORED_EVENTS2 = 6e3;
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 function eventKey(seq) {
   return `${EVENT_PREFIX}${String(seq).padStart(6, "0")}`;
@@ -19507,9 +19507,9 @@ var KILO_ANON_MODELS = [
 ];
 var MODEL_CALL_TIMEOUT_MS = 3e5;
 var MODEL_LADDER_BUDGET_MS = 48e4;
-async function callModel(submission, messages, note) {
+async function callModel(submission, messages, note, onlyRung) {
   const models = [submission.provider.model, ...submission.provider.fallbackModels ?? []].filter(Boolean);
-  const rungs = [
+  const rungs = onlyRung ? [onlyRung] : [
     ...models.map((model) => ({
       url: submission.provider.chatUrl,
       key: submission.provider.apiKey?.trim() ?? "",
@@ -19558,6 +19558,282 @@ async function callModel(submission, messages, note) {
       lastError = `Provider returned ${res.status}: ${text.slice(0, 240)}`;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  throw new Error(lastError);
+}
+var STREAM_COALESCE_MS = 120;
+var StreamEventCoalescer = class {
+  constructor(env, job) {
+    this.env = env;
+    this.job = job;
+    this.pending = [];
+    this.timer = null;
+    this.flushPromise = null;
+    /** Did THIS round already forward anything to the client? A mid-stream
+     * failure after emitted content must be followed by a round_retry
+     * (client rewind) before any further rung output — otherwise the
+     * partial attempt's text would duplicate in the bubble. */
+    this.roundEmitted = false;
+    this.roundEmittedThinking = false;
+    this.roundEmittedText = false;
+  }
+  /** True once anything was forwarded for the current round. */
+  get hasEmitted() {
+    return this.roundEmitted;
+  }
+  /** Did the stream already forward THINKING for this round? (A completed
+   * non-streaming fallback must not double-emit what already streamed.) */
+  get emittedThinking() {
+    return this.roundEmittedThinking;
+  }
+  /** Did the stream already forward TEXT for this round? */
+  get emittedText() {
+    return this.roundEmittedText;
+  }
+  /** New round: a failure after this point rewinds only the new round. */
+  resetRound() {
+    this.roundEmitted = false;
+    this.roundEmittedThinking = false;
+    this.roundEmittedText = false;
+  }
+  push(type, data) {
+    this.roundEmitted = true;
+    if (type === "thinking_delta") this.roundEmittedThinking = true;
+    if (type === "text_delta") this.roundEmittedText = true;
+    this.pending.push({ type, data });
+    if (!this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.flush();
+      }, STREAM_COALESCE_MS);
+    }
+  }
+  /**
+   * Boundary flush (before tool execution / at round end). MUST await any
+   * in-flight window flush first — otherwise the tool events appended
+   * right after this call could reach the Durable Object BEFORE the
+   * deltas they chronologically follow, reordering the event log's seq
+   * numbers (the timeline would show text below a tool that came after).
+   */
+  async flush() {
+    if (this.flushPromise) {
+      await this.flushPromise;
+      if (this.pending.length === 0 && !this.timer) return;
+    }
+    const p = (async () => {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      if (this.pending.length > 0) {
+        const batch = this.pending;
+        this.pending = [];
+        await appendJobEvents(this.env, this.job, batch);
+      }
+    })();
+    this.flushPromise = p;
+    try {
+      await p;
+    } finally {
+      if (this.flushPromise === p) this.flushPromise = null;
+    }
+  }
+};
+async function* sseDataChunks(res) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const separator = /\r?\n\r?\n/;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let match = buffer.match(separator);
+      while (match && match.index !== void 0) {
+        const raw = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        const dataLines2 = raw.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
+        if (dataLines2.length > 0) yield dataLines2.join("\n");
+        match = buffer.match(separator);
+      }
+    }
+    const dataLines = buffer.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
+    if (dataLines.length > 0) yield dataLines.join("\n");
+  } finally {
+    reader.releaseLock();
+  }
+}
+async function streamOneRung(rung, submission, messages, round, coalescer) {
+  const headers = { "content-type": "application/json" };
+  if (rung.key) headers.authorization = `Bearer ${rung.key}`;
+  const body = {
+    model: rung.model,
+    messages,
+    stream: true,
+    temperature: submission.provider.temperature ?? 0.4
+  };
+  if (submission.toolsEnabled !== false) {
+    body.tools = WORKER_TOOL_DEFINITIONS;
+    body.tool_choice = "auto";
+  }
+  const res = await fetch(rung.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS)
+  });
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Provider returned ${res.status}: ${text.slice(0, 240)}`);
+  }
+  if (res.headers.get("content-type")?.includes("application/json")) {
+    const completion = await res.json();
+    const choice = completion.choices?.[0]?.message;
+    const gen2 = {
+      content: choice?.content ?? "",
+      reasoning: choice?.reasoning_content ?? choice?.reasoning ?? "",
+      toolCalls: (choice?.tool_calls ?? []).map((tc, i) => ({
+        index: i,
+        id: tc.id || `tc_${round}_${i}`,
+        name: tc.function.name,
+        arguments: tc.function.arguments ?? ""
+      })),
+      emittedAny: false
+    };
+    if (gen2.reasoning) {
+      coalescer.push("thinking_delta", { round, delta: gen2.reasoning });
+      gen2.emittedAny = true;
+    }
+    if (gen2.content) {
+      coalescer.push("text_delta", { round, text: gen2.content });
+      gen2.emittedAny = true;
+    }
+    for (const tc of gen2.toolCalls) {
+      coalescer.push("tool_call", { id: tc.id, name: tc.name, args: {}, round });
+      gen2.emittedAny = true;
+    }
+    return gen2;
+  }
+  const gen = { content: "", reasoning: "", toolCalls: [], emittedAny: false };
+  const toolByIndex = /* @__PURE__ */ new Map();
+  const seenToolIndexes = /* @__PURE__ */ new Set();
+  let chunkCount = 0;
+  for await (const data of sseDataChunks(res)) {
+    if (data.trim() === "[DONE]") break;
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    if (parsed.error?.message) throw new Error(parsed.error.message);
+    const delta = parsed.choices?.[0]?.delta;
+    if (!delta) continue;
+    chunkCount += 1;
+    const reasoningChunk = delta.reasoning_content ?? delta.reasoning ?? "";
+    if (reasoningChunk) {
+      gen.reasoning += reasoningChunk;
+      coalescer.push("thinking_delta", { round, delta: reasoningChunk });
+      gen.emittedAny = true;
+    }
+    if (delta.content) {
+      gen.content += delta.content;
+      coalescer.push("text_delta", { round, text: delta.content });
+      gen.emittedAny = true;
+    }
+    for (const tc of delta.tool_calls ?? []) {
+      const idx = tc.index ?? 0;
+      let acc = toolByIndex.get(idx);
+      if (!acc) {
+        acc = { index: idx, id: "", name: "", arguments: "" };
+        toolByIndex.set(idx, acc);
+      }
+      if (tc.id) acc.id = tc.id;
+      if (tc.function?.name) acc.name += tc.function.name;
+      if (tc.function?.arguments) acc.arguments += tc.function.arguments;
+      if (!acc.id) acc.id = `tc_${round}_${idx}`;
+      if (!seenToolIndexes.has(idx) && (tc.id || acc.name)) {
+        seenToolIndexes.add(idx);
+        coalescer.push("tool_call", { id: acc.id, name: acc.name, args: {}, round });
+      }
+      coalescer.push("tool_call_delta", {
+        round,
+        index: idx,
+        id: acc.id || void 0,
+        name: acc.name || void 0,
+        arguments: tc.function?.arguments ?? ""
+      });
+      gen.emittedAny = true;
+    }
+  }
+  if (chunkCount === 0) {
+    throw new Error("Provider stream closed without any SSE data");
+  }
+  gen.toolCalls = [...toolByIndex.values()].filter((tc) => tc.id || tc.name);
+  return gen;
+}
+async function callModelStreamed(submission, messages, round, coalescer, note) {
+  const models = [submission.provider.model, ...submission.provider.fallbackModels ?? []].filter(Boolean);
+  const rungs = [
+    ...models.map((model) => ({
+      url: submission.provider.chatUrl,
+      key: submission.provider.apiKey?.trim() ?? "",
+      model,
+      anon: false
+    })),
+    ...KILO_ANON_MODELS.map((model) => ({ url: KILO_ANON_CHAT_URL, key: "", model, anon: true }))
+  ];
+  let lastError = "Model request failed";
+  const ladderStartedAt = Date.now();
+  for (const rung of rungs) {
+    if (Date.now() - ladderStartedAt > MODEL_LADDER_BUDGET_MS) {
+      throw new Error(
+        `${lastError} (model ladder budget of ${MODEL_LADDER_BUDGET_MS / 1e3}s exhausted)`
+      );
+    }
+    if (rung.anon) {
+      await note?.(
+        `Provider fallback: using the free anonymous Kilo gateway (${rung.model})`
+      ).catch(() => {
+      });
+    }
+    try {
+      const gen = await streamOneRung(rung, submission, messages, round, coalescer);
+      return {
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: gen.content || null,
+              reasoning: gen.reasoning || void 0,
+              reasoning_content: gen.reasoning || void 0,
+              ...gen.toolCalls.length > 0 ? {
+                tool_calls: gen.toolCalls.map((tc) => ({
+                  id: tc.id || `tc_${round}_${tc.index}`,
+                  type: "function",
+                  function: { name: tc.name, arguments: tc.arguments }
+                }))
+              } : {}
+            }
+          }
+        ]
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = message;
+      if (!coalescer.hasEmitted) {
+        try {
+          return await callModel(submission, messages, void 0, rung);
+        } catch (err2) {
+          lastError = err2 instanceof Error ? err2.message : String(err2);
+        }
+      } else {
+        coalescer.push("round_retry", { round, reason: message.slice(0, 200) });
+        await coalescer.flush();
+        coalescer.resetRound();
+      }
     }
   }
   throw new Error(lastError);
@@ -19663,6 +19939,7 @@ TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACT
     let assistantContent = checkpoint.assistantContent;
     let thinking = checkpoint.thinking;
     const maxRounds = job.maxRounds || submission.maxRounds || 24;
+    const coalescer = new StreamEventCoalescer(env, job);
     while (round < maxRounds) {
       if (await isCancellationRequested(env, job.jobId)) {
         job = await transitionJobStatus(env, job, "CANCELLED", { completedAt: Date.now() });
@@ -19688,34 +19965,39 @@ TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACT
       round += 1;
       roundsInSlice += 1;
       const jobForEvents = job;
-      const completion = await callModel(
-        submission,
-        messages,
-        async (message) => {
-          await appendJobEvents(env, jobForEvents, [
-            { type: "provider.fallback", data: { message } }
-          ]);
-        }
-      );
+      coalescer.resetRound();
+      await appendJobEvents(env, jobForEvents, [{ type: "round.started", data: { round } }]);
+      const completion = await callModelStreamed(submission, messages, round, coalescer, async (message) => {
+        await appendJobEvents(env, jobForEvents, [
+          { type: "provider.fallback", data: { message } }
+        ]);
+      });
+      await coalescer.flush();
       const choice = completion.choices?.[0]?.message;
       if (!choice) {
         throw new Error(completion.error?.message || "Model returned no choices");
       }
       const roundThinking = choice.reasoning_content ?? choice.reasoning ?? "";
-      if (roundThinking) {
+      if (roundThinking && !coalescer.emittedThinking) {
         thinking = thinking ? `${thinking}
 
 ${roundThinking}` : roundThinking;
         await appendJobEvents(env, job, [
           { type: "thinking_delta", data: { round, delta: roundThinking } }
         ]);
+      } else if (roundThinking) {
+        thinking = thinking ? `${thinking}
+
+${roundThinking}` : roundThinking;
       }
       const toolCalls = choice.tool_calls ?? [];
-      if (choice.content) {
+      if (choice.content && !coalescer.emittedText) {
         assistantContent = choice.content;
         await appendJobEvents(env, job, [
           { type: "text_delta", data: { round, text: choice.content } }
         ]);
+      } else if (choice.content) {
+        assistantContent = choice.content;
       }
       messages.push({
         role: "assistant",
@@ -19804,7 +20086,7 @@ ${roundThinking}` : roundThinking;
           await appendJobEvents(env, job, [{ type: "done", data: { status: "CANCELLED" } }]);
           return "acked";
         }
-        const toolCallId = tc.id || `tc_${round}_${Math.random().toString(36).slice(2, 8)}`;
+        const toolCallId = tc.id || `tc_${round}_${toolCalls.indexOf(tc)}`;
         if (completedToolSet.has(toolCallId)) {
           const prior = toolRecords.find((t) => t.id === toolCallId);
           messages.push({
@@ -19961,6 +20243,9 @@ function json(data, status = 200) {
     headers: { "content-type": "application/json; charset=utf-8" }
   });
 }
+function isTerminalJobRecord(job) {
+  return job?.status === "COMPLETED" || job?.status === "FAILED" || job?.status === "CANCELLED";
+}
 var worker = {
   async fetch(request, env, ctx) {
     const url2 = new URL(request.url);
@@ -20072,9 +20357,22 @@ var worker = {
       if (path2 === "/jobs/events" && request.method === "GET") {
         const jobId = url2.searchParams.get("jobId") || "";
         const after = Number(url2.searchParams.get("after") ?? "0") || 0;
-        const job = await getJobRecord(env, jobId);
+        const wait2 = url2.searchParams.get("wait") === "1";
+        const timeoutMs = Math.min(
+          Math.max(Number(url2.searchParams.get("timeoutMs") ?? "20000") || 2e4, 1e3),
+          25e3
+        );
+        const read = () => Promise.all([getJobRecord(env, jobId), getJobEvents(env, jobId, after)]);
+        let [job, events] = await read();
         if (!job) return json({ error: "Job not found" }, 404);
-        const events = await getJobEvents(env, jobId, after);
+        if (wait2) {
+          const deadline = Date.now() + timeoutMs;
+          while (events.length === 0 && !isTerminalJobRecord(job) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 150));
+            [job, events] = await read();
+          }
+          return json({ job, events, longPoll: true });
+        }
         return json({ job, events });
       }
       if (path2 === "/jobs/cancel" && request.method === "POST") {

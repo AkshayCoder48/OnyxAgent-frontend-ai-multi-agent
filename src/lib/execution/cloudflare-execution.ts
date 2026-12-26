@@ -8,6 +8,7 @@ import {
   type ExecutionAdapter,
   type ExecutionJobEvent,
   type ExecutionJobInput,
+  type ExecutionJobPollResult,
   type ExecutionJobRecord,
   type ExecutionSubmitResult,
 } from "./execution-interface";
@@ -217,6 +218,63 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
     }
 
     return readDurableJobEvents(jobId, afterSeq);
+  }
+
+  async pollJobEvents(
+    userId: string,
+    jobId: string,
+    afterSeq = 0,
+    worker?: WorkerDeploymentContext | null,
+    waitMs = 20_000,
+  ): Promise<ExecutionJobPollResult> {
+    if (worker?.workerUrl && worker.workerAuthSecret) {
+      try {
+        // Hold the connection open on the Worker (wait=1) — the response
+        // returns the instant events land in the Durable Object. The fetch
+        // budget must exceed the Worker-side long-poll window (25s cap).
+        const holdMs = Math.min(Math.max(waitMs, 1000), 25_000);
+        const res = await callWorkerSigned(
+          worker.workerUrl,
+          worker.workerAuthSecret,
+          `/jobs/events?jobId=${encodeURIComponent(jobId)}&after=${afterSeq}&wait=1&timeoutMs=${holdMs}`,
+          { method: "GET", signal: AbortSignal.timeout(holdMs + 8_000) },
+        );
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            job?: WorkerJobRecord;
+            events?: WorkerJobEvent[];
+            longPoll?: boolean;
+          };
+          if (payload.events?.length) {
+            await persistWorkerEventsToDb(jobId, payload.events);
+          }
+          if (payload.job) {
+            await syncWorkerJobStateToDb(userId, payload.job).catch(() => {});
+          }
+          const events = (payload.events ?? []).map((ev) => {
+            const t = translateWorkerEventForClient(ev as WorkerLaneEvent);
+            return {
+              seq: t.seq,
+              type: t.type,
+              timestamp: t.timestamp,
+              data: t.data,
+            } as ExecutionJobEvent;
+          });
+          return {
+            events,
+            job: payload.job ? mapWorkerJobToRecord(payload.job) : null,
+            longPoll: payload.longPoll === true,
+          };
+        }
+      } catch {
+        // network / timeout — fall through to the one-shot poll below
+      }
+    }
+    // Fallback (old Worker without long-poll, or transport failure): a
+    // single immediate read — the bridge applies its own short interval.
+    const events = await this.getJobEvents(userId, jobId, afterSeq, worker ?? undefined);
+    const job = await this.getJobStatus(userId, jobId, worker ?? undefined);
+    return { events, job, longPoll: false };
   }
 
   async cancelJob(

@@ -14,7 +14,10 @@ import type {
  * job-processor.ts) keeps working.
  */
 
-const MAX_STORED_EVENTS = 600;
+// Streaming deltas (one coalesced batch per ~120ms window) make the log
+// ~10× denser than the old one-delta-per-round log; mirrors the DO's
+// MAX_STORED_EVENTS cap.
+const MAX_STORED_EVENTS = 6000;
 
 /** One JSON round-trip to the job's Durable Object instance. */
 export async function callJobState<T>(
