@@ -865,11 +865,19 @@ export function useChat(options: UseChatOptions = {}) {
         // SEED_MAX_MESSAGES (30) rows anyway — fetching more than a small
         // tail here wasted a full sort + joins per send on large chats.
         const rows = await conversationService.getMessagesTail(convId, 60, userId);
-        const { buildDetachedSeedRows } = await import("@/lib/agent/detached-run");
+        const { buildDetachedSeedRows, buildDetachedHistory } = await import(
+          "@/lib/agent/detached-run"
+        );
         const seedRows = buildDetachedSeedRows(rows, {
           reuseUserMessageId: userRowId,
         });
-        history = seedRows.map((r) => ({ role: r.role, content: r.content }));
+        // PERSISTENT AGENT MEMORY: buildDetachedHistory renders the
+        // assistant rows' TOOL parts (name + args + result excerpt) into
+        // compact activity blocks — without this the next submission
+        // carried text only and the model started every message with no
+        // memory of its own tool work (re-reading Onyx.md, re-discovering
+        // files, repeating research on every turn).
+        history = buildDetachedHistory(seedRows);
       } catch {
         // empty seed (first message) — fine
       }

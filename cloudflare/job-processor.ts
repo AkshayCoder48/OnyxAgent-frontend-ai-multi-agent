@@ -586,6 +586,15 @@ export async function processQueueJobMessage(
       queueMsg.action === "continue"
         ? await loadCheckpoint(env, job.jobId, queueMsg.checkpointId)
         : null;
+    if (!checkpoint && job.checkpointId) {
+      // RETRY IDEMPOTENCE (watchdog PRD): a queue RETRY of the first
+      // message (the consumer died mid-slice after an earlier slice had
+      // already checkpointed) used to rebuild from scratch — re-running
+      // completed rounds and duplicating side effects. Prefer the recorded
+      // checkpoint whenever one exists; only a genuinely fresh job
+      // rebuilds.
+      checkpoint = await loadCheckpoint(env, job.jobId, job.checkpointId);
+    }
 
     if (!checkpoint) {
       const restored = await restoreFromHuggingFaceIfNeeded(
@@ -866,17 +875,42 @@ export async function processQueueJobMessage(
           },
         ]);
 
-        const executed = await executeWorkerTool(tc.function.name, parsedArgs, {
-          env,
-          workspaceId: job.workspaceId,
-          jobId: job.jobId,
-          hfRepo: submission.hfRepo,
-          todos,
-          modifiedFiles: modifiedFileSet,
-          sandboxRef,
-          e2bApiKey: submission.e2bApiKey,
-          appUrl: submission.appUrl,
-        });
+        // TOOL HEARTBEAT (watchdog PRD): a long tool (a 15-min terminal
+        // build, an HF snapshot push) is the one legitimately silent phase
+        // of a slice. Without progress events the DO's heartbeat goes
+        // stale and the watchdog would resume a STILL-RUNNING consumer.
+        // A light 60s progress event keeps the heartbeat + lock fresh (and
+        // gives the UI an honest "still working" signal).
+        const toolStartedAt = Date.now();
+        const toolHeartbeat = setInterval(() => {
+          void appendJobEvents(env, jobForEvents, [
+            {
+              type: "tool.progress",
+              data: {
+                id: toolCallId,
+                name: tc.function.name,
+                elapsedMs: Date.now() - toolStartedAt,
+              },
+            },
+          ]).catch(() => undefined);
+        }, 60_000);
+
+        let executed: Awaited<ReturnType<typeof executeWorkerTool>>;
+        try {
+          executed = await executeWorkerTool(tc.function.name, parsedArgs, {
+            env,
+            workspaceId: job.workspaceId,
+            jobId: job.jobId,
+            hfRepo: submission.hfRepo,
+            todos,
+            modifiedFiles: modifiedFileSet,
+            sandboxRef,
+            e2bApiKey: submission.e2bApiKey,
+            appUrl: submission.appUrl,
+          });
+        } finally {
+          clearInterval(toolHeartbeat);
+        }
 
         completedToolSet.add(toolCallId);
         toolRecords.push({

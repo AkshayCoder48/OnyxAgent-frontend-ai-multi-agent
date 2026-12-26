@@ -116,6 +116,13 @@ export interface ExecutionJobPollResult {
    * Workers ignore `wait=1` and answer instantly — the bridge then falls
    * back to a short fixed poll interval. */
   longPoll: boolean;
+  /** True when the transport FAILED and the DB mirror had no row either —
+   * the job's real status is UNKNOWN (the run almost certainly continues
+   * server-side). The stream bridge must NOT treat this as a terminal
+   * FAILED (the old behavior killed the client's live view permanently on
+   * one transient blip mid-run). Only a Worker-CONFIRMED missing/terminal
+   * job is terminal. */
+  jobUnknown?: boolean;
 }
 
 export interface ExecutionAdapter {

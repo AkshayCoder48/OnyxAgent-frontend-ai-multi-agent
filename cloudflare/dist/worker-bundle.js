@@ -1112,8 +1112,12 @@ var LOCK_KEY = "meta:lock";
 var CANCEL_KEY = "meta:cancel";
 var EVENT_SEQ_KEY = "meta:eventSeq";
 var EVENT_PREFIX = "event:";
+var DESTRUCT_AT_KEY = "meta:destructAt";
 var MAX_STORED_EVENTS2 = 6e3;
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+var WATCHDOG_TICK_MS = 9e4;
+var WATCHDOG_STALE_MS = 6 * 6e4;
+var MAX_WATCHDOG_RESUMES = 3;
 function eventKey(seq) {
   return `${EVENT_PREFIX}${String(seq).padStart(6, "0")}`;
 }
@@ -1138,8 +1142,9 @@ function lifecycleEventTypeForStatus(status) {
   }
 }
 var AgentJobState = class {
-  constructor(state, _env) {
+  constructor(state, env) {
     this.state = state;
+    this.env = env;
   }
   async fetch(request) {
     let op = "";
@@ -1162,7 +1167,70 @@ var AgentJobState = class {
     }
   }
   async alarm() {
-    await this.state.storage.deleteAll();
+    const job = await this.getJob();
+    if (!job) {
+      await this.state.storage.deleteAll();
+      return;
+    }
+    if (TERMINAL_STATUSES.has(job.status)) {
+      const destructAt = Number(
+        await this.state.storage.get(DESTRUCT_AT_KEY) ?? 0
+      );
+      if (destructAt && Date.now() >= destructAt) {
+        await this.state.storage.deleteAll();
+        return;
+      }
+      await this.state.storage.setAlarm(destructAt || Date.now() + 14 * 24 * 60 * 60 * 1e3);
+      return;
+    }
+    const lock = await this.state.storage.get(LOCK_KEY);
+    const lockHeld = !!lock && lock.expiresAt > Date.now();
+    const lastProgressAt = job.lastProgressAt ?? job.updatedAt ?? 0;
+    const fresh = Date.now() - lastProgressAt < WATCHDOG_STALE_MS;
+    if (lockHeld || fresh) {
+      await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
+      return;
+    }
+    const resumes = (job.watchdogResumes ?? 0) + 1;
+    if (resumes > MAX_WATCHDOG_RESUMES) {
+      await this.transition(job, "FAILED", {
+        watchdogResumes: resumes,
+        error: "Execution stalled after repeated interruptions and could not resume from its latest checkpoint. Completed work was preserved.",
+        completedAt: Date.now()
+      });
+      return;
+    }
+    const resumed = await this.transition(job, "QUEUED", {
+      watchdogResumes: resumes,
+      attempt: (job.attempt ?? 0) + 1,
+      checkpointId: job.checkpointId ?? void 0
+    });
+    await this.appendEvents(resumed, [
+      {
+        type: "job.resumed",
+        data: {
+          reason: "watchdog",
+          resumes,
+          checkpointId: job.checkpointId ?? null,
+          stalledMs: Date.now() - lastProgressAt
+        }
+      }
+    ]);
+    try {
+      await this.env.AGENT_QUEUE.send({
+        jobId: resumed.jobId,
+        action: job.checkpointId ? "continue" : "start",
+        checkpointId: job.checkpointId,
+        attempt: resumed.attempt
+      });
+    } catch (err) {
+      await this.transition(resumed, "FAILED", {
+        error: `Watchdog resume failed to re-enqueue: ${err instanceof Error ? err.message : String(err)}`,
+        completedAt: Date.now()
+      });
+      return;
+    }
+    await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
   }
   async dispatch(op, args) {
     switch (op) {
@@ -1240,7 +1308,11 @@ var AgentJobState = class {
       ]);
     }
     if (TERMINAL_STATUSES.has(nextStatus)) {
-      await this.state.storage.setAlarm(Date.now() + 14 * 24 * 60 * 60 * 1e3);
+      const destructAt = Date.now() + 14 * 24 * 60 * 60 * 1e3;
+      await this.state.storage.put(DESTRUCT_AT_KEY, destructAt);
+      await this.state.storage.setAlarm(destructAt);
+    } else {
+      await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
     }
     return updated;
   }
@@ -1260,6 +1332,10 @@ var AgentJobState = class {
     stored.lastProgressAt = now;
     stored.updatedAt = now;
     await this.saveJob(stored);
+    const lock = await this.state.storage.get(LOCK_KEY);
+    if (lock) {
+      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + 12e4 });
+    }
     const all = await this.listAllEvents();
     if (all.length > MAX_STORED_EVENTS2) {
       const excess = all.slice(0, all.length - MAX_STORED_EVENTS2);
@@ -20718,6 +20794,9 @@ async function processQueueJobMessage(env, queueMsg, queueMessageId) {
       startedAt: job.startedAt ?? sliceStartedAt
     });
     let checkpoint = queueMsg.action === "continue" ? await loadCheckpoint(env, job.jobId, queueMsg.checkpointId) : null;
+    if (!checkpoint && job.checkpointId) {
+      checkpoint = await loadCheckpoint(env, job.jobId, job.checkpointId);
+    }
     if (!checkpoint) {
       const restored = await restoreFromHuggingFaceIfNeeded(
         env,
@@ -20955,17 +21034,35 @@ ${roundThinking}` : roundThinking;
             data: { id: toolCallId, name: tc.function.name, args: parsedArgs, round }
           }
         ]);
-        const executed = await executeWorkerTool(tc.function.name, parsedArgs, {
-          env,
-          workspaceId: job.workspaceId,
-          jobId: job.jobId,
-          hfRepo: submission.hfRepo,
-          todos,
-          modifiedFiles: modifiedFileSet,
-          sandboxRef,
-          e2bApiKey: submission.e2bApiKey,
-          appUrl: submission.appUrl
-        });
+        const toolStartedAt = Date.now();
+        const toolHeartbeat = setInterval(() => {
+          void appendJobEvents(env, jobForEvents, [
+            {
+              type: "tool.progress",
+              data: {
+                id: toolCallId,
+                name: tc.function.name,
+                elapsedMs: Date.now() - toolStartedAt
+              }
+            }
+          ]).catch(() => void 0);
+        }, 6e4);
+        let executed;
+        try {
+          executed = await executeWorkerTool(tc.function.name, parsedArgs, {
+            env,
+            workspaceId: job.workspaceId,
+            jobId: job.jobId,
+            hfRepo: submission.hfRepo,
+            todos,
+            modifiedFiles: modifiedFileSet,
+            sandboxRef,
+            e2bApiKey: submission.e2bApiKey,
+            appUrl: submission.appUrl
+          });
+        } finally {
+          clearInterval(toolHeartbeat);
+        }
         completedToolSet.add(toolCallId);
         toolRecords.push({
           id: toolCallId,

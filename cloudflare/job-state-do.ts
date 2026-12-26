@@ -41,12 +41,32 @@ const CANCEL_KEY = "meta:cancel";
 const DEDUP_PREFIX = "meta:dedup:";
 const EVENT_SEQ_KEY = "meta:eventSeq";
 const EVENT_PREFIX = "event:";
+const DESTRUCT_AT_KEY = "meta:destructAt";
 /** Streaming deltas (one batch per ~120ms window) make the event log
  * ~10× denser than the old one-delta-per-round log — the cap must cover a
  * long multi-round run so a mid-run refresh still replays the WHOLE run
  * from `after=0` (the landing assembler rebuilds from this log). */
 const MAX_STORED_EVENTS = 6000;
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+
+// ── WATCHDOG (2026-12-26 "background execution gets stuck" PRD) ─────────
+// A queue consumer that dies mid-slice exhausts its 4 retries, lands on
+// the DLQ, and NOTHING ever touches the job again — the record stayed
+// RUNNING forever while the UI polled a zombie ("stuck at exactly the
+// point where the user left, neither continues nor stops"). The per-job DO
+// now watches itself: every non-terminal transition arms a short alarm;
+// the alarm finds a job with a STALE heartbeat (no events/progress for
+// WATCHDOG_STALE_MS) and NO live lock → re-enqueues a resume from the last
+// checkpoint (bounded — after MAX_WATCHDOG_RESUMES it fails honestly so
+// the client lands instead of hanging forever).
+// STALE_MS must exceed the longest LEGITIMATELY silent phase of a live
+// slice: a single non-streaming model rung (5 min timeout) → 6 minutes.
+// Active slices never look stale: every appendJobEvents refreshes the
+// heartbeat AND re-extends the processing lock (tool executions emit a
+// 60s progress event — see job-processor's tool heartbeat).
+const WATCHDOG_TICK_MS = 90_000;
+const WATCHDOG_STALE_MS = 6 * 60_000;
+const MAX_WATCHDOG_RESUMES = 3;
 
 /** Pad the seq for lexicographic ordering (999999 events is plenty). */
 function eventKey(seq: number): string {
@@ -75,7 +95,7 @@ function lifecycleEventTypeForStatus(status: WorkerJobStatus): string | null {
 }
 
 export class AgentJobState {
-  constructor(private readonly state: DOState, _env: WorkerEnv) {}
+  constructor(private readonly state: DOState, private readonly env: WorkerEnv) {}
 
   async fetch(request: Request): Promise<Response> {
     let op = "";
@@ -99,9 +119,79 @@ export class AgentJobState {
   }
 
   async alarm(): Promise<void> {
-    // The 14-day self-destruct (KV TTL equivalent). Arming happens on
-    // terminal transitions; any earlier alarm is a no-op re-arm.
-    await this.state.storage.deleteAll();
+    const job = await this.getJob();
+    if (!job) {
+      await this.state.storage.deleteAll();
+      return;
+    }
+    if (TERMINAL_STATUSES.has(job.status)) {
+      // Retention: destruct only at the recorded deadline; earlier alarm
+      // firings (leftover watchdog ticks) just re-arm.
+      const destructAt = Number(
+        (await this.state.storage.get<number>(DESTRUCT_AT_KEY)) ?? 0,
+      );
+      if (destructAt && Date.now() >= destructAt) {
+        await this.state.storage.deleteAll();
+        return;
+      }
+      await this.state.storage.setAlarm(destructAt || Date.now() + 14 * 24 * 60 * 60 * 1000);
+      return;
+    }
+    // ── WATCHDOG: the job is non-terminal — is its slice still alive? ──
+    const lock = await this.state.storage.get<{ owner: string; expiresAt: number }>(LOCK_KEY);
+    const lockHeld = !!lock && lock.expiresAt > Date.now();
+    const lastProgressAt = job.lastProgressAt ?? job.updatedAt ?? 0;
+    const fresh = Date.now() - lastProgressAt < WATCHDOG_STALE_MS;
+    if (lockHeld || fresh) {
+      await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
+      return;
+    }
+    // Stale AND unlocked: the slice died without reaching a terminal
+    // state (queue retries exhausted → DLQ). Resume from the last
+    // checkpoint, bounded — after MAX_WATCHDOG_RESUMES fail honestly so
+    // the client lands with a real error instead of hanging forever.
+    const resumes = (job.watchdogResumes ?? 0) + 1;
+    if (resumes > MAX_WATCHDOG_RESUMES) {
+      await this.transition(job, "FAILED", {
+        watchdogResumes: resumes,
+        error:
+          "Execution stalled after repeated interruptions and could not resume from its latest checkpoint. Completed work was preserved.",
+        completedAt: Date.now(),
+      });
+      return;
+    }
+    const resumed = await this.transition(job, "QUEUED", {
+      watchdogResumes: resumes,
+      attempt: (job.attempt ?? 0) + 1,
+      checkpointId: job.checkpointId ?? undefined,
+    });
+    await this.appendEvents(resumed, [
+      {
+        type: "job.resumed",
+        data: {
+          reason: "watchdog",
+          resumes,
+          checkpointId: job.checkpointId ?? null,
+          stalledMs: Date.now() - lastProgressAt,
+        },
+      },
+    ]);
+    try {
+      await this.env.AGENT_QUEUE.send({
+        jobId: resumed.jobId,
+        action: job.checkpointId ? "continue" : "start",
+        checkpointId: job.checkpointId,
+        attempt: resumed.attempt,
+      });
+    } catch (err) {
+      // Queue unavailable (rare): fail honestly rather than silent-stall.
+      await this.transition(resumed, "FAILED", {
+        error: `Watchdog resume failed to re-enqueue: ${err instanceof Error ? err.message : String(err)}`,
+        completedAt: Date.now(),
+      });
+      return;
+    }
+    await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
   }
 
   private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
@@ -189,7 +279,13 @@ export class AgentJobState {
     }
     if (TERMINAL_STATUSES.has(nextStatus)) {
       // 14-day retention, then the alarm wipes this per-job instance.
-      await this.state.storage.setAlarm(Date.now() + 14 * 24 * 60 * 60 * 1000);
+      const destructAt = Date.now() + 14 * 24 * 60 * 60 * 1000;
+      await this.state.storage.put(DESTRUCT_AT_KEY, destructAt);
+      await this.state.storage.setAlarm(destructAt);
+    } else {
+      // Non-terminal → arm the watchdog tick (idempotent re-arm; the
+      // alarm re-arms itself while the job stays alive).
+      await this.state.storage.setAlarm(Date.now() + WATCHDOG_TICK_MS);
     }
     return updated;
   }
@@ -215,6 +311,13 @@ export class AgentJobState {
     stored.lastProgressAt = now;
     stored.updatedAt = now;
     await this.saveJob(stored);
+    // Watchdog: events flowing = a live slice. Re-extend the processing
+    // lock (a long slice otherwise outlives its own 120s TTL and the
+    // watchdog could falsely resume a still-running consumer).
+    const lock = await this.state.storage.get<{ owner: string; expiresAt: number }>(LOCK_KEY);
+    if (lock) {
+      await this.state.storage.put(LOCK_KEY, { owner: lock.owner, expiresAt: now + 120_000 });
+    }
     // Retention cap (mirrors the old KV slice(-600)).
     const all = await this.listAllEvents();
     if (all.length > MAX_STORED_EVENTS) {

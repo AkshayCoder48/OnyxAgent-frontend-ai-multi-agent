@@ -238,6 +238,7 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
     worker?: WorkerDeploymentContext | null,
     waitMs = 20_000,
   ): Promise<ExecutionJobPollResult> {
+    let transportFailed = false;
     if (worker?.workerUrl && worker.workerAuthSecret) {
       try {
         // Hold the connection open on the Worker (wait=1) — the response
@@ -277,15 +278,26 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
             longPoll: payload.longPoll === true,
           };
         }
+        // Worker answered but not OK (5xx/429) — status unknown, not dead.
+        transportFailed = true;
       } catch {
         // network / timeout — fall through to the one-shot poll below
+        transportFailed = true;
       }
     }
     // Fallback (old Worker without long-poll, or transport failure): a
     // single immediate read — the bridge applies its own short interval.
     const events = await this.getJobEvents(userId, jobId, afterSeq, worker ?? undefined);
     const job = await this.getJobStatus(userId, jobId, worker ?? undefined);
-    return { events, job, longPoll: false };
+    return {
+      events,
+      job,
+      longPoll: false,
+      // The Worker was unreachable AND the DB mirror has nothing — the
+      // status is UNKNOWN, not FAILED. A transient blip mid-run must not
+      // kill the client's live view (the job keeps running server-side).
+      jobUnknown: transportFailed && !job,
+    };
   }
 
   async cancelJob(

@@ -180,12 +180,27 @@ export async function GET(req: NextRequest) {
               lastEmitAt = Date.now();
             }
             const job = polled.job;
-            if (!job || isTerminalJobStatus(job.status)) {
+            if (job && isTerminalJobStatus(job.status)) {
               controller.enqueue(
-                encoder.encode(`event: done\ndata: ${JSON.stringify({ status: job?.status ?? "FAILED", job })}\n\n`),
+                encoder.encode(`event: done\ndata: ${JSON.stringify({ status: job.status, job })}\n\n`),
               );
               break;
             }
+            if (!job && !polled.jobUnknown) {
+              // The Worker CONFIRMED the job does not exist — honest fail.
+              controller.enqueue(
+                encoder.encode(`event: done\ndata: ${JSON.stringify({ status: "FAILED", job: null })}\n\n`),
+              );
+              break;
+            }
+            // polled.jobUnknown === true: transport failed AND the DB mirror
+            // had no row — the run almost certainly CONTINUES server-side.
+            // The old behavior emitted done{FAILED} right here and
+            // permanently killed the client's live view on ONE transient
+            // blip mid-run (the "stuck at exactly the point where the user
+            // left, neither continues nor stops" report). Keep polling
+            // inside this stream's window; the client's adoption loop
+            // (exec_get) remains the status source of truth.
             if (Date.now() - lastEmitAt > 15_000) {
               // SSE heartbeat: keeps proxies from reaping a quiet
               // connection during long thinking phases.

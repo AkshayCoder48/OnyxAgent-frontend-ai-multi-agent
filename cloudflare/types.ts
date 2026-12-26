@@ -205,6 +205,10 @@ export interface WorkerJobRecord {
   startedAt: number | null;
   completedAt: number | null;
   lastProgressAt: number;
+  /** Watchdog (2026-12-26 stuck-jobs PRD): how many times the DO alarm
+   * re-enqueued this job after its slice died without a terminal state.
+   * Bounded in the DO — beyond the cap the job fails honestly. */
+  watchdogResumes?: number;
   result?: {
     content: string;
     thinking: string;

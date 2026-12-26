@@ -1077,8 +1077,21 @@ export function openAgentEventStream(
     }
   };
   void open();
+  // TAB-FREEZE NUDGE: a hidden tab gets frozen by the browser (timers
+  // coalesce, connections die). When the user returns, a pending backoff
+  // timer may be minutes away from firing — reconnect IMMEDIATELY and
+  // reset the ladder so the live view catches up the missed events right
+  // away instead of looking stuck at the point where the tab was left.
+  const onVisible = () => {
+    if (document.visibilityState !== "visible") return;
+    if (closed || sawTerminalDone || es) return;
+    retryDelayMs = 500;
+    void open();
+  };
+  document.addEventListener("visibilitychange", onVisible);
   return () => {
     closed = true;
+    document.removeEventListener("visibilitychange", onVisible);
     es?.close();
     es = null;
   };
@@ -1368,8 +1381,19 @@ export function openExecEventStream(
     }
   };
   void open();
+  // TAB-FREEZE NUDGE (same as openAgentEventStream): the user returning to
+  // a frozen tab reconnects immediately instead of waiting out the backoff
+  // ladder that was throttled to near-zero while hidden.
+  const onVisible = () => {
+    if (document.visibilityState !== "visible") return;
+    if (closed || sawTerminalDone) return;
+    retryDelayMs = 500;
+    void open();
+  };
+  document.addEventListener("visibilitychange", onVisible);
   return () => {
     closed = true;
+    document.removeEventListener("visibilitychange", onVisible);
   };
 }
 
@@ -1860,6 +1884,101 @@ export function buildDetachedSeedRows<T extends { id: string }>(
     if (at >= 0) return activeRows.slice(0, at);
   }
   return activeRows;
+}
+
+// ---------------------------------------------------------------------------
+// PERSISTENT AGENT MEMORY (2026-12-26 PRD — "the AI forgets everything
+// after every response"): the next background submission used to carry ONLY
+// {role, content} text — the tool calls and results the assistant made in
+// earlier turns (stored as parts on the DB rows for the UI cards) were
+// DROPPED at dispatch, so every message started a context-isolated
+// execution: the model re-read Onyx.md, re-discovered files, re-ran
+// research. buildDetachedHistory renders each assistant row's tool parts
+// into compact activity blocks appended to its text, so the model's own
+// prior work re-enters its context. Plain text (not tool_call messages) —
+// every gateway accepts it and no foreign tool_call ids need replaying.
+// ---------------------------------------------------------------------------
+
+/** Per-tool-result excerpt rendered into the seed (enough to remember WHAT
+ * was found; the sandbox still holds the full files). */
+const TOOL_RESULT_EXCERPT_CHARS = 500;
+/** Per assistant row — keeps even a 30-part mega-turn inside the seed cap. */
+const TOOL_BLOCKS_PER_ROW = 8;
+/** Total extra budget per row before the tool blocks are cut off. */
+const TOOL_BLOCKS_TOTAL_CHARS = 4_000;
+
+function stringifyToolValue(value: unknown, maxChars: number): string {
+  let text: string;
+  if (typeof value === "string") text = value;
+  else {
+    try {
+      text = JSON.stringify(value) ?? String(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > maxChars ? `${flat.slice(0, maxChars)}…` : flat;
+}
+
+export interface DetachedHistoryRow {
+  id?: string;
+  role: string;
+  content?: string | null;
+  parts?: Array<{
+    type?: string;
+    content?: string;
+    toolCall?: {
+      name?: string;
+      args?: Record<string, unknown>;
+      result?: unknown;
+      status?: string;
+    };
+  }> | null;
+}
+
+/** One compact tool-activity block: `[Tool read_file {path: Onyx.md} → …]`. */
+export function renderToolBlock(
+  tc: NonNullable<DetachedHistoryRow["parts"]>[number]["toolCall"],
+): string | null {
+  if (!tc?.name) return null;
+  const args = tc.args ? ` ${stringifyToolValue(tc.args, 160)}` : "";
+  const status = tc.status === "error" ? " (error)" : "";
+  const result =
+    tc.result === undefined || tc.result === null
+      ? status || " (no result)"
+      : ` → ${stringifyToolValue(tc.result, TOOL_RESULT_EXCERPT_CHARS)}`;
+  return `[Tool ${tc.name}${args}${result}]`;
+}
+
+/** Map conversation rows to the submission's history, preserving prior tool
+ * activity. User rows pass through untouched; assistant rows carry their
+ * tool blocks. Bounded so a large chat never bloats the run config. */
+export function buildDetachedHistory(
+  rows: DetachedHistoryRow[],
+): Array<{ role: string; content: string }> {
+  return rows.map((r) => {
+    const base = (r.content ?? "").slice(0, SEED_MAX_MESSAGE_CHARS);
+    if (r.role !== "assistant" || !r.parts?.length) {
+      return { role: r.role, content: base };
+    }
+    const blocks: string[] = [];
+    let budget = TOOL_BLOCKS_TOTAL_CHARS;
+    for (const part of r.parts) {
+      if (part?.type !== "tool") continue;
+      const block = renderToolBlock(part.toolCall);
+      if (!block) continue;
+      if (blocks.length >= TOOL_BLOCKS_PER_ROW || budget <= 0) break;
+      budget -= block.length;
+      blocks.push(block);
+    }
+    if (!blocks.length) return { role: r.role, content: base };
+    const activity = `\n\n${blocks.join("\n")}`;
+    return {
+      role: r.role,
+      content: `${base.slice(0, Math.max(0, SEED_MAX_MESSAGE_CHARS - activity.length))}${activity}`,
+    };
+  });
 }
 
 /** Assemble a run's final answer text from its DURABLE event log
