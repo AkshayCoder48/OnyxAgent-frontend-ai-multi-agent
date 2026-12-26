@@ -8,7 +8,7 @@ import {
 } from "./checkpoint-manager";
 import { checkpointAndEnqueueContinuation, shouldContinueInNextSlice } from "./continuation";
 import { pushToHuggingFaceSnapshot, restoreFromHuggingFaceIfNeeded } from "./hf-sync";
-import { appendJobEvents, getJobRecord, saveJobRecord, transitionJobStatus } from "./job-manager";
+import { appendJobEvents, getJobEvents, getJobRecord, saveJobRecord, transitionJobStatus } from "./job-manager";
 import type {
   QueueJobMessage,
   WorkerCheckpoint,
@@ -31,6 +31,10 @@ interface ChatCompletionChoice {
       function: { name: string; arguments?: string };
     }>;
   };
+  /** "stop" | "tool_calls" | "length" | provider-specific. NULL/absent on
+   * a response whose stream DIED before the provider signalled the end —
+   * the truncation detector below depends on it. */
+  finish_reason?: string | null;
 }
 
 interface ChatCompletionResponse {
@@ -60,6 +64,11 @@ const KILO_ANON_MODELS: readonly string[] = [
  *  non-streaming); 5 minutes fits the 10-minute slice budget with room
  *  for the tool phase. */
 const MODEL_CALL_TIMEOUT_MS = 300_000;
+/** Hard per-tool execution cap. Above the longest legitimate single tool
+ * (a 15-min terminal command) but FINITE — a hung E2B WS/filesystem
+ * operation must become an honest timeout error instead of a forever
+ * spinner. */
+const TOOL_EXECUTION_CAP_MS = 16 * 60_000;
 /** Total ladder budget across ALL rungs in one slice — keeps a queue
  *  delivery (user models + Kilo fallbacks) inside the consumer's
  *  wall-clock limit; the slice checkpoint system re-enqueues the rest. */
@@ -161,7 +170,7 @@ async function callModel(
 const STREAM_COALESCE_MS = 120;
 
 /** Streaming delta accumulation — one flush per coalescing window. */
-class StreamEventCoalescer {
+export class StreamEventCoalescer {
   private pending: Array<{ type: string; data: Record<string, unknown> }> = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushPromise: Promise<void> | null = null;
@@ -262,6 +271,11 @@ interface StreamedGeneration {
   reasoning: string;
   toolCalls: StreamedToolCall[];
   emittedAny: boolean;
+  /** The provider's terminal signal for this turn: a chunk carrying
+   * `finish_reason` (OpenAI-compatible) or the `[DONE]` sentinel. NULL when
+   * the connection ended WITHOUT one — a mid-stream death (proxy timeout,
+   * stalled upstream) that must NEVER be treated as a completed response. */
+  finishReason: string | null;
 }
 
 /** Iterate an SSE byte stream: yields parsed `data:` payloads as they
@@ -305,7 +319,7 @@ async function* sseDataChunks(res: Response): AsyncGenerator<string> {
  * state handling stays unchanged) plus whether any event was emitted
  * (a mid-stream failure after emitted content requires a client rewind).
  */
-async function streamOneRung(
+export async function streamOneRung(
   rung: { url: string; key: string; model: string; anon: boolean },
   submission: WorkerJobSubmission,
   messages: Array<Record<string, unknown>>,
@@ -351,6 +365,7 @@ async function streamOneRung(
         arguments: tc.function.arguments ?? "",
       })),
       emittedAny: false,
+      finishReason: completion.choices?.[0]?.finish_reason ?? "stop",
     };
     if (gen.reasoning) {
       coalescer.push("thinking_delta", { round, delta: gen.reasoning });
@@ -367,13 +382,16 @@ async function streamOneRung(
     return gen;
   }
 
-  const gen: StreamedGeneration = { content: "", reasoning: "", toolCalls: [], emittedAny: false };
+  const gen: StreamedGeneration = { content: "", reasoning: "", toolCalls: [], emittedAny: false, finishReason: null };
   const toolByIndex = new Map<number, StreamedToolCall>();
   const seenToolIndexes = new Set<number>();
   let chunkCount = 0;
 
   for await (const data of sseDataChunks(res)) {
-    if (data.trim() === "[DONE]") break;
+    if (data.trim() === "[DONE]") {
+      gen.finishReason = gen.finishReason ?? "stop";
+      break;
+    }
     let parsed: {
       choices?: Array<{
         delta?: {
@@ -386,6 +404,7 @@ async function streamOneRung(
             function?: { name?: string; arguments?: string };
           }>;
         };
+        finish_reason?: string | null;
       }>;
       error?: { message?: string };
     };
@@ -395,7 +414,13 @@ async function streamOneRung(
       continue; // keep-alive / non-JSON noise
     }
     if (parsed.error?.message) throw new Error(parsed.error.message);
-    const delta = parsed.choices?.[0]?.delta;
+    const choice0 = parsed.choices?.[0];
+    if (choice0?.finish_reason) {
+      // The provider's explicit end-of-turn signal — without it a closed
+      // connection is indistinguishable from a TRUNCATED response.
+      gen.finishReason = choice0.finish_reason;
+    }
+    const delta = choice0?.delta;
     if (!delta) continue;
     chunkCount += 1;
 
@@ -418,7 +443,14 @@ async function streamOneRung(
         toolByIndex.set(idx, acc);
       }
       if (tc.id) acc.id = tc.id;
-      if (tc.function?.name) acc.name += tc.function.name;
+      // REPEAT-NAME GUARD: some OpenAI-compatible providers resend the
+      // FULL function name on every argument fragment — naive
+      // concatenation produced "create_filecreate_file…" and the call
+      // dispatched as an unknown tool. A legitimate name fragment is
+      // never identical to the already-accumulated whole name.
+      if (tc.function?.name && !acc.name.endsWith(tc.function.name)) {
+        acc.name += tc.function.name;
+      }
       if (tc.function?.arguments) acc.arguments += tc.function.arguments;
       // Deterministic fallback id (matching the assembled completion's
       // `tc_${round}_${index}`) so the first-seen card, the argument
@@ -446,6 +478,53 @@ async function streamOneRung(
     throw new Error("Provider stream closed without any SSE data");
   }
   gen.toolCalls = [...toolByIndex.values()].filter((tc) => tc.id || tc.name);
+
+  // ── TRUNCATION DETECTION (the "thinking streams, tool call never
+  // executes, agent silently stops" root cause): a connection that dies
+  // mid-generation closes the body WITHOUT finish_reason and WITHOUT
+  // [DONE]. The old code returned whatever had accumulated — a
+  // thinking-only stream whose tool-call chunks were lost came back as a
+  // COMPLETE response with zero tool calls, the round loop marked the
+  // task COMPLETED, and the intended create_file vanished with no error
+  // and no retry. A turn without the provider's terminal signal is a
+  // TRUNCATED stream: fail it, so the rung ladder rewinds this round
+  // (round_retry → the client's §17 idempotence path) and the next rung
+  // regenerates it.
+  if (!gen.finishReason) {
+    const err = new Error(
+      `Provider stream ended without a finish signal (truncated mid-response after ${chunkCount} chunks)`,
+    );
+    // Tagged: the ladder retries THIS rung non-streaming even though the
+    // round had already streamed partial content (the round_retry rewind
+    // discards it client-side) — regenerating on the SAME model keeps
+    // continuity instead of falling through to a different rung.
+    (err as Error & { truncated?: boolean }).truncated = true;
+    throw err;
+  }
+  // The provider SAID tool_calls but no complete call survived the stream
+  // (fragments lost between chunks) — dispatching nothing would end the
+  // turn as a phantom "final answer"; retrying regenerates the calls.
+  if (gen.finishReason === "tool_calls" && gen.toolCalls.length === 0) {
+    throw new Error("Provider signalled tool_calls but no complete tool call arrived (stream fragments lost)");
+  }
+  // tool_calls was signalled — every accumulated argument buffer must be
+  // COMPLETE JSON. A lost fragment leaves half an object; dispatching it
+  // blind executed the tool with dropped/empty arguments.
+  if (gen.finishReason === "tool_calls") {
+    for (const tc of gen.toolCalls) {
+      const raw = tc.arguments.trim();
+      if (!raw) continue; // empty args is a valid call (no-arg tools)
+      try {
+        JSON.parse(raw);
+      } catch {
+        const err = new Error(
+          `Tool "${tc.name}" arguments arrived incomplete (unparsable JSON — stream fragments lost)`,
+        );
+        (err as Error & { truncated?: boolean }).truncated = true;
+        throw err;
+      }
+    }
+  }
   return gen;
 }
 
@@ -511,15 +590,26 @@ async function callModelStreamed(
                   }
                 : {}),
             },
+            finish_reason: gen.finishReason,
           },
         ],
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const truncated = err instanceof Error && (err as Error & { truncated?: boolean }).truncated === true;
       lastError = message;
-      if (!coalescer.hasEmitted) {
-        // Nothing reached the client from THIS rung — safe to retry the
-        // same rung NON-streaming (some gateways ship broken SSE).
+      if (!coalescer.hasEmitted || truncated) {
+        // Nothing reached the client from THIS rung — OR the stream was
+        // TRUNCATED mid-response: retry the same rung NON-streaming (some
+        // gateways ship broken SSE; a truncated stream regenerates whole
+        // on the same model). Rewind FIRST when the truncated attempt
+        // already streamed partial content — otherwise the regenerated
+        // answer would duplicate it in the bubble.
+        if (truncated && coalescer.hasEmitted) {
+          coalescer.push("round_retry", { round, reason: message.slice(0, 200) });
+          await coalescer.flush();
+          coalescer.resetRound();
+        }
         try {
           return await callModel(submission, messages, undefined, rung);
         } catch (err2) {
@@ -676,6 +766,82 @@ export async function processQueueJobMessage(
     // reset per round, boundary-flushed before tool execution / completion.
     const coalescer = new StreamEventCoalescer(env, job);
 
+    // ── INTERRUPTED-TOOL RECONCILIATION (PRD §8 "never blindly replay"):
+    // a slice that died between a tool's dispatch and its result left a
+    // tool_call event in the durable log with NO tool_result. The
+    // checkpoint's completedToolIds can't know about it — so the resumed
+    // slice used to re-execute the tool blind. A non-idempotent operation
+    // (a terminal command, a delete) could then run TWICE. Reconcile:
+    // every dispatched-but-unfinished call gets a synthetic tool message
+    // telling the model the outcome is UNKNOWN — it verifies instead of
+    // repeating, and the slice marks it settled (never re-runs it).
+    try {
+      const priorEvents = await getJobEvents(env, job.jobId, 0);
+      const dispatched = new Map<string, { name: string }>();
+      const settled = new Set<string>();
+      for (const ev of priorEvents) {
+        if (ev.type === "tool_call" && ev.data?.id) {
+          dispatched.set(String(ev.data.id), { name: String(ev.data.name ?? "tool") });
+        } else if (ev.type === "tool_result" && ev.data?.id) {
+          settled.add(String(ev.data.id));
+        }
+      }
+      for (const [interruptedId, info] of dispatched) {
+        if (settled.has(interruptedId) || completedToolSet.has(interruptedId)) continue;
+        if (toolRecords.some((t) => t.id === interruptedId)) continue;
+        const interruptedResult = JSON.stringify({
+          error:
+            "This tool call was dispatched but interrupted before a result was recorded (execution recovered from its checkpoint). The operation may or may not have completed — VERIFY the outcome (inspect the file/sandbox) before attempting it again.",
+        });
+        completedToolSet.add(interruptedId);
+        toolRecords.push({
+          id: interruptedId,
+          name: info.name,
+          args: {},
+          result: interruptedResult,
+          status: "interrupted",
+        });
+        // A tool message MUST attach to an assistant tool_calls message.
+        // A mid-round death means the checkpoint predates the round that
+        // dispatched the tool — synthesize the carrying assistant message
+        // too, or the provider 400s on an orphan tool message.
+        const hasMatchingAssistantCall = messages.some(
+          (m) =>
+            m.role === "assistant" &&
+            Array.isArray(m.tool_calls) &&
+            m.tool_calls.some((tc) => tc?.id === interruptedId),
+        );
+        if (!hasMatchingAssistantCall) {
+          messages.push({
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: interruptedId,
+                type: "function",
+                function: { name: info.name, arguments: "{}" },
+              },
+            ],
+          });
+        }
+        messages.push({
+          role: "tool",
+          tool_call_id: interruptedId,
+          name: info.name,
+          content: interruptedResult,
+        });
+        await appendJobEvents(env, job, [
+          {
+            type: "tool_result",
+            data: { id: interruptedId, name: info.name, result: interruptedResult, status: "interrupted", round },
+          },
+        ]);
+      }
+    } catch {
+      // Reconciliation is best-effort — a failed read must never block
+      // the resume itself.
+    }
+
     while (round < maxRounds) {
       if (await isCancellationRequested(env, job.jobId)) {
         job = await transitionJobStatus(env, job, "CANCELLED", { completedAt: Date.now() });
@@ -727,9 +893,21 @@ export async function processQueueJobMessage(
       // before the tool phase starts (§20 ordering — text/thinking occupy
       // their timeline position above the tool cards).
       await coalescer.flush();
-      const choice = completion.choices?.[0]?.message;
+      const streamedChoice = completion.choices?.[0];
+      const choice = streamedChoice?.message;
       if (!choice) {
         throw new Error(completion.error?.message || "Model returned no choices");
+      }
+      // PHANTOM FINAL-ANSWER GUARD: the provider signalled tool_calls but
+      // the message carries none (atomic non-streaming path responding to
+      // a truncated-stream retry, or a broken gateway). Treating it as the
+      // model's FINAL answer silently dropped the intended tool calls and
+      // ended the task with truncated content — the "thinking streams,
+      // create_file never executes" failure. Fail the round so the rung
+      // ladder regenerates it.
+      const finishReason = streamedChoice?.finish_reason ?? null;
+      if (finishReason === "tool_calls" && (choice.tool_calls ?? []).length === 0) {
+        throw new Error("Model response signalled tool_calls but carried no tool calls");
       }
 
       const roundThinking = choice.reasoning_content ?? choice.reasoning ?? "";
@@ -861,19 +1039,79 @@ export async function processQueueJobMessage(
           continue;
         }
 
+        // NAME NORMALIZATION: the repeat-name provider quirk (the full
+        // function name resent on every argument fragment) can still slip
+        // a doubled name through ("create_filecreate_file"). Dispatching
+        // an unknown name returns a confusing "not supported" error and
+        // can burn the whole round budget — recover to the known prefix.
+        const knownToolNames = new Set<string>(WORKER_TOOL_DEFINITIONS.map((d) => d.function.name));
+        let dispatchName = tc.function.name;
+        if (!knownToolNames.has(dispatchName)) {
+          const knownPrefix = WORKER_TOOL_DEFINITIONS.map((d) => d.function.name)
+            .filter((n) => dispatchName.startsWith(n))
+            .sort((a, b) => b.length - a.length)[0];
+          if (knownPrefix) {
+            await appendJobEvents(env, job, [
+              {
+                type: "tool.progress",
+                data: {
+                  id: toolCallId,
+                  name: dispatchName,
+                  note: `normalized tool name "${dispatchName}" → "${knownPrefix}"`,
+                },
+              },
+            ]);
+            dispatchName = knownPrefix;
+          }
+        }
+
+        // ARGUMENT VALIDATION: unparsable arguments are NEVER dispatched
+        // blind (the old fallback ran the tool with {} — create_file with
+        // no path, terminal with no command). The model gets an honest
+        // error and corrects the call itself.
         let parsedArgs: Record<string, unknown> = {};
-        try {
-          parsedArgs = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
-        } catch {
-          parsedArgs = {};
+        let argsError: string | null = null;
+        if (tc.function.arguments && tc.function.arguments.trim()) {
+          try {
+            const parsed = JSON.parse(tc.function.arguments) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedArgs = parsed as Record<string, unknown>;
+            } else {
+              argsError = `Tool arguments must be a JSON object (got ${typeof parsed})`;
+            }
+          } catch {
+            argsError = "Tool arguments were not valid JSON";
+          }
         }
 
         await appendJobEvents(env, job, [
           {
             type: "tool_call",
-            data: { id: toolCallId, name: tc.function.name, args: parsedArgs, round },
+            data: { id: toolCallId, name: dispatchName, args: parsedArgs, round },
           },
         ]);
+
+        if (argsError) {
+          const errResult = JSON.stringify({ error: argsError, receivedArguments: tc.function.arguments?.slice(0, 200) ?? "" });
+          completedToolSet.add(toolCallId);
+          toolRecords.push({
+            id: toolCallId,
+            name: dispatchName,
+            args: { raw: tc.function.arguments ?? "" },
+            result: errResult,
+            status: "error",
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: toolCallId,
+            name: dispatchName,
+            content: errResult,
+          });
+          await appendJobEvents(env, job, [
+            { type: "tool_result", data: { id: toolCallId, name: dispatchName, result: errResult, status: "error", round } },
+          ]);
+          continue;
+        }
 
         // TOOL HEARTBEAT (watchdog PRD): a long tool (a 15-min terminal
         // build, an HF snapshot push) is the one legitimately silent phase
@@ -888,7 +1126,7 @@ export async function processQueueJobMessage(
               type: "tool.progress",
               data: {
                 id: toolCallId,
-                name: tc.function.name,
+                name: dispatchName,
                 elapsedMs: Date.now() - toolStartedAt,
               },
             },
@@ -897,17 +1135,45 @@ export async function processQueueJobMessage(
 
         let executed: Awaited<ReturnType<typeof executeWorkerTool>>;
         try {
-          executed = await executeWorkerTool(tc.function.name, parsedArgs, {
-            env,
-            workspaceId: job.workspaceId,
-            jobId: job.jobId,
-            hfRepo: submission.hfRepo,
-            todos,
-            modifiedFiles: modifiedFileSet,
-            sandboxRef,
-            e2bApiKey: submission.e2bApiKey,
-            appUrl: submission.appUrl,
-          });
+          // HARD EXECUTION CAP: no tool may await forever. The E2B SDK's
+          // filesystem/WS operations have no per-op timeout — a dead
+          // half-open connection used to hang the round indefinitely while
+          // the tool.progress heartbeat (correctly) kept the DO watchdog
+          // satisfied. The cap turns a hung tool into an honest timeout
+          // error the model can react to; the slice never stalls.
+          executed = await Promise.race([
+            // The cap may settle the race first while the real tool is
+            // still hung — swallow its (late) rejection so it can never
+            // crash the isolate as an unhandled promise rejection.
+            executeWorkerTool(dispatchName as Parameters<typeof executeWorkerTool>[0], parsedArgs, {
+              env,
+              workspaceId: job.workspaceId,
+              jobId: job.jobId,
+              hfRepo: submission.hfRepo,
+              todos,
+              modifiedFiles: modifiedFileSet,
+              sandboxRef,
+              e2bApiKey: submission.e2bApiKey,
+              appUrl: submission.appUrl,
+            }).catch((err: unknown) => ({
+              result: JSON.stringify({
+                error: `Tool "${dispatchName}" crashed: ${err instanceof Error ? err.message : String(err)}`,
+              }),
+              isError: true,
+            })) as Promise<Awaited<ReturnType<typeof executeWorkerTool>>>,
+            new Promise<{ result: string; isError: boolean }>((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    result: JSON.stringify({
+                      error: `Tool "${dispatchName}" exceeded its hard execution cap (${TOOL_EXECUTION_CAP_MS / 60000} min) and was aborted. The operation may or may not have completed — verify the outcome before repeating it.`,
+                    }),
+                    isError: true,
+                  }),
+                TOOL_EXECUTION_CAP_MS,
+              ),
+            ),
+          ]) as Awaited<ReturnType<typeof executeWorkerTool>>;
         } finally {
           clearInterval(toolHeartbeat);
         }
@@ -915,7 +1181,7 @@ export async function processQueueJobMessage(
         completedToolSet.add(toolCallId);
         toolRecords.push({
           id: toolCallId,
-          name: tc.function.name,
+          name: dispatchName,
           args: parsedArgs,
           result: executed.result,
           status: executed.isError ? "error" : "completed",
@@ -926,7 +1192,7 @@ export async function processQueueJobMessage(
             type: "tool_result",
             data: {
               id: toolCallId,
-              name: tc.function.name,
+              name: dispatchName,
               result: executed.result,
               status: executed.isError ? "error" : "completed",
               round,
@@ -937,7 +1203,7 @@ export async function processQueueJobMessage(
         messages.push({
           role: "tool",
           tool_call_id: toolCallId,
-          name: tc.function.name,
+          name: dispatchName,
           content: executed.result,
         });
       }

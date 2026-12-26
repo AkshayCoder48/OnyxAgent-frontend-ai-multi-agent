@@ -150,7 +150,10 @@ export interface WorkerToolRecord {
   name: string;
   args: Record<string, unknown>;
   result: string;
-  status: "completed" | "error";
+  /** "interrupted" = the call was dispatched but its slice died before a
+   * result was recorded; reconciliation settled it with a verify-don't-
+   * repeat error so the resumed slice never blindly re-runs it. */
+  status: "completed" | "error" | "interrupted";
 }
 
 export interface WorkerCheckpoint {

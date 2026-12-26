@@ -89,7 +89,7 @@ export interface ExecutionJobRecord {
       name: string;
       args: Record<string, unknown>;
       result: string;
-      status: "completed" | "error";
+      status: "completed" | "error" | "interrupted";
     }>;
     todos: Array<{ id: string; title: string; status: string }>;
     modifiedFiles: string[];

@@ -111,6 +111,9 @@ async function resolveHfRepo(hfToken: string, explicitRepo?: string | null): Pro
   if (cleaned && cleaned.includes("/")) return cleaned;
   const whoamiRes = await fetch(`${HF_BASE}/api/whoami-v2`, {
     headers: { authorization: `Bearer ${hfToken}` },
+    // Bounded: an unbounded HF call stalled the whole slice (and with it
+    // the completion path) forever.
+    signal: AbortSignal.timeout(30_000),
   });
   if (!whoamiRes.ok) {
     throw new Error(`Hugging Face auth check failed (${whoamiRes.status})`);
@@ -140,7 +143,7 @@ export async function restoreFromHuggingFaceIfNeeded(
     const prefix = `workspaces/${workspaceId}`;
     const treeRes = await fetch(
       `${HF_BASE}/api/datasets/${repo}/tree/main/${encodeURIComponent(prefix)}?recursive=true`,
-      { headers: { authorization: `Bearer ${hfToken}` } },
+      { headers: { authorization: `Bearer ${hfToken}` }, signal: AbortSignal.timeout(30_000) },
     );
     if (!treeRes.ok) {
       return { restored: false, filesRestored: 0, snapshotId: null };
@@ -154,6 +157,7 @@ export async function restoreFromHuggingFaceIfNeeded(
       if (!rel || rel.includes("..")) continue;
       const rawRes = await fetch(`${HF_BASE}/datasets/${repo}/resolve/main/${fullPath}`, {
         headers: { authorization: `Bearer ${hfToken}` },
+        signal: AbortSignal.timeout(60_000),
       });
       if (!rawRes.ok) continue;
       const text = await rawRes.text();
@@ -195,6 +199,7 @@ export async function pushToHuggingFaceSnapshot(
         authorization: `Bearer ${hfToken}`,
         "content-type": "application/json",
       },
+      signal: AbortSignal.timeout(30_000),
       body: JSON.stringify({
         type: "dataset",
         name: repo.split("/")[1] || DEFAULT_HF_REPO_NAME,
@@ -239,6 +244,8 @@ export async function pushToHuggingFaceSnapshot(
         "content-type": "application/x-ndjson",
       },
       body: lines.join("\n"),
+      // Snapshot commits upload the whole workspace — generous, but FINITE.
+      signal: AbortSignal.timeout(120_000),
     });
 
     if (!commitRes.ok) {

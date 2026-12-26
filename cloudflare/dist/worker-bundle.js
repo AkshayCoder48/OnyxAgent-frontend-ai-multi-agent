@@ -967,7 +967,10 @@ async function resolveHfRepo(hfToken, explicitRepo) {
   const cleaned = (explicitRepo ?? "").trim();
   if (cleaned && cleaned.includes("/")) return cleaned;
   const whoamiRes = await fetch(`${HF_BASE}/api/whoami-v2`, {
-    headers: { authorization: `Bearer ${hfToken}` }
+    headers: { authorization: `Bearer ${hfToken}` },
+    // Bounded: an unbounded HF call stalled the whole slice (and with it
+    // the completion path) forever.
+    signal: AbortSignal.timeout(3e4)
   });
   if (!whoamiRes.ok) {
     throw new Error(`Hugging Face auth check failed (${whoamiRes.status})`);
@@ -991,7 +994,7 @@ async function restoreFromHuggingFaceIfNeeded(env, workspaceId, explicitRepo) {
     const prefix = `workspaces/${workspaceId}`;
     const treeRes = await fetch(
       `${HF_BASE}/api/datasets/${repo}/tree/main/${encodeURIComponent(prefix)}?recursive=true`,
-      { headers: { authorization: `Bearer ${hfToken}` } }
+      { headers: { authorization: `Bearer ${hfToken}` }, signal: AbortSignal.timeout(3e4) }
     );
     if (!treeRes.ok) {
       return { restored: false, filesRestored: 0, snapshotId: null };
@@ -1004,7 +1007,8 @@ async function restoreFromHuggingFaceIfNeeded(env, workspaceId, explicitRepo) {
       const rel = fullPath.startsWith(`${prefix}/`) ? fullPath.slice(prefix.length + 1) : fullPath;
       if (!rel || rel.includes("..")) continue;
       const rawRes = await fetch(`${HF_BASE}/datasets/${repo}/resolve/main/${fullPath}`, {
-        headers: { authorization: `Bearer ${hfToken}` }
+        headers: { authorization: `Bearer ${hfToken}` },
+        signal: AbortSignal.timeout(6e4)
       });
       if (!rawRes.ok) continue;
       const text = await rawRes.text();
@@ -1040,6 +1044,7 @@ async function pushToHuggingFaceSnapshot(env, workspaceId, opts = {}) {
         authorization: `Bearer ${hfToken}`,
         "content-type": "application/json"
       },
+      signal: AbortSignal.timeout(3e4),
       body: JSON.stringify({
         type: "dataset",
         name: repo.split("/")[1] || DEFAULT_HF_REPO_NAME,
@@ -1080,7 +1085,9 @@ async function pushToHuggingFaceSnapshot(env, workspaceId, opts = {}) {
         authorization: `Bearer ${hfToken}`,
         "content-type": "application/x-ndjson"
       },
-      body: lines.join("\n")
+      body: lines.join("\n"),
+      // Snapshot commits upload the whole workspace — generous, but FINITE.
+      signal: AbortSignal.timeout(12e4)
     });
     if (!commitRes.ok) {
       const body = await commitRes.text().catch(() => "");
@@ -20428,6 +20435,7 @@ var KILO_ANON_MODELS = [
   "scaledown/toolcall:free"
 ];
 var MODEL_CALL_TIMEOUT_MS = 3e5;
+var TOOL_EXECUTION_CAP_MS = 16 * 6e4;
 var MODEL_LADDER_BUDGET_MS = 48e4;
 async function callModel(submission, messages, note, onlyRung) {
   const models = [submission.provider.model, ...submission.provider.fallbackModels ?? []].filter(Boolean);
@@ -20622,7 +20630,8 @@ async function streamOneRung(rung, submission, messages, round, coalescer) {
         name: tc.function.name,
         arguments: tc.function.arguments ?? ""
       })),
-      emittedAny: false
+      emittedAny: false,
+      finishReason: completion.choices?.[0]?.finish_reason ?? "stop"
     };
     if (gen2.reasoning) {
       coalescer.push("thinking_delta", { round, delta: gen2.reasoning });
@@ -20638,12 +20647,15 @@ async function streamOneRung(rung, submission, messages, round, coalescer) {
     }
     return gen2;
   }
-  const gen = { content: "", reasoning: "", toolCalls: [], emittedAny: false };
+  const gen = { content: "", reasoning: "", toolCalls: [], emittedAny: false, finishReason: null };
   const toolByIndex = /* @__PURE__ */ new Map();
   const seenToolIndexes = /* @__PURE__ */ new Set();
   let chunkCount = 0;
   for await (const data of sseDataChunks(res)) {
-    if (data.trim() === "[DONE]") break;
+    if (data.trim() === "[DONE]") {
+      gen.finishReason = gen.finishReason ?? "stop";
+      break;
+    }
     let parsed;
     try {
       parsed = JSON.parse(data);
@@ -20651,7 +20663,11 @@ async function streamOneRung(rung, submission, messages, round, coalescer) {
       continue;
     }
     if (parsed.error?.message) throw new Error(parsed.error.message);
-    const delta = parsed.choices?.[0]?.delta;
+    const choice0 = parsed.choices?.[0];
+    if (choice0?.finish_reason) {
+      gen.finishReason = choice0.finish_reason;
+    }
+    const delta = choice0?.delta;
     if (!delta) continue;
     chunkCount += 1;
     const reasoningChunk = delta.reasoning_content ?? delta.reasoning ?? "";
@@ -20673,7 +20689,9 @@ async function streamOneRung(rung, submission, messages, round, coalescer) {
         toolByIndex.set(idx, acc);
       }
       if (tc.id) acc.id = tc.id;
-      if (tc.function?.name) acc.name += tc.function.name;
+      if (tc.function?.name && !acc.name.endsWith(tc.function.name)) {
+        acc.name += tc.function.name;
+      }
       if (tc.function?.arguments) acc.arguments += tc.function.arguments;
       if (!acc.id) acc.id = `tc_${round}_${idx}`;
       if (!seenToolIndexes.has(idx) && (tc.id || acc.name)) {
@@ -20694,6 +20712,31 @@ async function streamOneRung(rung, submission, messages, round, coalescer) {
     throw new Error("Provider stream closed without any SSE data");
   }
   gen.toolCalls = [...toolByIndex.values()].filter((tc) => tc.id || tc.name);
+  if (!gen.finishReason) {
+    const err = new Error(
+      `Provider stream ended without a finish signal (truncated mid-response after ${chunkCount} chunks)`
+    );
+    err.truncated = true;
+    throw err;
+  }
+  if (gen.finishReason === "tool_calls" && gen.toolCalls.length === 0) {
+    throw new Error("Provider signalled tool_calls but no complete tool call arrived (stream fragments lost)");
+  }
+  if (gen.finishReason === "tool_calls") {
+    for (const tc of gen.toolCalls) {
+      const raw = tc.arguments.trim();
+      if (!raw) continue;
+      try {
+        JSON.parse(raw);
+      } catch {
+        const err = new Error(
+          `Tool "${tc.name}" arguments arrived incomplete (unparsable JSON \u2014 stream fragments lost)`
+        );
+        err.truncated = true;
+        throw err;
+      }
+    }
+  }
   return gen;
 }
 async function callModelStreamed(submission, messages, round, coalescer, note) {
@@ -20738,14 +20781,21 @@ async function callModelStreamed(submission, messages, round, coalescer, note) {
                   function: { name: tc.name, arguments: tc.arguments }
                 }))
               } : {}
-            }
+            },
+            finish_reason: gen.finishReason
           }
         ]
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const truncated = err instanceof Error && err.truncated === true;
       lastError = message;
-      if (!coalescer.hasEmitted) {
+      if (!coalescer.hasEmitted || truncated) {
+        if (truncated && coalescer.hasEmitted) {
+          coalescer.push("round_retry", { round, reason: message.slice(0, 200) });
+          await coalescer.flush();
+          coalescer.resetRound();
+        }
         try {
           return await callModel(submission, messages, void 0, rung);
         } catch (err2) {
@@ -20865,6 +20915,62 @@ TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACT
     let thinking = checkpoint.thinking;
     const maxRounds = job.maxRounds || submission.maxRounds || 24;
     const coalescer = new StreamEventCoalescer(env, job);
+    try {
+      const priorEvents = await getJobEvents(env, job.jobId, 0);
+      const dispatched = /* @__PURE__ */ new Map();
+      const settled = /* @__PURE__ */ new Set();
+      for (const ev of priorEvents) {
+        if (ev.type === "tool_call" && ev.data?.id) {
+          dispatched.set(String(ev.data.id), { name: String(ev.data.name ?? "tool") });
+        } else if (ev.type === "tool_result" && ev.data?.id) {
+          settled.add(String(ev.data.id));
+        }
+      }
+      for (const [interruptedId, info] of dispatched) {
+        if (settled.has(interruptedId) || completedToolSet.has(interruptedId)) continue;
+        if (toolRecords.some((t) => t.id === interruptedId)) continue;
+        const interruptedResult = JSON.stringify({
+          error: "This tool call was dispatched but interrupted before a result was recorded (execution recovered from its checkpoint). The operation may or may not have completed \u2014 VERIFY the outcome (inspect the file/sandbox) before attempting it again."
+        });
+        completedToolSet.add(interruptedId);
+        toolRecords.push({
+          id: interruptedId,
+          name: info.name,
+          args: {},
+          result: interruptedResult,
+          status: "interrupted"
+        });
+        const hasMatchingAssistantCall = messages.some(
+          (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc?.id === interruptedId)
+        );
+        if (!hasMatchingAssistantCall) {
+          messages.push({
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: interruptedId,
+                type: "function",
+                function: { name: info.name, arguments: "{}" }
+              }
+            ]
+          });
+        }
+        messages.push({
+          role: "tool",
+          tool_call_id: interruptedId,
+          name: info.name,
+          content: interruptedResult
+        });
+        await appendJobEvents(env, job, [
+          {
+            type: "tool_result",
+            data: { id: interruptedId, name: info.name, result: interruptedResult, status: "interrupted", round }
+          }
+        ]);
+      }
+    } catch {
+    }
     while (round < maxRounds) {
       if (await isCancellationRequested(env, job.jobId)) {
         job = await transitionJobStatus(env, job, "CANCELLED", { completedAt: Date.now() });
@@ -20898,9 +21004,14 @@ TOOLSET NOTE (Cloudflare background run): in this background lane you have EXACT
         ]);
       });
       await coalescer.flush();
-      const choice = completion.choices?.[0]?.message;
+      const streamedChoice = completion.choices?.[0];
+      const choice = streamedChoice?.message;
       if (!choice) {
         throw new Error(completion.error?.message || "Model returned no choices");
+      }
+      const finishReason = streamedChoice?.finish_reason ?? null;
+      if (finishReason === "tool_calls" && (choice.tool_calls ?? []).length === 0) {
+        throw new Error("Model response signalled tool_calls but carried no tool calls");
       }
       const roundThinking = choice.reasoning_content ?? choice.reasoning ?? "";
       if (roundThinking && !coalescer.emittedThinking) {
@@ -21022,18 +21133,65 @@ ${roundThinking}` : roundThinking;
           });
           continue;
         }
+        const knownToolNames = new Set(WORKER_TOOL_DEFINITIONS.map((d) => d.function.name));
+        let dispatchName = tc.function.name;
+        if (!knownToolNames.has(dispatchName)) {
+          const knownPrefix = WORKER_TOOL_DEFINITIONS.map((d) => d.function.name).filter((n) => dispatchName.startsWith(n)).sort((a, b) => b.length - a.length)[0];
+          if (knownPrefix) {
+            await appendJobEvents(env, job, [
+              {
+                type: "tool.progress",
+                data: {
+                  id: toolCallId,
+                  name: dispatchName,
+                  note: `normalized tool name "${dispatchName}" \u2192 "${knownPrefix}"`
+                }
+              }
+            ]);
+            dispatchName = knownPrefix;
+          }
+        }
         let parsedArgs = {};
-        try {
-          parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-        } catch {
-          parsedArgs = {};
+        let argsError = null;
+        if (tc.function.arguments && tc.function.arguments.trim()) {
+          try {
+            const parsed = JSON.parse(tc.function.arguments);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedArgs = parsed;
+            } else {
+              argsError = `Tool arguments must be a JSON object (got ${typeof parsed})`;
+            }
+          } catch {
+            argsError = "Tool arguments were not valid JSON";
+          }
         }
         await appendJobEvents(env, job, [
           {
             type: "tool_call",
-            data: { id: toolCallId, name: tc.function.name, args: parsedArgs, round }
+            data: { id: toolCallId, name: dispatchName, args: parsedArgs, round }
           }
         ]);
+        if (argsError) {
+          const errResult = JSON.stringify({ error: argsError, receivedArguments: tc.function.arguments?.slice(0, 200) ?? "" });
+          completedToolSet.add(toolCallId);
+          toolRecords.push({
+            id: toolCallId,
+            name: dispatchName,
+            args: { raw: tc.function.arguments ?? "" },
+            result: errResult,
+            status: "error"
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: toolCallId,
+            name: dispatchName,
+            content: errResult
+          });
+          await appendJobEvents(env, job, [
+            { type: "tool_result", data: { id: toolCallId, name: dispatchName, result: errResult, status: "error", round } }
+          ]);
+          continue;
+        }
         const toolStartedAt = Date.now();
         const toolHeartbeat = setInterval(() => {
           void appendJobEvents(env, jobForEvents, [
@@ -21041,7 +21199,7 @@ ${roundThinking}` : roundThinking;
               type: "tool.progress",
               data: {
                 id: toolCallId,
-                name: tc.function.name,
+                name: dispatchName,
                 elapsedMs: Date.now() - toolStartedAt
               }
             }
@@ -21049,24 +21207,45 @@ ${roundThinking}` : roundThinking;
         }, 6e4);
         let executed;
         try {
-          executed = await executeWorkerTool(tc.function.name, parsedArgs, {
-            env,
-            workspaceId: job.workspaceId,
-            jobId: job.jobId,
-            hfRepo: submission.hfRepo,
-            todos,
-            modifiedFiles: modifiedFileSet,
-            sandboxRef,
-            e2bApiKey: submission.e2bApiKey,
-            appUrl: submission.appUrl
-          });
+          executed = await Promise.race([
+            // The cap may settle the race first while the real tool is
+            // still hung — swallow its (late) rejection so it can never
+            // crash the isolate as an unhandled promise rejection.
+            executeWorkerTool(dispatchName, parsedArgs, {
+              env,
+              workspaceId: job.workspaceId,
+              jobId: job.jobId,
+              hfRepo: submission.hfRepo,
+              todos,
+              modifiedFiles: modifiedFileSet,
+              sandboxRef,
+              e2bApiKey: submission.e2bApiKey,
+              appUrl: submission.appUrl
+            }).catch((err) => ({
+              result: JSON.stringify({
+                error: `Tool "${dispatchName}" crashed: ${err instanceof Error ? err.message : String(err)}`
+              }),
+              isError: true
+            })),
+            new Promise(
+              (resolve) => setTimeout(
+                () => resolve({
+                  result: JSON.stringify({
+                    error: `Tool "${dispatchName}" exceeded its hard execution cap (${TOOL_EXECUTION_CAP_MS / 6e4} min) and was aborted. The operation may or may not have completed \u2014 verify the outcome before repeating it.`
+                  }),
+                  isError: true
+                }),
+                TOOL_EXECUTION_CAP_MS
+              )
+            )
+          ]);
         } finally {
           clearInterval(toolHeartbeat);
         }
         completedToolSet.add(toolCallId);
         toolRecords.push({
           id: toolCallId,
-          name: tc.function.name,
+          name: dispatchName,
           args: parsedArgs,
           result: executed.result,
           status: executed.isError ? "error" : "completed"
@@ -21076,7 +21255,7 @@ ${roundThinking}` : roundThinking;
             type: "tool_result",
             data: {
               id: toolCallId,
-              name: tc.function.name,
+              name: dispatchName,
               result: executed.result,
               status: executed.isError ? "error" : "completed",
               round
@@ -21086,7 +21265,7 @@ ${roundThinking}` : roundThinking;
         messages.push({
           role: "tool",
           tool_call_id: toolCallId,
-          name: tc.function.name,
+          name: dispatchName,
           content: executed.result
         });
       }
