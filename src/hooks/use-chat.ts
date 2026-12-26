@@ -782,8 +782,27 @@ export function useChat(options: UseChatOptions = {}) {
       fileIds?: string[],
     ) => {
       const { toast } = await import("sonner");
+      // ACTIONABLE INFRASTRUCTURE ERRORS: raw backend messages about the
+      // Cloudflare free-tier Durable Objects quota say nothing to a user.
+      // This exact 500 surfaced in production (2026-12-26) as the whole
+      // failure text of a chat turn — map it to what the user can DO about
+      // it. (The quota resets at 00:00 UTC; Workers Paid removes the cap.)
+      const humanizeFailure = (message: string): string => {
+        if (message.includes("Durable Objects free tier")) {
+          return (
+            "Cloudflare's free-tier daily limit for Durable Objects is used up for today — " +
+            "the agent can't run until it resets at midnight UTC. " +
+            "You can upgrade the Cloudflare account to Workers Paid ($5/mo, 1M+ requests/day) to remove the cap entirely."
+          );
+        }
+        return message;
+      };
+
       const failTurn = (message: string) => {
-        execution.processor.handle({ type: "error", data: { message } });
+        execution.processor.handle({
+          type: "error",
+          data: { message: humanizeFailure(message) },
+        });
         executionHub.finishExecution(execution.id, "failed");
         // RECONCILE WITH THE DB (message-simplification PRD §3): a failed
         // regenerate/edit start must NOT restore an older response — the
