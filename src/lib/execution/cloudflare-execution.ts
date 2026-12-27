@@ -238,8 +238,15 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
     worker?: WorkerDeploymentContext | null,
     waitMs = 20_000,
   ): Promise<ExecutionJobPollResult> {
+    // No worker record at all (cold serverless instance without the
+    // header-warmed context) means we NEVER contacted the Worker — the
+    // job's true status is UNKNOWN, not "confirmed missing". Treating it
+    // as confirmed-missing made the bridge emit a bogus terminal
+    // done{FAILED} on window rollover, permanently killing the client's
+    // live pump on long jobs.
+    const haveWorker = Boolean(worker?.workerUrl && worker.workerAuthSecret);
     let transportFailed = false;
-    if (worker?.workerUrl && worker.workerAuthSecret) {
+    if (haveWorker && worker) {
       try {
         // Hold the connection open on the Worker (wait=1) — the response
         // returns the instant events land in the Durable Object. The fetch
@@ -293,10 +300,11 @@ export class CloudflareExecutionAdapter implements ExecutionAdapter {
       events,
       job,
       longPoll: false,
-      // The Worker was unreachable AND the DB mirror has nothing — the
-      // status is UNKNOWN, not FAILED. A transient blip mid-run must not
-      // kill the client's live view (the job keeps running server-side).
-      jobUnknown: transportFailed && !job,
+      // The Worker was unreachable (or never contacted — no worker
+      // record) AND the DB mirror has nothing — the status is UNKNOWN, not
+      // FAILED. A transient blip mid-run must not kill the client's live
+      // view (the job keeps running server-side).
+      jobUnknown: (transportFailed || !haveWorker) && !job,
     };
   }
 

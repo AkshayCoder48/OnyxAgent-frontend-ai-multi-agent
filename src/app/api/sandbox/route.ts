@@ -21,7 +21,11 @@ import {
   type WorkerDeploymentContext,
 } from "@/lib/cloudflare";
 import { executionManager, isTerminalJobStatus, recoverJobIfStalled } from "@/lib/execution";
-import { cacheWorkerContext, getCachedWorkerContext } from "@/lib/execution/worker-context-cache";
+import {
+  cacheWorkerContext,
+  getCachedWorkerContext,
+  workerContextFromHeaders,
+} from "@/lib/execution/worker-context-cache";
 import { ensureWorkerCurrent, workerRecordFromBody } from "@/lib/execution/worker-auto-upgrade";
 import { authorizeCloudflareRequest } from "../cloudflare/_shared";
 
@@ -133,11 +137,25 @@ export async function GET(req: NextRequest) {
 
   if (req.nextUrl.searchParams.get("stream") === "1" && jobId) {
     // BYOK bridge gap fix: the GET stream has no body to carry the
-    // browser-vault worker record — use the per-user cache the client's
-    // POSTs keep warm (exec_create always precedes the stream). Without
-    // this the bridge read the DB mirror (empty with no DATABASE_URL) and
-    // closed the live view immediately with a bogus done{FAILED}.
-    const workerCtx = getCachedWorkerContext(auth.userId);
+    // browser-vault worker record — the client now attaches it as request
+    // HEADERS (x-onyx-worker-url/-secret), making every 55s stream window
+    // self-sufficient on ANY serverless instance. The per-user cache below
+    // remains as the fallback for older clients: without one of the two,
+    // the pipe path is skipped and the poll loop can't reach the Worker —
+    // on the reference deployment (no DATABASE_URL) that degraded to
+    // "jobUnknown:false + job:null", which the loop below misread as "the
+    // Worker CONFIRMED the job does not exist" and answered with a bogus
+    // terminal done{FAILED} that permanently killed the client's live pump
+    // at the FIRST window rollover (~55s in) — long jobs then streamed
+    // nothing while they kept running server-side.
+    const headerWorker = workerContextFromHeaders(
+      req.headers.get("x-onyx-worker-url"),
+      req.headers.get("x-onyx-worker-secret"),
+    );
+    if (headerWorker) {
+      cacheWorkerContext(auth.userId, headerWorker);
+    }
+    const workerCtx = headerWorker ?? getCachedWorkerContext(auth.userId);
     const encoder = new TextEncoder();
 
     // ── LIVE PIPE (2026-12-26 real-time delivery PRD) ─────────────────────

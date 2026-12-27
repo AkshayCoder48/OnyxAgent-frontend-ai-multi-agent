@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cacheWorkerContext, getCachedWorkerContext } from "./worker-context-cache";
+import {
+  cacheWorkerContext,
+  getCachedWorkerContext,
+  workerContextFromHeaders,
+} from "./worker-context-cache";
 
 const ctx = { workerUrl: "https://w.example.workers.dev", workerAuthSecret: "s3cret" };
 
@@ -47,5 +51,37 @@ describe("worker-context-cache (the SSE bridge BYOK gap fix)", () => {
     spy.mockReturnValue(now + 10 * 60_000 + 1);
     expect(getCachedWorkerContext("u5")).toBeUndefined();
     spy.mockRestore();
+  });
+});
+
+describe("workerContextFromHeaders (self-sufficient 55s stream windows)", () => {
+  // The long-job streaming fix: every stream (re)open attaches the vault's
+  // worker record as request headers, so a window that lands on a COLD
+  // serverless instance still reaches the user's Worker. Before this, a
+  // cold window skipped the live pipe and (pre jobUnknown-fix) answered
+  // the rollover with a bogus terminal done{FAILED} that permanently
+  // killed the client's live pump — long jobs then streamed nothing while
+  // they kept running server-side.
+  it("builds the context from a valid header pair", () => {
+    expect(
+      workerContextFromHeaders("https://w.example.workers.dev", "s3cret"),
+    ).toEqual({ workerUrl: "https://w.example.workers.dev", workerAuthSecret: "s3cret" });
+  });
+
+  it("trims whitespace around the header values", () => {
+    expect(workerContextFromHeaders("  https://w.example.workers.dev  ", " s3cret ")).toEqual(
+      ctx,
+    );
+  });
+
+  it("returns null when either header is missing", () => {
+    expect(workerContextFromHeaders(null, "s3cret")).toBeNull();
+    expect(workerContextFromHeaders("https://w.example.workers.dev", null)).toBeNull();
+    expect(workerContextFromHeaders(null, null)).toBeNull();
+  });
+
+  it("returns null when either header is blank (older clients / non-CF lanes)", () => {
+    expect(workerContextFromHeaders("", "s3cret")).toBeNull();
+    expect(workerContextFromHeaders("https://w.example.workers.dev", "   ")).toBeNull();
   });
 });

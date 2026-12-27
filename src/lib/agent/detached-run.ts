@@ -1296,7 +1296,9 @@ export function openExecEventStream(
     try {
       const { noteNet } = await import("@/lib/workspace/net-log");
       noteNet("sse_open", 0, 0, 0);
-      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
+      const { getEffectiveE2BKey, getVaultWorkerContext } = await import(
+        "@/lib/workspace/env-key"
+      );
       const key = await getEffectiveE2BKey(input.userId);
       if (!key || closed) return;
       const sid = currentSandboxId();
@@ -1310,6 +1312,18 @@ export function openExecEventStream(
       if (lastId >= 0) params.set("after", String(lastId));
       const headers: Record<string, string> = { "x-onyx-user-id": input.userId };
       if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
+      // SELF-SUFFICIENT WINDOWS: attach the vault's worker record on EVERY
+      // (re)open — each 55s window is a fresh serverless invocation that
+      // may land on a COLD instance with no cached worker context. Without
+      // the headers the bridge cannot reach the Worker, and (before the
+      // jobUnknown fix) answered the rollover with a bogus terminal
+      // done{FAILED} that killed this pump permanently — long jobs then
+      // streamed nothing while they kept running server-side.
+      const vaultWorker = await getVaultWorkerContext(input.userId);
+      if (vaultWorker?.workerUrl && vaultWorker.workerAuthSecret) {
+        headers["x-onyx-worker-url"] = vaultWorker.workerUrl;
+        headers["x-onyx-worker-secret"] = vaultWorker.workerAuthSecret;
+      }
       // Sandbox bridge — see the EventSource lane note above.
       const resp = await fetch(`/api/sandbox?${params.toString()}`, {
         headers,
@@ -1339,16 +1353,30 @@ export function openExecEventStream(
         } else if (eventName === "done") {
           sawDone = true;
           if (typeof id === "number" && id > lastId) lastId = id;
-          let payload: { noSandbox?: boolean } = {};
+          let payload: { status?: string; noSandbox?: boolean } = {};
           try {
-            payload = JSON.parse(data) as { noSandbox?: boolean };
+            payload = JSON.parse(data) as { status?: string; noSandbox?: boolean };
           } catch {
             /* empty payload is fine */
           }
           if (payload.noSandbox) {
             setTimeout(() => void open(), backoff());
-          } else {
+          } else if (
+            typeof payload.status === "string" &&
+            // Case-lenient: the Worker's vocabulary is uppercase, but the
+            // bridge must never mistake a real terminal for an unknown
+            // shape and reopen past a finished run.
+            ["COMPLETED", "FAILED", "CANCELLED"].includes(payload.status.toUpperCase())
+          ) {
             sawTerminalDone = true; // terminal — never reopen
+          } else {
+            // A done WITHOUT a recognized terminal status is a transient
+            // close (window rollover on a degraded bridge, an unknown
+            // frame shape) — reopen from the cursor, NEVER die here: the
+            // job almost certainly keeps running server-side, and killing
+            // the pump on an unrecognized frame was the "long jobs stream
+            // nothing but complete in the background" failure.
+            setTimeout(() => void open(), backoff());
           }
         } else if (typeof id === "number" && id > lastId) {
           lastId = id;

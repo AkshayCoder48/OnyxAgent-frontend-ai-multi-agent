@@ -40,3 +40,20 @@ export function getCachedWorkerContext(userId: string | null | undefined): Worke
   }
   return entry.ctx;
 }
+
+/**
+ * Worker context from the stream GET's request HEADERS
+ * (x-onyx-worker-url / x-onyx-worker-secret) — the client attaches its
+ * vault record on every stream (re)open so each 55s serverless window is
+ * self-sufficient on ANY instance, cold or warm. Returns null when either
+ * header is absent or blank (older clients / non-CF lanes).
+ */
+export function workerContextFromHeaders(
+  workerUrl: string | null,
+  workerAuthSecret: string | null,
+): WorkerDeploymentContext | null {
+  const url = (workerUrl ?? "").trim();
+  const secret = (workerAuthSecret ?? "").trim();
+  if (!url || !secret) return null;
+  return { workerUrl: url, workerAuthSecret: secret };
+}
