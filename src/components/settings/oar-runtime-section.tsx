@@ -14,7 +14,7 @@ import {
   Loader2,
   PlugZap,
   Server,
-  Smartphone,
+  Cpu,
 } from "lucide-react";
 import { Badge, Button, Input } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
@@ -247,7 +247,7 @@ export function OarRuntimeSection() {
         {/* Runtime monitoring */}
         <div className="border-border/60 bg-muted/30 rounded-lg border p-3">
           <p className="mb-2 flex items-center gap-1.5 text-sm font-medium">
-            <Smartphone className="h-4 w-4" /> Runtime
+            <Cpu className="h-4 w-4" /> Runtime
           </p>
           {stats ? (
             <dl className="text-muted-foreground grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-3">
