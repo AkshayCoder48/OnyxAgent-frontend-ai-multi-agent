@@ -15,6 +15,7 @@ import {
 import { Badge, Button } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
 import { E2BSandboxPanel } from "@/components/settings/e2b-sandbox-panel";
+import { OarRuntimeSection } from "@/components/settings/oar-runtime-section";
 import { useAuth } from "@/hooks";
 import {
   type CloudflareDeploymentRecord,
@@ -224,6 +225,9 @@ export function SectionSandbox() {
   return (
     <div className="space-y-6">
       <E2BSandboxPanel />
+      {/* OPTIONAL EXECUTION ARCHITECTURE (OAR) — additive card; the
+          existing panels above are untouched. */}
+      <OarRuntimeSection />
       <CloudflareInfrastructurePanel />
     </div>
   );

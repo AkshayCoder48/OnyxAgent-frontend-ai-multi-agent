@@ -451,7 +451,7 @@ export async function getDetachedRunForConversation(
   }
 }
 
-async function saveRunRow(row: DetachedRunRow): Promise<void> {
+export async function saveRunRow(row: DetachedRunRow): Promise<void> {
   try {
     const db = getDB();
     await db.detached_runs.put(row);
@@ -545,30 +545,21 @@ async function readVaultE2BKey(userId: string): Promise<string> {
   }
 }
 
-export async function startDetachedRun(
+/**
+ * Build the runner's run.json config from a send-path input. Extracted
+ * verbatim from startDetachedRun so the OAR (Onyx Agent Runtime) lane
+ * submits the EXACT same config shape to its own runtime — one config
+ * contract, one runner, two execution lanes. Pure apart from the
+ * vault-key read.
+ */
+export async function buildDetachedRunConfig(
   input: StartDetachedRunInput,
-): Promise<StartDetachedRunResult> {
-  const runId = `run_${nanoid(10)}`;
-  // PER-EXECUTION ISOLATION (Task 41 — unified execution PRD): every run
-  // gets its own execution directory inside the sandbox. The legacy lane
-  // (rows without exec_id) keeps the old single-run paths — old rows still
-  // re-adopt after this upgrade.
-  const execId = `x_${nanoid(12)}`;
-  const e2bKey = await getEffectiveE2BKey(input.userId);
-  if (!e2bKey) {
-    return {
-      ok: false,
-      runId,
-      sandboxId: null,
-      error:
-        "Cloudflare Workers infrastructure is not connected. Add your Cloudflare API Token and Account ID in Settings → API Keys → Cloudflare.",
-    };
-  }
-
+  ids: { runId: string; execId: string },
+): Promise<DetachedRunConfig> {
   const seed = buildSeedMessages(input.systemPrompt, input.history, input.prompt);
-  const config: DetachedRunConfig = {
-    run_id: runId,
-    exec_id: execId,
+  return {
+    run_id: ids.runId,
+    exec_id: ids.execId,
     exec_type: "background",
     // USER ID (live-found): without it the runner's meta carries
     // user_id:"" and the per-user concurrency cap never counts chat-lane
@@ -598,6 +589,29 @@ export async function startDetachedRun(
     // runner (no-bypass), sandbox-native ones via a browser confirm trip.
     ask_mode: Boolean(input.askMode),
   };
+}
+
+export async function startDetachedRun(
+  input: StartDetachedRunInput,
+): Promise<StartDetachedRunResult> {
+  const runId = `run_${nanoid(10)}`;
+  // PER-EXECUTION ISOLATION (Task 41 — unified execution PRD): every run
+  // gets its own execution directory inside the sandbox. The legacy lane
+  // (rows without exec_id) keeps the old single-run paths — old rows still
+  // re-adopt after this upgrade.
+  const execId = `x_${nanoid(12)}`;
+  const e2bKey = await getEffectiveE2BKey(input.userId);
+  if (!e2bKey) {
+    return {
+      ok: false,
+      runId,
+      sandboxId: null,
+      error:
+        "Cloudflare Workers infrastructure is not connected. Add your Cloudflare API Token and Account ID in Settings → API Keys → Cloudflare.",
+    };
+  }
+
+  const config = await buildDetachedRunConfig(input, { runId, execId });
 
   // Same shared sandbox the chat's sandbox tools resolve to.
   const client = getE2BClient(e2bKey, input.conversationId, "shared");
@@ -630,7 +644,7 @@ export async function startDetachedRun(
       exec_id: execId,
       status: "running",
       prompt: input.prompt.slice(0, 4000),
-      seed_count: seed.length,
+      seed_count: config.seed_messages.length,
       provider_model: input.model,
       chat_url: input.chatUrl,
       started_at: now,
@@ -760,6 +774,15 @@ export interface AdoptDetachedRunInput {
    *  authoritative landing happens from chat_history.json at terminal, so a
    *  dropped or late event never corrupts the final message. */
   onEvent?: (ev: SandboxStreamEvent) => void;
+  /** EVENT SOURCE INJECTION (OAR lane — Onyx Agent Runtime PRD): when
+   *  provided, replaces this module's own SSE bridge as the live event
+   *  source. The OAR lane forwards the SAME SandboxStreamEvent vocabulary
+   *  from its own runtime's stream, so every consumer below (feeder, bridge
+   *  dispatcher, checkpointer) works unchanged. Returns a close function or
+   *  null. Unused by the existing lanes. */
+  openEventStream?: (
+    onEvent: (ev: SandboxStreamEvent) => void,
+  ) => (() => void) | null;
   /** The run's sandbox (row.sandbox_id) — helps the SSE bridge resolve the
    *  sandbox on a serverless cold start. */
   sandboxId?: string | null;
@@ -891,7 +914,7 @@ export interface BgStreamRef {
  * that already expired. */
 export const BG_STREAM_REF_MAX_AGE_MS = 30 * 60_000;
 
-function writeStreamRef(conversationId: string, ref: Record<string, unknown>) {
+export function writeStreamRef(conversationId: string, ref: Record<string, unknown>) {
   try {
     const key = `onyx-bg-stream:${conversationId}`;
     const prev = window.localStorage.getItem(key);
@@ -1536,18 +1559,20 @@ export async function adoptDetachedRun(
     }
   };
   const closeStream = input.onEvent
-    ? row.exec_id
-      ? openExecEventStream(
-          { ...input, sandboxId: activeSandboxIdRef.current, sandboxIdRef: activeSandboxIdRef },
-          row.id,
-          row.exec_id,
-          onEventForward,
-        )
-      : openAgentEventStream(
-          { ...input, sandboxId: activeSandboxIdRef.current },
-          row.id,
-          onEventForward,
-        )
+    ? input.openEventStream
+      ? input.openEventStream(onEventForward)
+      : row.exec_id
+        ? openExecEventStream(
+            { ...input, sandboxId: activeSandboxIdRef.current, sandboxIdRef: activeSandboxIdRef },
+            row.id,
+            row.exec_id,
+            onEventForward,
+          )
+        : openAgentEventStream(
+            { ...input, sandboxId: activeSandboxIdRef.current },
+            row.id,
+            onEventForward,
+          )
     : null;
 
   // ── FINALIZING — the response-completion lifecycle's terminal gate ──

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# ─────────────────────────────────────────────────────────────────────────────
+#  ONYX AGENT RUNTIME (OAR) — one-file launcher
+#
+#  Runs on Linux, macOS, and Android (Termux). Starts your private Onyx
+#  execution server, prints the reachable URL + auth token, and keeps
+#  running while you use Onyx from any device on the same network.
+#
+#  Quick start:
+#    1. Build ONCE inside the app repo checkout (this folder's parent has
+#       src/lib/e2b/headless-agent.ts — the single-copy runner source the
+#       bundle inlines):        bash server --build
+#    2. Copy the oar/ folder to the device (Android: Termux) — dist/oar.mjs
+#       is a fully self-contained bundle; the device needs ONLY Node ≥ 22.5.
+#    3. Start:                  bash server
+#    4. In Onyx → Settings → Onyx Agent Runtime: paste the URL + token.
+#
+#  Requirements: Node.js ≥ 22.5 (node:sqlite), reachable from your other
+#  device over the LAN. On Android install Node via Termux:
+#    pkg install nodejs
+#
+#  Notes:
+#    · localhost URLs only work when the browser is on the SAME device.
+#      From another device use the LAN IP the server prints.
+#    · An HTTPS Onyx page cannot call a plain-http LAN address (mixed
+#      content). Same device → use localhost. Other devices → set
+#      OAR_TLS_CERT/OAR_TLS_KEY (see README) or serve Onyx over http.
+#    · The launcher always provisions an auth token — the server is never
+#      exposed unauthenticated. Don't put it directly on the public net.
+# ─────────────────────────────────────────────────────────────────────────────
+set -euo pipefail
+cd "$(dirname "$0")"
+
+PORT="${OAR_PORT:-8787}"
+BIND="${OAR_HOST:-0.0.0.0}"          # reachable from other devices on the LAN
+DATA_DIR="${OAR_DATA_DIR:-./oar-data}"
+BUNDLE="dist/oar.mjs"
+
+# ── 1. Node.js ≥ 22.5 (node:sqlite) ─────────────────────────────────────────
+if ! command -v node >/dev/null 2>&1; then
+  echo "[oar] Node.js not found."
+  echo "      Linux/macOS:  https://nodejs.org  (or your package manager)"
+  echo "      Android:      install Termux, then:  pkg install nodejs"
+  exit 1
+fi
+NODE_MAJOR="$(node -e 'const v=process.versions.node.split(".");console.log(v[0])')"
+NODE_MINOR="$(node -e 'const v=process.versions.node.split(".");console.log(v[1])')"
+if [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 5 ]; }; then
+  echo "[oar] Node.js ≥ 22.5 is required (found $(node --version))."
+  exit 1
+fi
+
+# ── 2. Build the bundle if missing / requested ──────────────────────────────
+if [ ! -f "$BUNDLE" ] || [ "${1:-}" = "--build" ]; then
+  # The bundle inlines the app's single-copy runner source — the build only
+  # works inside the repo checkout (../src/lib/e2b/headless-agent.ts).
+  if [ ! -f "../src/lib/e2b/headless-agent.ts" ]; then
+    echo "[oar] $BUNDLE missing and the app source (../src/lib/e2b/headless-agent.ts)"
+    echo "      is not present — build once inside the Onyx repo checkout:"
+    echo "          cd oar && bash server --build"
+    echo "      then copy this folder (with dist/) to this device."
+    exit 1
+  fi
+  echo "[oar] building the runtime bundle…"
+  if command -v bun >/dev/null 2>&1; then
+    bun install && bun run build
+  elif command -v npm >/dev/null 2>&1; then
+    npm install --no-fund --no-audit && npm run build
+  else
+    echo "[oar] need bun or npm to build. Install Node.js (includes npm) and retry."
+    exit 1
+  fi
+fi
+if [ ! -f "$BUNDLE" ]; then
+  echo "[oar] build failed — $BUNDLE not found."
+  exit 1
+fi
+
+# ── 3. Auth token (auto-provisioned once, then reused) ──────────────────────
+mkdir -p "$DATA_DIR"
+if [ -z "${OAR_SHARED_SECRET:-}" ] && [ ! -s "$DATA_DIR/auth-token" ]; then
+  node -e 'console.log(require("crypto").randomBytes(24).toString("base64url"))' \
+    > "$DATA_DIR/auth-token"
+  chmod 600 "$DATA_DIR/auth-token" 2>/dev/null || true
+fi
+
+# ── 4. Start the server (it prints URLs + token + setup hints) ─────────────
+export OAR_HOST="$BIND" OAR_PORT="$PORT" OAR_DATA_DIR="$DATA_DIR"
+exec node "$BUNDLE"

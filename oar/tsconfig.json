@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "outDir": "dist",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": false,
+    "sourceMap": true,
+    "noEmit": true,
+    "types": ["node"],
+    "rootDir": ".."
+  },
+  // The runner module is the app's single-copy agent source (PRD §5: no
+  // duplicate tool logic) — it is type-checked together with OAR and
+  // inlined by the esbuild bundle at build time.
+  "include": ["src/**/*.ts", "../src/lib/e2b/headless-agent.ts"],
+  "exclude": ["test", "dist", "node_modules"]
+}

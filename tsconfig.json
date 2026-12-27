@@ -54,6 +54,7 @@
     "build-inputs",
     "public/master-skill",
     "public/skill-repos",
-    "cloudflare/dist/**"
+    "cloudflare/dist/**",
+    "oar"
   ]
 }

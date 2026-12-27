@@ -1,0 +1,29 @@
+{
+  "name": "onyx-agent-runtime",
+  "version": "0.1.0",
+  "description": "Onyx Agent Runtime (OAR) — independent Node.js agent orchestration, streaming & execution infrastructure. Optional; the existing Onyx execution architecture remains fully functional and untouched.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && esbuild src/server/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/oar.mjs --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\"",
+    "start": "node dist/oar.mjs",
+    "dev": "tsx src/server/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@e2b/code-interpreter": "2.6.1",
+    "fastify": "5.12.10"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

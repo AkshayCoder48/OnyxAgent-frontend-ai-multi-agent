@@ -2931,6 +2931,84 @@ export const settingsService = {
     return settings.sandbox_mode ?? "shared";
   },
 
+  // ── EXECUTION ARCHITECTURE (OAR — Onyx Agent Runtime PRD §3/§16) ──────
+  // Optional second execution lane. The default is "existing" and NO
+  // existing code path changes behavior — a mode switch only affects
+  // newly created jobs, never running ones.
+
+  /** The selected execution architecture: "existing" (default) | "oar". */
+  async getExecutionMode(userId: string): Promise<"existing" | "oar"> {
+    const settings = await this.get(userId);
+    return (settings as { execution_mode?: "existing" | "oar" }).execution_mode ?? "existing";
+  },
+
+  /** Select the execution architecture. Purely a preference for NEW jobs —
+   * running jobs stay on whatever lane started them (no silent migration). */
+  async setExecutionMode(userId: string, mode: "existing" | "oar"): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    if (!row) throw new Error("Could not initialize user settings");
+    const extra = { ...(row.extra ?? {}), execution_mode: mode };
+    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+  },
+
+  /** The user's OAR server URL + bearer token (the token vault-encrypted,
+   * like every other secret in the settings bag). */
+  async getOarConnection(
+    userId: string,
+  ): Promise<{ serverUrl: string; token: string | null }> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const extra = (row?.extra ?? {}) as {
+      oar_server_url?: string;
+      oar_token_encrypted?: string;
+    };
+    let token: string | null = null;
+    if (extra.oar_token_encrypted) {
+      try {
+        if (!isVaultUnlocked()) {
+          const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+          await restoreVaultFromSession();
+        }
+        token = await vaultDecrypt(extra.oar_token_encrypted);
+      } catch {
+        token = null;
+      }
+    }
+    return { serverUrl: extra.oar_server_url ?? "", token };
+  },
+
+  /** Store (or clear, when values are empty) the OAR connection settings. */
+  async setOarConnection(userId: string, conn: { serverUrl: string; token: string }): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    if (!row) throw new Error("Could not initialize user settings");
+    const prev = (row.extra ?? {}) as { oar_token_encrypted?: string };
+    const extra: Record<string, unknown> = {
+      ...(row.extra ?? {}),
+      oar_server_url: conn.serverUrl.trim(),
+    };
+    if (conn.token.trim()) {
+      extra.oar_token_encrypted = await vaultEncrypt(conn.token.trim());
+    } else {
+      extra.oar_token_encrypted = prev.oar_token_encrypted ?? null;
+    }
+    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+  },
+
+  /** Whether an OAR token is present (for the settings card's status). */
+  async hasOarToken(userId: string): Promise<boolean> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    return Boolean(
+      ((row?.extra ?? {}) as { oar_token_encrypted?: string }).oar_token_encrypted,
+    );
+  },
+
   /**
    * @deprecated Framework selection removed — the app always uses Onyx AI.
    * Kept only so legacy stored values normalize to onyx_ai; this is now a

@@ -954,6 +954,192 @@ export function useChat(options: UseChatOptions = {}) {
       const { startDetachedRun, adoptDetachedRun } = await import(
         "@/lib/agent/detached-run"
       );
+
+      // ── EXECUTION ROUTER (OAR — Onyx Agent Runtime PRD §3/§16) ─────────
+      // Mode "oar" routes NEW turns through the user's own runtime (their
+      // phone/PC on this network); the existing lane below stays
+      // byte-identical and remains the default. Running jobs are never
+      // migrated — the mode is read once per turn, at dispatch time.
+      const { settingsService } = await import("@/lib/services");
+      if ((await settingsService.getExecutionMode(userId)) === "oar") {
+        const oarConn = await settingsService.getOarConnection(userId);
+        const oarServerUrl = oarConn.serverUrl;
+        const oarToken = oarConn.token;
+        if (!oarServerUrl || !oarToken) {
+          await cleanupFailedPlaceholder();
+          failTurn(
+            "OAR mode is selected but the server URL / auth token is not configured (Settings → Onyx Agent Runtime).",
+          );
+          return;
+        }
+        // Same bridgeable-tools + HF resolution the existing lane does.
+        const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
+        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/workspace/headless-constants");
+        let oarBridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
+        try {
+          oarBridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
+        } catch {
+          oarBridgeTools = [];
+        }
+        let oarHfToken: string | null = null;
+        let oarHfRepo: string | null = null;
+        try {
+          oarHfToken = (await settingsService.getDecryptedHfToken(userId)) ?? null;
+          const s = await settingsService.get(userId);
+          oarHfRepo = (s.hf_repo ?? "").trim() || null;
+        } catch {
+          oarHfToken = null;
+          oarHfRepo = null;
+        }
+
+        const { startOarRun, openOarEventStream, bindSharedSandboxSlot } = await import(
+          "@/lib/oar/oar-run"
+        );
+        let oarStarted: Awaited<ReturnType<typeof startOarRun>>;
+        try {
+          oarStarted = await startOarRun({
+            userId,
+            conversationId: convId,
+            prompt: opts.userMessage,
+            systemPrompt: `${opts.systemPrompt ?? ""}${opts.systemPrompt ? "\n\n" : ""}${ASK_BEFORE_EXEC_PROMPT}`,
+            chatUrl,
+            apiKey: runApiKey,
+            model: runModel,
+            fallbackModels: runFallbackModels,
+            temperature: opts.temperature ?? null,
+            history,
+            maxRounds: 400,
+            appUrl:
+              typeof window !== "undefined" && window.location?.origin
+                ? window.location.origin
+                : "",
+            hfToken: oarHfToken,
+            hfRepo: oarHfRepo,
+            bridgeTools: oarBridgeTools,
+            askMode: useAskBeforeExecMode.getState().active,
+            oar: { serverUrl: oarServerUrl, token: oarToken },
+          });
+        } catch (err) {
+          await cleanupFailedPlaceholder();
+          failTurn(
+            `Failed to start the OAR run: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+        if (!oarStarted.ok || !oarStarted.jobId) {
+          await cleanupFailedPlaceholder();
+          failTurn(`OAR run failed to start: ${oarStarted.error ?? "unknown error"}`);
+          return;
+        }
+
+        // Claim the placeholder + first generation marker (same as the
+        // existing lane — the OAR stream feeds the SAME processors).
+        const oarGenerationId = oarStarted.runId;
+        if (bubbleId) {
+          execution.processor.adoptStreamingMessage(bubbleId, oarGenerationId);
+        }
+        execution.processor.handle({
+          type: "model_request_start",
+          data: { round: 1, generation_id: oarGenerationId, model: runModel },
+        });
+
+        const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
+        const oarFeed = sandboxEventFeeder(execution.processor, oarGenerationId);
+        const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
+        const oarDispatchBridge = makeBridgeDispatcher({
+          userId,
+          conversationId: convId,
+          sandboxId: oarStarted.sandboxId,
+          processor: execution.processor,
+          aiApiKey: runApiKey,
+        });
+        const oarCheckpoint = makeDetachedCheckpointer(execution.store, userId, convId);
+
+        const oarResult = await adoptDetachedRun({
+          userId,
+          conversationId: convId,
+          messageId: bubbleId,
+          sandboxId: oarStarted.sandboxId,
+          getLiveStreamedState: () => {
+            const msgs = execution.store.getState().messages;
+            const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+            if (!mine) return null;
+            return {
+              content: mine.content ?? "",
+              thinking: mine.thinking ?? "",
+              parts: (mine.parts ?? []) as import("@/types").MessagePart[],
+            };
+          },
+          isCancelled: () => false,
+          isPaused: () => isRunPaused(convId),
+          // THE OAR EVENT SOURCE: the runtime's SSE stream replaces the
+          // app's serverless bridge; every consumer downstream (feeder,
+          // bridge dispatcher, checkpointer) is unchanged.
+          openEventStream: (onEvent) =>
+            openOarEventStream(
+              { serverUrl: oarServerUrl, token: oarToken },
+              oarStarted.jobId!,
+              0,
+              onEvent,
+              {
+                onSandboxId: (sbxId) => {
+                  void (async () => {
+                    try {
+                      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+                      const key = await getEffectiveE2BKey(userId);
+                      if (key) bindSharedSandboxSlot(key, sbxId);
+                    } catch {
+                      /* best-effort binding */
+                    }
+                  })();
+                },
+                onSequence: (seq) => {
+                  void (async () => {
+                    try {
+                      const { getDB } = await import("@/lib/db");
+                      const row = await getDB().detached_runs.get(oarGenerationId);
+                      if (row?.run_config) {
+                        await getDB().detached_runs.update(oarGenerationId, {
+                          run_config: {
+                            ...row.run_config,
+                            oar_last_sequence: seq,
+                          } as unknown as Record<string, unknown>,
+                        });
+                      }
+                    } catch {
+                      /* resume cursor persistence is best-effort */
+                    }
+                  })();
+                },
+              },
+            ),
+          flushBeforeLand: async () => {
+            execution.processor.flush();
+            await oarCheckpoint.flushNow(bubbleId);
+          },
+          onEvent: (ev) => {
+            oarFeed(ev);
+            oarDispatchBridge(ev);
+            oarCheckpoint.checkpoint(bubbleId);
+          },
+          onProgress: async (st) => {
+            recordProofStatus(st);
+            useDetachedRunStore.getState().patchRun(convId, {});
+            await refreshConversationRows(convId, userId);
+          },
+        });
+        oarCheckpoint.dispose();
+        if (!oarResult.cancelled && bubbleId) {
+          await settleExecBubbleFromRow(execution, bubbleId, convId, userId);
+        }
+        executionHub.finishExecution(
+          execution.id,
+          oarResult.status === "completed" ? "completed" : "failed",
+        );
+        await refreshConversationRows(convId, userId);
+        return;
+      }
+
       let started: Awaited<ReturnType<typeof startDetachedRun>>;
       try {
         const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
@@ -2027,6 +2213,48 @@ export function useChat(options: UseChatOptions = {}) {
             processor: execution.processor,
             aiApiKey: reattachAiKey,
           });
+          // OAR REATTACH (Onyx Agent Runtime PRD §10): rows dispatched to
+          // the user's own runtime (run_config.oar_job_id) resume from the
+          // runtime's event log at the last acknowledged sequence — the
+          // SAME replay-then-live contract, through the runtime's SSE
+          // instead of the app's serverless bridge. A reconnect NEVER
+          // creates a second job.
+          let oarSource: { openEventStream?: never } | {
+            openEventStream: (onEvent: (ev: never) => void) => (() => void) | null;
+          } = {};
+          const oarJobId = (liveRow?.run_config as { oar_job_id?: string } | undefined)
+            ?.oar_job_id;
+          if (oarJobId) {
+            try {
+              const { settingsService } = await import("@/lib/services");
+              const oarConn = await settingsService.getOarConnection(userId);
+              const oarUrl = oarConn.serverUrl;
+              const oarToken = oarConn.token;
+              if (oarUrl && oarToken) {
+                const oarAfterSeq =
+                  (liveRow?.run_config as { oar_last_sequence?: number } | undefined)
+                    ?.oar_last_sequence ?? 0;
+                const { openOarEventStream } = await import("@/lib/oar/oar-run");
+                oarSource = {
+                  openEventStream: ((
+                    onEvent: (ev: {
+                      i: number;
+                      type: string;
+                      ts: number;
+                      data: Record<string, unknown> | null;
+                    }) => void,
+                  ) => openOarEventStream(
+                    { serverUrl: oarUrl, token: oarToken },
+                    oarJobId,
+                    oarAfterSeq,
+                    onEvent,
+                  )) as never,
+                };
+              }
+            } catch {
+              // fall back to the app's own SSE bridge below
+            }
+          }
           const result = await adoptDetachedRun({
             userId,
             conversationId: turnId,
@@ -2051,6 +2279,9 @@ export function useChat(options: UseChatOptions = {}) {
             isPaused: () => isRunPaused(turnId),
             fallbackRef,
             flushBeforeLand,
+            // OAR rows: the runtime's SSE replaces the app bridge (see the
+            // oarSource resolution above); existing rows keep it.
+            ...oarSource,
             // THE LIVE/REPLAY BRIDGE: mapped events land in the processor
             // (which owns the claimed bubble) — full-history replay first,
             // then the live tail. browser_tool_call events ALSO ride to the
