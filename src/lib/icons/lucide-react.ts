@@ -139,6 +139,7 @@ import {
   IconLogout,
   IconMaximize,
   IconMenu2,
+  IconList,
   IconMessage,
   IconMessage2Question,
   IconMessageDots,
@@ -362,6 +363,7 @@ export const LogOut = IconLogout;
 export const Maximize2 = IconMaximize;
 export const Menu = IconMenu2;
 export const MessageCircleQuestion = IconMessage2Question;
+export const List = IconList;
 export const MessageSquare = IconMessage;
 export const MessageSquareDashed = IconMessageDots;
 export const MessageSquareText = IconMessage;

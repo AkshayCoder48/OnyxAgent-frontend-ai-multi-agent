@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile, type ToolCall } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
+import { AgentActivityTimeline } from "./agent-activity-timeline";
 import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
 import { ToolRunTimeline } from "./tool-run-timeline";
 import { ThinkingBar } from "./thinking-bar";
@@ -1509,14 +1510,23 @@ export const MessageItem = React.memo(function MessageItem({
                 {/* The assistant process — inside the ONE disclosure when
                     tools ran, inline (thinking only) otherwise. */}
                 {!isUser && legacyHasTool ? (
-                  <WorkedProcess
-                    message={message}
-                    items={legacyProcess}
-                    turnLive={isTurnLive}
-                    runKey={`legacy-worked-${message.id}`}
-                  >
-                    {renderFlow(legacyProcess, legacyLast)}
-                  </WorkedProcess>
+                  displayMode === "activity" ? (
+                    <AgentActivityTimeline
+                      message={message}
+                      items={legacyProcess}
+                      turnLive={isTurnLive}
+                      runKey={`legacy-activity-${message.id}`}
+                    />
+                  ) : (
+                    <WorkedProcess
+                      message={message}
+                      items={legacyProcess}
+                      turnLive={isTurnLive}
+                      runKey={`legacy-worked-${message.id}`}
+                    >
+                      {renderFlow(legacyProcess, legacyLast)}
+                    </WorkedProcess>
+                  )
                 ) : null}
                 {!isUser && !legacyHasTool ? (
                   <>{renderFlow(legacyProcess, legacyLast)}</>
@@ -1553,6 +1563,36 @@ export const MessageItem = React.memo(function MessageItem({
           // rail presentation no longer mounts for the newest assistant
           // message — every message (live or settled, newest or older)
           // renders the SAME compact chronological flow below.
+          // ACTIVITY MODE (the uploaded reference design): the whole turn
+          // process renders as ONE OpenCode-style agent-activity timeline —
+          // collapsed "Worked Xs · N tool calls · N thoughts" summary row,
+          // expanding into the connector-line trace (thinking rows, tool
+          // rows with colored icon chips, durations, exit pills, ask_user
+          // question cards). The trailing answer still renders below it.
+          if (displayMode === "activity") {
+            const rows: React.ReactNode[] = [
+              <AgentActivityTimeline
+                key={`activity-${message.id}`}
+                message={message}
+                items={processItems}
+                turnLive={isTurnLive}
+                runKey={`activity-${message.id}`}
+              />,
+            ];
+            for (const it of answerItems) {
+              if (it.kind !== "text") continue;
+              rows.push(renderTextItem(it));
+            }
+            return (
+              <>
+                {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
+                {showTodoPanel && lastResearchPartId !== null
+                  ? renderTodoPanel("todo-plan")
+                  : null}
+                {rows}
+              </>
+            );
+          }
           const processBody = renderFlow(processItems, lastItem);
           const rows: React.ReactNode[] = [];
           rows.push(

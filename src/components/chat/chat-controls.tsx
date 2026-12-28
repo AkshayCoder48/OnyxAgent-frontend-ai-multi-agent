@@ -788,6 +788,11 @@ const TOOL_DISPLAY_OPTIONS: {
     label: "Technical",
     hint: "Full detail — tool names, code, diffs, and raw output",
   },
+  {
+    value: "activity",
+    label: "Activity",
+    hint: "Grouped timeline — one collapsible “Worked Xs · tool calls · thoughts” trace per turn",
+  },
 ];
 
 /** EXPERIMENTAL — work-in-progress looks we are trying out. One card per

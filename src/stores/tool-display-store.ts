@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type ToolDisplayMode = "simple" | "technical";
+export type ToolDisplayMode = "simple" | "technical" | "activity";
 
 interface ToolDisplayState {
   mode: ToolDisplayMode;
@@ -18,6 +18,12 @@ interface ToolDisplayState {
  *                  arguments or output — for people who don't read code.
  *  - "technical" : full tool cards — tool names, arguments, diffs, raw
  *                  output, and the per-card "view details" toggle.
+ *  - "activity"  : the grouped agent-activity timeline (the uploaded
+ *                  reference design): ONE collapsed "Worked Xs · N tool
+ *                  calls · N thoughts" summary row per turn, expanding into
+ *                  the connector-line trace of thinking rows, tool rows
+ *                  (colored icon · label · monospace arg · duration ·
+ *                  exit pill) and ask_user question cards.
  *
  * Persisted per browser (localStorage), defaulting to the friendly view so
  * non-coders never meet raw tool calls unless they ask for them.
