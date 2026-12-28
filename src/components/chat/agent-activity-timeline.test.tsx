@@ -141,10 +141,32 @@ describe("AgentActivityTimeline (the uploaded tool-UI design)", () => {
     expect(screen.getByText(/node --version/)).toBeTruthy(); // failed bash's arg is still its own row
   });
 
-  it("live turns render open with Working stats and never show stale Worked", () => {
+  it("live turns render open with NO 'Working' stat (the orb narrates; no duplicate) and never show stale Worked", () => {
     render(<AgentActivityTimeline message={base} items={items} turnLive runKey="k" />);
     const summary = screen.getByRole("button", { expanded: true });
-    expect(summary.textContent).toContain("Working");
+    // §2.1: the working state never adds a textual activity entry — the
+    // live summary carries the real counts only (the orb status line is
+    // the one Working indicator; the pulse carries the liveness here).
+    expect(summary.textContent).not.toContain("Working");
     expect(summary.textContent).not.toContain("Worked ");
+    expect(summary.textContent).toContain("4 tool calls");
+    expect(summary.textContent).toContain("1 thought");
+  });
+
+  it("normal assistant text is NEVER absorbed into the trace (§2.2/§2.3)", () => {
+    render(
+      <AgentActivityTimeline
+        message={base}
+        items={[...items, { kind: "text", partId: "p-txt", text: "An intermediate explanation." }]}
+        turnLive={false}
+        runKey="k"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    // The trace renders its tool/thinking rows…
+    expect(screen.getByText("Read file")).toBeTruthy();
+    // …but a text item that slips through renders NOTHING inside — the
+    // message-level flow renders it as an ordinary bubble outside.
+    expect(screen.queryByText("An intermediate explanation.")).toBeNull();
   });
 });

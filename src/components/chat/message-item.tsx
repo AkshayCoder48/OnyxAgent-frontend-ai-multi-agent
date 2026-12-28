@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile, type ToolCall } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
-import { AgentActivityTimeline } from "./agent-activity-timeline";
+import { ActivityToolFlow } from "./activity-tool-flow";
 import { ModernToolFlow } from "./modern/modern-tool-flow";
 import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
 import { ToolRunTimeline } from "./tool-run-timeline";
@@ -1512,10 +1512,15 @@ export const MessageItem = React.memo(function MessageItem({
                     tools ran, inline (thinking only) otherwise. */}
                 {!isUser && legacyHasTool ? (
                   displayMode === "activity" ? (
-                    <AgentActivityTimeline
+                    // Activity mode on pre-parts rows: the tools-first
+                    // reconstruction renders through the SAME shared
+                    // worked-section flow (no interleave data → ONE Worked
+                    // component; never a parent).
+                    <ActivityToolFlow
                       message={message}
                       items={legacyProcess}
                       turnLive={isTurnLive}
+                      renderText={renderTextItem}
                       runKey={`legacy-activity-${message.id}`}
                     />
                   ) : displayMode === "modern" ? (
@@ -1599,33 +1604,31 @@ export const MessageItem = React.memo(function MessageItem({
               </>
             );
           }
-          // ACTIVITY MODE (the uploaded reference design): the whole turn
-          // process renders as ONE OpenCode-style agent-activity timeline —
-          // collapsed "Worked Xs · N tool calls · N thoughts" summary row,
-          // expanding into the connector-line trace (thinking rows, tool
-          // rows with colored icon chips, durations, exit pills, ask_user
-          // question cards). The trailing answer still renders below it.
+          // ACTIVITY MODE (the uploaded reference design): the turn
+          // renders as INDIVIDUAL Worked components — one connector-line
+          // timeline per maximal run of consecutive thinking/tool events
+          // ("Worked Xs · N tool calls · N thoughts" summary row expanding
+          // into thinking rows, tool rows with colored icon chips,
+          // durations, exit pills, ask_user question cards). A normal
+          // assistant message immediately closes the current component,
+          // renders independently as an ordinary bubble, and the next tool
+          // execution opens a NEW component (PRD §2.3). NO final parent
+          // ever — the components and messages stay independently visible
+          // in their original chronological positions (PRD §2.4).
           if (displayMode === "activity") {
-            const rows: React.ReactNode[] = [
-              <AgentActivityTimeline
-                key={`activity-${message.id}`}
-                message={message}
-                items={processItems}
-                turnLive={isTurnLive}
-                runKey={`activity-${message.id}`}
-              />,
-            ];
-            for (const it of answerItems) {
-              if (it.kind !== "text") continue;
-              rows.push(renderTextItem(it));
-            }
             return (
               <>
                 {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
                 {showTodoPanel && lastResearchPartId !== null
                   ? renderTodoPanel("todo-plan")
                   : null}
-                {rows}
+                <ActivityToolFlow
+                  message={message}
+                  items={items}
+                  turnLive={isTurnLive}
+                  renderText={renderTextItem}
+                  runKey={`activity-${message.id}`}
+                />
               </>
             );
           }

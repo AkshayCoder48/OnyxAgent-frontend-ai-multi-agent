@@ -23,6 +23,12 @@
 
 import type { FlowItem } from "../activity-bar";
 import type { ToolCall } from "@/types";
+import {
+  buildMessageSegments,
+  segmentSpanMs,
+  normStampMs,
+  type MessageSegment,
+} from "../worked-sections";
 
 // ── The trace step model (the supplied implementation's shape, extended
 //    with the real execution states PRD §10 requires) ────────────────────────
@@ -81,6 +87,9 @@ export interface ThoughtTraceStep extends BaseTraceStep {
 
 export interface ToolTraceStep extends BaseTraceStep {
   type: "tool";
+  /** The tool's REAL registered name (metrics only — rendering uses
+   *  toolKind/actionLabel). Never derived from the textual content. */
+  toolName: string;
   toolKind: TraceToolKind;
   actionLabel: string;
   target: string;
@@ -107,16 +116,16 @@ export type WorkedSegment =
       thoughtMs: number | null;
       /** The section's earliest live start (for the running-seconds tick). */
       startedAt?: number;
+      /** The section's latest end stamp (epoch ms — the parent's span). */
+      endedAt?: number;
     }
   | { kind: "text"; partId: string; text: string };
 
 // ── Timestamps ─────────────────────────────────────────────────────────────
 
-/** Normalize a stamp (seconds or epoch-ms) to epoch-ms. */
-function normMs(t: number | undefined): number | undefined {
-  if (typeof t !== "number" || !Number.isFinite(t) || t <= 0) return undefined;
-  return t < 1e11 ? Math.round(t * 1000) : Math.round(t);
-}
+// normStampMs (the shared layer's normalizer) is re-exported for callers;
+// the local alias below keeps the step builders unchanged.
+export { normStampMs };
 
 // ── Universal tool mapping ──────────────────────────────────────────────────
 
@@ -445,8 +454,8 @@ export function outputPreviewFor(tc: ToolCall, cap = 6000): string {
 /** Build one ToolTraceStep from a ToolCall. */
 export function toolStepFor(tc: ToolCall, id: string): ToolTraceStep {
   const visual = visualForTool(tc.name ?? "");
-  const start = normMs(tc.startedAt);
-  const end = normMs(tc.endedAt);
+  const start = normStampMs(tc.startedAt);
+  const end = normStampMs(tc.endedAt);
   const running = tc.status === "running" || tc.status === "pending";
   const durationMs =
     end !== undefined && start !== undefined && end > start
@@ -457,6 +466,7 @@ export function toolStepFor(tc: ToolCall, id: string): ToolTraceStep {
   return {
     id,
     type: "tool",
+    toolName: tc.name ?? "",
     status: traceStatusFor(tc),
     toolKind: visual.kind,
     actionLabel: visual.actionLabel,
@@ -489,9 +499,14 @@ export function thoughtStepFor(
 // ── Worked-section separation ──────────────────────────────────────────────
 
 /**
- * Split the chronological flow into worked/text segments (PRD §6 + §8).
+ * Split the chronological flow into worked/text segments.
  *
- * Rules (event-order based, never time based):
+ * The CLASSIFICATION + GROUPING itself lives in the SHARED event-processing
+ * layer (../worked-sections.buildMessageSegments) so the Activity and
+ * Modern tool UIs consume ONE consistent grouping — this function only
+ * maps each shared segment onto the Modern trace model (steps + metrics).
+ *
+ * Rules (event-order based, never time based — see ../worked-sections):
  *   1. Consecutive tool/thinking items belong to the SAME section.
  *   2. A text item ENDS the current section and becomes its own segment.
  *   3. Any subsequent tool execution opens a NEW section.
@@ -502,101 +517,37 @@ export function thoughtStepFor(
 export function buildWorkedSections(
   items: readonly FlowItem[],
 ): WorkedSegment[] {
-  const segments: WorkedSegment[] = [];
-  let current: {
-    steps: TraceStep[];
-    first: number | undefined;
-    last: number | undefined;
-    thoughtMs: number;
-    thoughtCount: number;
-    anyLive: boolean;
-    startedAt: number | undefined;
-  } | null = null;
-
-  const closeCurrent = () => {
-    if (!current || current.steps.length === 0) {
-      current = null;
-      return;
-    }
-    const span =
-      current.first !== undefined && current.last !== undefined && current.last > current.first
-        ? current.last - current.first
-        : null;
-    segments.push({
-      kind: "worked",
-      id: `worked-${current.steps[0]!.id}`,
-      steps: current.steps,
-      isRunning: current.anyLive,
-      workedMs: span,
-      thoughtMs: current.thoughtCount > 0 ? current.thoughtMs : null,
-      startedAt: current.startedAt,
-    });
-    current = null;
-  };
-
-  const seenToolIds = new Set<string>();
-  for (const it of items) {
-    if (it.kind === "text") {
-      // Normal assistant text ends the current worked section.
-      closeCurrent();
-      segments.push({ kind: "text", partId: it.partId, text: it.text });
-      continue;
-    }
-    if (it.kind === "thinking") {
-      const s = normMs(it.startedAt);
-      const e = normMs(it.endedAt);
-      if (s === undefined) {
-        // A live/unknown-start thinking run still counts from now.
-        if (!current) current = emptySection();
-        current.steps.push(thoughtStepFor(it));
-        current.anyLive = current.anyLive || it.open;
-        continue;
-      }
-      if (!current) current = emptySection();
-      if (current.first === undefined || s < current.first) current.first = s;
-      if (current.last === undefined || (e ?? s) > current.last) current.last = e ?? s;
-      if (current.startedAt === undefined || s < current.startedAt) current.startedAt = s;
-      if (s !== undefined && e !== undefined && e > s) current.thoughtMs += e - s;
-      current.thoughtCount++;
-      current.steps.push(thoughtStepFor(it));
-      current.anyLive = current.anyLive || it.open;
-      continue;
-    }
-    // Tool item.
-    const tc = it.toolCall;
-    if (!tc || !tc.name || tc.name.startsWith("pending-")) continue;
-    if (tc.id) {
-      if (seenToolIds.has(tc.id)) continue;
-      seenToolIds.add(tc.id);
-    }
-    if (!current) current = emptySection();
-    const s = normMs(tc.startedAt);
-    const e = normMs(tc.endedAt) ?? (tc.status === "running" ? Date.now() : undefined);
-    if (s !== undefined) {
-      if (current.first === undefined || s < current.first) current.first = s;
-      if (current.startedAt === undefined || s < current.startedAt) current.startedAt = s;
-    }
-    if (e !== undefined) {
-      if (current.last === undefined || e > current.last) current.last = e;
-    }
-    current.steps.push(toolStepFor(tc, it.partId));
-    if (tc.status === "running" || tc.status === "pending" || tc.status === "awaiting_approval") {
-      current.anyLive = true;
-    }
-  }
-  closeCurrent();
-  return segments;
+  return buildMessageSegments(items).map(mapSegment);
 }
 
-function emptySection() {
+function mapSegment(seg: MessageSegment): WorkedSegment {
+  if (seg.kind === "text") {
+    return { kind: "text", partId: seg.partId, text: seg.text };
+  }
+  const steps: TraceStep[] = [];
+  let thoughtMs = 0;
+  let thoughtCount = 0;
+  for (const it of seg.items) {
+    if (it.kind === "thinking") {
+      const s = normStampMs(it.startedAt);
+      const e = normStampMs(it.endedAt);
+      if (s !== undefined && e !== undefined && e > s) thoughtMs += e - s;
+      thoughtCount++;
+      steps.push(thoughtStepFor(it));
+    } else if (it.kind === "tool") {
+      steps.push(toolStepFor(it.toolCall, it.partId));
+    }
+  }
+  const span = segmentSpanMs(seg);
   return {
-    steps: [] as TraceStep[],
-    first: undefined as number | undefined,
-    last: undefined as number | undefined,
-    thoughtMs: 0,
-    thoughtCount: 0,
-    anyLive: false,
-    startedAt: undefined as number | undefined,
+    kind: "worked",
+    id: seg.id,
+    steps,
+    isRunning: seg.isRunning,
+    workedMs: span,
+    thoughtMs: thoughtCount > 0 ? thoughtMs : null,
+    startedAt: seg.startedAt,
+    endedAt: seg.endedAt,
   };
 }
 

@@ -386,10 +386,36 @@ describe("ModernToolFlow", () => {
         }}
       />,
     );
-    // TWO summary rows (two Worked sections)…
-    expect(screen.getAllByText(/Worked/).length).toBe(2);
+    // Settled 2-section story → the FINAL PARENT wraps the complete
+    // history: ONE parent summary + the TWO individual Worked sections
+    // inside its fold (§3.3).
+    expect(screen.getAllByText(/Worked/).length).toBe(3);
+    expect(screen.getByText(/2 sections/)).toBeTruthy();
     // …and the text bubble between them via the caller's renderer.
     expect(texts).toEqual(["Intermediate explanation."]);
+    expect(screen.getByText("Intermediate explanation.")).toBeTruthy();
+  });
+
+  it("renders the sections directly while LIVE (no parent yet), the same core story", () => {
+    const items = [
+      tool(tc("t1", "run_terminal", { command: "ls" })),
+      tool(tc("t2", "web_search", { query: "capacitors" })),
+      text("txt1", "Intermediate explanation."),
+      tool(tc("t3", "create_file", { path: "server.js" })),
+      tool(tc("t4", "run_terminal", { command: "node server.js" })),
+    ];
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={items}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // While the turn is live the individual sections render directly —
+    // exactly TWO section summaries, no parent row.
+    expect(screen.getAllByText(/Worked/).length).toBe(2);
+    expect(screen.queryByText(/sections/)).toBeNull();
     expect(screen.getByText("Intermediate explanation.")).toBeTruthy();
   });
 
@@ -407,6 +433,204 @@ describe("ModernToolFlow", () => {
     );
     expect(screen.getAllByText(/Worked/).length).toBe(1);
     expect(screen.getByText(/2 tool calls/)).toBeTruthy();
+  });
+});
+
+// ── The final parent Worked component (PRD §3.3–§3.7) ─────────────────────
+
+describe("ModernToolFlow — the final parent (§3.3–§3.7)", () => {
+  const story = (): FlowItem[] => [
+    think("th1"),
+    tool(tc("t1", "run_terminal", { command: "ls" })),
+    tool(tc("t2", "web_search", { query: "capacitors" })),
+    text("txt1", "Here is what I found so far."),
+    tool(tc("t3", "create_file", { path: "server.js" })),
+    tool(tc("t4", "run_terminal", { command: "node server.js" })),
+    text("final", "The final answer."),
+  ];
+
+  it("Case B (settled, 2 sections): ONE parent wraps the complete history", () => {
+    const seen: string[] = [];
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={story()}
+        turnLive={false}
+        renderText={(it) => {
+          seen.push(it.partId);
+          return <p key={it.partId}>{it.text}</p>;
+        }}
+      />,
+    );
+    // The parent summary row — the one row a settled turn shows.
+    const parentBtn = screen.getByRole("button", { name: /2 sections/ });
+    expect(parentBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(parentBtn.textContent).toContain("4 tool calls");
+    expect(parentBtn.textContent).toContain("1 thought");
+    // The parent's fold (data-open=false while collapsed). The individual
+    // sections live INSIDE it; the TRAILING answer stays OUTSIDE.
+    const accordion = parentBtn.nextElementSibling as HTMLElement;
+    expect(accordion.getAttribute("data-open")).toBe("false");
+    expect(screen.getByText("The final answer.")).toBeTruthy();
+    expect(accordion.contains(screen.getByText("The final answer."))).toBe(false);
+    // Expand the parent → the individual sections AND the intervening
+    // message, in chronological order, inside the fold.
+    fireEvent.click(parentBtn);
+    expect(accordion.getAttribute("data-open")).toBe("true");
+    const sections = screen.getAllByText(/2 tool calls/);
+    expect(sections).toHaveLength(2);
+    expect(sections.every((el) => accordion.contains(el))).toBe(true);
+    expect(screen.getByText("Here is what I found so far.")).toBeTruthy();
+    expect(accordion.contains(screen.getByText("Here is what I found so far."))).toBe(true);
+    // The intervening message rendered through the caller's renderer.
+    expect(seen).toContain("txt1");
+  });
+
+  it("Case C (settled, 3 sections): the parent consolidates every interruption", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "1" })),
+          text("a", "One."),
+          tool(tc("t2", "read_file", { path: "x" })),
+          text("b", "Two."),
+          tool(tc("t3", "run_terminal", { command: "3" })),
+        ]}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.getByText(/3 sections/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /3 sections/ }));
+    expect(screen.getAllByText(/1 tool call/)).toHaveLength(3);
+    expect(screen.getByText("One.")).toBeTruthy();
+    expect(screen.getByText("Two.")).toBeTruthy();
+  });
+
+  it("§3.5 — the single-section exception: NO parent when only ONE Worked component exists", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          tool(tc("t2", "read_file", { path: "x" })),
+          text("final", "Answer."),
+        ]}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // The ONE individual section renders directly — no "sections" parent
+    // summary, no wrapper.
+    expect(screen.queryByText(/sections/)).toBeNull();
+    expect(screen.getAllByText(/Worked/).length).toBe(1);
+    expect(screen.getByText("Answer.")).toBeTruthy();
+  });
+
+  it("zero sections → no parent at all (messages only)", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[text("a", "One."), text("b", "Two.")]}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.queryByText(/sections/)).toBeNull();
+    expect(screen.getByText("One.")).toBeTruthy();
+    expect(screen.getByText("Two.")).toBeTruthy();
+  });
+
+  it("§3.4 — a LIVE multi-section turn renders the sections individually (no premature parent)", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={story()}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.queryByText(/sections/)).toBeNull();
+    // Both individual sections are visible while working.
+    expect(screen.getAllByText(/2 tool calls/).length).toBe(2);
+    expect(screen.getByText("Here is what I found so far.")).toBeTruthy();
+  });
+
+  it("§5 idempotency — re-processing the completed execution never duplicates the parent or children", () => {
+    const { rerender } = render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={story()}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // Re-render with the SAME completed history (as a refresh/replay does).
+    rerender(
+      <ModernToolFlow
+        message={baseMessage}
+        items={story()}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.getAllByText(/2 sections/).length).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: /2 sections/ }));
+    expect(screen.getAllByText(/2 tool calls/).length).toBe(2);
+    expect(screen.getAllByText("Here is what I found so far.").length).toBe(1);
+  });
+
+  it("Case E — a failed tool stays visible inside the parent with its failed pill", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          text("a", "Interlude."),
+          tool(
+            tc("t2", "run_terminal", { command: "bad" }, {
+              status: "error",
+              result: { ok: false, stderr: "not found" },
+            }),
+          ),
+        ]}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.getByText(/2 sections/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /2 sections/ }));
+    // Expand the failed tool's section to see its row + pill.
+    fireEvent.click(screen.getAllByText(/Ran bash/)[0]!.closest("button")!);
+    expect(screen.getByText(/1 failed/)).toBeTruthy();
+  });
+
+  it("leading text renders ABOVE the parent; the trailing answer BELOW it (chronology intact)", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          text("lead", "Let me check that."),
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          text("mid", "Halfway there."),
+          tool(tc("t2", "read_file", { path: "x" })),
+          text("final", "All done."),
+        ]}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    const parentBtn = screen.getByRole("button", { name: /2 sections/ });
+    const accordion = parentBtn.nextElementSibling as HTMLElement;
+    // The leading message and the trailing answer never interrupt a Worked
+    // component — they render OUTSIDE the parent's fold, always visible.
+    expect(screen.getByText("Let me check that.")).toBeTruthy();
+    expect(screen.getByText("All done.")).toBeTruthy();
+    expect(accordion.contains(screen.getByText("Let me check that."))).toBe(false);
+    expect(accordion.contains(screen.getByText("All done."))).toBe(false);
+    // The INTERVENING message lives inside the parent's fold.
+    expect(accordion.contains(screen.getByText("Halfway there."))).toBe(true);
   });
 });
 

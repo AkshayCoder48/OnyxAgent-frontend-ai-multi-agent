@@ -791,12 +791,12 @@ const TOOL_DISPLAY_OPTIONS: {
   {
     value: "activity",
     label: "Activity",
-    hint: "Grouped timeline — one collapsible “Worked Xs · tool calls · thoughts” trace per turn",
+    hint: "Grouped timeline — one “Worked Xs · tool calls · thoughts” trace per run, split around the assistant's text",
   },
   {
     value: "modern",
     label: "Modern",
-    hint: "Worked sections separated around the assistant's text, streaming live — per-tool SVG icons, expandable detail drawers",
+    hint: "Worked sections split around the assistant's text, streaming live — and one final collapsed wrapper once the turn completes",
   },
 ];
 

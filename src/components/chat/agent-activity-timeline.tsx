@@ -35,6 +35,18 @@
  *     reference icons do;
  *   · the last row's lower connector is omitted so the rail ends at the
  *     final icon, matching the header stub at the first.
+ *
+ * WORKED GROUPING (PRD "Correct Worked Grouping…", 2026-12-28 §2): ONE
+ * timeline renders ONE individual Worked component — a maximal run of
+ * consecutive thinking/tool events. Normal assistant text NEVER renders
+ * inside this trace: the message-level flow (./activity-tool-flow) splits
+ * the chronological events on the shared event-processing layer
+ * (./worked-sections) and renders each worked segment as its OWN timeline
+ * with the normal assistant messages between them as ordinary bubbles.
+ * The summary row carries NO live "Working" stat — the working state is
+ * narrated by the orb status line (never a duplicate textual activity
+ * entry), and a live section shows its real counts with the pulse while
+ * its running rows show the "…" placeholder.
  */
 
 import React, { useMemo, useState } from "react";
@@ -50,7 +62,6 @@ import {
   Globe,
   HelpCircle,
   List,
-  MessageSquare,
   Pencil,
   Puzzle,
   Search,
@@ -290,12 +301,25 @@ function QuestionCard({ questions }: { questions: AskQuestion[] }) {
 
 export interface AgentActivityTimelineProps {
   message: ChatMessage;
-  /** The section's process items (thinking + tool + narration), in order. */
+  /** The section's process items (thinking + tool events), in order.
+   *  Normal assistant text NEVER enters this trace — the message-level
+   *  flow renders it as an ordinary bubble (PRD §2.2/§2.3). */
   items: readonly FlowItem[];
-  /** True while the whole assistant turn is still streaming. */
+  /** True while this section is the turn's live tail (its own steps are
+   *  running) — the section renders open with the liveness pulse. */
   turnLive: boolean;
   /** Stable key (message-scoped). */
   runKey: string;
+  /** Duration fallback for the "Worked Xs" summary:
+   *    · `undefined` (default) — the message-level generation duration,
+   *      then the section's own span (single-section messages, the
+   *      legacy path and old callers);
+   *    · `null` — ONLY the section's own real span; a missing span shows
+   *      counts alone (multi-section messages must never stamp one
+   *      section with the whole turn's duration);
+   *    · a number — that explicit fallback, then the section's own span.
+   *  Live sections never show a fabricated duration either way. */
+  fallbackDurationMs?: number | null;
 }
 
 /**
@@ -337,6 +361,7 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
   items,
   turnLive,
   runKey,
+  fallbackDurationMs,
 }: AgentActivityTimelineProps) {
   // LIVE-OPEN / SETTLE-COLLAPSE (the reference streams its activity live),
   // DERIVED (no effect): null = follow the turn state (open while live,
@@ -388,10 +413,19 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
   if (items.length === 0) return null;
 
   const gen = message.generation;
-  const summaryMs = gen?.durationMs ?? workedMs ?? undefined;
+  // The "Worked Xs" duration — REAL stamps only. A live section shows no
+  // duration at all (no fabricated time); a multi-section message stamps
+  // each section with its OWN span, never the whole turn's.
+  const summaryMs = turnLive
+    ? undefined
+    : (fallbackDurationMs === null
+        ? undefined
+        : (fallbackDurationMs ?? gen?.durationMs)) ?? workedMs ?? undefined;
   const stats: string[] = [];
-  if (turnLive) stats.push("Working");
-  else if (summaryMs !== undefined) stats.push(`Worked ${formatWorkDuration(summaryMs)}`);
+  // NO live "Working" stat (PRD §2.1): the working state is narrated by
+  // the orb status line; this trace's pulse + running "…" rows carry the
+  // liveness, and the working state never adds a textual activity entry.
+  if (!turnLive && summaryMs !== undefined) stats.push(`Worked ${formatWorkDuration(summaryMs)}`);
   stats.push(`${calls.length} tool call${calls.length === 1 ? "" : "s"}`);
   stats.push(`${thoughts} thought${thoughts === 1 ? "" : "s"}`);
   if (thoughtMs !== null && !turnLive) stats.push(`Thought for ${formatWorkDuration(thoughtMs)}`);
@@ -442,21 +476,12 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
         <div className="flex flex-col">
           {items.map((it, index) => {
             const isLast = index === lastIndex;
-            if (it.kind === "text") {
-              // Narration inside the trace — a quiet spoken line.
-              return (
-                <div key={it.partId} className="flex items-stretch">
-                  <RailCell last={isLast}>
-                    <MessageSquare className="text-foreground/40 h-[17px] w-[17px]" />
-                  </RailCell>
-                  <div className="flex min-w-0 flex-1 items-center py-[2px]">
-                    <span className="text-foreground/60 line-clamp-1 text-[13px] italic">
-                      {it.text}
-                    </span>
-                  </div>
-                </div>
-              );
-            }
+            // Normal assistant text NEVER renders inside the trace
+            // (PRD §2.2/§2.3): the message-level flow renders it as an
+            // ordinary bubble at its own chronological position — a text
+            // item that slips through is skipped, never absorbed as a
+            // pseudo activity row.
+            if (it.kind === "text") return null;
             if (it.kind === "thinking") {
               const expanded = expandedRow === it.partId;
               const preview = (it.text ?? "").replace(/\s+/g, " ").trim();
