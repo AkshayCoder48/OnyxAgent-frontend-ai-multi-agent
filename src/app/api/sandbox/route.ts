@@ -21,6 +21,7 @@ import {
   type WorkerDeploymentContext,
 } from "@/lib/cloudflare";
 import { executionManager, isTerminalJobStatus, recoverJobIfStalled } from "@/lib/execution";
+import { execCreateHistoryFromConfig } from "@/lib/execution/exec-create-history";
 import {
   cacheWorkerContext,
   getCachedWorkerContext,
@@ -71,6 +72,7 @@ function ensureWorkspaceRoot(workspaceKey: string): string {
   mkdirSync(dir, { recursive: true });
   return dir;
 }
+
 
 function walkLocalEntries(
   wsRoot: string,
@@ -687,9 +689,7 @@ export async function POST(req: NextRequest) {
           executionMode: "background",
           userMessage: String(cfg.prompt ?? ""),
           systemPrompt: typeof cfg.system_prompt === "string" ? cfg.system_prompt : undefined,
-          history: Array.isArray(cfg.history)
-            ? (cfg.history as Array<{ role: string; content: string }>)
-            : [],
+          history: execCreateHistoryFromConfig(cfg),
           provider: {
             chatUrl: String(cfg.chat_url ?? ""),
             apiKey: typeof cfg.api_key === "string" ? cfg.api_key : undefined,
