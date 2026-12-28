@@ -1530,3 +1530,20 @@ VERIFICATION:
 - worker-event-vocabulary suite 15/15 (8 new: mid-stream translation, byte-identical done/hb passthrough, unknown-type passthrough, cross-chunk buffering, CRLF, torn-JSON passthrough, flush tail, multi-byte safety).
 - tsc --noEmit 0 errors; FULL SUITE 2191/2191 (2183 + 8); next build exit 0.
 - Commits 6708ab8 (the fix) + fe7c17a (the APK deletion) pushed; Vercel production deployed and live-verified (vocabulary + incremental timing).
+
+---
+Task ID: 48
+Agent: main (Z.ai Code)
+Task: User round (2026-12-28): "ai forgets everything after every response — check the uploaded chat" + "add a new tool ui in addition to simple and technical, 100% look like the uploaded videos and image's tool ui".
+
+Work Log:
+- THE REPORT (uploaded chat export): turn 1 investigated the perchance bad_token error across 25 tool calls; turn 2 ("Oh") got "Yeah? What's on your mind?"; turn 3 ("so why you got bad_token") got a GENERIC token lecture ending "If you can share which service/platform you're working with…" — every turn answered as a brand-new chat.
+- ROOT CAUSE (Worker lane): the run config carries the conversation as seed_messages ([system, …prior turns, the NEW prompt] — with the tool-activity memory blocks), but exec_create read a nonexistent `history` field on the config → every background turn was submitted with history: []. One field-name mismatch at the route; the client, the bridge and the Worker all handled history correctly.
+- FIX: execCreateHistoryFromConfig (src/lib/execution/exec-create-history.ts) derives the Worker-lane history from the seed (user/assistant entries minus the trailing new-prompt duplicate the Worker appends itself; cfg.history stays as legacy fallback). OAR + foreground lanes were never affected.
+- LIVE END-TO-END PROOF (production, not mocks): deployed a diag Worker from the production bundle, sent a turn through the production exec_create whose seed carried "my secret word is pineapples-7741", then read the job's final checkpoint: the model's messages contained the full prior exchange AND the answer was exactly "pineapples-7741" — memory proven across the real route → bridge → Worker → model chain. (workers.dev note: a delete+re-upload resets the subdomain route — re-enable it after upload.)
+- NEW TOOL UI — the "Activity" mode (the third option after Simple/Technical), a 1:1 replica of the uploaded reference (screenshots + recording analyzed frame-by-frame): AgentActivityTimeline renders ONE collapsed "Worked Xs · N tool calls · N thoughts · Thought for Ns" summary row per turn (list glyph, middot stats, rotating chevron) expanding into the connector-line trace — thinking rows ("Thinking process · preview", expandable thought panel), tool rows with per-family colored icon chips (blue read / maroon created+edited file / green bash+python / sky search / indigo web / violet skill), monospace argument chips, right-aligned durations (45ms · 4.2s), bash exit pills (exit 0 green / non-zero amber), the ask_user question card (⊙ + question + blue ✓ + bold selected answer), and expandable per-row Arguments/Result detail. Live turns render open with a Working pulse; settling auto-collapses (manual toggle honored). The trailing answer still renders below the section. Wired into both message-item render paths + the chat-controls picker; Tabler shim gained IconList.
+- Full suite 2201/2201 (5 amnesia regression + 6 timeline component tests new), tsc 0, build 0. Commits 8ddc730 + c4e0abb pushed; production deployed and the memory proof run against it.
+
+VERIFICATION:
+- scripts/memory-fix-live-proof.py — VERDICT: MEMORY-PROVEN (exit 0, evidence in the log).
+- agent-activity-timeline.test.tsx 6/6; exec-create-history.test.ts 5/5.
