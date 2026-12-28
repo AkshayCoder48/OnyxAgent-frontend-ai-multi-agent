@@ -58,6 +58,7 @@ import { waitForAskUser, ASK_USER_RESPONSE_EVENT } from "@/lib/agent/ask-user-wa
 import { conversationService, settingsService } from "@/lib/services";
 import { clearSkipWait, getSkipWaitRace } from "@/lib/agent/skip-wait";
 import { getEffectiveE2BKey } from "@/lib/e2b/env-key";
+import { streamingFetch } from "@/lib/net/streaming-fetch";
 import { readChatTheme, genuiThemePromptBlock } from "@/lib/genui/theme";
 import { normalizeGenUISentinels } from "@/lib/genui/stream-parser";
 import {
@@ -1167,8 +1168,12 @@ async function streamRound(
   // params. Use Accept: text/event-stream to signal streaming intent to
   // all proxies.
   const requestUrl = `${CHAT_PROXY_URL}?url=${encodeURIComponent(targetUrl)}`;
+  // ANDROID WEBVIEW STREAMING FIX: streamingFetch runs this POST over
+  // XHR-onprogress inside WebViews — the WebView's fetch() buffers response
+  // bodies, which turned every foreground turn into "the whole answer
+  // arrives at once" on Android.
   for (;;) {
-    response = await fetch(requestUrl, {
+    response = await streamingFetch(requestUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

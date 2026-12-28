@@ -234,7 +234,10 @@ export function CloudflareKeySection({
       // Reuse the preflight read (gate above) — one vault decryption.
       const vault = preflight;
       const current = recordRef.current;
-      const res = await fetch("/api/cloudflare/provision", {
+      // streamingFetch (Android WebView fix): XHR-onprogress inside
+      // WebViews — the provisioning log stream then landed as one burst.
+      const { streamingFetch } = await import("@/lib/net/streaming-fetch");
+      const res = await streamingFetch("/api/cloudflare/provision", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({

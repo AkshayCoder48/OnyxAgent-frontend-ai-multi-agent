@@ -897,7 +897,11 @@ export class E2BClient {
     const budgetTimer = setTimeout(() => controller.abort(), requestedTimeout * 1000 + 30_000);
     let res: Response;
     try {
-      res = await fetch(API_ENDPOINT, {
+      // streamingFetch (Android WebView fix): XHR-onprogress inside
+      // WebViews — the WebView's fetch() buffers the SSE body whole (the
+      // tool output stream then landed in one burst at the very end).
+      const { streamingFetch } = await import("@/lib/net/streaming-fetch");
+      res = await streamingFetch(API_ENDPOINT, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

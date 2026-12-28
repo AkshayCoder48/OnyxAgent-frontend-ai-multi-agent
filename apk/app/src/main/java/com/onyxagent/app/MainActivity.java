@@ -76,6 +76,13 @@ public class MainActivity extends Activity {
         // Security: never expose file/content URIs to remote pages.
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
+        // STREAMING TRANSPORT MARKER: append OnyxAgentShell to the UA so the
+        // web app's streamingFetch() knows to run streaming requests over
+        // XHR-onprogress. Android WebView buffers fetch() response bodies —
+        // every SSE stream arrived as one final burst ("the completed thing
+        // appears at once, no streaming") until this + the XHR lane landed.
+        // The mobile layout is unaffected: the marker only extends the UA.
+        s.setUserAgentString(s.getUserAgentString() + " OnyxAgentShell/1");
         // The web app is fully responsive — render it like a browser tab.
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
@@ -83,8 +90,8 @@ public class MainActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
-        // Keep the WebView's default user agent: the site serves it the
-        // same mobile layout a Chrome tab gets.
+        // The UA stays the WebView default (same mobile layout a Chrome tab
+        // gets) — plus the OnyxAgentShell marker above, nothing more.
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);

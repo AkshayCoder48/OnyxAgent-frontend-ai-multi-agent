@@ -196,7 +196,14 @@ export function subscribeOarEvents(
       const ctrl = new AbortController();
       inFlight = ctrl;
       try {
-        const res = await fetch(url, { signal: ctrl.signal, headers: { accept: "text/event-stream" } });
+        // streamingFetch (Android WebView fix): XHR-onprogress inside
+        // WebViews — the WebView's fetch() buffers the SSE body whole and
+        // OAR's stream then landed as one final burst.
+        const { streamingFetch } = await import("@/lib/net/streaming-fetch");
+        const res = await streamingFetch(url, {
+          signal: ctrl.signal,
+          headers: { accept: "text/event-stream" },
+        });
         if (!res.ok || !res.body) throw new Error(`sse ${res.status}`);
         retryMs = 500; // connected — reset the backoff
         const reader = res.body.getReader();

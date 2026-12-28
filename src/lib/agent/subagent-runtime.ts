@@ -623,8 +623,11 @@ async function runSubagentLoop(
             fetchHeaders.Authorization = `Bearer ${config.apiKey}`;
           }
           try {
+            // streamingFetch (Android WebView fix): XHR-onprogress inside
+            // WebViews — the WebView's fetch() buffers the SSE body whole.
+            const { streamingFetch } = await import("@/lib/net/streaming-fetch");
             res = await Promise.race([
-              fetch(requestUrl, {
+              streamingFetch(requestUrl, {
                 method: "POST",
                 headers: fetchHeaders,
                 body: JSON.stringify(body),

@@ -1307,6 +1307,14 @@ export function openExecEventStream(
   let lastId = -1;
   let sawTerminalDone = false;
   let retryDelayMs = 500;
+  // WEBVIEW STREAMING FIX (2026-12-28): Android WebView buffers fetch()
+  // response bodies — the reader below saw NOTHING for the whole run and
+  // then the entire SSE tail arrived as one burst ("the completed thing
+  // appears at once"). streamingFetch runs the bridge over XHR-onprogress
+  // in WebView environments (incremental in every engine); xhrForced is
+  // also set by the no-first-byte watchdog below for marker-less WebViews.
+  let xhrForced = false;
+  let activeCtrl: AbortController | null = null;
   const currentSandboxId = () => input.sandboxIdRef?.current ?? input.sandboxId ?? null;
   const backoff = () => {
     const d = retryDelayMs;
@@ -1348,14 +1356,37 @@ export function openExecEventStream(
         headers["x-onyx-worker-secret"] = vaultWorker.workerAuthSecret;
       }
       // Sandbox bridge — see the EventSource lane note above.
-      const resp = await fetch(`/api/sandbox?${params.toString()}`, {
-        headers,
-        signal: undefined,
-      });
+      const ctrl = new AbortController();
+      activeCtrl = ctrl;
+      const { streamingFetch } = await import("@/lib/net/streaming-fetch");
+      const resp = await streamingFetch(
+        `/api/sandbox?${params.toString()}`,
+        { headers, signal: ctrl.signal },
+        { forceXhr: xhrForced },
+      );
       if (!resp.ok || !resp.body) throw new Error(`bridge HTTP ${resp.status}`);
       const reader = resp.body.getReader();
-
+      // ZERO-FIRST-BYTE WATCHDOG (WebView fetch-buffering self-heal): the
+      // bridge emits on its very first poll iteration (a `: heartbeat`
+      // comment fires immediately) and at least every 15s after — an OPEN
+      // stream that has delivered nothing for 20s is not slow, its fetch
+      // transport is BUFFERED (a WebView hoarding the body). Abort + reopen
+      // over XHR from the ?after= cursor: an idempotent replay, so no event
+      // is lost or duplicated. The verdict sticks for the page session.
+      let lastByteAt = Date.now();
+      const watchdog = setInterval(() => {
+        if (closed || sawTerminalDone) {
+          clearInterval(watchdog);
+          return;
+        }
+        if (Date.now() - lastByteAt > 20_000) {
+          xhrForced = true;
+          clearInterval(watchdog);
+          ctrl.abort(); // the read throws → the backoff ladder reopens
+        }
+      }, 2_000);
       let sawDone = false;
+      try {
       const sseDecoder = createSseBlockDecoder(({ eventName, id, data }) => {
         if (eventName === "agent") {
           retryDelayMs = 500;
@@ -1406,17 +1437,23 @@ export function openExecEventStream(
         }
       });
 
-      for (;;) {
-        if (closed) {
-          await reader.cancel().catch(() => undefined);
-          return;
+        for (;;) {
+          if (closed) {
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            sseDecoder.flush();
+            break;
+          }
+          if (value) {
+            lastByteAt = Date.now();
+            sseDecoder.push(value);
+          }
         }
-        const { done, value } = await reader.read();
-        if (done) {
-          sseDecoder.flush();
-          break;
-        }
-        if (value) sseDecoder.push(value);
+      } finally {
+        clearInterval(watchdog);
       }
       // Stream ended (serverless lifetime cap / connection drop): reopen on
       // the backoff ladder unless a `done` block already handled it (the
@@ -1444,6 +1481,7 @@ export function openExecEventStream(
   document.addEventListener("visibilitychange", onVisible);
   return () => {
     closed = true;
+    activeCtrl?.abort(); // tear down the live bridge connection
     document.removeEventListener("visibilitychange", onVisible);
   };
 }

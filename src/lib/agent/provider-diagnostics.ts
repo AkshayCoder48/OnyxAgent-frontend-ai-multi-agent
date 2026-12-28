@@ -309,17 +309,22 @@ async function runChatTest(
 ): Promise<RunOutcome> {
   const stream = spec.stream ?? true;
   const body = { ...spec.body, stream };
-  const res = await fetch(`${CHAT_PROXY}?url=${encodeURIComponent(spec.endpoint)}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-target-url": spec.endpoint,
-      Authorization: `Bearer ${opts.apiKey}`,
-      Accept: stream ? "text/event-stream" : "application/json",
+  // streamingFetch (Android WebView fix): XHR-onprogress inside WebViews.
+  const { streamingFetch } = await import("@/lib/net/streaming-fetch");
+  const res = await streamingFetch(
+    `${CHAT_PROXY}?url=${encodeURIComponent(spec.endpoint)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-target-url": spec.endpoint,
+        Authorization: `Bearer ${opts.apiKey}`,
+        Accept: stream ? "text/event-stream" : "application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
     },
-    body: JSON.stringify(body),
-    signal,
-  });
+  );
 
   if (!res.ok) {
     const text = await res.text();
