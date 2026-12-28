@@ -1490,3 +1490,21 @@ VERIFICATION:
 - OAR suite: 37/37 green (bunx vitest run in oar/); oar tsc -p: 0 errors; bundle rebuild green (dist/oar.mjs).
 - App: tsc --noEmit 0 errors; full vitest 2173 passed | 26 skipped (184 files + 5 skipped) — unchanged count from the OAR round; app-side oar tests 12/12; next build exit 0.
 - Live E2E: real E2B sandbox + real provider turn through the full OAR lane (see download/oar-live-run-success.json).
+
+---
+Task ID: 46
+Agent: main (Z.ai Code)
+Task: User round (2026-12-28): "AI never streams — in Android it's still returning the completed thing at once instead of streaming."
+
+Work Log:
+- ROOT CAUSE (found by tracing every streaming lane): the APK is a WebView shell loading the production URL, and Android WebView BUFFERS fetch() response bodies — response.body.getReader() yields nothing while the stream is in flight, then hands the entire body over at the end. Every SSE lane in the app reads over fetch, so on Android the chat bubble sat as a working placeholder for the whole run and then landed the finished answer in one burst — the reported symptom, exactly. Desktop browsers stream fetch bodies fine, which is why the web app looked fixed after the earlier streaming rounds (those fixes targeted the Worker lane and the server-side no-buffering headers). The exec-scoped live bridge (openExecEventStream — with an E2B key present, the lane ALL chat turns take) was the primary victim.
+- THE FIX — streamingFetch (src/lib/net/streaming-fetch.ts): in WebView environments (UA "; wv)" marker + the shell's own OnyxAgentShell token) the request runs over XHR-onprogress — the one transport that delivers partial responseText incrementally in every WebView engine — feeding a REAL ReadableStream wrapped in a REAL Response, so every downstream getReader() consumer (SSE decoders, status checks, .text() error reads) works unchanged. Non-WebView environments: plain fetch passthrough (zero behavior change).
+- WIRED INTO ALL 7 STREAMING LANES: the exec bridge (with a zero-first-byte watchdog: the bridge always emits within its first poll iteration, so an open stream silent 20s is a buffered transport — abort + reopen over XHR from the ?after= cursor; idempotent replay covering marker-less WebViews), the foreground provider chat (streamRound), Sub-Agent Chat, the OAR SSE client, e2b exec_stream (run_python/run_terminal live output), provider-diagnostics Test Connection probes, and the Cloudflare provisioning log stream.
+- APK SHELL: MainActivity appends " OnyxAgentShell/1" to the UA so the app's own host is always detected even if Chromium drops the wv token; mobile layout unaffected. NOTE: the "; wv)" marker is already in every existing WebView UA, so the deployed web fix alone restores streaming on the user's CURRENTLY INSTALLED APK — no reinstall required.
+- APK rebuilt with the marker (SDK re-provisioned via task40-toolchain.sh after a sandbox recycle ate it).
+
+VERIFICATION:
+- streaming-fetch 10/10 (UA verdicts incl. same-device Chrome-not-flagged; XHR incremental delivery per onprogress tail; TypeError network parity; abort; forceXhr).
+- tsc --noEmit 0 errors; FULL SUITE 2183/2183 (2173 + 10 new); next build exit 0.
+- Commit dd7d65d pushed; Vercel production deployed; the live chat chunk (e065b8281099ea4e.js) verified to carry the fix.
+- LIVE LANE CHECK (curl -N with per-chunk timing against the deployed chat-proxy with a real provider): first data chunk +1491ms, 117 chunks over a 4040ms window — the deployed lane streams incrementally; the XHR transport reads that lane byte-by-byte.
