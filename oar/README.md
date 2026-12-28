@@ -2,7 +2,7 @@
 
 **Your own execution server.** Run it on your Android phone (Termux), a
 Linux box, or any always-on computer; paste its URL + token into Onyx
-(*Settings → Sandbox → Onyx Agent Runtime*); and your browser becomes a
+(*Settings → Security & privacy → Onyx Agent Runtime*); and your browser becomes a
 live viewer of the agent **running on your device** — closing the tab,
 refreshing, or suspending the page never stops a job.
 
@@ -46,7 +46,7 @@ Reachable at:
   d931Zu4jcKLVADzyR_Czy4oT7pDvhCup
 ```
 
-**In Onyx (web app):** Settings → Sandbox → *Onyx Agent Runtime (OAR)* →
+**In Onyx (web app):** Settings → Security & privacy → *Onyx Agent Runtime (OAR)* →
 
 1. paste the URL and the token,
 2. **Test Connection** (verifies reachability AND the token),
@@ -195,27 +195,36 @@ yet the default path.
 
 ## Test coverage (what is actually verified)
 
-OAR's own suite (`oar/test`, `bunx vitest run` — 29 tests) pins the PRD's
+OAR's own suite (`oar/test`, `bunx vitest run` — 37 tests) pins the PRD's
 behavioral promises against an in-memory sandbox whose scripted runner
-emits **real timed deltas**: incremental streaming (the first delta
-arrives long before the run completes — no full-response buffering),
-zero-viewer completion, reconnect replay with no gaps/dupes,
-idempotent submissions, job-scoped auth, cancel/pause honesty, the dead
-runner → FAILED (never fake-completed) rule, and OAR-restart recovery
-with zero lost events. App-side tests (12) pin the round-trip event
-contract, connection diagnostics (mixed content, unreachable, wrong
-token), bearer submission with the idempotency key + sandbox handover,
-and the mirror row. The full existing suite (2,173 tests) runs green —
-the existing architecture is untouched.
+emits **real timed deltas**: the full FSM with zero-viewer completion,
+incremental streaming (the first delta arrives long before the run
+completes — no full-response buffering), honest failure classes (launch
+error, dead runner → FAILED — never fake-completed, runner-reported
+failure), cooperative cancel, pause honesty on this SDK version, sandbox
+handover, bounded concurrency, persist-before-broadcast, reconnect
+replay with no gaps/dupes, unmapped runner entries advancing the cursor
+without fabricating events, bearer/HMAC/viewer-token auth (wrong job,
+wrong audience, expiry), the HTTP surface via app.inject() (idempotent
+submissions, SSE `?after=` semantics, CORS + Private Network Access
+preflight), and OAR-restart recovery with zero lost events. App-side
+tests (12) pin the round-trip event contract, connection diagnostics
+(mixed content, unreachable, wrong token), bearer submission with the
+idempotency key + sandbox handover, and the mirror row. The full
+existing suite (2,173 tests) runs green — the existing architecture is
+untouched.
 
-**What was NOT live-verified here:** a real E2B sandbox + real provider
-run (no E2B/provider credentials exist in this development
-environment). The E2B bridge reproduces the app's own launch mechanics
-1:1 (same runner module, same file protocol, same detached-spawn
-command), and everything above it is tested; the first real-device run
-is the one remaining step. The `server` launcher, bundle, banner,
-health/stats, CORS/PNA preflight, bearer auth and auto-token flows were
-all smoke-tested live on Node 24.
+**Live-verified 2026-12-28 (real E2B key + real provider):** the full lane
+was exercised end-to-end — OAR started from `dist/oar.mjs`, a job submitted
+over HTTP created a REAL E2B sandbox, deployed the single-copy runner,
+launched it detached, and the SSE stream delivered 36 events in real time
+(`job.created` → `job.started` → `run.started`/`round.started` → incremental
+`reasoning.delta` + `response.delta` text → `job.completed`) with the model's
+streamed answer landing verbatim and the job COMPLETED; the sandbox was
+killed afterwards (no strays left on the account). Evidence:
+`download/oar-live-run-success.json`. Everything below was already
+unit/integration-tested against the fake sandbox; the fake-sandbox suites
+remain the fast regression net for CI-like runs.
 
 ## Repository layout
 

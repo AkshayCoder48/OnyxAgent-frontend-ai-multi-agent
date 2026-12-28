@@ -49,8 +49,11 @@ next-env.d.ts
 *.log
 dev.log
 dev.out.log
-test
-prompt
+# same trap as /local-* above: bare "test"/"prompt" also swallowed
+# oar/test/ (the OAR runtime suite was silently never committed because
+# of it — fixed 2026-12-28). Root-level scratch files only.
+/test
+/prompt
 
 server.log
 # Skills directory

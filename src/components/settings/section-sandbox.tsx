@@ -15,7 +15,6 @@ import {
 import { Badge, Button } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
 import { E2BSandboxPanel } from "@/components/settings/e2b-sandbox-panel";
-import { OarRuntimeSection } from "@/components/settings/oar-runtime-section";
 import { useAuth } from "@/hooks";
 import {
   type CloudflareDeploymentRecord,
@@ -220,14 +219,16 @@ function CloudflareInfrastructurePanel() {
  * independent status displays —
  *   · E2B Sandbox — the Linux execution engine (interactive sessions).
  *   · Cloudflare Workers — the background orchestration infrastructure.
+ *
+ * The Onyx Agent Runtime (OAR) configuration moved to Security & privacy
+ * (2026-12-28) — running the agent on your own device is a privacy
+ * decision, so its URL/token/architecture controls live at
+ * /settings/security now.
  */
 export function SectionSandbox() {
   return (
     <div className="space-y-6">
       <E2BSandboxPanel />
-      {/* OPTIONAL EXECUTION ARCHITECTURE (OAR) — additive card; the
-          existing panels above are untouched. */}
-      <OarRuntimeSection />
       <CloudflareInfrastructurePanel />
     </div>
   );
