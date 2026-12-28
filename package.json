@@ -17,10 +17,9 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:reset": "prisma migrate reset",
-    "cap:sync": "next build && npx cap sync",
-    "cap:add:android": "npx cap add android",
-    "cap:open:android": "npx cap open android",
-    "cap:build:android": "next build && npx cap sync android && npx cap open android",
+
+
+
     "build:cli": "cd cli && bun build src/index.ts --outdir dist --target node",
     "cli": "cd cli && bun src/index.ts",
     "cli:dev": "cd cli && bun --hot src/index.ts",

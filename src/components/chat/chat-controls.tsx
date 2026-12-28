@@ -793,6 +793,11 @@ const TOOL_DISPLAY_OPTIONS: {
     label: "Activity",
     hint: "Grouped timeline — one collapsible “Worked Xs · tool calls · thoughts” trace per turn",
   },
+  {
+    value: "modern",
+    label: "Modern",
+    hint: "Worked sections separated around the assistant's text, streaming live — per-tool SVG icons, expandable detail drawers",
+  },
 ];
 
 /** EXPERIMENTAL — work-in-progress looks we are trying out. One card per

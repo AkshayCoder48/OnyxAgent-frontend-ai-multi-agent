@@ -6,6 +6,7 @@ import { stripFunctionCallTags } from "@/lib/text-sanitizer";
 import { RatingValue, type ChatMessage, type ChatMessageFile, type ToolCall } from "@/types";
 import { ToolCallCard } from "./tool-call-card";
 import { AgentActivityTimeline } from "./agent-activity-timeline";
+import { ModernToolFlow } from "./modern/modern-tool-flow";
 import { buildFlowItems, formatWorkDuration, type FlowItem } from "./activity-bar";
 import { ToolRunTimeline } from "./tool-run-timeline";
 import { ThinkingBar } from "./thinking-bar";
@@ -1517,6 +1518,17 @@ export const MessageItem = React.memo(function MessageItem({
                       turnLive={isTurnLive}
                       runKey={`legacy-activity-${message.id}`}
                     />
+                  ) : displayMode === "modern" ? (
+                    // Modern mode on pre-parts rows: the tools-first
+                    // reconstruction renders as ONE Worked section (there
+                    // is no interleave data to split around), with the
+                    // flat content as the ordinary bubble below.
+                    <ModernToolFlow
+                      message={message}
+                      items={legacyProcess}
+                      turnLive={isTurnLive}
+                      renderText={renderTextItem}
+                    />
                   ) : (
                     <WorkedProcess
                       message={message}
@@ -1563,6 +1575,30 @@ export const MessageItem = React.memo(function MessageItem({
           // rail presentation no longer mounts for the newest assistant
           // message — every message (live or settled, newest or older)
           // renders the SAME compact chronological flow below.
+          // MODERN MODE (the supplied ZIP implementation, PRD 2026-12-28):
+          // the chronological flow splits into Worked SECTIONS around the
+          // normal assistant text — consecutive tool calls + thinking share
+          // one "Worked Ns · N tool calls · N thoughts" trace; a text run
+          // ends the section and renders as the ordinary bubble; later
+          // tools open a NEW section at their true chronological position.
+          // Live turns stream the sections open (real events only), then
+          // settle-collapse to the summary rows.
+          if (displayMode === "modern") {
+            return (
+              <>
+                {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
+                {showTodoPanel && lastResearchPartId !== null
+                  ? renderTodoPanel("todo-plan")
+                  : null}
+                <ModernToolFlow
+                  message={message}
+                  items={items}
+                  turnLive={isTurnLive}
+                  renderText={renderTextItem}
+                />
+              </>
+            );
+          }
           // ACTIVITY MODE (the uploaded reference design): the whole turn
           // process renders as ONE OpenCode-style agent-activity timeline —
           // collapsed "Worked Xs · N tool calls · N thoughts" summary row,

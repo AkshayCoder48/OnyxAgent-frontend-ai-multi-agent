@@ -15,29 +15,29 @@
  *   │ (question card) ⊙ What kind of server…  ✓ Static file server
  *   └
  *
- * Design tokens from the reference:
- *   · ONE collapsed summary row per activity section — list glyph, stats
- *     separated by middots, a chevron that rotates 90° when expanded.
- *   · EXPANDED: a thin vertical connector line down the left edge linking
- *     every step row (icon · label · monospace argument · right-aligned
- *     duration · chevron).
- *   · Per-tool icon chips: blue document (read), maroon pencil (created/
- *     edited file), green terminal (bash/python), magnifier (search),
- *     globe (web), puzzle (skill); thinking rows use the gray sparkle.
- *   · Bash rows carry an exit pill — `exit 0` light green with dark green
- *     text, non-zero exits amber.
- *   · ask_user renders as the question card: gray question, blue
- *     checkmark + the selected answer in bold.
- *   · Every row expands (chevron rotates) to the detail: thinking rows
- *     reveal the full thought; tool rows reveal arguments + result.
+ * TIMELINE ALIGNMENT FIX (PRD "Activity Tool UI — Timeline Alignment &
+ * SVG Rendering Fix", 2026-12-28): the rail used to sit at the LEFT EDGE
+ * of the icon boxes (absolute -left-[22px] chips + a rail pinned to the
+ * container's left-0), so it never passed through the icon centres, and
+ * every icon carried a tinted chip background that read as a dark square
+ * behind the artwork. The layout now uses ONE dedicated timeline column:
  *
- * Live semantics: while the turn streams the section is open and the rows
- * tick live (running tools pulse, thinking streams); when the turn settles
- * it auto-collapses to the summary row — the user's manual toggle is always
- * honored against those transitions.
+ *   · every row is `flex items-stretch` — a fixed 20px rail column plus
+ *     the content column, so the icon X never moves when text wraps;
+ *   · the rail column centres its children (flex-col items-center), so
+ *     every icon's exact horizontal centre IS the rail axis;
+ *   · the rail is built from per-row connector segments (fixed 5px stub
+ *     above the icon + a flex-1 segment below that stretches with the
+ *     row) — continuous through the whole list, no absolute positioning,
+ *     no gaps, no drift when drawers open or descriptions wrap;
+ *   · icon containers are fully TRANSPARENT (no chip background, no
+ *     border, no shadow) — the SVG artwork renders naked, the way the
+ *     reference icons do;
+ *   · the last row's lower connector is omitted so the rail ends at the
+ *     final icon, matching the header stub at the first.
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 /** Icon component shape (the Tabler shim exports the same props API). */
 type IconComponent = React.ComponentType<{ className?: string }>;
 
@@ -70,8 +70,6 @@ interface RowSpec {
   icon: IconComponent;
   /** The icon's stroke color (e.g. text-blue-600). */
   iconClass: string;
-  /** The icon chip's tinted background (e.g. bg-blue-500/15). */
-  chipClass: string;
 }
 
 /** The first meaningful argument for the row's monospace chip. */
@@ -133,7 +131,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: FileText,
         iconClass: "text-blue-600 dark:text-blue-400",
-        chipClass: "bg-blue-500/15",
       };
     case "write_file":
       return {
@@ -141,7 +138,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
         iconClass: "text-rose-700 dark:text-rose-400",
-        chipClass: "bg-rose-500/15",
       };
     case "edit_file":
       return {
@@ -149,7 +145,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
         iconClass: "text-rose-700 dark:text-rose-400",
-        chipClass: "bg-rose-500/15",
       };
     case "delete_file":
       return {
@@ -157,7 +152,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
         iconClass: "text-rose-700 dark:text-rose-400",
-        chipClass: "bg-rose-500/15",
       };
     case "run_terminal":
     case "bash":
@@ -166,7 +160,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
         iconClass: "text-emerald-700 dark:text-emerald-400",
-        chipClass: "bg-emerald-500/15",
       };
     case "run_python":
       return {
@@ -174,7 +167,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
         iconClass: "text-emerald-700 dark:text-emerald-400",
-        chipClass: "bg-emerald-500/15",
       };
     case "search":
     case "web_search":
@@ -183,7 +175,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Search,
         iconClass: "text-sky-600 dark:text-sky-400",
-        chipClass: "bg-sky-500/15",
       };
     case "web_fetch":
       return {
@@ -191,7 +182,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Globe,
         iconClass: "text-indigo-600 dark:text-indigo-400",
-        chipClass: "bg-indigo-500/15",
       };
     default:
       if (n.startsWith("skill") || n.includes("skill")) {
@@ -200,7 +190,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
           mono: arg ? firstLine(arg) : null,
           icon: Puzzle,
           iconClass: "text-violet-600 dark:text-violet-400",
-        chipClass: "bg-violet-500/15",
         };
       }
       return {
@@ -208,7 +197,6 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
         iconClass: "text-foreground/70",
-        chipClass: "bg-foreground/5",
       };
   }
 }
@@ -310,20 +298,52 @@ export interface AgentActivityTimelineProps {
   runKey: string;
 }
 
+/**
+ * The dedicated timeline column — ONE fixed 20px rail axis shared by every
+ * row. The column centres its children, so the SVG's exact horizontal
+ * centre IS the rail's X coordinate (the alignment fix): the connector
+ * stub above + the stretching connector below run dead-centre through
+ * every icon, and the icon never moves when descriptions wrap (the
+ * content column grows independently).
+ */
+function RailCell({
+  last,
+  children,
+}: {
+  /** True on the list's final row — omits the lower connector so the
+   *  rail ends at the last icon instead of overshooting below it. */
+  last?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
+      {/* Connector coming from the row above (or the header stub). */}
+      <div className="w-px h-[5px] shrink-0 bg-foreground/15" />
+      {/* The icon — centred in the fixed column; no chip, no background,
+          no border, no shadow: the naked SVG artwork. */}
+      <div className="flex h-[20px] w-[20px] shrink-0 items-center justify-center">
+        {children}
+      </div>
+      {/* Connector continuing down to the next row — flex-1 stretches
+          with the row (open detail drawers included) so the rail never
+          breaks. Omitted on the last row. */}
+      {!last && <div className="w-px min-h-[5px] flex-1 bg-foreground/15" />}
+    </div>
+  );
+}
+
 export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
   message,
   items,
   turnLive,
   runKey,
 }: AgentActivityTimelineProps) {
-  // LIVE-OPEN / SETTLE-COLLAPSE (the reference streams its activity live):
-  // the section renders open while the turn is live and auto-collapses to
-  // the summary row when it settles — unless the user toggled it manually.
-  const [open, setOpen] = useState(turnLive);
-  const manualRef = useRef(false);
-  useEffect(() => {
-    if (!turnLive && !manualRef.current) setOpen(false);
-  }, [turnLive]);
+  // LIVE-OPEN / SETTLE-COLLAPSE (the reference streams its activity live),
+  // DERIVED (no effect): null = follow the turn state (open while live,
+  // collapsed when settled); the user's manual toggle always wins and
+  // survives the live/settle transitions.
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const open = manualOpen ?? turnLive;
 
   // One expanded detail row at a time (the reference's single expansion).
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
@@ -356,7 +376,9 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
         if (tc.id) seen.add(tc.id);
         calls.push(tc);
         see(tc.startedAt, true);
-        see(tc.endedAt ?? (tc.status === "running" ? Date.now() : undefined), false);
+        // A running tool has no end stamp yet — the live turn renders
+        // "Working …" and the settled span only counts real stamps.
+        see(tc.endedAt, false);
       }
     }
     const span = first !== undefined && last !== undefined && last > first ? last - first : null;
@@ -374,123 +396,136 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
   stats.push(`${thoughts} thought${thoughts === 1 ? "" : "s"}`);
   if (thoughtMs !== null && !turnLive) stats.push(`Thought for ${formatWorkDuration(thoughtMs)}`);
 
+  const lastIndex = items.length - 1;
+
   return (
     <section aria-label="Agent activity" className="w-full">
-      {/* The collapsed summary row — the ONE line a settled turn shows. */}
+      {/* The collapsed summary row — the ONE line a settled turn shows.
+          Its icon lives in the SAME 20px timeline column as the trace
+          rows below; the stub under it starts the rail. */}
       <button
         type="button"
         onClick={() => {
-          manualRef.current = true;
-          setOpen((v) => !v);
+          setManualOpen(!open);
         }}
         aria-expanded={open}
-        className="group flex w-full cursor-pointer items-center gap-2.5 py-1.5 text-left"
+        className="group flex w-full cursor-pointer items-stretch text-left"
       >
-        <List className="text-foreground/55 group-hover:text-foreground/80 h-[18px] w-[18px] flex-none transition-colors" aria-hidden />
-        <span
-          className={cn(
-            "text-foreground/85 truncate text-[14px] font-medium",
-            turnLive && "animate-pulse",
+        <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
+          <div className="text-foreground/55 group-hover:text-foreground/80 flex h-[26px] items-center justify-center transition-colors">
+            <List className="h-[18px] w-[18px]" />
+          </div>
+          {open && items.length > 0 && (
+            <div className="h-[5px] w-px bg-foreground/15" />
           )}
-        >
-          {stats.join(" · ")}
-        </span>
-        <ChevronRight
-          className="text-foreground/45 group-hover:text-foreground/70 ml-auto h-4 w-4 flex-none transition-transform"
-          style={{ transform: open ? "rotate(90deg)" : undefined }}
-          aria-hidden
-        />
-      </button>
-
-      {/* The expanded trace — connector line + step rows. */}
-      {open ? (
-        <div className="relative mt-1 ml-[8px] pl-[22px]">
-          {/* the vertical connector under the list icon (reference rail) */}
+        </div>
+        <div className="flex h-[26px] min-w-0 flex-1 items-center justify-between gap-2">
           <span
-            className="bg-foreground/15 absolute top-1 bottom-2 left-0 w-px"
+            className={cn(
+              "text-foreground/85 truncate text-[14px] font-medium",
+              turnLive && "animate-pulse",
+            )}
+          >
+            {stats.join(" · ")}
+          </span>
+          <ChevronRight
+            className="text-foreground/45 group-hover:text-foreground/70 h-4 w-4 flex-none transition-transform"
+            style={{ transform: open ? "rotate(90deg)" : undefined }}
             aria-hidden
           />
-          <div className="space-y-[3px]">
-            {items.map((it) => {
-              if (it.kind === "text") {
-                // Narration inside the trace — a quiet spoken line.
-                return (
-                  <div key={it.partId} className="relative flex items-center gap-2.5 py-[5px]">
-                    <MessageSquare
-                      className="text-foreground/40 absolute -left-[22px] bg-background h-[17px] w-[17px] flex-none"
-                      aria-hidden
-                    />
+        </div>
+      </button>
+
+      {/* The expanded trace — every row shares the ONE timeline column
+          (no per-row absolute positioning, no container-level rail). */}
+      {open ? (
+        <div className="flex flex-col">
+          {items.map((it, index) => {
+            const isLast = index === lastIndex;
+            if (it.kind === "text") {
+              // Narration inside the trace — a quiet spoken line.
+              return (
+                <div key={it.partId} className="flex items-stretch">
+                  <RailCell last={isLast}>
+                    <MessageSquare className="text-foreground/40 h-[17px] w-[17px]" />
+                  </RailCell>
+                  <div className="flex min-w-0 flex-1 items-center py-[2px]">
                     <span className="text-foreground/60 line-clamp-1 text-[13px] italic">
                       {it.text}
                     </span>
                   </div>
-                );
-              }
-              if (it.kind === "thinking") {
-                const expanded = expandedRow === it.partId;
-                const preview = (it.text ?? "").replace(/\s+/g, " ").trim();
-                return (
-                  <div key={it.partId}>
+                </div>
+              );
+            }
+            if (it.kind === "thinking") {
+              const expanded = expandedRow === it.partId;
+              const preview = (it.text ?? "").replace(/\s+/g, " ").trim();
+              return (
+                <div key={it.partId} className="flex items-stretch">
+                  <RailCell last={isLast}>
+                    <Sparkles
+                      className={cn(
+                        "text-foreground/45 h-[17px] w-[17px]",
+                        it.open && "animate-pulse",
+                      )}
+                    />
+                  </RailCell>
+                  <div className="min-w-0 flex-1 pb-[3px]">
                     <button
                       type="button"
                       aria-expanded={expanded}
                       onClick={() => setExpandedRow(expanded ? null : it.partId)}
-                      className="group relative flex w-full cursor-pointer items-center gap-2.5 py-[5px] text-left"
+                      className="group flex h-[24px] w-full cursor-pointer items-center justify-between gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-foreground/[0.04]"
                     >
-                      <Sparkles
-                        className={cn(
-                          "bg-background text-foreground/45 absolute -left-[22px] h-[17px] w-[17px] flex-none",
-                          it.open && "animate-pulse",
-                        )}
-                        aria-hidden
-                      />
-                      <span className="text-foreground/75 truncate text-[13px]">
+                      <span className="text-foreground/75 truncate text-[13.5px]">
                         {it.open ? "Thinking" : "Thinking process"}
                         {preview ? ` · ${preview.slice(0, 60)}${preview.length > 60 ? "…" : ""}` : ""}
                       </span>
                       <ChevronRight
-                        className="text-foreground/40 ml-auto h-3.5 w-3.5 flex-none transition-transform"
+                        className="text-foreground/40 h-3.5 w-3.5 flex-none transition-transform"
                         style={{ transform: expanded ? "rotate(90deg)" : undefined }}
                         aria-hidden
                       />
                     </button>
                     {expanded ? (
-                      <div className="text-foreground/70 bg-foreground/[0.03] mt-1 mb-1.5 rounded-lg border border-foreground/10 p-3 text-[13px] leading-relaxed whitespace-pre-wrap">
+                      <div className="mb-2 mt-1 rounded-lg border border-foreground/10 bg-foreground/[0.03] p-3 text-[13px] leading-relaxed whitespace-pre-wrap text-foreground/70">
                         {it.text}
                       </div>
                     ) : null}
                   </div>
-                );
-              }
-              // Tool row (or the ask_user question card).
-              const tc = it.toolCall;
-              if (!tc) return null;
-              if (tc.name === "ask_user") {
-                const questions = askQuestionsFor(tc);
-                if (questions.length > 0) {
-                  return (
-                    <div key={it.partId} className="relative py-[5px]">
-                      <HelpCircle
-                        className="text-foreground/45 bg-background absolute -left-[22px] h-[17px] w-[17px] flex-none"
-                        aria-hidden
-                      />
+                </div>
+              );
+            }
+            // Tool row (or the ask_user question card).
+            const tc = it.toolCall;
+            if (!tc) return null;
+            if (tc.name === "ask_user") {
+              const questions = askQuestionsFor(tc);
+              if (questions.length > 0) {
+                return (
+                  <div key={it.partId} className="flex items-stretch">
+                    <RailCell last={isLast}>
+                      <HelpCircle className="text-foreground/45 h-[17px] w-[17px]" />
+                    </RailCell>
+                    <div className="min-w-0 flex-1 py-[3px]">
                       <QuestionCard questions={questions} />
                     </div>
-                  );
-                }
+                  </div>
+                );
               }
-              return (
-                <ToolRow
-                  key={it.partId}
-                  tc={tc}
-                  expanded={expandedRow === it.partId}
-                  onToggle={() =>
-                    setExpandedRow(expandedRow === it.partId ? null : it.partId)
-                  }
-                />
-              );
-            })}
-          </div>
+            }
+            return (
+              <ToolRow
+                key={it.partId}
+                tc={tc}
+                isLast={isLast}
+                expanded={expandedRow === it.partId}
+                onToggle={() =>
+                  setExpandedRow(expandedRow === it.partId ? null : it.partId)
+                }
+              />
+            );
+          })}
         </div>
       ) : null}
       <span className="sr-only">{runKey}</span>
@@ -504,10 +539,12 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
 
 function ToolRow({
   tc,
+  isLast,
   expanded,
   onToggle,
 }: {
   tc: ToolCall;
+  isLast: boolean;
   expanded: boolean;
   onToggle: () => void;
 }) {
@@ -515,98 +552,88 @@ function ToolRow({
   const running = tc.status === "running" || tc.status === "pending";
   const start = normMs(tc.startedAt);
   const end = normMs(tc.endedAt);
+  // Only REAL stamps drive durations (no wall-clock sampling during
+  // render): a running tool shows the reference's "…" placeholder.
   const durationMs =
-    end !== undefined && start !== undefined && end > start
-      ? end - start
-      : running && start !== undefined
-        ? Math.max(0, Date.now() - start)
-        : null;
+    end !== undefined && start !== undefined && end > start ? end - start : null;
   const exit = exitCodeFor(tc);
   const failed = tc.status === "error" || tc.status === "timed_out";
 
   return (
-    <div>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={onToggle}
-        className="group relative flex w-full cursor-pointer items-center gap-2.5 py-[5px] text-left"
-      >
-        <span
-          className={cn(
-            "bg-background absolute -left-[22px] flex h-[22px] w-[22px] flex-none items-center justify-center",
-            running && "animate-pulse",
-          )}
-          aria-hidden
-        >
-          <span
-            className={cn(
-              "flex h-[19px] w-[19px] items-center justify-center rounded-[5px]",
-              spec.chipClass,
-            )}
-          >
-            <spec.icon className={cn("h-[13px] w-[13px]", spec.iconClass)} />
-          </span>
+    <div className="flex items-stretch">
+      <RailCell last={isLast}>
+        <span className={cn("flex items-center justify-center", running && "animate-pulse")}>
+          <spec.icon className={cn("h-[17px] w-[17px]", spec.iconClass)} />
         </span>
-        <span className="text-foreground/85 flex-none text-[13px] font-medium">{spec.label}</span>
-        {spec.mono ? (
-          <code className="text-foreground/60 bg-foreground/[0.06] rounded px-1.5 py-px font-mono text-[12px]">
-            <span className="block max-w-[280px] truncate sm:max-w-[420px]">{spec.mono}</span>
-          </code>
-        ) : null}
-        {exit !== null && !running ? (
-          <span
-            className={cn(
-              "rounded-full px-1.5 py-px text-[11px] font-medium",
-              exit === 0
-                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
-                : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
-            )}
-          >
-            exit {exit}
+      </RailCell>
+      <div className="min-w-0 flex-1 pb-[3px]">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="group flex h-[24px] w-full cursor-pointer items-center justify-between gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-foreground/[0.04]"
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="text-foreground/85 flex-none text-[13.5px] font-medium">{spec.label}</span>
+            {spec.mono ? (
+              <code className="text-foreground/60 bg-foreground/[0.06] rounded px-1.5 py-px font-mono text-[12px]">
+                <span className="block max-w-[280px] truncate sm:max-w-[420px]">{spec.mono}</span>
+              </code>
+            ) : null}
+            {exit !== null && !running ? (
+              <span
+                className={cn(
+                  "flex-none rounded-full px-1.5 py-px text-[11px] font-medium",
+                  exit === 0
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                    : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+                )}
+              >
+                exit {exit}
+              </span>
+            ) : null}
+            {failed ? (
+              <span className="flex-none rounded-full bg-rose-500/15 px-1.5 py-px text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                failed
+              </span>
+            ) : null}
           </span>
-        ) : null}
-        {failed ? (
-          <span className="rounded-full bg-rose-500/15 px-1.5 py-px text-[11px] font-medium text-rose-600 dark:text-rose-400">
-            failed
+          <span className="flex flex-none items-center">
+            {durationMs !== null ? (
+              <span className="text-foreground/45 mr-2 font-mono text-[11px] tabular-nums">
+                {running ? "…" : formatMs(durationMs)}
+              </span>
+            ) : null}
+            <ChevronRight
+              className="text-foreground/40 h-3.5 w-3.5 flex-none transition-transform"
+              style={{ transform: expanded ? "rotate(90deg)" : undefined }}
+              aria-hidden
+            />
           </span>
-        ) : null}
-        {durationMs !== null ? (
-          <span className="text-foreground/45 ml-auto flex-none font-mono text-[11px]">
-            {formatMs(durationMs)}
-          </span>
-        ) : null}
-        <ChevronRight
-          className="text-foreground/40 h-3.5 w-3.5 flex-none transition-transform"
-          style={{
-            transform: expanded ? "rotate(90deg)" : undefined,
-            marginLeft: durationMs === null ? "auto" : undefined,
-          }}
-          aria-hidden
-        />
-      </button>
-      {expanded ? (
-        <div className="bg-foreground/[0.03] mt-1 mb-1.5 overflow-hidden rounded-lg border border-foreground/10">
-          <div className="border-foreground/10 border-b px-3 py-2">
-            <div className="text-foreground/45 mb-1 text-[10px] font-semibold tracking-wide uppercase">
-              Arguments
+        </button>
+        {expanded ? (
+          <div className="mt-1 mb-2 overflow-hidden rounded-lg border border-foreground/10 bg-foreground/[0.03]">
+            <div className="border-b border-foreground/10 px-3 py-2">
+              <div className="text-foreground/45 mb-1 text-[10px] font-semibold tracking-wide uppercase">
+                Arguments
+              </div>
+              <pre className="text-foreground/75 max-h-32 overflow-auto p-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words">
+                {JSON.stringify(tc.args ?? {}, null, 2)}
+              </pre>
             </div>
-            <pre className="text-foreground/75 max-h-32 overflow-auto p-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words">
-              {JSON.stringify(tc.args ?? {}, null, 2)}
-            </pre>
-          </div>
-          <div className="px-3 py-2">
-            <div className="text-foreground/45 mb-1 text-[10px] font-semibold tracking-wide uppercase">
-              Result
+            <div className="px-3 py-2">
+              <div className="text-foreground/45 mb-1 text-[10px] font-semibold tracking-wide uppercase">
+                Result
+              </div>
+              <pre className="text-foreground/75 max-h-40 overflow-auto p-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words">
+                {typeof tc.result === "string"
+                  ? tc.result
+                  : JSON.stringify(tc.result ?? { status: tc.status }, null, 2)}
+              </pre>
             </div>
-            <pre className="text-foreground/75 max-h-40 overflow-auto p-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words">
-              {typeof tc.result === "string"
-                ? tc.result
-                : JSON.stringify(tc.result ?? { status: tc.status }, null, 2)}
-            </pre>
           </div>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </div>
   );
 }

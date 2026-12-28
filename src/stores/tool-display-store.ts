@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type ToolDisplayMode = "simple" | "technical" | "activity";
+export type ToolDisplayMode = "simple" | "technical" | "activity" | "modern";
 
 interface ToolDisplayState {
   mode: ToolDisplayMode;
@@ -24,6 +24,14 @@ interface ToolDisplayState {
  *                  the connector-line trace of thinking rows, tool rows
  *                  (colored icon · label · monospace arg · duration ·
  *                  exit pill) and ask_user question cards.
+ *  - "modern"    : the Modern tool UI (the supplied ZIP implementation,
+ *                  2026-12-28) — the "Worked Ns · N tool calls · N
+ *                  thoughts" summary trace with the per-tool solid-fill
+ *                  SVG icon set, running shimmer, grid-accordion detail
+ *                  drawers, and intelligent Worked-section separation:
+ *                  consecutive tool calls group into one section, normal
+ *                  assistant text ends the section, and later tools open a
+ *                  NEW section at their true chronological position.
  *
  * Persisted per browser (localStorage), defaulting to the friendly view so
  * non-coders never meet raw tool calls unless they ask for them.

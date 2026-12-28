@@ -3965,3 +3965,153 @@ hr.md-glass-hr {
     }
   }
 }
+
+/* =========================================================================
+   MODERN TOOL UI — the supplied AgentActivityTrace implementation's CSS
+   (ZIP archive 2026-12-28), preserved verbatim in structure. The reference
+   palette is declared as theme variables so the light theme renders the
+   EXACT reference colors while the app's default dark canvas carries the
+   same visual language (the ZIP itself is light-only).
+   ========================================================================= */
+:root {
+  --trace-summary: #55585e;
+  --trace-muted: #6d7077;
+  --trace-rail: #e2e4e8;
+  --trace-row-hover: #f5f6f8;
+  --trace-card: #fafafb;
+  --trace-card-border: #e5e7eb;
+  --trace-inner: #ffffff;
+  --trace-inner-border: #eaecf0;
+  --trace-label: #80848c;
+  --trace-body: #4b4e54;
+  --trace-mono-val: #0f3f7e;
+  --trace-shimmer-a: #52555a;
+  --trace-shimmer-b: #9ca0a8;
+  --trace-emerald-bg: #ecfdf5;
+  --trace-emerald-border: #a7f3d0;
+  --trace-emerald-text: #047857;
+  --trace-emerald-dot: #10b981;
+  --trace-failed: #b3413f;
+}
+
+/* Dark canvas (the app default) — the same roles re-inked for dark. */
+:root.dark:not(.custom-scheme) {
+  --trace-summary: #c6c9ce;
+  --trace-muted: #9ba0a8;
+  --trace-rail: #33363c;
+  --trace-row-hover: rgb(255 255 255 / 0.05);
+  --trace-card: rgb(255 255 255 / 0.04);
+  --trace-card-border: #2d3036;
+  --trace-inner: #1c1e22;
+  --trace-inner-border: #2d3036;
+  --trace-label: #85898f;
+  --trace-body: #b3b7bd;
+  --trace-mono-val: #7db3e8;
+  --trace-shimmer-a: #c9ccd2;
+  --trace-shimmer-b: #6a6e76;
+  --trace-emerald-bg: rgb(16 185 129 / 0.12);
+  --trace-emerald-border: rgb(16 185 129 / 0.32);
+  --trace-emerald-text: #34d399;
+  --trace-emerald-dot: #10b981;
+  --trace-failed: #e5726f;
+}
+
+/* Section-level overrides work regardless of the root theme (same pattern
+   as .theme-light/.theme-dark above). */
+.theme-light {
+  --trace-summary: #55585e;
+  --trace-muted: #6d7077;
+  --trace-rail: #e2e4e8;
+  --trace-row-hover: #f5f6f8;
+  --trace-card: #fafafb;
+  --trace-card-border: #e5e7eb;
+  --trace-inner: #ffffff;
+  --trace-inner-border: #eaecf0;
+  --trace-label: #80848c;
+  --trace-body: #4b4e54;
+  --trace-mono-val: #0f3f7e;
+  --trace-shimmer-a: #52555a;
+  --trace-shimmer-b: #9ca0a8;
+  --trace-emerald-bg: #ecfdf5;
+  --trace-emerald-border: #a7f3d0;
+  --trace-emerald-text: #047857;
+  --trace-emerald-dot: #10b981;
+  --trace-failed: #b3413f;
+}
+
+.theme-dark {
+  --trace-summary: #c6c9ce;
+  --trace-muted: #9ba0a8;
+  --trace-rail: #33363c;
+  --trace-row-hover: rgb(255 255 255 / 0.05);
+  --trace-card: rgb(255 255 255 / 0.04);
+  --trace-card-border: #2d3036;
+  --trace-inner: #1c1e22;
+  --trace-inner-border: #2d3036;
+  --trace-label: #85898f;
+  --trace-body: #b3b7bd;
+  --trace-mono-val: #7db3e8;
+  --trace-shimmer-a: #c9ccd2;
+  --trace-shimmer-b: #6a6e76;
+  --trace-emerald-bg: rgb(16 185 129 / 0.12);
+  --trace-emerald-border: rgb(16 185 129 / 0.32);
+  --trace-emerald-text: #34d399;
+  --trace-emerald-dot: #10b981;
+  --trace-failed: #e5726f;
+}
+
+/* Smooth grid accordion transition — the supplied implementation. */
+.trace-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+
+.trace-accordion[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.trace-accordion-inner {
+  overflow: hidden;
+}
+
+@keyframes subtleShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+/* The running-state shimmer (the supplied implementation's gradient, fed
+   from the theme vars so the dark canvas keeps the same sheen). */
+.text-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--trace-shimmer-a) 0%,
+    var(--trace-shimmer-a) 40%,
+    var(--trace-shimmer-b) 50%,
+    var(--trace-shimmer-a) 60%,
+    var(--trace-shimmer-a) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: subtleShimmer 1.8s infinite linear;
+}
+
+/* Reduced motion: the shimmer and the accordion settle instantly. */
+@media (prefers-reduced-motion: reduce) {
+  .trace-accordion {
+    transition: none;
+  }
+  .text-shimmer {
+    animation: none;
+    background: none;
+    color: var(--trace-summary);
+  }
+}
