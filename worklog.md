@@ -1508,3 +1508,25 @@ VERIFICATION:
 - tsc --noEmit 0 errors; FULL SUITE 2183/2183 (2173 + 10 new); next build exit 0.
 - Commit dd7d65d pushed; Vercel production deployed; the live chat chunk (e065b8281099ea4e.js) verified to carry the fix.
 - LIVE LANE CHECK (curl -N with per-chunk timing against the deployed chat-proxy with a real provider): first data chunk +1491ms, 117 chunks over a 4040ms window — the deployed lane streams incrementally; the XHR transport reads that lane byte-by-byte.
+
+---
+Task ID: 47
+Agent: main (Z.ai Code)
+Task: User round (2026-12-28): "AI never streams — it's still returning the completed thing at once" + delete the Android APK project from the repo.
+
+Work Log:
+- DIAGNOSIS WITH LIVE MEASUREMENTS (not theory): the sandbox state had rolled back to the old lineage — resynced to origin/main (cccbdb1), reinstalled deps, then measured every link of the user's ACTUAL lane (their freeai provider + E2B key from their Cloudflare KV, their exact Worker bundle build 51b85d968c58):
+  1. Deployed a DIAGNOSTIC Worker on their account from the repo's committed bundle (fresh KV/queue/DO; production resources untouched) and ran a real job: /jobs/stream delivered 193 agent events over 9.5s — the Worker+DO pipeline streams.
+  2. The full production chain (exec_create via the app → GET /api/sandbox?stream=1&exec= with worker headers): 172 events delivered second-by-second over 10.7s — the transport always streamed.
+- ROOT CAUSE (found from that evidence): the live pipe — the PREFERRED delivery path since the DO-native broadcast round — forwarded the DO's SSE bytes UNTRANSLATED. The DO's agent frames carry the WORKER vocabulary (text_delta, thinking_delta, tool_call, tool_result) while the client pump's decoder + processor speak the SANDBOX vocabulary (response.delta, reasoning.delta, tool.started, tool.result). The poll paths translate via translateWorkerEventForClient; the live pipe never did — so the client's feeder silently DROPPED every live delta, the bubble sat as a working placeholder for the whole run, and the status-poll watchdog landed the finished answer as one blob: the exact reported symptom. (Also why Task 46's transport fix didn't help: the events ARRIVED; the client just couldn't read a word of them.)
+- THE FIX — createAgentFrameTranslator (worker-event-vocabulary.ts), wired into the live pipe: a stateful mid-stream SSE filter that translates each COMPLETE 'event: agent' frame to the sandbox vocabulary (id/i cursor preserved; done/heartbeat frames byte-identical passthrough; cross-chunk buffering; CRLF-tolerant; torn JSON forwarded verbatim). App-side only — no Worker redeploy needed, correct for every deployed Worker build.
+- LIVE RE-VERIFICATION on production after deploy: the bridge now delivers reasoning.delta ×110, response.delta ×8 + lifecycle markers, ZERO Worker-vocabulary leakage, incremental arrival (0.5s→8s), done frame intact.
+- ANDROID APK PROJECT DELETED (user request, "I said off the repo — delete the android apk project"): repo — apk/ (shell + signing keystore), .github/workflows/build-apk.yml, scripts/task40-apk-assets.py, scripts/task40-toolchain.sh, capacitor.config.ts; workspace — the built APKs in download/, the JDK/SDK/Gradle toolchains, the retired onyxagent-expo icon source. The web app remains the mobile experience; OAR on Termux covers on-device execution.
+- OAR config in Settings → Security & privacy (this turn's earlier round, commit 0c33bb0) — verified present on the routed /settings/security page.
+- E2B key re-validated live in the process (exec_create through production + the diag Worker's sandbox-driving both used it).
+- Diag resources fully cleaned up (worker + KV namespace + queue deleted; local secret temp files removed).
+
+VERIFICATION:
+- worker-event-vocabulary suite 15/15 (8 new: mid-stream translation, byte-identical done/hb passthrough, unknown-type passthrough, cross-chunk buffering, CRLF, torn-JSON passthrough, flush tail, multi-byte safety).
+- tsc --noEmit 0 errors; FULL SUITE 2191/2191 (2183 + 8); next build exit 0.
+- Commits 6708ab8 (the fix) + fe7c17a (the APK deletion) pushed; Vercel production deployed and live-verified (vocabulary + incremental timing).
