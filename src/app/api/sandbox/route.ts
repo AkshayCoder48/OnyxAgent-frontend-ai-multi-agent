@@ -179,6 +179,19 @@ export async function GET(req: NextRequest) {
           { method: "GET", signal: AbortSignal.timeout(58_000) },
         );
         if (upstream.ok && upstream.body) {
+          // LIVE-PIPE VOCABULARY TRANSLATION (the "full response at once"
+          // root cause, 2026-12-28): the DO's agent frames carry the WORKER's
+          // event vocabulary (text_delta/thinking_delta/tool_call) while the
+          // client pump + processor speak the SANDBOX vocabulary. The poll
+          // paths translate; this pipe used to forward bytes UNTRANSLATED,
+          // so the client dropped every live delta and only the terminal
+          // landing painted — the whole answer arrived at once. Every agent
+          // frame is now translated mid-stream; done/heartbeat frames pass
+          // through untouched.
+          const { createAgentFrameTranslator } = await import(
+            "@/lib/execution/worker-event-vocabulary"
+          );
+          const translator = createAgentFrameTranslator();
           const piped = new ReadableStream<Uint8Array>({
             async start(controller) {
               const reader = upstream.body!.getReader();
@@ -187,11 +200,18 @@ export async function GET(req: NextRequest) {
                 while (Date.now() < deadline && !req.signal.aborted) {
                   const { done, value } = await reader.read();
                   if (done) break;
-                  controller.enqueue(value);
+                  const translated = translator.push(value);
+                  if (translated) controller.enqueue(encoder.encode(translated));
                 }
               } catch {
                 // upstream blip — the client pump reopens from its cursor
               } finally {
+                try {
+                  const tail = translator.flush();
+                  if (tail) controller.enqueue(encoder.encode(tail));
+                } catch {
+                  /* already gone */
+                }
                 try {
                   await reader.cancel();
                 } catch {
