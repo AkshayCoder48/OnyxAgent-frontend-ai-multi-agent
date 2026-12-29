@@ -40,10 +40,16 @@ import { nanoid } from "nanoid";
 import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
 import type { AgentStatusResponse, SandboxHistoryMessage } from "@/lib/workspace/client";
 import { getE2BClient } from "@/lib/workspace/client";
-import { getEffectiveE2BKey } from "@/lib/workspace/env-key";
+import { CLOUDFLARE_CONNECTED_SENTINEL, getEffectiveE2BKey } from "@/lib/workspace/env-key";
 import { getDB, type DetachedRunRow } from "@/lib/db";
 import type { ChatMessage, MessagePart, ToolCall } from "@/types/chat";
 import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
+import {
+  laneForProvider,
+  laneFromRunConfig,
+  type RunnerLane,
+  type RunnerProvider,
+} from "@/lib/agent/runner-provider";
 import { clearDetachedActive, markDetachedActive } from "@/lib/agent/detached-active";
 import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { notifyConversationsChanged } from "@/lib/chat-events";
@@ -59,6 +65,13 @@ import {
 
 export interface DetachedRunConfig {
   run_id: string;
+  /** The RUNNER PROVIDER STAMP (the E2B Cloud Runner PRD): which
+   *  architecture owns this execution — "cloudflare" (the workspace
+   *  bridge) or "e2b" (the runner executes inside the E2B sandbox
+   *  through /api/e2b/sandbox's own exec controller). Written ONCE at
+   *  dispatch so the poll, the SSE bridge and every reattach resolve the
+   *  SAME lane for this run, regardless of later mode switches. */
+  runner_provider?: string;
   /** Task 41 (unified execution engine): per-execution isolation — when set,
    *  the runner executes inside .onyx/exec/<exec_id>/ (its own events/
    *  history/meta/result) through the unified controller. Concurrent runs
@@ -467,6 +480,11 @@ export async function saveRunRow(row: DetachedRunRow): Promise<void> {
 export interface StartDetachedRunInput {
   userId: string;
   conversationId: string;
+  /** The runner provider this turn dispatches through (E2B Cloud Runner
+   *  PRD §17): "e2b" routes the submission through the E2B-direct bridge
+   *  (/api/e2b/sandbox — the agent loop executes inside the sandbox);
+   *  "cloudflare" (or undefined) keeps the default workspace lane. */
+  runner?: RunnerProvider;
   prompt: string;
   systemPrompt: string;
   chatUrl: string;
@@ -525,8 +543,32 @@ export interface StartDetachedRunResult {
 }
 
 /** Resolve the chat's E2B client for a conversation (same shared sandbox
- *  the chat's sandbox tools use — matching runtime.ts's "shared" mode). */
-export async function chatE2BClient(userId: string, conversationId: string) {
+ *  the chat's sandbox tools use — matching runtime.ts's "shared" mode).
+ *
+ *  RUNNER LANE (the E2B Cloud Runner PRD): lane "e2b" resolves the REAL
+ *  E2B key (vault copy or the USE_SERVER_ENV sentinel) and the E2B-direct
+ *  client (/api/e2b/sandbox — the sandbox's own exec controller hosts the
+ *  agent loop); the default "workspace" lane keeps the Cloudflare Worker
+ *  bridge (/api/sandbox). Both clients implement the same unified exec
+ *  contract (exec_create/get/events/cancel/recover), so every consumer
+ *  below works unchanged on either lane. */
+export type RunnerLaneClient = ReturnType<typeof getE2BClient>;
+
+export async function chatE2BClient(
+  userId: string,
+  conversationId: string,
+  lane: RunnerLane = "workspace",
+): Promise<RunnerLaneClient | null> {
+  if (lane === "e2b") {
+    const { getEffectiveE2BKey: resolveDirectKey } = await import("@/lib/e2b/env-key");
+    const directKey = await resolveDirectKey(userId);
+    if (!directKey) return null;
+    const { getE2BClient: getDirectE2BClient } = await import("@/lib/e2b/client");
+    // Structural cast: the E2B-direct client implements the SAME unified
+    // exec-controller vocabulary; its literal signatures differ in a few
+    // optional-field spellings, so the two lanes converge on this seam.
+    return getDirectE2BClient(directKey, conversationId, "shared") as unknown as RunnerLaneClient;
+  }
   const e2bKey = await getEffectiveE2BKey(userId);
   if (!e2bKey) return null;
   return getE2BClient(e2bKey, conversationId, "shared");
@@ -566,6 +608,11 @@ export async function buildDetachedRunConfig(
     run_id: ids.runId,
     exec_id: ids.execId,
     exec_type: "background",
+    // RUNNER PROVIDER STAMP (the E2B Cloud Runner PRD): which lane owns
+    // this execution — read back by the adopt/reattach path to resolve
+    // the SAME bridge this dispatch used, even after the user switches
+    // the mode for future turns.
+    runner_provider: input.runner ?? "cloudflare",
     // USER ID (live-found): without it the runner's meta carries
     // user_id:"" and the per-user concurrency cap never counts chat-lane
     // runs (they only ever hit the global cap).
@@ -605,21 +652,45 @@ export async function startDetachedRun(
   // (rows without exec_id) keeps the old single-run paths — old rows still
   // re-adopt after this upgrade.
   const execId = `x_${nanoid(12)}`;
-  const e2bKey = input.e2bKey !== undefined ? input.e2bKey : await getEffectiveE2BKey(input.userId);
-  if (!e2bKey) {
+  // RUNNER LANE (the E2B Cloud Runner PRD §17): "e2b" submits through the
+  // E2B-direct bridge — the headless agent runtime executes INSIDE the
+  // sandbox and the browser is only an observer; the default stays on the
+  // workspace (Cloudflare Worker) lane. The key resolution differs per
+  // lane: the E2B lane needs the REAL E2B key (the CLOUDFLARE_CONNECTED
+  // sentinel is meaningless against /api/e2b/sandbox).
+  const runner = input.runner ?? "cloudflare";
+  const lane = laneForProvider(runner);
+  const passedKey = input.e2bKey !== undefined ? input.e2bKey : null;
+  const laneKey =
+    passedKey && !(lane === "e2b" && passedKey === CLOUDFLARE_CONNECTED_SENTINEL)
+      ? passedKey
+      : lane === "e2b"
+        ? await (await import("@/lib/e2b/env-key")).getEffectiveE2BKey(input.userId)
+        : await getEffectiveE2BKey(input.userId);
+  if (!laneKey) {
     return {
       ok: false,
       runId,
       sandboxId: null,
       error:
-        "Cloudflare Workers infrastructure is not connected. Add your Cloudflare API Token and Account ID in Settings → API Keys → Cloudflare.",
+        lane === "e2b"
+          ? "E2B Cloud Runner needs an E2B API key — add one in Settings → API Keys → E2B Sandbox (or set E2B_API_KEY on the server)."
+          : "Cloudflare Workers infrastructure is not connected. Add your Cloudflare API Token and Account ID in Settings → API Keys → Cloudflare.",
     };
   }
 
   const config = await buildDetachedRunConfig(input, { runId, execId });
 
-  // Same shared sandbox the chat's sandbox tools resolve to.
-  const client = getE2BClient(e2bKey, input.conversationId, "shared");
+  // Same shared sandbox the chat's sandbox tools resolve to. The e2b lane
+  // swaps in the E2B-DIRECT client (/api/e2b/sandbox — the sandbox's own
+  // exec controller); both implement the same unified exec vocabulary.
+  let client: RunnerLaneClient;
+  if (lane === "e2b") {
+    const { getE2BClient: getDirectE2BClient } = await import("@/lib/e2b/client");
+    client = getDirectE2BClient(laneKey, input.conversationId, "shared") as unknown as RunnerLaneClient;
+  } else {
+    client = getE2BClient(laneKey, input.conversationId, "shared");
+  }
   try {
     // UNIFIED CONTROLLER DISPATCH (Task 41): exec_create deploys the runner
     // + launches it INSIDE its own per-execution dir — idempotent per
@@ -695,7 +766,10 @@ export async function pollDetachedRunStatus(
   conversationId: string,
 ): Promise<AgentStatusResponse | null> {
   try {
-    const client = await chatE2BClient(userId, conversationId);
+    // The row's provider stamp routes the status poll to the run's OWN
+    // bridge (E2B Cloud Runner rows poll the sandbox directly).
+    const row = await getDetachedRunForConversation(userId, conversationId);
+    const client = await chatE2BClient(userId, conversationId, laneFromRunConfig(row?.run_config));
     if (!client) return null;
     return await client.agentStatus({ includeHistory: false });
   } catch {
@@ -713,8 +787,12 @@ export async function stopDetachedRun(
   const view = store.runs[conversationId];
   if (!view) return false;
   const currentRow = await getDetachedRunForConversation(userId, conversationId);
+  // RUNNER LANE: stop must reach the SAME bridge the run dispatches on
+  // (the row's provider stamp) — a cooperative cancel sent to the wrong
+  // lane silently missed the E2B runner.
+  const lane = laneFromRunConfig(currentRow?.run_config);
   try {
-    const client = await chatE2BClient(userId, conversationId);
+    const client = await chatE2BClient(userId, conversationId, lane);
     if (client) {
       // EXEC LANE (Task 41): COOPERATIVE cancellation — the runner notices
       // the cancel flag before its next round/tool/stream-chunk and stops
@@ -1350,10 +1428,19 @@ export function openExecEventStream(
   runId: string | null,
   execId: string,
   onEvent: (ev: SandboxStreamEvent) => void,
+  opts?: {
+    /** RUNNER LANE (the E2B Cloud Runner PRD): "e2b" tails the
+     *  execution's event log through the E2B-direct bridge
+     *  (/api/e2b/sandbox — the sandbox hosting the agent loop itself);
+     *  the default "workspace" lane keeps the Cloudflare Worker bridge
+     *  (/api/sandbox). Cursor/replay semantics are IDENTICAL on both. */
+    lane?: RunnerLane;
+  },
 ): () => void {
   if (typeof window === "undefined") {
     return () => undefined;
   }
+  const lane = opts?.lane ?? "workspace";
   let closed = false;
   let lastId = -1;
   let sawTerminalDone = false;
@@ -1378,10 +1465,21 @@ export function openExecEventStream(
     try {
       const { noteNet } = await import("@/lib/workspace/net-log");
       noteNet("sse_open", 0, 0, 0);
-      const { getEffectiveE2BKey, getVaultWorkerContext } = await import(
-        "@/lib/workspace/env-key"
-      );
-      const key = await getEffectiveE2BKey(input.userId);
+      // RUNNER LANE KEY RESOLUTION: the e2b lane authenticates against the
+      // E2B-direct bridge with the REAL E2B key (vault copy or the
+      // USE_SERVER_ENV sentinel — the CLOUDFLARE_CONNECTED workspace
+      // sentinel is meaningless there); the workspace lane keeps its
+      // worker-context resolution.
+      let key: string | null = null;
+      if (lane === "e2b") {
+        const { getEffectiveE2BKey: resolveDirectKey } = await import("@/lib/e2b/env-key");
+        key = await resolveDirectKey(input.userId);
+      } else {
+        const { getEffectiveE2BKey: resolveWorkspaceKey } = await import(
+          "@/lib/workspace/env-key"
+        );
+        key = await resolveWorkspaceKey(input.userId);
+      }
       if (!key || closed) return;
       const sid = currentSandboxId();
       const params = new URLSearchParams({
@@ -1394,24 +1492,33 @@ export function openExecEventStream(
       if (lastId >= 0) params.set("after", String(lastId));
       const headers: Record<string, string> = { "x-onyx-user-id": input.userId };
       if (lastId >= 0) headers["Last-Event-ID"] = String(lastId);
-      // SELF-SUFFICIENT WINDOWS: attach the vault's worker record on EVERY
-      // (re)open — each 55s window is a fresh serverless invocation that
-      // may land on a COLD instance with no cached worker context. Without
-      // the headers the bridge cannot reach the Worker, and (before the
-      // jobUnknown fix) answered the rollover with a bogus terminal
-      // done{FAILED} that killed this pump permanently — long jobs then
-      // streamed nothing while they kept running server-side.
-      const vaultWorker = await getVaultWorkerContext(input.userId);
-      if (vaultWorker?.workerUrl && vaultWorker.workerAuthSecret) {
-        headers["x-onyx-worker-url"] = vaultWorker.workerUrl;
-        headers["x-onyx-worker-secret"] = vaultWorker.workerAuthSecret;
+      const endpoint = lane === "e2b" ? "/api/e2b/sandbox" : "/api/sandbox";
+      if (lane === "e2b") {
+        // The E2B-direct bridge: the key rides the x-e2b-key HEADER (out
+        // of server access logs, out of the URL) — no Worker context
+        // applies; the sandbox itself owns the execution + its event log.
+        headers["x-e2b-key"] = key;
+      } else {
+        // SELF-SUFFICIENT WINDOWS: attach the vault's worker record on EVERY
+        // (re)open — each 55s window is a fresh serverless invocation that
+        // may land on a COLD instance with no cached worker context. Without
+        // the headers the bridge cannot reach the Worker, and (before the
+        // jobUnknown fix) answered the rollover with a bogus terminal
+        // done{FAILED} that killed this pump permanently — long jobs then
+        // streamed nothing while they kept running server-side.
+        const { getVaultWorkerContext } = await import("@/lib/workspace/env-key");
+        const vaultWorker = await getVaultWorkerContext(input.userId);
+        if (vaultWorker?.workerUrl && vaultWorker.workerAuthSecret) {
+          headers["x-onyx-worker-url"] = vaultWorker.workerUrl;
+          headers["x-onyx-worker-secret"] = vaultWorker.workerAuthSecret;
+        }
       }
       // Sandbox bridge — see the EventSource lane note above.
       const ctrl = new AbortController();
       activeCtrl = ctrl;
       const { streamingFetch } = await import("@/lib/net/streaming-fetch");
       const resp = await streamingFetch(
-        `/api/sandbox?${params.toString()}`,
+        `${endpoint}?${params.toString()}`,
         { headers, signal: ctrl.signal },
         { forceXhr: xhrForced },
       );
@@ -1664,19 +1771,28 @@ export async function adoptDetachedRun(
   // froze at its checkpoint (the reported "stopped after refresh" while the
   // run kept working in the sandbox). Retry with backoff before giving up;
   // an explicit user stop still exits immediately.
-  let client = await chatE2BClient(input.userId, input.conversationId);
+  // RUNNER LANE (the E2B Cloud Runner PRD): the run config's provider
+  // stamp — written at dispatch — decides which server bridge this
+  // adoption polls/streams through for the REST OF THIS RUN (the sandbox
+  // itself owns the execution either way). A missing stamp (legacy rows,
+  // OAR rows, ref-synthesized rows) is the default workspace lane.
+  const lane = laneFromRunConfig(row.run_config);
+  let client = await chatE2BClient(input.userId, input.conversationId, lane);
   if (!client) {
     const deadline = Date.now() + KEY_RESOLUTION_GRACE_MS;
     while (!client && Date.now() < deadline) {
       if (input.isCancelled()) return { status: "completed", cancelled: true };
       await new Promise((r) => setTimeout(r, KEY_RESOLUTION_RETRY_MS));
-      client = await chatE2BClient(input.userId, input.conversationId);
+      client = await chatE2BClient(input.userId, input.conversationId, lane);
     }
   }
   if (!client) {
     return {
       status: "failed",
-      error: "Cloudflare Worker deployment unavailable — cannot reach background job.",
+      error:
+        lane === "e2b"
+          ? "E2B Cloud Runner is unavailable — no E2B API key could be resolved (Settings → E2B Cloud Runner)."
+          : "Cloudflare Worker deployment unavailable — cannot reach background job.",
       cancelled: false,
     };
   }
@@ -1705,6 +1821,7 @@ export async function adoptDetachedRun(
             row.id,
             row.exec_id,
             onEventForward,
+            { lane },
           )
         : openAgentEventStream(
             { ...input, sandboxId: activeSandboxIdRef.current },

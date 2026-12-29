@@ -8,7 +8,17 @@
  * reach a device behind NAT — the browser can).
  */
 
-export type ExecutionMode = "existing" | "oar";
+/**
+ * Which architecture NEW turns dispatch through (read once per turn, at
+ * dispatch time — running jobs are never migrated):
+ *   · "existing" — the default lane (the user's Cloudflare Worker
+ *     orchestrates; no selection made),
+ *   · "oar"      — the user's own Onyx Agent Runtime device,
+ *   · "e2b"      — the E2B Cloud Runner: the headless OnyxAgent runtime
+ *     executes INSIDE the E2B sandbox itself (the browser is only an
+ *     observer — see src/lib/agent/runner-provider.ts).
+ */
+export type ExecutionMode = "existing" | "oar" | "e2b";
 
 export const DEFAULT_EXECUTION_MODE: ExecutionMode = "existing";
 

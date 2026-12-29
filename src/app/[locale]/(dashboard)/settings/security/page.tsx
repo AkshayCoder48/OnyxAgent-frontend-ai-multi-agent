@@ -2,6 +2,7 @@
 
 import { SectionSecurity } from "@/components/settings/section-security";
 import { OarRuntimeSection } from "@/components/settings/oar-runtime-section";
+import { E2bRunnerSection } from "@/components/settings/e2b-runner-section";
 import { SectionCard } from "@/components/settings/settings-section";
 
 /**
@@ -25,6 +26,7 @@ export default function SecuritySettingsPage() {
         <SectionSecurity />
       </SectionCard>
       <OarRuntimeSection />
+      <E2bRunnerSection />
     </div>
   );
 }

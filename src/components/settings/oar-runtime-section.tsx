@@ -1,12 +1,19 @@
 "use client";
 
 /**
- * ONYX AGENT RUNTIME (OAR) — the optional execution-architecture section
- * (OAR PRD §16 + the local streaming proxy model).
+ * EXECUTION ARCHITECTURE — the runner-provider selector (the existing
+ * OAR section, extended by the "E2B as a Persistent Cloud Runner" PRD
+ * to a THREE-option selector):
  *
- * The user runs OAR on their own device (phone/PC), enters its URL and the
- * auth token the server prints at startup, and selects which architecture
- * new turns use. "Existing" is the default and never contacts OAR.
+ *   · Existing — the default lane (the user's Cloudflare Worker
+ *     orchestrates),
+ *   · E2B Cloud Runner — the headless OnyxAgent runtime executes INSIDE
+ *     the E2B sandbox itself; the browser is only a live viewer,
+ *   · OAR — the user's own Onyx Agent Runtime device.
+ *
+ * The user enters the OAR URL/token here; the E2B Cloud Runner is
+ * configured in its own card (E2bRunnerSection) and needs only an E2B
+ * API key.
  */
 import * as React from "react";
 import { toast } from "sonner";
@@ -19,8 +26,10 @@ import {
 import { Badge, Button, Input } from "@/components/ui";
 import { SectionCard } from "@/components/settings/settings-section";
 import { useAuth } from "@/hooks";
+import { useAuthStore } from "@/stores/auth-store";
 import { settingsService } from "@/lib/services";
 import { oarHealth, oarStats } from "@/lib/oar/oar-client";
+import type { ExecutionMode } from "@/lib/oar/oar-types";
 import type { OarStatsResponse } from "@/lib/oar/oar-types";
 
 interface OarTestState {
@@ -30,8 +39,13 @@ interface OarTestState {
 
 export function OarRuntimeSection() {
   const { user } = useAuth();
-  const userId = user?.id ?? null;
-  const [mode, setMode] = React.useState<"existing" | "oar">("existing");
+  // AUTH-RESOLVED GATING (same as the E2B runner card / use-data.ts): the
+  // auth store starts with the transient "local-user" id — reading the
+  // mode/OAR connection against it queries an EMPTY settings row. The
+  // loads fire once, against the FINAL id.
+  const authResolved = useAuthStore((s) => s.authResolved);
+  const userId = authResolved && user ? user.id : null;
+  const [mode, setMode] = React.useState<ExecutionMode>("existing");
   const [serverUrl, setServerUrl] = React.useState("");
   const [token, setToken] = React.useState("");
   const [tokenPresent, setTokenPresent] = React.useState(false);
@@ -61,7 +75,7 @@ export function OarRuntimeSection() {
   }, [load]);
 
   const persist = React.useCallback(
-    async (nextMode: "existing" | "oar", url: string, tok: string) => {
+    async (nextMode: ExecutionMode, url: string, tok: string) => {
       if (!userId) return;
       setSaving(true);
       try {
@@ -71,10 +85,20 @@ export function OarRuntimeSection() {
           token: tok,
         });
         setTokenPresent(Boolean(tok.trim()));
+        // CROSS-CARD SYNC: the E2B runner card (and any future provider
+        // card) re-probes when the selection changes — one cheap in-page
+        // event instead of each card polling on its own.
+        try {
+          window.dispatchEvent(new CustomEvent("onyx:execution-mode-changed"));
+        } catch {
+          // non-browser context — ignore
+        }
         toast.success(
           nextMode === "oar"
             ? "New turns will run on your OAR server."
-            : "New turns will use the existing architecture.",
+            : nextMode === "e2b"
+              ? "New turns will run inside your E2B sandbox (E2B Cloud Runner)."
+              : "New turns will use the existing architecture.",
         );
       } catch {
         toast.error("Could not save the runtime settings.");
@@ -85,7 +109,8 @@ export function OarRuntimeSection() {
     [userId],
   );
 
-  const chooseMode = async (next: "existing" | "oar") => {
+  const chooseMode = async (next: ExecutionMode) => {
+    const prev = mode;
     setMode(next);
     if (next === "oar") {
       const url = serverUrl.trim();
@@ -96,6 +121,26 @@ export function OarRuntimeSection() {
         return;
       }
       await persist(next, url, tok);
+    } else if (next === "e2b") {
+      // The E2B Cloud Runner needs a REAL E2B key (vault copy or the
+      // server's E2B_API_KEY). Checking here keeps the selection honest —
+      // a keyless runner would fail every turn at dispatch.
+      try {
+        const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
+        const key = userId ? await getEffectiveE2BKey(userId) : null;
+        if (!key) {
+          toast.error(
+            "E2B Cloud Runner needs an E2B API key — add one in Settings → API Keys → E2B Sandbox first.",
+          );
+          setMode(prev);
+          return;
+        }
+      } catch {
+        toast.error("Could not verify the E2B key — try again.");
+        setMode(prev);
+        return;
+      }
+      await persist(next, serverUrl, token);
     } else {
       await persist(next, serverUrl, token);
     }
@@ -176,7 +221,9 @@ export function OarRuntimeSection() {
           )}
         </div>
 
-        {/* Execution architecture selector */}
+        {/* Execution architecture selector (the RUNNER PROVIDER — the E2B
+            Cloud Runner PRD §16/§17: three independently selectable
+            lanes; every execution has exactly one authoritative runner). */}
         <div className="space-y-2">
           <p className="text-sm font-medium">Execution Architecture</p>
           <div className="flex flex-wrap gap-2">
@@ -190,6 +237,14 @@ export function OarRuntimeSection() {
             </Button>
             <Button
               size="sm"
+              variant={mode === "e2b" ? "default" : "outline"}
+              disabled={saving}
+              onClick={() => void chooseMode("e2b")}
+            >
+              E2B Cloud Runner
+            </Button>
+            <Button
+              size="sm"
               variant={mode === "oar" ? "default" : "outline"}
               disabled={saving}
               onClick={() => void chooseMode("oar")}
@@ -199,7 +254,9 @@ export function OarRuntimeSection() {
           </div>
           <p className="text-muted-foreground text-xs">
             Applies to new turns only — running jobs stay on the architecture
-            they started with.
+            they started with. &quot;E2B Cloud Runner&quot; executes the agent inside
+            your E2B sandbox (needs an E2B API key); the browser becomes a
+            live viewer that can close and resume.
           </p>
         </div>
 

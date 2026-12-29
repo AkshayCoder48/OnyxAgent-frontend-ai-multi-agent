@@ -2936,15 +2936,30 @@ export const settingsService = {
   // existing code path changes behavior — a mode switch only affects
   // newly created jobs, never running ones.
 
-  /** The selected execution architecture: "existing" (default) | "oar". */
-  async getExecutionMode(userId: string): Promise<"existing" | "oar"> {
-    const settings = await this.get(userId);
-    return (settings as { execution_mode?: "existing" | "oar" }).execution_mode ?? "existing";
+  /** The selected execution architecture: "existing" (default) | "oar"
+   *  | "e2b" (the E2B Cloud Runner — the agent loop executes inside the
+   *  E2B sandbox itself).
+   *
+   *  PERSISTENCE FIX (the E2B Cloud Runner PRD): this used to read the
+   *  PROJECTED get() shape, which never carried execution_mode — every
+   *  fresh read silently returned "existing", so a saved runner selection
+   *  never survived a page reload (the selector only APPEARED to stick
+   *  via its in-memory state). Read the raw row's extra bag, exactly like
+   *  getOarConnection below. */
+  async getExecutionMode(userId: string): Promise<"existing" | "oar" | "e2b"> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const mode = (
+      (row?.extra ?? {}) as { execution_mode?: "existing" | "oar" | "e2b" }
+    ).execution_mode;
+    return mode === "oar" || mode === "e2b" ? mode : "existing";
   },
 
   /** Select the execution architecture. Purely a preference for NEW jobs —
    * running jobs stay on whatever lane started them (no silent migration). */
-  async setExecutionMode(userId: string, mode: "existing" | "oar"): Promise<void> {
+  async setExecutionMode(
+    userId: string,
+    mode: "existing" | "oar" | "e2b",
+  ): Promise<void> {
     let row = await db.user_settings.where("user_id").equals(userId).first();
     if (!row) {
       await this.get(userId);

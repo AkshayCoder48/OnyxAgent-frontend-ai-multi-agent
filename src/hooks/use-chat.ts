@@ -858,23 +858,48 @@ export function useChat(options: UseChatOptions = {}) {
         runFallbackModels = kilo.fallbackModels;
       }
 
+      // RUNNER PROVIDER (the E2B Cloud Runner PRD §17): read once per turn,
+      // at dispatch time — "oar" routes through the user's own runtime
+      // (branch below), "e2b" routes the turn through the E2B Cloud Runner
+      // (the agent loop executes INSIDE the sandbox; the browser is only an
+      // observer), "existing" keeps the default workspace lane. Running
+      // jobs are never migrated.
+      const { settingsService } = await import("@/lib/services");
+      const execMode = await settingsService.getExecutionMode(userId);
+
       // No E2B key → honest FALLBACK to the in-browser loop (a sandbox run
       // needs a sandbox). The toggle stays on; adding a key in Settings →
       // API Keys makes the next send detached again.
-      const e2bKey =
-        resolvedE2BKey !== undefined
-          ? resolvedE2BKey
-          : await (await import("@/lib/workspace/env-key")).getEffectiveE2BKey(userId);
-      if (!e2bKey) {
-        toast.warning("No E2B sandbox key — running in this tab instead", {
-          description: "Add one in Settings → API Keys to run background turns inside your sandbox.",
-        });
-        execution.processor.handle({
-          type: "model_request_start",
-          data: { round: 1, generation_id: opts.generationId ?? nanoid() },
-        });
-        executionHub.runForeground(execution.id, opts);
-        return;
+      // E2B CLOUD RUNNER EXCEPTION: when the E2B runner is selected the
+      // browser must NEVER silently own the loop (PRD §20) — the REAL E2B
+      // key (vault or server env) authorizes the direct bridge, and a
+      // missing key is an honest failure, not a foreground fallback.
+      let e2bKey: string | null;
+      if (execMode === "e2b") {
+        e2bKey = await (await import("@/lib/e2b/env-key")).getEffectiveE2BKey(userId);
+        if (!e2bKey) {
+          failTurn(
+            "E2B Cloud Runner is selected but no E2B API key is available — add one in Settings → API Keys → E2B Sandbox (or set E2B_API_KEY on the server).",
+          );
+          return;
+        }
+      } else {
+        e2bKey =
+          resolvedE2BKey !== undefined
+            ? resolvedE2BKey
+            : await (await import("@/lib/workspace/env-key")).getEffectiveE2BKey(userId);
+        if (!e2bKey) {
+          toast.warning("No E2B sandbox key — running in this tab instead", {
+            description:
+              "Add one in Settings → API Keys to run background turns inside your sandbox.",
+          });
+          execution.processor.handle({
+            type: "model_request_start",
+            data: { round: 1, generation_id: opts.generationId ?? nanoid() },
+          });
+          executionHub.runForeground(execution.id, opts);
+          return;
+        }
       }
 
       // THE SEED — the FLAT conversation (message-simplification PRD): the
@@ -966,9 +991,9 @@ export function useChat(options: UseChatOptions = {}) {
       // Mode "oar" routes NEW turns through the user's own runtime (their
       // phone/PC on this network); the existing lane below stays
       // byte-identical and remains the default. Running jobs are never
-      // migrated — the mode is read once per turn, at dispatch time.
-      const { settingsService } = await import("@/lib/services");
-      if ((await settingsService.getExecutionMode(userId)) === "oar") {
+      // migrated — the mode is read once per turn, at dispatch time
+      // (execMode above, shared with the E2B Cloud Runner gate).
+      if (execMode === "oar") {
         const oarConn = await settingsService.getOarConnection(userId);
         const oarServerUrl = oarConn.serverUrl;
         const oarToken = oarConn.token;
@@ -1176,6 +1201,12 @@ export function useChat(options: UseChatOptions = {}) {
         started = await startDetachedRun({
           userId,
           conversationId: convId,
+          // RUNNER PROVIDER STAMP (the E2B Cloud Runner PRD): "e2b"
+          // submits through the E2B-direct bridge (the agent loop executes
+          // inside the sandbox itself); the default stays on the workspace
+          // lane. The key was resolved per-lane above (the REAL E2B key
+          // for "e2b", the workspace sentinel otherwise).
+          runner: execMode === "e2b" ? "e2b" : "cloudflare",
           prompt: opts.userMessage,
           // ASK-BEFORE-EXECUTE (detached lane): the runner's prompt is the
           // SHORT framework prompt — it never carried the ask_user contract
@@ -1496,14 +1527,21 @@ export function useChat(options: UseChatOptions = {}) {
       if (fileIds && fileIds.length > 0) {
         try {
           const e2bKey = await e2bKeyPromise;
-          if (e2bKey) {
+          // E2B RUNNER / NO-CLOUDFLARE USERS: staging falls back to the
+          // REAL E2B key (the uploads mirror targets the E2B-direct
+          // sandbox with it — mirrorSandboxClient handles both keys). A
+          // Cloudflare-less E2B Cloud Runner user otherwise never staged
+          // attachments and the sandbox runner could not read files.
+          const stageKey =
+            e2bKey ?? (await (await import("@/lib/e2b/env-key")).getEffectiveE2BKey(userId));
+          if (stageKey) {
             const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
             // AWAIT: staging completes before the turn is dispatched.
             await Promise.all(
               fileIds.map(async (fid) => {
                 try {
                   const record = await getUpload(fid, userId);
-                  if (record) await mirrorUploadToSandbox(record, e2bKey);
+                  if (record) await mirrorUploadToSandbox(record, stageKey);
                 } catch (err) {
                   console.warn("[useChat] sandbox mirror failed for", fid, err);
                 }
@@ -1573,16 +1611,29 @@ export function useChat(options: UseChatOptions = {}) {
         const e2bKey = await e2bKeyPromise;
         if (e2bKey) {
           detachedMode = true;
-        } else if (opts.providerIsAnonymous) {
-          execution.processor.handle({
-            type: "error",
-            data: {
-              message:
-                "No AI provider and no Cloudflare Worker connected. Connect Cloudflare in Settings → API Keys → Cloudflare or configure an AI provider in Settings → Agent Settings.",
-            },
-          });
-          executionHub.finishExecution(execution.id, "failed");
-          return;
+        } else {
+          // RUNNER-SELECTED LANES (the E2B Cloud Runner PRD §17): a
+          // selected cloud runner owns the turn even without the
+          // Cloudflare workspace key — its OWN key gate (real E2B key for
+          // the e2b runner, URL+token for OAR) lives in runDetachedTurn and
+          // fails honestly there. Without this the turn would silently
+          // fall to the in-browser loop while the user believes the cloud
+          // runner owns it.
+          const { settingsService } = await import("@/lib/services");
+          const selectedMode = await settingsService.getExecutionMode(userId);
+          if (selectedMode === "oar" || selectedMode === "e2b") {
+            detachedMode = true;
+          } else if (opts.providerIsAnonymous) {
+            execution.processor.handle({
+              type: "error",
+              data: {
+                message:
+                  "No AI provider and no Cloudflare Worker connected. Connect Cloudflare in Settings → API Keys → Cloudflare or configure an AI provider in Settings → Agent Settings.",
+              },
+            });
+            executionHub.finishExecution(execution.id, "failed");
+            return;
+          }
         }
       }
       if (!detachedMode) {
