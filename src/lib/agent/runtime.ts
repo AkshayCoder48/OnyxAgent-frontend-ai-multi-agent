@@ -1223,7 +1223,12 @@ async function streamRound(
       headers: {
         "Content-Type": "application/json",
         "x-target-url": targetUrl,
-        Authorization: `Bearer ${provider.apiKey}`,
+        // ANONYMOUS-PROVIDER COMPAT: an EMPTY key must mean NO header — the
+        // kilo anonymous gateway 401s on "Bearer " (empty token) while
+        // serving the same :free models fine with no Authorization at all.
+        ...(provider.apiKey
+          ? { Authorization: `Bearer ${provider.apiKey}` }
+          : {}),
         Accept: "text/event-stream",
       },
       body: JSON.stringify(body),

@@ -37,13 +37,25 @@ import { cn } from "@/lib/utils";
 
 /**
  * Per-icon optical corrections: `[dx, dy]` in VIEWBOX units — the
- * translate that moves the artwork so its ink centre equals the viewBox
- * centre. Generated from the rasterized ink-bbox measurement; only
- * icons whose ink is measurably off-centre carry an entry.
+ * translate that centres the artwork's VISUAL MASS (its dominant shape)
+ * on the viewBox centre. Measured from the rasterized artwork; accent
+ * strokes at the extremes never drag the correction (see the
+ * ANCHOR-MASS PRINCIPLE note below). Only icons whose mass is measurably
+ * off-centre carry a non-zero entry.
  */
 export const INK_OPTICAL: Record<string, readonly [number, number]> = {
   // ── the Modern trace icons (18×18 viewBox) ──────────────────────────
-  "summary-checklist": [-0.19, -0.96],
+  // ANCHOR-MASS PRINCIPLE (the 2026-12-29 realignment): the correction
+  // centres the glyph's VISUAL MASS — its dominant shape — on the cell's
+  // centre. Thin accent strokes at the artwork's extremes (the checklist's
+  // corner check, the subagent's antenna dot) must NOT drag the correction:
+  // chasing the full ink bbox over-shifted those glyphs by ~1px and the
+  // icons visibly sat ABOVE their labels (user report + VLM-verified).
+  //   · summary-checklist — the three lines are the anchor (their block is
+  //     exactly centred); the check is a corner accent → no translate.
+  //   · tool-subagent — the rounded body is the anchor (centred at 9.3/18);
+  //     the antenna dot is an accent → no translate.
+  "summary-checklist": [0, 0],
   "thinking-sparkle": [-0.08, -0.1],
   "tool-read_file": [-0.25, 0],
   "tool-edit_file": [-0.25, 0],
@@ -51,7 +63,7 @@ export const INK_OPTICAL: Record<string, readonly [number, number]> = {
   "tool-delete_file": [-0.25, 0],
   "tool-upload": [-0.25, 0],
   "tool-ocr": [-0.25, 0],
-  "tool-subagent": [0, 1.44],
+  "tool-subagent": [0, 0],
   "tool-skill": [-0.75, -0.21],
   "tool-mcp": [0, -0.4],
   "tool-chat": [0, 0.21],
@@ -61,12 +73,16 @@ export const INK_OPTICAL: Record<string, readonly [number, number]> = {
   "tool-ask_user": [0, -0.15],
   "tool-todo": [-0.19, 0],
   "tool-generic": [0.25, -0.25],
-  // ── the Tabler icons the Activity UI renders (24×24 viewBox) ─────────
-  "tabler-check": [-0.5, 0],
-  "tabler-list": [-0.5, -0.02],
+  // ── the Activity UI's lucide icons (24×24 viewBox — the "tabler-*" keys
+  //    are historical names; the icons are lucide-react components) ──────
+  //    lucide "terminal" (prompt `>_`): ink spans y 4..20, symmetric about
+  //    the box centre → no translate. lucide "check"/"list" likewise
+  //    centred → no translate.
+  "tabler-check": [0, 0],
+  "tabler-list": [0, 0],
   "tabler-pencil": [-0.5, 0.5],
   "tabler-sparkles": [0.5, 0],
-  "tabler-terminal": [0, -1],
+  "tabler-terminal": [0, 0],
 };
 
 export interface IconCellProps {

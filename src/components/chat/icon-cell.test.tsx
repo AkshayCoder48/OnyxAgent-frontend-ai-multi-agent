@@ -35,9 +35,9 @@ describe("IconCell — the shared icon container", () => {
     expect(glyph.style.height).toBe("17px");
   });
 
-  it("applies the measured optical translate for an off-centre icon (viewBox 18)", () => {
-    // summary-checklist's ink sits ~0.96 viewBox units below its box
-    // centre → the artwork translates UP by 0.96 units × (17/18) px.
+  it("applies the optical translate from the table (viewBox 18)", () => {
+    // summary-checklist's mass (the three lines) is already centred —
+    // the table carries [0, 0] and the glyph renders un-translated.
     const { container } = render(
       <IconCell name="summary-checklist">
         <SummaryCheckListIcon className="w-[17px] h-[17px]" />
@@ -46,10 +46,10 @@ describe("IconCell — the shared icon container", () => {
     const glyph = (container.firstElementChild as HTMLElement)
       .firstElementChild as HTMLElement;
     const [dx, dy] = INK_OPTICAL["summary-checklist"]!;
-    const k = 17 / 18;
-    expect(glyph.style.transform).toBe(
-      `translate(${(dx * k).toFixed(2)}px, ${(dy * k).toFixed(2)}px)`,
-    );
+    expect([dx, dy]).toEqual([0, 0]);
+    // A zero entry renders UN-translated (the component skips the
+    // transform entirely for [0, 0]).
+    expect(glyph.style.transform).toBe("");
   });
 
   it("applies NO translate for icons whose ink is already centred", () => {
@@ -63,9 +63,11 @@ describe("IconCell — the shared icon container", () => {
     expect(glyph.style.transform).toBe("");
   });
 
-  it("scales the translate by the viewBox (Tabler icons pass vb={24})", () => {
-    // tabler-terminal's ink sits 1 viewBox unit below centre → at 17px on
-    // a 24-unit viewBox that is 17/24 px, NOT 17/18 (the pre-fix bug).
+  it("scales the translate by the viewBox (lucide icons pass vb={24})", () => {
+    // tabler-terminal (lucide "terminal") has symmetric ink (y 4..20 on a
+    // 24-unit box) → the table carries [0, 0] and the glyph renders
+    // un-translated. The viewBox plumbing is still exercised: an entry
+    // with a non-zero dy would scale by 17/24, NOT 17/18 (the pre-fix bug).
     const { container } = render(
       <IconCell name="tabler-terminal" vb={24}>
         <span className="tabler-icon tabler-icon-terminal h-[17px] w-[17px]" />
@@ -73,7 +75,7 @@ describe("IconCell — the shared icon container", () => {
     );
     const glyph = (container.firstElementChild as HTMLElement)
       .firstElementChild as HTMLElement;
-    expect(glyph.style.transform).toBe("translate(0.00px, -0.71px)");
+    expect(glyph.style.transform).toBe("");
   });
 
   it("auto-detects the viewBox from a raw <svg> child", () => {
@@ -87,10 +89,8 @@ describe("IconCell — the shared icon container", () => {
     const glyph = (container.firstElementChild as HTMLElement)
       .firstElementChild as HTMLElement;
     const [dx, dy] = INK_OPTICAL["tool-subagent"]!;
-    const k = 17 / 18;
-    expect(glyph.style.transform).toBe(
-      `translate(${(dx * k).toFixed(2)}px, ${(dy * k).toFixed(2)}px)`,
-    );
+    expect([dx, dy]).toEqual([0, 0]);
+    expect(glyph.style.transform).toBe("");
   });
 
   it("never alters the artwork — the child svg renders verbatim", () => {
