@@ -36,8 +36,12 @@ import {
 } from "@/lib/agent/tool-args";
 // Streamed tool-call accumulator keying (tool-reliability PRD §7.2) — shared
 // with the main runtime so index-less providers behave identically here.
+// parseBracketToolCalls: the wire-compat toolText echo ("[Calling x with …]")
+// parses into REAL tool calls in subagent streams too (the same strict
+// gateways serve both runtimes).
 import {
   resolveToolCallAccumulatorKey,
+  parseBracketToolCalls,
   type AccumulatedToolCallEntry,
 } from "@/lib/agent/runtime";
 
@@ -472,7 +476,18 @@ async function runSubagentLoop(
       }));
     let toolsSchema = buildToolsSchema(allTools);
     const subagentSystemPrompt = ensureToolDigest(
-      `${subagentBasePrompt}\n\n## Active tools this turn (${allTools.length})\n${allTools.map((t) => t.name).join(", ")}\nAll of them are real and callable via function-calling — never claim you lack a tool that is in your definitions; never call one that is not.\nYou have the SAME tool access as the main agent — everything granted to it is granted to you, including integrations, skills, schedules, workflows and spawning your own subagents.`,
+      `${subagentBasePrompt}
+
+## Active tools this turn (${allTools.length})
+${allTools.map((t) => t.name).join(", ")}
+All of them are real and callable via function-calling — never claim you lack a tool that is in your definitions; never call one that is not.
+You have the SAME tool access as the main agent — everything granted to it is granted to you, including integrations, skills, schedules, workflows and spawning your own subagents.
+
+## File & binary handling rules (always in force)
+- User uploads live at \`uploads/<name>\` in the sandbox (\`/home/user/uploads/\`). When a task mentions an uploaded file, access it through that exact path — never re-search for a file whose path is already known, and never claim you read a file without actually accessing it.
+- NEVER output, reproduce or write an entire base64-encoded file into a reply, a tool-call argument or a log. Binary files are filesystem objects: operate on them through their path with the real tools (run_terminal, read_file_section, inspect_image).
+- Use targeted extraction (a page, a sheet, a range, an archive listing) — never inject an entire large file into the conversation.
+- Keep internal tool-call payloads out of your visible replies: never paste raw JSON arguments or serialized calls as text — call the tool instead.`,
     );
     console.log(`[subagent] system prompt: ${promptKb(subagentSystemPrompt)}KB (tools=${allTools.length})`);
     const apiMessages: ChatCompletionMessage[] = [
@@ -1180,6 +1195,50 @@ async function runSubagentLoop(
           context: { model: config.model, status: 200 },
         });
         throw streamErr;
+      }
+
+      // BRACKET TEXT-MODE TOOL CALLS (wire-compat toolText echo — mirrors
+      // the main runtime's bracket parser): when the subagent's provider
+      // downgrades history to toolText, the model writes its tool calls as
+      // "[Calling <name> with <args>]" text lines. Convert them into real
+      // tool calls (they flow into the normal buffer execution path below)
+      // and strip the raw lines so internal payloads never surface in the
+      // subagent panel output.
+      if (toolCallsBuffer.every((tc) => !tc.function.name)) {
+        const subToolNames = new Set(allTools.map((t) => t.name));
+        const bracket = parseBracketToolCalls(accumulatedText, subToolNames);
+        if (bracket) {
+          accumulatedText = bracket.cleanText;
+          if (bracket.toolCalls.length > 0 && config.toolsEnabled) {
+            for (const tc of bracket.toolCalls) {
+              toolCallsBuffer.push({
+                id: tc.id,
+                function: { name: tc.name, arguments: tc.arguments },
+              });
+              // Show the card immediately (same UI shape as native deltas).
+              const currentMsg = useSubagentStore
+                .getState()
+                .sessions.find((x) => x.id === sid)
+                ?.messages.find((m) => m.id === assistantMsgId);
+              useSubagentStore.getState().updateMessage(sid, assistantMsgId, {
+                content: stripFunctionCallTags(accumulatedText),
+                toolCalls: [
+                  ...(currentMsg?.toolCalls ?? []),
+                  {
+                    id: tc.id,
+                    name: tc.name,
+                    args: { _streaming: tc.arguments } as Record<string, unknown>,
+                    status: "pending" as const,
+                  },
+                ],
+              });
+            }
+          }
+          useSubagentStore.getState().updateMessage(sid, assistantMsgId, {
+            content: stripFunctionCallTags(accumulatedText),
+            isStreaming: true,
+          });
+        }
       }
 
       // SILENT-STOP GUARDS (auto-stop fix, mirrors the main runtime): a

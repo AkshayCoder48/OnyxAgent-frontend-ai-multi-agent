@@ -372,7 +372,7 @@ export default function ConfigSettingsPage() {
         />
       )}
 
-      {/* E2B Sandbox + SkillsMP + LangSearch API keys moved to the
+      {/* E2B Sandbox + Composio API keys moved to the
           dedicated /settings/api-keys page (PRD §11). */}      {/* Browser status (Task 63): single engine — CloakBrowser 0.6.5.
           Keyless by default (free stealth Chromium v146); setting the
           optional CloakBrowser key (Settings → API keys) upgrades to the

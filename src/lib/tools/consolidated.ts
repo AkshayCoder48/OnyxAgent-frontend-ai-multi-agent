@@ -51,7 +51,7 @@ const SPECS: Record<keyof typeof UMBRELLA_TOOLS & string, UmbrellaSpec> = {
 - "verify_path" (path) — pre-create/verify dirs before writing.
 - "create_file_chunk" (path, content, mode: "create"|"append", chunk_index) — write big files incrementally (>200 lines). FIRST chunk: mode "create" + chunk_index 0; following chunks: mode "append" + increasing indexes.
 - "list_uploaded_files" () — the uploads registry (stable file_ids, sizes).
-- "read_uploaded_file" (file_id | name) — read an uploaded file (text → contents; binary → base64 preview).
+- "read_uploaded_file" (file_id | name) — read an uploaded file (text → contents; binary → metadata + exact sandbox path + format instructions, never base64).
 - "search_documents" (query) — semantic search over uploaded documents; cite as [1], [2].
 - "ocr_document" (url | base64) — extract text from an image or PDF.`,
   },
@@ -124,7 +124,9 @@ Shorthand: \`save\`, \`search\`, \`list\`, \`delete\`, \`update\`, or \`pin\` ma
     description: `Workspace-level operations. ONE tool, ONE \`action\` parameter:
 - "analyze_workspace" — legacy alias for the DIRECT analyze_workspace tool (which the model sees as its own definition — prefer calling it directly). Workspace-wide analysis: structure, architecture, dependencies.
 - "security_audit" () — scan the workspace for vulnerabilities and risky patterns.
-- "manage_env_var" (action: "list"|"get"|"add"|"set"|"edit"|"delete", …) — sandbox env vars; list shows names only.`,
+- "manage_env_var" (action: "list"|"get"|"add"|"set"|"edit"|"delete", …) — sandbox env vars; list shows names only.
+- "push_workspace" (reason?, force?) — synchronize the COMPLETE workspace to the user's persistent cloud workspace (OnyxBase KV). Content-addressed, resumable, integrity-verified. Call after every meaningful task that modifies workspace files — automatic persistence, no user prompt needed.
+- "retrieve_workspace" (mode: "restore"|"check") — restore (or just check) the persistent cloud workspace into the sandbox. Call BEFORE workspace-dependent work in a fresh environment.`,
   },
   custom_tools: {
     category: "tools",

@@ -13,7 +13,7 @@ import { useConversations } from "@/hooks";
 import { useAuthStore, useConversationStore } from "@/stores";
 import { Button, Skeleton } from "@/components/ui";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetClose } from "@/components/ui";
-import { useResizableSidebar } from "@/components/ui/resize-handle";
+import { useResizableSidebar, SidebarResizeHandle } from "@/components/ui/resize-handle";
 import { cn } from "@/lib/utils";
 import { useChatSidebarStore } from "@/stores";
 import {
@@ -67,6 +67,10 @@ const GROUP_ORDER = ["Today", "Yesterday", "This week", "Older"] as const;
 /** Collapsed icon-rail width in px (w-12). Keep in sync with ChatPage's
  *  COLLAPSED_RAIL_WIDTH — the auto-rail math there assumes this width. */
 const COLLAPSED_RAIL_WIDTH = 48;
+/** Resizable-width bounds for the conversation sidebar (px). */
+const CONV_SIDEBAR_DEFAULT_WIDTH = 256;
+const CONV_MIN_WIDTH = 200;
+const CONV_MAX_WIDTH = 450;
 type DateGroup = (typeof GROUP_ORDER)[number];
 
 function groupKeyFor(iso: string): DateGroup {
@@ -827,9 +831,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
   const hideSidebar = useChatSidebarStore((s) => s.hide);
   const [convSidebarWidth, setConvSidebarWidth] = useResizableSidebar(
     "conversation-sidebar-width",
-    256,
-    200,
-    450,
+    CONV_SIDEBAR_DEFAULT_WIDTH,
+    CONV_MIN_WIDTH,
+    CONV_MAX_WIDTH,
   );
   const {
     hiddenConversations,
@@ -982,45 +986,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
     return () => window.clearTimeout(t);
   }, [isCollapsed]);
 
-  // Drag lifecycle: the listeners + body styles below are also torn down by
-  // this effect's cleanup when the component unmounts MID-DRAG (route
-  // change, workspace teardown) — previously they leaked, leaving the whole
-  // app with a col-resize cursor and text selection disabled until reload.
-  const convDragCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => {
-    return () => {
-      convDragCleanupRef.current?.();
-      convDragCleanupRef.current = null;
-    };
-  }, []);
-
-  const handleConvResizeStart = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      setResizing(true);
-      const startX = e.clientX;
-      const startWidth = convSidebarWidth;
-      const handleMouseMove = (moveEvent: MouseEvent) => {
-        const delta = moveEvent.clientX - startX;
-        setConvSidebarWidth(startWidth + delta);
-      };
-      const handleMouseUp = () => {
-        setResizing(false);
-        document.removeEventListener("mousemove", handleMouseMove);
-        document.removeEventListener("mouseup", handleMouseUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        convDragCleanupRef.current = null;
-      };
-      document.addEventListener("mousemove", handleMouseMove);
-      document.addEventListener("mouseup", handleMouseUp);
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      convDragCleanupRef.current = handleMouseUp;
-    },
-    [convSidebarWidth, setConvSidebarWidth],
-  );
-
   return (
     <>
       <aside
@@ -1158,18 +1123,19 @@ export const ConversationSidebar = memo(function ConversationSidebar({ className
         </div>
 
         {/* Resize handle on the right edge — only while expanded (the rail
-            has no resizable width). */}
+            has no resizable width). Pointer events: mouse, touch and pen all
+            resize; double-click resets to the default width. */}
         {!isCollapsed && (
-          <div
-            onMouseDown={handleConvResizeStart}
-            className="absolute inset-y-0 right-0 z-50 w-1 cursor-col-resize transition-colors hover:bg-primary/40"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize conversations sidebar"
-          >
-            {/* Invisible wider hit area for easier grabbing */}
-            <div className="absolute inset-y-0 -inset-x-2" />
-          </div>
+          <SidebarResizeHandle
+            side="right"
+            width={convSidebarWidth}
+            minWidth={CONV_MIN_WIDTH}
+            maxWidth={CONV_MAX_WIDTH}
+            resetWidth={CONV_SIDEBAR_DEFAULT_WIDTH}
+            onWidthChange={setConvSidebarWidth}
+            onDragStateChange={setResizing}
+            ariaLabel="Resize conversations sidebar"
+          />
         )}
       </aside>
 

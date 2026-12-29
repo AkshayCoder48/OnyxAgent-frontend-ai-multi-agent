@@ -407,9 +407,14 @@
   * {
     @apply border-border;
   }
-  /* Smooth scroll on document. Dashboard scrolls its <main> element, not the
-     document, so this only affects public/marketing pages where html scrolls. */
+  /* Icon/text alignment guard: Android WebView + iOS Safari "font boosting"
+     (text autosizing) inflates text inside wide blocks (the chat column)
+     while rem-sized SVG icons keep their size, so icons ride high/look
+     oversized on mobile. Force 1:1 text scaling app-wide; zoom still works
+     because full-page zoom scales px and rem together. */
   html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
     scroll-behavior: smooth;
   }
   @media (prefers-reduced-motion: reduce) {

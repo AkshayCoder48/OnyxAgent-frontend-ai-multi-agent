@@ -445,10 +445,52 @@ function safeStringifyArgs(args: Record<string, unknown>): string {
   }
 }
 
+/** Base64 payload redaction threshold — runs shorter than this stay (tiny
+ *  inline icons/hashes are harmless); longer ones are binary blobs whose
+ *  encoded form must never ride through model context. */
+const BASE64_REDACT_THRESHOLD = 400;
+
+/** data:…;base64,<payload> (very long) — keep the mime, drop the payload. */
+const DATA_URL_RE = /data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/=]{BASE64_REDACT_THRESHOLD,})/g;
+/** A standalone long base64 run (no data: prefix — echoed args, previews). */
+const LONG_B64_RE = /(?:[A-Za-z0-9+/]{400,})={0,2}/g;
+
+/**
+ * Redact encoded binary payloads from a MODEL-VISIBLE tool-result string:
+ * data URLs and long base64 runs become short "[omitted]" markers with the
+ * original length. The UI receives tool results through the separate
+ * tool_result WSEvent (raw, unredacted) — this only affects what the MODEL
+ * sees in its history, where a single 64 KB preview burned ~87k tokens and
+ * taught the model to echo base64 back (the "AI writes full base64"
+ * failure). Vision analysis happens server-side (/api/vision) and returns
+ * a text description, so nothing functional depends on the encoded bytes.
+ */
+export function redactBase64Payloads(text: string): string {
+  if (!text || text.length < BASE64_REDACT_THRESHOLD) return text;
+  let out = text.replace(DATA_URL_RE, (_m, mime: string, payload: string) =>
+    `data:${mime};base64,[${payload.length} chars omitted — binary payload]`,
+  );
+  if (out !== text) {
+    // First pass already redacted data URLs; only rerun the bare-blob pass
+    // when something still looks like an encoded blob.
+    if (!LONG_B64_RE.test(out)) return out;
+    LONG_B64_RE.lastIndex = 0;
+  }
+  out = out.replace(LONG_B64_RE, (m) =>
+    `[${m.length} chars omitted — base64 payload]`,
+  );
+  return out;
+}
+
 function truncateResult(_toolName: string, result: string): string {
-  // NO truncation — return the full result. The user requested all tool
-  // results be sent in full to the AI without any length limits.
-  return result;
+  // NO truncation of real results — the user requested all tool results be
+  // sent in full to the AI without length limits. The ONE exception:
+  // encoded binary payloads (data URLs / long base64 runs) are redacted to
+  // short markers — they are pure context poison (tens of thousands of
+  // tokens for zero information) and the PRD explicitly forbids them in
+  // conversation history. The UI's copy of every result stays unredacted
+  // (it flows through the tool_result event, not through this function).
+  return redactBase64Payloads(result);
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,6 +1074,111 @@ function fenceSafeEmitIndex(s: string, from: number): number {
   return s.length; // normal markdown fence (```python etc.) — safe to emit
 }
 
+// ---------------------------------------------------------------------------
+// Bracket text-mode tool calls — "[Calling <name> with <json>]".
+//
+// wire-compat's toolText downgrade teaches models (via their own history)
+// to write tool calls as plain-text bracket lines. Strict gateways that 400
+// on native tool structures leave the model no other channel, so it echoes
+// the bracket format back as TEXT. Before these parsers that echo was
+// treated as ordinary assistant content: raw JSON leaked into the bubble
+// (worst on auto-stop, where the partial line was persisted verbatim) and
+// no tool ever executed — the "AI never uses writing tools, just dumps
+// [Calling web_fetch with {...}]" failure. The bracket parsers convert the
+// echo into REAL tool calls (same contract as the DSML/fence parsers) and
+// strip the lines from the visible text, with a streaming holdback so the
+// payload never even flashes while it is being generated.
+// ---------------------------------------------------------------------------
+
+/** The bracket call opener, exactly as wire-compat's toolCallsAsText writes it. */
+const BRACKET_CALL_OPEN = "[Calling ";
+/** Complete bracket call line: [Calling <name> with <args>] (single line —
+ *  toolCallsAsText stringifies args with JSON.stringify, no raw newlines). */
+const BRACKET_CALL_LINE_RE = /^\[Calling ([A-Za-z0-9_.\-]+) with (.+)\]\s*$/;
+/** A line that has begun a bracket call but never closed it (stream cut
+ *  mid-args, or an echo of the 2000-char truncated wire format). */
+const BRACKET_CALL_PARTIAL_RE = /^\[Calling ([A-Za-z0-9_.\-]+) with /;
+/** Live (streaming) match for a call whose NAME is already complete. */
+const BRACKET_CALL_HEAD_RE = /\[Calling ([A-Za-z0-9_.\-]+) with /g;
+
+/**
+ * Parse bracket-format tool calls out of TEXT content. Returns null when no
+ * bracket opener exists at all. Every line that starts an opener is stripped
+ * from cleanText regardless of whether it yields an executable call — the
+ * raw internal payload must never surface as assistant text. Exported for
+ * the subagent runtime (same wire-compat echo affects subagent streams).
+ */
+export function parseBracketToolCalls(
+  text: string,
+  knownToolNames?: ReadonlySet<string>,
+): {
+  toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
+  cleanText: string;
+} | null {
+  if (!text.includes(BRACKET_CALL_OPEN)) return null;
+
+  const toolCalls: Array<{ index: number; id: string; name: string; arguments: string }> = [];
+  const kept: string[] = [];
+  let index = 0;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    const complete = BRACKET_CALL_LINE_RE.exec(trimmed);
+    const partial = complete ? null : BRACKET_CALL_PARTIAL_RE.exec(trimmed);
+    if (complete || partial) {
+      const name = (complete ?? partial)![1]!;
+      const rawArgs = complete ? (complete[2] ?? "") : trimmed.slice((partial ?? complete)![0].length);
+      // Only materialize a tool call when the name is a real tool in this
+      // round's registry AND the args are usable JSON (or repairable —
+      // parseToolCallArguments handles truncation downstream and the
+      // premature-cut guard drops unrepairable ones). A prose line that
+      // happens to match ("[Calling your bluff with {nothing}]") is not a
+      // call: it is stripped but never executed.
+      if (!knownToolNames || knownToolNames.has(name)) {
+        const parsed = parseToolCallArguments(rawArgs);
+        if (!parsed.malformed || partial) {
+          toolCalls.push({
+            index,
+            id: `bracket_${index}`,
+            name,
+            arguments: rawArgs,
+          });
+          index++;
+          continue;
+        }
+      }
+      // Stripped, not executed (unknown tool / prose echo).
+      continue;
+    }
+    // Bare opener stub ("[Calling", "[Calling web_fetch…") — internal echo
+    // text; strip so it can never reach the bubble.
+    if (trimmed.startsWith(BRACKET_CALL_OPEN) || trimmed === "[Calling") {
+      continue;
+    }
+    kept.push(line);
+  }
+  if (toolCalls.length === 0 && kept.length === text.split("\n").length) return null;
+  return { toolCalls, cleanText: kept.join("\n") };
+}
+
+/**
+ * While streaming, hold back the tail of the accumulated text if it could
+ * be the START of a bracket opener — "[", "[C", "[Callin"… — or if a full
+ * opener already exists at/after `from` (the whole call line from there on
+ * is internal payload text). Returns the index up to which text is safe to
+ * render immediately.
+ */
+function bracketSafeEmitIndex(s: string, from: number): number {
+  const open = s.indexOf(BRACKET_CALL_OPEN, from);
+  if (open >= 0) return open;
+  const tailStart = Math.max(from, s.length - BRACKET_CALL_OPEN.length);
+  const tail = s.slice(tailStart);
+  const lb = tail.lastIndexOf("[");
+  if (lb !== -1 && BRACKET_CALL_OPEN.startsWith(tail.slice(lb))) {
+    return tailStart + lb;
+  }
+  return s.length;
+}
+
 function extractUsage(chunk: Record<string, unknown>): {
   promptTokens?: number;
   completionTokens?: number;
@@ -1124,6 +1271,12 @@ async function streamRound(
     reasoningReplay,
     onStreamProgress,
   } = opts;
+
+  // Bracket text-mode echoes are only executed when the echoed name is a
+  // REAL tool in this round's registry (kills prose false positives).
+  const knownToolNames = new Set<string>(
+    tools.map((t) => t?.function?.name).filter((n): n is string => !!n),
+  );
 
   // Target URL — the ONE shared construction (provider-resolution): the
   // provider's base URL + the standard /chat/completions suffix, unless the
@@ -1494,6 +1647,15 @@ async function streamRound(
   // swallowed here and parsed into real tool calls after the stream ends.
   let fenceMode = false;
   let fencePreEmitted = false;
+  // BRACKET ("[Calling x with {…}]") streaming state — same swallow
+  // machinery as fenceMode, but for wire-compat toolText echoes. The call
+  // text never renders; a pending card is pre-emitted as soon as the tool
+  // NAME is complete and the raw args stream into it live (below), so the
+  // user sees writing tools working in real time.
+  let bracketMode = false;
+  let bracketStart = -1;
+  const bracketPreEmitted = new Set<number>();
+  const bracketArgLen = new Map<number, number>();
   let emittedTextLen = 0; // how much of `content` has been emitted as text_delta
   let finishReason: string | null = null;
   let usage: RoundResult["usage"];
@@ -1530,19 +1692,30 @@ async function streamRound(
         if (delta.text) {
           content += delta.text;
           progressDirty = true;
-          if (fenceMode) {
+          if (fenceMode && !bracketMode) {
             // Inside a ```tool_call block — swallow the text; the block is
             // parsed into tool calls after the stream ends.
+            emittedTextLen = content.length;
+          } else if (bracketMode) {
+            // Inside a bracket call region — same swallow (parsed at end).
             emittedTextLen = content.length;
           } else {
             // Check whether the ACCUMULATED content now contains a complete
             // fence opener (it can span multiple deltas).
             const fenceOpen = FENCE_OPEN_RE.exec(content);
-            if (fenceOpen && fenceOpen.index >= 0 && fenceOpen.index >= emittedTextLen) {
+            const fenceIdx =
+              fenceOpen && fenceOpen.index >= emittedTextLen ? fenceOpen.index : -1;
+            // BRACKET TEXT-MODE DETECTION (wire-compat toolText echo): the
+            // model starts writing "[Calling web_fetch with …" as TEXT.
+            // Everything from the opener on is internal payload — swallow
+            // it (never rendered) and parse it into real tool calls at
+            // stream end. Whichever opener came FIRST owns the swallow.
+            const bracketIdx = content.indexOf(BRACKET_CALL_OPEN, emittedTextLen);
+            if (fenceIdx >= 0 && (bracketIdx === -1 || fenceIdx <= bracketIdx)) {
               // Emit the visible text between what we've emitted and the
               // opener start (strip DSML tags like before).
               const before = content
-                .slice(emittedTextLen, fenceOpen.index)
+                .slice(emittedTextLen, fenceIdx)
                 .replace(/<｜｜DSML｜｜[^>]*>/g, "")
                 .replace(/<\/｜｜DSML｜｜[^>]*>/g, "");
               if (before) {
@@ -1552,7 +1725,7 @@ async function streamRound(
                   timestamp: nowISO(),
                 });
               }
-              emittedTextLen = fenceOpen.index;
+              emittedTextLen = fenceIdx;
               fenceMode = true;
               // Pre-emit a composing card so the user sees tool activity
               // immediately (same UX as the DSML path).
@@ -1569,10 +1742,26 @@ async function streamRound(
                   timestamp: nowISO(),
                 });
               }
+            } else if (bracketIdx >= 0) {
+              const before = content.slice(emittedTextLen, bracketIdx);
+              if (before) {
+                emit({
+                  type: "text_delta",
+                  data: { index: roundIndex, content: before },
+                  timestamp: nowISO(),
+                });
+              }
+              emittedTextLen = bracketIdx;
+              bracketMode = true;
+              bracketStart = bracketIdx;
             } else {
               // No opener yet — emit the safe prefix, holding back a tail that
-              // could be the START of a fence opener ("``", "```tool_ca"…).
-              const safe = fenceSafeEmitIndex(content, emittedTextLen);
+              // could be the START of a fence opener ("``", "```tool_ca"…) or
+              // a bracket opener ("[", "[C", "[Callin"…).
+              const safe = Math.min(
+                fenceSafeEmitIndex(content, emittedTextLen),
+                bracketSafeEmitIndex(content, emittedTextLen),
+              );
               if (safe > emittedTextLen) {
                 const chunkText = content
                   .slice(emittedTextLen, safe)
@@ -1586,6 +1775,61 @@ async function streamRound(
                   });
                 }
                 emittedTextLen = safe;
+              }
+            }
+          }
+          // BRACKET LIVE PRE-EMIT (real-time writing tools): as soon as a
+          // bracket call's NAME is complete ("[Calling create_file with …"),
+          // pre-emit a pending tool card for it, then keep streaming the raw
+          // args into that card via tool_call_delta — the user watches the
+          // AI write the file WHILE it writes, instead of after the stream
+          // ends. One card per bracket call (stable `bracket_<n>` ids that
+          // the post-stream parser reuses, so the final tool_call event
+          // updates the same card into execution).
+          if (bracketMode && bracketStart >= 0) {
+            BRACKET_CALL_HEAD_RE.lastIndex = 0;
+            const region = content.slice(bracketStart);
+            let m: RegExpExecArray | null;
+            let matchOrdinal = 0;
+            while ((m = BRACKET_CALL_HEAD_RE.exec(region)) !== null) {
+              const ordinal = matchOrdinal++;
+              if (!bracketPreEmitted.has(ordinal)) {
+                bracketPreEmitted.add(ordinal);
+                emit({
+                  type: "tool_call",
+                  data: {
+                    tool_name: m[1]!,
+                    args: { _streaming: "" } as Record<string, unknown>,
+                    tool_call_id: `bracket_${ordinal}`,
+                    _preemit: true,
+                  },
+                  timestamp: nowISO(),
+                });
+                bracketArgLen.set(ordinal, 0);
+              }
+              // Stream the args-so-far suffix into the live card (only the
+              // last, still-growing call gets delta updates).
+              if (ordinal === bracketPreEmitted.size - 1) {
+                const argsStart = m.index + m[0].length;
+                const argsSoFar = region.slice(argsStart);
+                const already = bracketArgLen.get(ordinal) ?? 0;
+                if (argsSoFar.length > already) {
+                  emit({
+                    type: "tool_call_delta",
+                    data: {
+                      tool_calls: [
+                        {
+                          index: ordinal,
+                          id: `bracket_${ordinal}`,
+                          name: m[1]!,
+                          arguments: argsSoFar.slice(already),
+                        },
+                      ],
+                    },
+                    timestamp: nowISO(),
+                  });
+                  bracketArgLen.set(ordinal, argsSoFar.length);
+                }
               }
             }
           }
@@ -1653,9 +1897,16 @@ async function streamRound(
         // STREAMING CHECKPOINT HOOK: report the accumulated state so the
         // caller's throttled saver can persist an is_streaming row (the
         // "partial content vanishes on refresh" fix — see the runtime loop).
+        // Bracket-format tool-call text is stripped from the checkpointed
+        // content so an auto-stop mid-call can never persist the raw
+        // internal payload into the transcript.
         if (progressDirty && onStreamProgress) {
           try {
-            onStreamProgress({ content, thinking, reasoning });
+            const checkpointContent =
+              bracketMode || content.includes(BRACKET_CALL_OPEN)
+                ? (parseBracketToolCalls(content)?.cleanText ?? content)
+                : content;
+            onStreamProgress({ content: checkpointContent, thinking, reasoning });
           } catch {
             // non-fatal — checkpointing must never break the stream
           }
@@ -1830,6 +2081,32 @@ async function streamRound(
     const fenceResult = parseFencedToolCalls(content);
     if (fenceResult) {
       content = fenceResult.cleanText;
+    }
+  }
+
+  // BRACKET PARSER (wire-compat toolText echo): the model wrote its tool
+  // calls as "[Calling <name> with <args>]" text lines — the format its own
+  // history was downgraded into by wire-compat. Convert them into REAL tool
+  // calls (they execute through the normal pipeline) and strip the lines
+  // from the content so raw internal payloads never surface as assistant
+  // text. This also strips UNTERMINATED call lines (stream cut mid-args /
+  // auto-stop): the truncated payload is dropped, never rendered.
+  {
+    const bracketResult = parseBracketToolCalls(content, knownToolNames);
+    if (bracketResult) {
+      content = bracketResult.cleanText;
+      if (toolCalls.length === 0 && bracketResult.toolCalls.length > 0) {
+        for (const tc of bracketResult.toolCalls) {
+          const parsed = parseToolCallArguments(tc.arguments);
+          toolCalls.push({
+            id: tc.id,
+            name: tc.name,
+            args: parsed.args,
+            ...(parsed.malformed ? { malformed: true, rawArgs: parsed.raw } : {}),
+          });
+        }
+        if (!finishReason) finishReason = "tool_calls";
+      }
     }
   }
 
@@ -2630,11 +2907,18 @@ Automatically delegate when ANY of these are true:
 **Planning is Mandatory:** Skipping planning for large requests is an error. Always plan before executing.
 
 ### File Uploads
-When the user uploads a file, their message carries a machine-readable tag like \`<user_uploaded_file file_id="abc123" name="example.xml" mime_type="application/xml" size="1204" />\`. The tag is an internal protocol — never quote it back or mention it to the user; the UI renders it as a normal attachment chip.
-- EVERY uploaded file lives in the persistent uploads registry with that stable \`file_id\`. Read it with \`read_uploaded_file\` (by \`file_id\` or \`name\`) — text-like files return their contents; binaries return metadata + a base64 preview.
+When the user uploads a file, their message carries a machine-readable tag like \`<user_uploaded_file file_id="abc123" name="example.xml" mime_type="application/xml" size="1204" sandbox_path="uploads/example.xml" />\`. The tag is an internal protocol — never quote it back or mention it to the user; the UI renders it as a normal attachment chip.
+- EVERY uploaded file lives in the persistent uploads registry with that stable \`file_id\`. Read it with \`read_uploaded_file\` (by \`file_id\` or \`name\`) — text-like files return their contents; binaries return metadata + the exact filesystem path + format-specific instructions (NEVER base64).
 - \`list_uploaded_files\` lists the full registry at any time (uploads from earlier turns included — file_ids stay valid across the whole conversation).
-- When an E2B sandbox is configured, uploads are also mirrored at \`uploads/<name>\` in the workspace (\`list_folder\` / \`read_file\` work there).
-- Resolve the file the user means through the tag's \`file_id\` — do not ask them to re-upload or repeat the filename.
+- When an E2B sandbox is configured, every upload is mirrored into the sandbox's standard upload directory \`uploads/\` (\`/home/user/uploads/<name>\`); when the tag carries \`sandbox_path\`, that is the EXACT verified path — use it directly with \`list_folder\` / \`read_file\` / \`run_terminal\`. Do NOT re-search for a file whose path is already known.
+- Resolve the file the user means through the tag's \`file_id\` — do not ask them to re-upload or repeat the filename. Never claim a file was read without actually accessing it.
+
+### Binary & Base64 — ABSOLUTE RULES
+- NEVER output, reproduce, print or write an entire base64-encoded file into a normal assistant message, a tool-call argument, or conversation logs. Base64 dumps burn the whole context window and produce nothing useful.
+- Binary files are filesystem objects, not text: access them through their path (\`uploads/<name>\`) with real tools — \`run_terminal\` (unzip, pdftotext, python), \`inspect_image\` / \`preview_image\` for images, \`read_file_section\` for bounded text reads.
+- Use targeted extraction (a page, a sheet, a range, an archive listing) instead of dumping complete file contents; never inject an entire large file into the conversation.
+- If an API genuinely requires base64, handle that inside the sandbox/tool internally — the encoded representation must never travel through your visible output.
+- After meaningful file changes (create/edit/write/multi-file work), preserve them automatically via \`push_workspace\` — never claim persistence succeeded without the tool's actual confirmation.
 
 ${ONYX_MD_DIGEST}
 
@@ -3611,7 +3895,18 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           id: tc.id,
           name: tc.name,
           args: tc.args,
-          status: "completed" as const,
+          // INTERRUPTED ≠ completed (auto-stop PRD §3): when the round was
+          // aborted BEFORE the tool-execution path ran, these calls were
+          // parsed but NEVER executed. Persisting them as "completed" forged
+          // success for work that never happened — now they are marked
+          // error with an explicit interrupted marker so the card honestly
+          // shows the call never ran.
+          ...(roundResult.aborted
+            ? {
+                status: "error" as const,
+                result: { interrupted: true, message: "Stopped before execution" },
+              }
+            : { status: "completed" as const }),
         },
         round,
         roundStartedAt: roundStart,

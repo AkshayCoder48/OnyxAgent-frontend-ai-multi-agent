@@ -56,7 +56,7 @@ export function ThinkingIndicator({
         {label}
       </span>
       {elapsed !== undefined && (
-        <span className="text-foreground/70 bg-muted inline-flex shrink-0 items-center rounded-md border border-border px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none">
+        <span className="text-foreground/70 bg-muted inline-flex shrink-0 items-center rounded-md border border-border px-1.5 py-0.5 font-mono text-[0.625rem] tabular-nums leading-none">
           {elapsed}
         </span>
       )}

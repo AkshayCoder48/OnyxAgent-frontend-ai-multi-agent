@@ -297,7 +297,7 @@ export const ActivityBar = React.memo(function ActivityBar({
             toggleOpen();
           }
         }}
-        className="mb-press flex min-h-8 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
         {live ? (
           // LIVE GLYPH (user directive 2026-12-20): the old glowing pulse
@@ -345,7 +345,7 @@ export const ActivityBar = React.memo(function ActivityBar({
               renderItemAt={renderItemAt}
             />
           ) : (
-            <div className="space-y-0 pt-0.5">{children}</div>
+            <div className="mb-stagger space-y-0.5 pb-1">{children}</div>
           )
         }
       />

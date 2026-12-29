@@ -67,6 +67,12 @@
 }
 
 .trChevron {
+  /* Em-sized so the chevron tracks the header's font-size at every zoom /
+     text-scale level (12px at the default 0.75rem, but grows with it). */
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+  display: block;
   color: var(--color-muted-foreground);
   transition: transform 200ms ease;
 }

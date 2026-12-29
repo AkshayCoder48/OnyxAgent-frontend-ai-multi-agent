@@ -77,16 +77,24 @@ export function buildUploadTag(file: {
   filename: string;
   mime_type?: string;
   size?: number;
-}): string {
+}, sandboxPath?: string | null): string {
   const name = file.filename.replace(/"/g, "&quot;");
   const mime = (file.mime_type ?? "application/octet-stream").replace(/"/g, "&quot;");
   const size = typeof file.size === "number" ? file.size : 0;
-  return `<user_uploaded_file file_id="${file.id}" name="${name}" mime_type="${mime}" size="${size}" />`;
+  const sb = sandboxPath ? ` sandbox_path="${sandboxPath.replace(/"/g, "&quot;")}"` : "";
+  return `<user_uploaded_file file_id="${file.id}" name="${name}" mime_type="${mime}" size="${size}"${sb} />`;
 }
 
-/** Build the full tag block appended to a user message with attachments. */
-export function buildUploadTags(files: Array<{ id: string; filename: string; mime_type?: string; size?: number }>): string {
-  return files.map(buildUploadTag).join("\n");
+/** Build the full tag block appended to a user message with attachments.
+ * `sandboxPaths` (when staging succeeded) adds the EXACT sandbox filesystem
+ * path per file id — the model never re-searches for a known file. */
+export function buildUploadTags(
+  files: Array<{ id: string; filename: string; mime_type?: string; size?: number }>,
+  sandboxPaths?: Record<string, string | null>,
+): string {
+  return files
+    .map((f) => buildUploadTag(f, sandboxPaths?.[f.id] ?? null))
+    .join("\n");
 }
 
 export interface ParsedUploadTag {
@@ -94,10 +102,13 @@ export interface ParsedUploadTag {
   name: string;
   mimeType: string;
   size: number;
+  /** Exact sandbox filesystem path (uploads/<fileId>/<name>) when staging
+   *  succeeded. Absent when no sandbox is configured. */
+  sandboxPath?: string;
 }
 
 const UPLOAD_TAG_RE =
-  /<user_uploaded_file\s+file_id="([^"]*)"\s+name="([^"]*)"\s+mime_type="([^"]*)"\s+size="(\d+)"\s*\/>/g;
+  /<user_uploaded_file\s+file_id="([^"]*)"\s+name="([^"]*)"\s+mime_type="([^"]*)"\s+size="(\d+)"(?:\s+sandbox_path="([^"]*)")?\s*\/>/g;
 
 /** Legacy tag: `<@filename is uploaded check the workspace>` (pre-PRD). */
 const LEGACY_TAG_RE = /<@([^>]+? is uploaded[^>]*)>/g;
@@ -117,6 +128,7 @@ export function parseUploadTags(content: string | null | undefined): ParsedUploa
       name: (m[2] ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&"),
       mimeType: (m[3] ?? "application/octet-stream").replace(/&quot;/g, '"'),
       size: Number(m[4] ?? 0) || 0,
+      sandboxPath: m[5] ? m[5].replace(/&quot;/g, '"') : undefined,
     });
   }
   return out;

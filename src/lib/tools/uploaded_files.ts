@@ -99,7 +99,7 @@ registerTool(
 
 registerTool(
   "read_uploaded_file",
-  "Read a file the user uploaded, by name or file_id, from the persistent uploads registry. Text-like files (txt, md, json, xml, csv, source code, config…) return their UTF-8 contents (truncated at 256 KB with a `truncated` flag). Binary files (images, zips, pdfs…) return metadata plus a base64 preview (first 64 KB) — do not treat binary base64 as text. The file keeps its stable file_id across refreshes.",
+  "Read a file the user uploaded, by name or file_id, from the persistent uploads registry. Text-like files (txt, md, json, xml, csv, source code, config…) return their UTF-8 contents (truncated at 256 KB with a `truncated` flag). Binary files (images, zips, pdf, docx, xlsx…) return METADATA and the exact sandbox path plus format-specific instructions — binary content is NEVER returned as base64 text (it would waste the whole context window). Use the suggested tool on the sandbox path instead. The file keeps its stable file_id across refreshes.",
   {
     type: "object",
     properties: {
@@ -149,7 +149,12 @@ registerTool(
         };
       }
 
-      // Binary files → metadata + bounded base64 preview.
+      // Binary files → METADATA + the filesystem path + format-specific
+      // instructions. NEVER the bytes/base64: dumping a 64 KB base64
+      // preview into model context burned tens of thousands of tokens and
+      // the model then tried to WRITE it back out (the "AI writes full
+      // base64" failure). The file is a real filesystem object in the
+      // sandbox — access it with the real tools instead.
       const blob = await readUploadBytes(record);
       if (!blob) {
         return {
@@ -157,23 +162,54 @@ registerTool(
           file: recordSummary(record),
         };
       }
-      const PREVIEW = 64 * 1024;
-      const slice = blob.size > PREVIEW ? blob.slice(0, PREVIEW) : blob;
-      const buf = new Uint8Array(await slice.arrayBuffer());
-      let binary = "";
-      const CHUNK = 0x8000;
-      for (let i = 0; i < buf.length; i += CHUNK) {
-        binary += String.fromCharCode(...buf.subarray(i, i + CHUNK));
+      const mime = record.mimeType.toLowerCase();
+      const sandboxPath = `uploads/${record.filename}`;
+      const instructions: string[] = [];
+      if (mime.startsWith("image/")) {
+        instructions.push(
+          `Image — use inspect_image or preview_image on "${sandboxPath}" (or the image id) to analyze it visually.`,
+        );
+      } else if (
+        mime.includes("zip") ||
+        mime.includes("tar") ||
+        mime.includes("compressed") ||
+        /\.(zip|tar|gz|tgz|rar|7z)$/i.test(record.filename)
+      ) {
+        instructions.push(
+          `Archive — use run_terminal in the sandbox, e.g. unzip -l "${sandboxPath}" to list, or unzip -o "${sandboxPath}" -d <dir> to extract, then read the extracted files.`,
+        );
+      } else if (mime.includes("pdf")) {
+        instructions.push(
+          `PDF — extract text in the sandbox, e.g. run_terminal: pdftotext "${sandboxPath}" - | head -200 (or python with pypdf) — then read only the pages/sections you need.`,
+        );
+      } else if (
+        mime.includes("word") ||
+        mime.includes("document") ||
+        /\.(docx?|odt)$/i.test(record.filename)
+      ) {
+        instructions.push(
+          `Word document — extract text in the sandbox, e.g. run_terminal: python -c \"from docx import Document; print('\\n'.join(p.text for p in Document('${sandboxPath}').paragraphs[:200]))\" (pip install python-docx first if needed).`,
+        );
+      } else if (
+        mime.includes("sheet") ||
+        mime.includes("excel") ||
+        /\.(xlsx?|ods|csv)$/i.test(record.filename)
+      ) {
+        instructions.push(
+          `Spreadsheet — inspect it in the sandbox, e.g. run_terminal: python -c \"import openpyxl; wb=openpyxl.load_workbook('${sandboxPath}'); print(wb.sheetnames); ws=wb.active; [print(r) for r in list(ws.iter_rows(values_only=True))[:50]]\" (pip install openpyxl first if needed) — read only the sheet/range you need.`,
+        );
+      } else {
+        instructions.push(
+          `Binary — operate on it through the sandbox filesystem path "${sandboxPath}" (read_file_section, run_terminal, …).`,
+        );
       }
       return {
         file: recordSummary(record),
-        encoding: "base64",
         binary: true,
-        base64_preview: btoa(binary),
-        preview_size: slice.size,
-        total_size: blob.size,
-        truncated: blob.size > PREVIEW,
-        note: "Binary file — base64 preview only. The full file is also mirrored at uploads/<name> in the sandbox when one is configured (use list_folder/read_file there for sandbox-side work).",
+        sandbox_path: sandboxPath,
+        note:
+          "Binary content is intentionally NOT returned in this result — reading it as base64 would flood the context. Use the sandbox path above with the real file tools; the full file is mirrored there when a sandbox key is configured (verify with list_folder, fall back to list_uploaded_files + ask the user if it is missing).",
+        how_to_read: instructions,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

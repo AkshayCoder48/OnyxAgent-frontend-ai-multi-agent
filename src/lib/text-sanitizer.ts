@@ -28,11 +28,26 @@
  *
  * Also strips unclosed opening tags (e.g. "<function_calls>" at the end
  * of a streaming chunk) and stray closing tags.
+ *
+ * Also strips bracket wire-compat tool-call echo lines —
+ * "[Calling web_fetch with {…}]" (complete or cut mid-args) — so the
+ * internal payload never renders as ordinary text while streaming or
+ * after a cut. This is display-side only; the runtime parser is what
+ * turns them into real tool calls.
  */
+const BRACKET_ECHO_RE = /^\[Calling\s+\S+\s+with\b[^\n]*$/gm;
+
 export function stripFunctionCallTags(text: string): string {
   if (!text) return text;
 
   let result = text;
+
+  // Bracket wire-compat tool-call echo — one per line, complete or cut.
+  result = result.replace(BRACKET_ECHO_RE, "");
+  // A trailing line that only began the opener ("[Calling", "[Calling we").
+  result = result.replace(/^\[Calling[^\n]*$/gm, (line) =>
+    line.trim() === "[Calling" || /^\[Calling\s+\S*$/.test(line.trim()) ? "" : line,
+  );
 
   // Strip paired tags WITH content (case-insensitive, multiline).
   // Matches: <tag>...</tag> where tag is one of the known function-call tags.

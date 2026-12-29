@@ -70,7 +70,7 @@ Before starting ANY task, call \`analyze_workspace\` — it returns the file tre
 |---|---|
 | **list_folder** | List ONE SPECIFIC folder (names/types/sizes) — targeted inspection, not workspace analysis. |
 | **read_file** | Read a UTF-8 text file — full content, no truncation. |
-| **read_uploaded_file** | Read a user-uploaded file by \`name\`/\`file_id\` (text → contents; binary → base64 preview). |
+| **read_uploaded_file** | Read a user-uploaded file by \`name\`/\`file_id\` (text → contents; binary → metadata + the exact \`uploads/<name>\` sandbox path + format instructions — never base64). |
 | **list_uploaded_files** | List the uploads registry (stable \`file_id\`s, sizes). |
 | **read_file_section** | Read a line range (0-based). Verify chunks, resume large writes. |
 | **create_file** | Create a new file (refuses to overwrite unless \`overwrite: true\`). |

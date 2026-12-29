@@ -12,7 +12,7 @@ import {
 } from "react";
 import { ChevronsRight, X } from "lucide-react";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
-import { useResizableSidebar } from "@/components/ui/resize-handle";
+import { useResizableSidebar, SidebarResizeHandle } from "@/components/ui/resize-handle";
 import { cn } from "@/lib/utils";
 
 /** Provided inside DockedPanel's mobile Sheet so panel headers can render an
@@ -209,50 +209,11 @@ export const DockedPanel = memo(function DockedPanel({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, isDesktop, onClose]);
 
-  // Drag lifecycle: the listeners + body styles below are also torn down by
-  // this effect's cleanup when the component unmounts MID-DRAG (route
-  // change, workspace teardown) — otherwise they leak, leaving the whole
-  // app with a col-resize cursor and text selection disabled until reload
-  // (same fix pattern as the conversation sidebar's resize handle).
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-      dragCleanupRef.current = null;
-    };
-  }, []);
-
-  const handleMouseDown = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      setDragging(true);
-      const startX = e.clientX;
-      const startWidth = width;
-      const handleMouseMove = (moveEvent: MouseEvent) => {
-        const delta = startX - moveEvent.clientX;
-        setWidth(startWidth + delta);
-      };
-      const handleMouseUp = () => {
-        setDragging(false);
-        document.removeEventListener("mousemove", handleMouseMove);
-        document.removeEventListener("mouseup", handleMouseUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        dragCleanupRef.current = null;
-      };
-      document.addEventListener("mousemove", handleMouseMove);
-      document.addEventListener("mouseup", handleMouseUp);
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      dragCleanupRef.current = handleMouseUp;
-    },
-    [width, setWidth],
-  );
-
   // Keyboard resize is intentionally not on the sash itself (jsx-a11y
   // flags role=separator + tabindex); the collapse chevron next to it is
   // the keyboard-operable affordance, matching the conversation sidebar's
-  // handle pattern used across the app.
+  // handle pattern used across the app. The pointer-event drag itself is
+  // the shared SidebarResizeHandle (mouse + touch + pen).
 
   // Viewport-fit width: the user's persisted size, clamped live by CSS so
   // the panel can never push the chat column below ~400px (both the outer
@@ -291,19 +252,19 @@ export const DockedPanel = memo(function DockedPanel({
           {isDesktop && contentVisible ? children : null}
         </div>
 
-        {/* Resize handle — the panel's left edge (same sash pattern as
-            the conversation sidebar's handle). */}
+        {/* Resize handle — the panel's left edge. Pointer events: mouse,
+            touch and pen all resize; double-click resets to the default. */}
         {open && (
-          <div
-            onMouseDown={handleMouseDown}
-            className="hover:bg-primary/40 absolute inset-y-0 left-0 z-40 w-1 cursor-col-resize transition-colors"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={`Resize ${label}`}
-          >
-            {/* Invisible wider hit area for easier grabbing */}
-            <div className="absolute inset-y-0 -inset-x-2" />
-          </div>
+          <SidebarResizeHandle
+            side="left"
+            width={width}
+            minWidth={minWidth}
+            maxWidth={maxWidth}
+            resetWidth={defaultWidth}
+            onWidthChange={setWidth}
+            onDragStateChange={setDragging}
+            ariaLabel={`Resize ${label}`}
+          />
         )}
 
         {/* Compact collapse chevron — docked on the panel's edge; closing

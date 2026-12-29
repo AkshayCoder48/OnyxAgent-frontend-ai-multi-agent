@@ -745,22 +745,48 @@ export function useChat(options: UseChatOptions = {}) {
       // browser-owned agent loop's native file tools (read_file,
       // run_terminal, …) read from the shared E2B sandbox, so every attached
       // file must already be at uploads/<fileId>/<name> when the first
-      // read_file runs. AWAIT: staging completes before the turn starts
-      // (the old fire-and-forget mirror raced the first tool call).
-      // The canonical browser-side access path (read_uploaded_file) still
-      // works without a sandbox.
+      // read_file runs. AWAIT (PRD §7.2): staging completes before the turn
+      // starts (the old fire-and-forget mirror raced the first tool call),
+      // bounded by a 45s timeout so a slow sandbox delays the reply by
+      // seconds, never minutes. The canonical browser-side access path
+      // (read_uploaded_file) still works without a sandbox.
+      //
+      // sandboxPaths records the EXACT verified path per file id — the
+      // upload tag carries it as sandbox_path so the model never has to
+      // re-search for a file it was just told about. A failed/missing
+      // staging is NOT advertised (no sandbox_path in the tag).
+      const sandboxPaths: Record<string, string | null> = {};
       if (fileIds && fileIds.length > 0) {
         try {
           const stageKey = await e2bKeyPromise;
           if (stageKey) {
-            const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
+            const { getUpload, mirrorUploadToSandbox, sandboxUploadPath } = await import(
+              "@/lib/uploads/registry"
+            );
+            const withTimeout = <T,>(p: Promise<T>, ms: number) =>
+              Promise.race([
+                p,
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+              ]) as Promise<T | null>;
             await Promise.all(
               fileIds.map(async (fid) => {
                 try {
                   const record = await getUpload(fid, userId);
-                  if (record) await mirrorUploadToSandbox(record, stageKey);
+                  if (!record) {
+                    sandboxPaths[fid] = null;
+                    return;
+                  }
+                  const staged = await withTimeout(
+                    mirrorUploadToSandbox(record, stageKey),
+                    45_000,
+                  );
+                  sandboxPaths[fid] = staged ? sandboxUploadPath(record) : null;
+                  if (!staged) {
+                    console.warn("[useChat] sandbox staging did not complete for", fid);
+                  }
                 } catch (err) {
                   console.warn("[useChat] sandbox mirror failed for", fid, err);
+                  sandboxPaths[fid] = null;
                 }
               }),
             );
@@ -780,11 +806,13 @@ export function useChat(options: UseChatOptions = {}) {
       // name="…" …/>` tags. The tag references the persistent registry record
       // (stable fileId) so the AI can read the file with read_uploaded_file
       // and the renderer reconstructs the attachment chip after a refresh.
+      // A verified sandbox mirror adds sandbox_path="uploads/<name>" — the
+      // EXACT path, so the model never re-searches for a known file.
       // The tag is NEVER shown to the user (message-item strips it).
       let aiContent = content;
       if (files && files.length > 0) {
         const { buildUploadTags } = await import("@/lib/uploads/registry");
-        aiContent = `${content}\n\n${buildUploadTags(files)}`;
+        aiContent = `${content}\n\n${buildUploadTags(files, sandboxPaths)}`;
       }
       // Submit-time convId threaded in (5th arg) so the turn's context +
       // persistence target can never drift from the verified identity.

@@ -4,6 +4,7 @@ import {
   canMergeIntoLastTextPart,
   deriveAgentPhase,
   isInternalMarkerLine,
+  markerHoldbackIndex,
   resolveToolCall,
   stripInternalMarkers,
 } from "./timeline";
@@ -67,6 +68,34 @@ describe("stripInternalMarkers / isInternalMarkerLine (§8)", () => {
     expect(stripInternalMarkers("PROCESS\nNow I have the full picture.")).toBe(
       "Now I have the full picture.",
     );
+  });
+
+  // ── Bracket wire-compat tool-call echo (auto-stop leak fix) ─────────────
+  it("drops a complete bracket tool-call echo line", () => {
+    expect(
+      stripInternalMarkers('[Calling web_fetch with {"url":"https://x.dev/a.zip"}]'),
+    ).toBe("");
+  });
+
+  it("drops a bracket echo line cut mid-args (auto-stop leak)", () => {
+    expect(
+      stripInternalMarkers('[Calling web_fetch with {"url":"https://user.uploads.dev/file/'),
+    ).toBe("");
+  });
+
+  it("keeps prose that merely mentions brackets", () => {
+    expect(stripInternalMarkers("I am calling web_fetch now (as discussed).")).toBe(
+      "I am calling web_fetch now (as discussed).",
+    );
+  });
+
+  it("holds back a trailing partial opener so it is recognized whole", () => {
+    // "[Callin" at the end of a chunk could complete into "[Calling …]" —
+    // the holdback keeps it for the next pass instead of half-rendering.
+    expect(markerHoldbackIndex("Answer text\n[Callin")).toBe("Answer text\n".length);
+    expect(markerHoldbackIndex("Answer text\n[")).toBe("Answer text\n".length);
+    // A complete non-marker tail releases normally.
+    expect(markerHoldbackIndex("Answer text")).toBe("Answer text".length);
   });
 });
 

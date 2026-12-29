@@ -51,7 +51,7 @@ export function ToolDurationBadge({
   return (
     <span
       className={cn(
-        "text-muted-foreground/70 shrink-0 font-mono text-[10px] tabular-nums",
+        "text-muted-foreground/70 shrink-0 font-mono text-[0.625rem] tabular-nums",
         className,
       )}
       title={`Took ${label}`}
@@ -81,7 +81,7 @@ export function ToolLiveElapsed({
   return (
     <span
       className={cn(
-        "text-muted-foreground/60 shrink-0 font-mono text-[10px] tabular-nums",
+        "text-muted-foreground/60 shrink-0 font-mono text-[0.625rem] tabular-nums",
         className,
       )}
       aria-label={`${label} elapsed`}

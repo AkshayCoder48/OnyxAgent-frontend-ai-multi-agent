@@ -72,9 +72,20 @@ const INTERNAL_MARKER_LINES = new Set([
  *  Such chunks are dropped at ingestion — the tool UI owns that
  *  information. */
 export function isInternalMarkerLine(text: string): boolean {
-  const normalized = text.trim().toLowerCase().replace(/[:_]+$/, "");
+  const trimmed = text.trim();
+  // Bracket wire-compat tool-call echo — "[Calling web_fetch with {…}]"
+  // (complete, or cut mid-args). Internal payload text that must never
+  // render as assistant content, no matter how it reached the stream
+  // (model echo, legacy checkpoint replay, provider quirk).
+  if (BRACKET_ECHO_LINE_RE.test(trimmed)) return true;
+  const normalized = trimmed.toLowerCase().replace(/[:_]+$/, "");
   return INTERNAL_MARKER_LINES.has(normalized);
 }
+
+/** A bracketed wire-compat tool-call echo line — either a complete call
+ *  ("[Calling tool with {…}]") or one cut mid-arguments. Whole-line match
+ *  only; prose that merely contains brackets stays. */
+const BRACKET_ECHO_LINE_RE = /^\[Calling\s+\S+\s+with\b/;
 
 /** Strip whole-line internal markers from a text delta. When marker lines
  *  are dropped from the HEAD of the chunk, the leftover leading newline is
@@ -107,6 +118,12 @@ export function markerHoldbackIndex(text: string): number {
     if (lower.length < marker.length && marker.startsWith(lower)) {
       return lastNl + 1;
     }
+  }
+  // Bracket echo opener split across chunks ("[", "[C", "[Callin"…): hold
+  // the partial opener back so the finished line is recognized and stripped
+  // whole by the next pass instead of half-rendering into the bubble.
+  if (tail.startsWith("[") && "[calling ".startsWith(lower) && lower.length < "[calling ".length) {
+    return lastNl + 1;
   }
   return text.length;
 }

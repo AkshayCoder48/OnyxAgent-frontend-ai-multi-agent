@@ -46,8 +46,6 @@ import {
 //   · Pollinations         (was Pollinations AI — the paste-key path)
 //   · OnyxBase             (was Cloud Workspace)
 //   · Composio             (was Integrations)
-//   · LangSearch           (was the /settings/api-keys route)
-//   · SkillsMP             (was the /settings/api-keys route)
 //   · AI Providers         — per-provider key rows; entity management
 //                            (base URL, models, toggles) stays in AI
 //                            Providers, the KEY itself lives here now.
@@ -260,8 +258,6 @@ export function SectionApiKeys() {
     e2b: !!settings ? !!(settings as { sandbox_api_key_present?: boolean }).sandbox_api_key_present || !!(settings as { e2b_api_key_present?: boolean }).e2b_api_key_present : false,
     onyxbase: !!settings?.onyxbase_api_key_present,
     composio: !!settings?.composio_api_key_present,
-    langsearch: !!(settings as { langsearch_api_key_present?: boolean } | null)?.langsearch_api_key_present,
-    skillsmp: !!(settings as { skillsmp_api_key_present?: boolean } | null)?.skillsmp_api_key_present,
     hf: !!(settings as { hf_token_present?: boolean } | null)?.hf_token_present,
   };
   // E2B status hints (follow-up PRD: sandbox availability + last successful
@@ -514,9 +510,9 @@ export function SectionApiKeys() {
     }
   }
 
-  // ── Composio / LangSearch / SkillsMP ───────────────────────────────────
+  // ── Composio only (LangSearch + SkillsMP key inputs removed — unified search no longer reads a key; the skill marketplace browser was removed)
   async function saveSimple(
-    row: "composio" | "langsearch" | "skillsmp",
+    row: "composio",
     saver: (key: string) => Promise<void>,
     okLabel: string,
   ) {
@@ -933,89 +929,6 @@ export function SectionApiKeys() {
             )}
           </KeyRow>
 
-          {/* ── SkillsMP ── */}
-          <KeyRow
-            platform="skillsmp"
-            title="SkillsMP"
-            href="https://skillsmp.com"
-            badge={<StatusBadge state={flags.skillsmp ? "connected" : "off"} label={flags.skillsmp ? "connected" : "optional"} />}
-            description="Optional — raises the skill-marketplace rate limit from 50 to 500 requests/day."
-          >
-            <KeyInput
-              id="api-key-skillsmp"
-              label="SkillsMP API key"
-              value={values.skillsmp ?? ""}
-              onChange={(v) => setValue("skillsmp", v)}
-              revealed={!!revealed.skillsmp}
-              onToggleReveal={() => toggleReveal("skillsmp")}
-              placeholder={flags.skillsmp ? "•••••••• (saved) — enter a new key to replace" : "sk_live_skillsmp_…"}
-            />
-            <Button
-              size="sm"
-              onClick={() =>
-                userId &&
-                void saveSimple(
-                  "skillsmp",
-                  (k) => settingsService.setSkillsMPApiKey(userId, k),
-                  "SkillsMP key saved",
-                )
-              }
-              disabled={busy.skillsmp || !(values.skillsmp ?? "").trim()}
-            >
-              {spin("skillsmp")} Save
-            </Button>
-            {flags.skillsmp && (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-destructive hover:text-destructive"
-                onClick={() => userId && void settingsService.setSkillsMPApiKey(userId, null)}
-                disabled={busy.skillsmp}
-              >
-                <Trash2 className="mr-0.5 size-3.5" /> Clear
-              </Button>
-            )}
-          </KeyRow>
-
-          {/* ── LangSearch (deprecated) ── */}
-          <KeyRow
-            platform="langsearch"
-            title="LangSearch"
-            href="https://langsearch.com"
-            badge={
-              <>
-                <StatusBadge state={flags.langsearch ? "connected" : "off"} label={flags.langsearch ? "connected" : "optional"} />
-                <Badge variant="outline" className="text-[10px] text-muted-foreground">
-                  Deprecated
-                </Badge>
-              </>
-            }
-            description="Not used by search since 2026-12-22 — the unified search tool runs Yandex → Miklium → DuckDuckGo and no longer reads this key. Kept so your saved value stays intact."
-          >
-            <KeyInput
-              id="api-key-langsearch"
-              label="LangSearch API key"
-              value={values.langsearch ?? ""}
-              onChange={(v) => setValue("langsearch", v)}
-              revealed={!!revealed.langsearch}
-              onToggleReveal={() => toggleReveal("langsearch")}
-              placeholder={flags.langsearch ? "•••••••• (saved) — enter a new key to replace" : "sk-…"}
-            />
-            <Button
-              size="sm"
-              onClick={() =>
-                userId &&
-                void saveSimple(
-                  "langsearch",
-                  (k) => settingsService.setLangSearchKey(userId, k),
-                  "LangSearch key saved",
-                )
-              }
-              disabled={busy.langsearch || !(values.langsearch ?? "").trim()}
-            >
-              {spin("langsearch")} Save
-            </Button>
-          </KeyRow>
         </ul>
       </SectionCard>
 

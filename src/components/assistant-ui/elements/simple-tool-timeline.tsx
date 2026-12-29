@@ -77,14 +77,14 @@ export function SimpleToolTimeline({
               ? streaming && Boolean(stepRunning[i])
               : streaming && i === steps.length - 1;
             return (
-              <div key={i} className="flex min-h-6 items-baseline gap-2 py-0.5 text-sm">
+              <div key={i} className="flex min-h-6 items-center gap-2 py-0.5 text-sm">
                 {running ? (
                   <Loader2
-                    className="h-3.5 w-3.5 shrink-0 translate-y-0.5 animate-spin text-primary"
+                    className="h-3.5 w-3.5 shrink-0 animate-spin text-primary"
                     aria-hidden
                   />
                 ) : (
-                  <Check className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-primary/70" aria-hidden />
+                  <Check className="h-3.5 w-3.5 shrink-0 text-primary/70" aria-hidden />
                 )}
                 {running ? (
                   <ShimmerLabel className="text-sm font-medium">{step.present}</ShimmerLabel>
@@ -103,8 +103,8 @@ export function SimpleToolTimeline({
             );
           })}
           {filesChanged > 0 && (
-            <div className="flex min-h-6 items-baseline gap-2 py-0.5 pt-1.5 text-sm">
-              <FileText className="h-3.5 w-3.5 shrink-0 translate-y-0.5 text-muted-foreground" aria-hidden />
+            <div className="flex min-h-6 items-center gap-2 py-0.5 pt-1.5 text-sm">
+              <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
               <span className="text-sm text-foreground/70">
                 Updated {filesChanged} {filesChanged === 1 ? "file" : "files"}
               </span>

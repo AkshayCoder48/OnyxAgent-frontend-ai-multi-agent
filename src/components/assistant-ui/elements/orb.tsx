@@ -302,8 +302,12 @@ export function Orb({
         aria-hidden={pill ? true : undefined}
         style={
           {
-            width: size,
-            height: size,
+            // rem (not px) so the orb tracks the row's rem typography under
+            // browser font-size settings / text-scale — same px at the default
+            // 16px root. `--orb-k` is a pure ratio (size / 28px stage), so the
+            // internal lattice geometry is unaffected by the unit change.
+            width: `${size / 16}rem`,
+            height: `${size / 16}rem`,
             "--orb-k": size / STAGE,
             ...(duration !== undefined ? { "--orb-d": `${duration}ms` } : {}),
           } as CSSProperties
