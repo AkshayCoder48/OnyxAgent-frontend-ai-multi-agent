@@ -62,6 +62,7 @@ import {
   FileText,
   Globe,
   HelpCircle,
+  Layers,
   List,
   Pencil,
   Puzzle,
@@ -71,6 +72,8 @@ import {
 } from "lucide-react";
 import { toolDisplayName } from "@/lib/tool-display-names";
 import { formatWorkDuration, type FlowItem } from "./activity-bar";
+// AUTOMATIC CONTEXT COMPACTION (PRD 128K §4): the dedicated timeline card.
+import { CompactionCard } from "./compaction-card";
 
 // ---------------------------------------------------------------------------
 // Row specs — label + monospace argument + icon per tool family
@@ -427,6 +430,11 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
         // A running tool has no end stamp yet — the live turn renders
         // "Working …" and the settled span only counts real stamps.
         see(tc.endedAt, false);
+      } else if (it.kind === "compaction") {
+        // AUTOMATIC CONTEXT COMPACTION (PRD 128K §4): the cycle's stamps
+        // join the run window; the card renders as its own rail row.
+        see(it.roundStartedAt, true);
+        see(it.compaction?.resumedAt, false);
       }
     }
     const span = first !== undefined && last !== undefined && last > first ? last - first : null;
@@ -552,6 +560,28 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
                         {it.text}
                       </div>
                     ) : null}
+                  </div>
+                </div>
+              );
+            }
+            // AUTOMATIC CONTEXT COMPACTION (PRD 128K §4) — the dedicated
+            // activity card at its chronological rail position (live state
+            // while the selected model summarizes, before/after token
+            // counts + "Agent resumed" when done).
+            if (it.kind === "compaction") {
+              return (
+                <div key={it.partId} className="flex items-stretch">
+                  <RailCell last={isLast}>
+                    <IconCell
+                      className={cn(it.compaction.status === "running" && "animate-pulse")}
+                      name="tabler-stack-2"
+                      vb={24}
+                    >
+                      <Layers className="text-foreground/45 h-[17px] w-[17px]" />
+                    </IconCell>
+                  </RailCell>
+                  <div className="min-w-0 flex-1 pt-[3px] pb-[3px]">
+                    <CompactionCard data={it.compaction} />
                   </div>
                 </div>
               );

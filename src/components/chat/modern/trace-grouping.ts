@@ -62,6 +62,7 @@ export type TraceToolKind =
   | "upload"
   | "ocr"
   | "ask_user"
+  | "compaction"
   | "generic";
 
 export type TraceStepStatus =
@@ -452,6 +453,37 @@ export function outputPreviewFor(tc: ToolCall, cap = 6000): string {
 }
 
 /** Build one ToolTraceStep from a ToolCall. */
+/** AUTOMATIC CONTEXT COMPACTION (PRD 128K §4) — one compaction cycle as a
+ * Modern-trace tool step: action + the real before→after token counts. */
+export function compactionStepFor(
+  c: import("@/types/chat").CompactionPartData,
+  id: string,
+): ToolTraceStep {
+  const running = c.status === "running";
+  const failed = c.status === "error";
+  const before = typeof c.tokensBefore === "number" ? c.tokensBefore.toLocaleString("en-US") : null;
+  const after = typeof c.tokensAfter === "number" ? c.tokensAfter.toLocaleString("en-US") : null;
+  const target = failed
+    ? (c.error ?? "compaction failed").slice(0, 80)
+    : running
+      ? (before ? `${before} tokens` : "")
+      : before && after
+        ? `${before} → ${after} tokens`
+        : "context compacted";
+  return {
+    id,
+    type: "tool",
+    toolName: "context_compaction",
+    status: failed ? "failed" : running ? "running" : "completed",
+    toolKind: "compaction",
+    actionLabel: running ? "Compacting context" : failed ? "Context compaction failed" : "Compacted context",
+    target,
+    durationMs: 0,
+    inputSummary: {},
+    outputPreview: c.model ?? "",
+  };
+}
+
 export function toolStepFor(tc: ToolCall, id: string): ToolTraceStep {
   const visual = visualForTool(tc.name ?? "");
   const start = normStampMs(tc.startedAt);
@@ -534,6 +566,11 @@ function mapSegment(seg: MessageSegment): WorkedSegment {
       if (s !== undefined && e !== undefined && e > s) thoughtMs += e - s;
       thoughtCount++;
       steps.push(thoughtStepFor(it));
+    } else if (it.kind === "compaction") {
+      // AUTOMATIC CONTEXT COMPACTION (PRD 128K §4): the cycle renders as a
+      // trace step — running while the selected model summarizes, the
+      // before→after token counts once it lands.
+      steps.push(compactionStepFor(it.compaction, it.partId));
     } else if (it.kind === "tool") {
       steps.push(toolStepFor(it.toolCall, it.partId));
     }

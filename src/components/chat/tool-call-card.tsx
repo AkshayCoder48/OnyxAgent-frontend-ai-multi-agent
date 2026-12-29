@@ -441,7 +441,36 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
   // tapping anywhere on it reveals the tool's details (name · status ·
   // duration · arguments · output) exactly like the technical row, just
   // with the friendly sentence as the label.
-  const [detailsOpen, setDetailsOpen] = useState(embedded);
+  //
+  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29: "make every
+  // tool call at initial to be enlarged and when its output is done it
+  // auto collapse"): the details OPEN the moment the call starts running
+  // (the user watches the live output/args without clicking) and FOLD back
+  // to the compact row the moment the output is done (completed/error).
+  // Manual toggles DURING the run are honored — the settle only folds cards
+  // the auto-expand opened (manualDuringRun), so a user who deliberately
+  // opened/closed keeps their choice. EMBEDDED rows (payload-only contexts)
+  // stay open regardless. Render-time "adjust state when a prop changes"
+  // pattern (React docs) — no effect, no cascading renders.
+  const isRunningNow = toolCall.status === "running" || toolCall.status === "pending";
+  const [detailsOpen, setDetailsOpen] = useState(embedded || isRunningNow);
+  const [prevRunning, setPrevRunning] = useState(isRunningNow);
+  const [manualDuringRun, setManualDuringRun] = useState(false);
+  if (isRunningNow !== prevRunning) {
+    setPrevRunning(isRunningNow);
+    if (isRunningNow) {
+      // Start (idle/pending → running): enlarge.
+      setManualDuringRun(false);
+      setDetailsOpen(true);
+    } else if (!manualDuringRun && !embedded) {
+      // Output done (running → completed/error): collapse back.
+      setDetailsOpen(false);
+    }
+  }
+  const toggleDetails = () => {
+    if (isRunningNow) setManualDuringRun(true);
+    setDetailsOpen((v) => !v);
+  };
 
   return (
     <div data-slot="tool-call" className={cn(isRunning && "step-card-in", "min-w-0 max-w-full")}>
@@ -456,13 +485,13 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
         aria-expanded={detailsOpen}
         onClick={(e) => {
           if (e.target !== e.currentTarget && (e.target as HTMLElement).closest("button")) return;
-          setDetailsOpen((v) => !v);
+          toggleDetails();
         }}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            setDetailsOpen((v) => !v);
+            toggleDetails();
           }
         }}
         className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
@@ -711,13 +740,43 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
     (toolCall.name === "video_search" || (toolCall.name === "search" && searchTypeOf(toolCall) === "search:videos")) &&
     toolCall.status === "completed";
 
-  // ALL tool calls (including web_search, image_search, video_search,
-  // run_terminal, run_python, edit_file, etc.) start collapsed by default and
-  // never auto-expand while running or on completion. Users manually click
-  // any row to expand or collapse it independently.
-  const [expanded, setExpanded] = useState(false);
+  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29 — the newest
+  // in a line of superseding directives): a card that first renders while
+  // its call is RUNNING (the normal live case — cards are created when the
+  // tool starts) opens enlarged; a card that mounts ALREADY settled
+  // (completed/error — restored history, payload tools) stays COLLAPSED
+  // ("when it's output is done it auto collapse"), and the running→settled
+  // transition folds auto-opened cards back (below). Only ask_user (the
+  // interactive question card must never hide behind the summary row)
+  // rests expanded.
+  const [expanded, setExpanded] = useState(
+    toolCall.status === "running" ||
+      toolCall.status === "pending" ||
+      toolCall.name === "ask_user",
+  );
   const [showRaw, setShowRaw] = useState(false);
   const isRunning = toolCall.status === "running" || toolCall.status === "pending";
+
+  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29 — the same
+  // contract as the simple card): a card that mounts (or transitions) into
+  // the RUNNING state opens so the live output is visible, and the
+  // running→settled transition folds it back to the compact row — unless
+  // the user toggled it themselves during the run (manualDuringRun) or the
+  // card is one of the payload tools whose expanded state IS the value
+  // (those re-open through the useState initial when they land). Render-
+  // time "adjust state when a prop changes" pattern — no effect, no
+  // cascading renders.
+  const [prevIsRunning, setPrevIsRunning] = useState(isRunning);
+  const [manualDuringRun, setManualDuringRun] = useState(false);
+  if (isRunning !== prevIsRunning) {
+    setPrevIsRunning(isRunning);
+    if (isRunning) {
+      setManualDuringRun(false);
+      setExpanded(true);
+    } else if (!manualDuringRun) {
+      setExpanded(false);
+    }
+  }
 
   // Short input hint shown in the collapsed bar — the query for search
   // tools, the URL for fetch_url, etc. (any tool with a url/query arg).
@@ -960,6 +1019,9 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // animated only while this execution runs.
 
   const toggleExpanded = () => {
+    // A user toggle DURING the run opts out of the settle auto-collapse
+    // (manualDuringRun — same contract as the simple card).
+    if (isRunning) setManualDuringRun(true);
     setExpanded((prev) => {
       const next = !prev;
       if (!next) setShowRaw(false);

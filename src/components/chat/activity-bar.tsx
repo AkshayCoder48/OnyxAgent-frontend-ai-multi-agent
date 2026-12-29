@@ -42,8 +42,8 @@ import { statusCaptionFor } from "@/hooks/use-status-caption";
 
 /** One chronological step of the generation process, built by walking the
  *  message parts (the execution timeline). Runs of consecutive thinking /
- *  reasoning parts merge into ONE item while the run is open; tool and
- *  text parts stay in place. */
+ *  reasoning parts merge into ONE item while the run is open; tool,
+ *  compaction and text parts stay in place. */
 export type FlowItem =
   | {
       kind: "thinking";
@@ -58,6 +58,13 @@ export type FlowItem =
       endedAt?: number;
     }
   | { kind: "tool"; partId: string; toolCall: ToolCall }
+  | {
+      kind: "compaction";
+      partId: string;
+      compaction: import("@/types/chat").CompactionPartData;
+      /** Round start stamp — timing for the worked-section summary. */
+      roundStartedAt?: number;
+    }
   | { kind: "text"; partId: string; text: string };
 
 /** Walk the message parts into chronological FlowItems. A closed reasoning
@@ -104,6 +111,13 @@ export function buildFlowItems(
     } else if (p.type === "tool" && p.toolCall) {
       closeTrailingThinking();
       items.push({ kind: "tool", partId: p.id, toolCall: p.toolCall });
+    } else if (p.type === "compaction" && p.compaction) {
+      items.push({
+        kind: "compaction",
+        partId: p.id,
+        compaction: p.compaction,
+        roundStartedAt: p.roundStartedAt,
+      });
     } else if (p.type === "text" && p.content) {
       closeTrailingThinking();
       items.push({ kind: "text", partId: p.id, text: p.content });

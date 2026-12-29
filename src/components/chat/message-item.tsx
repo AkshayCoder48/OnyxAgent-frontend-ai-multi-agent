@@ -12,19 +12,19 @@ import { ToolRunTimeline } from "./tool-run-timeline";
 import { ThinkingBar } from "./thinking-bar";
 import { WorkedProcess } from "./worked-process";
 import { buildFlowSegments } from "@/lib/chat/tool-run-utils";
-import {
-  deriveTaskActivity,
-  type TaskActivity,
-} from "@/lib/chat/task-activity";
+import { deriveTaskActivity } from "@/lib/chat/task-activity";
 import { sanitizeFinalResponse } from "@/lib/agent/response-quality";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
+// AUTOMATIC CONTEXT COMPACTION (PRD 128K compaction §4): the dedicated
+// activity card rendered at the compaction part's chronological position.
+import { CompactionCard } from "./compaction-card";
 import { deriveAgentPhase } from "@/lib/agent/timeline";
 import { useTypewriter, ANSWER_LETTER_PACING } from "@/components/assistant-ui/elements/letter-stream";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
 import { MarkdownContent } from "./markdown-content";
 import { useFilePreviewStore } from "@/stores";
 import { useSourcesPanelStore } from "@/stores/sources-panel-store";
-import { Copy, Check, CircleAlert, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react";
+import { Copy, Check, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react";
 import { getFileUrl, loadFileUrls } from "@/lib/file-api";
 import { extractSources } from "@/lib/chat-sources";
 import type { SourceItem } from "@/lib/chat-sources";
@@ -1451,6 +1451,14 @@ export const MessageItem = React.memo(function MessageItem({
                 );
               } else if (seg.item.kind === "thinking") {
                 rows.push(renderThinkingItem(seg.item, lastItem));
+              } else if (seg.item.kind === "compaction") {
+                // AUTOMATIC CONTEXT COMPACTION (PRD 128K compaction §4): the
+                // dedicated activity entry at its exact chronological
+                // position — the persisted part renders the same card live
+                // AND after refresh.
+                rows.push(
+                  <CompactionCard key={seg.item.partId} data={seg.item.compaction} />,
+                );
               } else {
                 rows.push(renderTextItem(seg.item));
               }

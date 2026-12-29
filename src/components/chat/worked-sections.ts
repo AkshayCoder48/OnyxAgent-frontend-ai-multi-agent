@@ -153,6 +153,32 @@ export function buildMessageSegments(
       }
       continue;
     }
+    // AUTOMATIC CONTEXT COMPACTION (PRD 128K compaction §4): the compaction
+    // activity joins the CURRENT worked segment (creating one if needed) —
+    // it renders as its dedicated card at its chronological position inside
+    // the worked disclosure; a RUNNING compaction keeps the section live.
+    if (it.kind === "compaction") {
+      if (!current) {
+        current = {
+          id: `worked-${it.partId}`,
+          items: [],
+          isRunning: false,
+          startedAt: undefined,
+          endedAt: undefined,
+        };
+      }
+      current.items.push(it);
+      if (it.compaction?.status === "running") current.isRunning = true;
+      const s = normStampMs(it.roundStartedAt);
+      const e = normStampMs(it.compaction?.resumedAt);
+      if (s !== undefined && (current.startedAt === undefined || s < current.startedAt)) {
+        current.startedAt = s;
+      }
+      if (e !== undefined && (current.endedAt === undefined || e > current.endedAt)) {
+        current.endedAt = e;
+      }
+      continue;
+    }
     // Tool item — only REAL invocations count (structured identification:
     // a toolCall with a name and an id). Working-state placeholders
     // (`pending-` names) and id-less ghosts are skipped, and a replayed

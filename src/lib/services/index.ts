@@ -1142,27 +1142,43 @@ export const conversationService = {
     // Replace tool-call rows wholesale (checkpoints rewrite the full set).
     await db.tool_calls.where("message_id").equals(messageId).delete();
     if (input.toolCalls && input.toolCalls.length > 0) {
-      const toolRows: ToolCallRow[] = input.toolCalls.map((tc): ToolCallRow => ({
-        id: `${messageId}:${tc.id}`,
-        message_id: messageId,
-        tool_call_id: tc.id,
-        tool_name: tc.name,
-        // PAYLOAD HYGIENE: clamped at the write boundary (see addMessage).
-        args: clampValue(tc.args) as Record<string, unknown>,
-        result: clampString(
-          typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result ?? null),
-        ) as string,
-        // (2026-12-21 hacker-audit) Checkpoints used to coerce EVERY live
-        // status to completed/failed — a refresh mid-run showed still-
-        // running tools as completed with 0ms duration, contradicting the
-        // live parts timeline. Pass live statuses through; only default
-        // MISSING statuses to completed.
-        status: (tc.status ?? "completed") as ConversationToolCallStatus,
-        started_at: ts,
-        completed_at: tc.status === "running" || tc.status === "pending" ? undefined : ts,
-        duration_ms: 0,
-      }));
-      await db.tool_calls.bulkAdd(toolRows);
+      // DEDUPE-BY-ID (the "bulkAdd: N of M operations failed —
+      // ConstraintError: Key already exists" fix): rows are keyed
+      // `${messageId}:${tc.id}`; two tool calls sharing one id (a gateway
+      // that mints ids per request) previously made bulkAdd throw and the
+      // checkpoint save silently lost rows. The runtime now remaps
+      // duplicate ids turn-scoped (see runtime.ts seenToolCallIds), so
+      // this is the belt-and-braces LAST line of defense: the LAST entry
+      // per row id wins, and bulkPut (not bulkAdd) makes the write an
+      // idempotent upsert that can never throw on a repeat key.
+      // (Remote-row improvements kept: payload clamping at the write
+      // boundary + live-status passthrough — only MISSING statuses default
+      // to completed.)
+      const rowById = new Map<string, ToolCallRow>();
+      for (const tc of input.toolCalls) {
+        rowById.set(`${messageId}:${tc.id}`, {
+          id: `${messageId}:${tc.id}`,
+          message_id: messageId,
+          tool_call_id: tc.id,
+          tool_name: tc.name,
+          // PAYLOAD HYGIENE: clamped at the write boundary (see addMessage).
+          args: clampValue(tc.args) as Record<string, unknown>,
+          result: clampString(
+            typeof tc.result === "string" ? tc.result : JSON.stringify(tc.result ?? null),
+          ) as string,
+          // (2026-12-21 hacker-audit) Checkpoints used to coerce EVERY live
+          // status to completed/failed — a refresh mid-run showed still-
+          // running tools as completed with 0ms duration, contradicting the
+          // live parts timeline. Pass live statuses through; only default
+          // MISSING statuses to completed.
+          status: (tc.status ?? "completed") as ConversationToolCallStatus,
+          started_at: ts,
+          completed_at: tc.status === "running" || tc.status === "pending" ? undefined : ts,
+          duration_ms: 0,
+        });
+      }
+      const toolRows: ToolCallRow[] = Array.from(rowById.values());
+      await db.tool_calls.bulkPut(toolRows);
       (row as unknown as ConversationMessage).tool_calls = toolRows.map((t) => ({
         id: t.id,
         message_id: t.message_id,

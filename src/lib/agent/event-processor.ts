@@ -1411,6 +1411,92 @@ export class AgentEventProcessor {
         break;
       }
 
+      // ── AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction
+      //    at 128K Tokens") — dedicated activity entries in the timeline,
+      //    never ordinary assistant text (PRD §4). The parts persist with
+      //    the message row (refresh survival, PRD §6). ────────────────────
+      case "context_compaction_started": {
+        if (!isFromActiveGeneration()) break;
+        this.flush();
+        this.ensureMessageForActiveGeneration();
+        if (!this.currentMessageId) break;
+        const d = wsEvent.data as {
+          compaction_id?: string;
+          tokens_before?: number;
+          threshold?: number;
+          model?: string;
+        };
+        if (!d.compaction_id) break;
+        this.store.getState().addCompactionPart(
+          this.currentMessageId,
+          {
+            id: d.compaction_id,
+            status: "running",
+            tokensBefore: d.tokens_before ?? 0,
+            threshold: d.threshold,
+            model: d.model,
+          },
+          this.activeRound,
+        );
+        timelineDebug(
+          `context_compaction_started ${d.compaction_id} — ${d.tokens_before ?? "?"} tokens (threshold ${d.threshold ?? "?"})`,
+        );
+        break;
+      }
+
+      case "context_compaction_progress": {
+        // Progress is REAL backend state (the compaction request is in
+        // flight); the card's running state already narrates it. Consumed
+        // for chronological bookkeeping only — no fake progress bars.
+        break;
+      }
+
+      case "context_compaction_completed": {
+        if (!isFromActiveGeneration()) break;
+        if (!this.currentMessageId) break;
+        const d = wsEvent.data as {
+          compaction_id?: string;
+          tokens_before?: number;
+          tokens_after?: number;
+          model?: string;
+        };
+        if (!d.compaction_id) break;
+        this.store.getState().updateCompactionPart(this.currentMessageId, d.compaction_id, {
+          status: "completed",
+          tokensBefore: d.tokens_before,
+          tokensAfter: d.tokens_after,
+          model: d.model,
+        });
+        timelineDebug(
+          `context_compaction_completed ${d.compaction_id} — ${d.tokens_before ?? "?"} → ${d.tokens_after ?? "?"} tokens`,
+        );
+        break;
+      }
+
+      case "context_compaction_failed": {
+        if (!isFromActiveGeneration()) break;
+        if (!this.currentMessageId) break;
+        const d = wsEvent.data as {
+          compaction_id?: string;
+          error?: string;
+          tokens_before?: number;
+        };
+        if (!d.compaction_id) break;
+        this.store.getState().updateCompactionPart(this.currentMessageId, d.compaction_id, {
+          status: "error",
+          error: d.error ?? "compaction failed",
+          tokensBefore: d.tokens_before,
+        });
+        timelineDebug(`context_compaction_failed ${d.compaction_id} — ${d.error ?? "?"}`);
+        break;
+      }
+
+      case "agent_resumed": {
+        // The compactivity card flips to "Agent resumed" via its resumedAt
+        // stamp; nothing else to do (the resumed turn's own events follow).
+        break;
+      }
+
       case "final_result": {
         if (!isFromActiveGeneration()) break;
         this.pendingReplayReset = false;

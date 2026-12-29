@@ -73,6 +73,18 @@ import {
   nextStrictGatewayStep,
   wireAllowsTools,
 } from "@/lib/agent/wire-compat";
+import {
+  TokenCalibration,
+  buildCompactionInstruction,
+  callCompactionModel,
+  effectiveCompactionThreshold,
+  estimateCompactedTokens,
+  estimateTokensForMessages,
+  measureContextTokens,
+  rebuildContextAfterCompaction,
+  validateCompactedMarkdown,
+} from "@/lib/agent/context-compaction";
+import { estimateTokens } from "@/lib/agent/context/token-counter";
 import { logError, logWarn } from "@/lib/client-logger";
 import { extractStreamError, isAbortLikeError } from "@/lib/agent/stream-guards";
 import {
@@ -185,7 +197,8 @@ export interface AgentTurnResult {
     | "loop_detected"
     | "aborted"
     | "error"
-    | "no_provider";
+    | "no_provider"
+    | "compaction_failed";
 }
 
 // ROUND BUDGET (Persistent Execution PRD §3): MAX_ROUNDS is a SOFT budget
@@ -497,7 +510,7 @@ function truncateResult(_toolName: string, result: string): string {
 // Chat Completions message shape (what we send to the provider).
 // ---------------------------------------------------------------------------
 
-interface ChatCompletionMessage {
+export interface ChatCompletionMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | null;
   /** For assistant messages that requested tools. */
@@ -1257,6 +1270,15 @@ async function streamRound(
       thinking: string;
       reasoning: string;
     }) => void;
+    /** TURN-SCOPED ID DEDUPE (see runAgentTurn's seenToolCallIds block):
+     *  maps a raw provider tool-call id to the unique id THIS turn uses.
+     *  Called at the finalization of the round's accumulated tool calls.
+     *  Absent (older callers) → ids pass through untouched. */
+    dedupeToolCallId?: (raw: string) => string;
+    /** Same dedupe for the MID-STREAM PRE-EMIT card id (must agree with the
+     *  finalization id so the processor adopts the same placeholder).
+     *  Absent → the raw id is used. */
+    preemitToolCallId?: (raw: string) => string;
   },
 ): Promise<RoundResult> {
   const {
@@ -1270,6 +1292,8 @@ async function streamRound(
     roundNumber,
     reasoningReplay,
     onStreamProgress,
+    dedupeToolCallId,
+    preemitToolCallId,
   } = opts;
 
   // Bracket text-mode echoes are only executed when the echoed name is a
@@ -1962,6 +1986,11 @@ async function streamRound(
             // and update when the name arrives.
             if ((tc.name || tc.id) && !preEmittedToolCalls.has(index)) {
               preEmittedToolCalls.add(index);
+              // DEDUPED pre-emit id (turn-scoped) — must match the
+              // finalization's id so the processor adopts THIS card.
+              const preemitId = tc.id
+                ? (preemitToolCallId?.(tc.id) ?? tc.id)
+                : `pre-${roundIndex}-${index}`;
               emit({
                 type: "tool_call",
                 data: {
@@ -1970,7 +1999,7 @@ async function streamRound(
                   // Stable UI id even while the real id hasn't streamed in
                   // yet (id-backfill accumulators keep id empty until the
                   // id chunk arrives; the final tool_call event re-keys).
-                  tool_call_id: tc.id || `pre-${roundIndex}-${index}`,
+                  tool_call_id: preemitId,
                   _preemit: true,
                 },
                 timestamp: nowISO(),
@@ -2021,7 +2050,13 @@ async function streamRound(
   const toolCalls = Array.from(toolCallAccumulator.values()).map((tc) => {
     const parsed = parseToolCallArguments(tc.args);
     return {
-      id: tc.id || nanoid(),
+      // TURN-SCOPED DEDUPE: a gateway that re-sends a previously-used id
+      // (per-request id minting) gets a unique replacement so execution,
+      // the Dexie tool_calls rows, the UI cards and the wire replay all
+      // stay one-to-one. First sighting passes through unchanged.
+      id: tc.id
+        ? (dedupeToolCallId?.(tc.id) ?? tc.id)
+        : nanoid(),
       name: tc.name,
       args: parsed.args,
       ...(parsed.malformed ? { malformed: true, rawArgs: parsed.raw } : {}),
@@ -2040,7 +2075,10 @@ async function streamRound(
       for (const tc of dsmlResult.toolCalls) {
         const parsed = parseToolCallArguments(tc.arguments);
         toolCalls.push({
-          id: tc.id,
+          // Turn-scoped dedupe (belt-and-braces: synthetic ids are already
+          // unique, but every id entering the turn goes through the same
+          // gate so no subsystem can ever see a repeat).
+          id: dedupeToolCallId ? dedupeToolCallId(tc.id) : tc.id,
           name: tc.name,
           args: parsed.args,
           ...(parsed.malformed ? { malformed: true, rawArgs: parsed.raw } : {}),
@@ -2067,7 +2105,8 @@ async function streamRound(
       for (const tc of fenceResult.toolCalls) {
         const parsed = parseToolCallArguments(tc.arguments);
         toolCalls.push({
-          id: tc.id,
+          // Turn-scoped dedupe (same belt-and-braces gate as DSML).
+          id: dedupeToolCallId ? dedupeToolCallId(tc.id) : tc.id,
           name: tc.name,
           args: parsed.args,
           ...(parsed.malformed ? { malformed: true, rawArgs: parsed.raw } : {}),
@@ -2592,7 +2631,7 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   //    siblings that could leak into the model's context. Regenerate/edit
   //    turns deleted the stale tail BEFORE this point, so the list is
   //    exactly the current conversation.
-  let history = await conversationService.getMessages(conversationId);
+  const history = await conversationService.getMessages(conversationId);
 
   // 2.5 HOT-LOAD DYNAMIC TOOLS BEFORE THE TOOLS SNAPSHOT. Custom tools
   // (IndexedDB) and MCP servers (session catalog + the mcp_search_tools /
@@ -3211,6 +3250,72 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   // in-flight record); history survives SSE reconnects and replays
   // (records are created exactly once per call id).
   const executedToolCallIds = new Set<string>();
+  // TURN-SCOPED TOOL-CALL ID DEDUPE (the tool_calls.bulkAdd ConstraintError
+  // fix): some gateways mint tool-call ids per REQUEST (kilo/g4f-style
+  // "call_0", "0", "1"…), so round N+1 re-sends ids round N already used.
+  // Downstream, three separate subsystems key on that id and all broke:
+  //   1. saveAgentCheckpoint writes Dexie rows `${messageId}:${tc.id}` —
+  //      duplicate ids inside ONE bulkAdd batch → "ConstraintError: Key
+  //      already exists in the object store" (19 of 33 operations failed).
+  //   2. executedToolCallIds above SKIPPED the second call (no result
+  //      message pushed — the next request broke the tool_calls contract).
+  //   3. The UI's resolveToolCall exact-id match OVERWROTE the earlier
+  //      round's card instead of adding a new one.
+  // Fix at the ROOT: every id that enters the turn is made UNIQUE before
+  // any subsystem sees it. First sighting passes through unchanged; a
+  // repeat mints `<id>_dupN`. The runtime's wire replay is consistent
+  // (assistant tool_calls + role:tool results both carry the deduped id).
+  const seenToolCallIds = new Set<string>();
+  const toolCallIdDupCounts = new Map<string, number>();
+  /** Round-scoped pre-emit assignments: raw → deduped id. The pre-emit
+   *  (mid-stream card) and the finalization MUST agree on one id so the
+   *  processor's adopt path re-keys the same placeholder card. Consumed by
+   *  the finalization below. Entries survive a dead attempt: the retry's
+   *  pre-emit reuses the same assignment, so its card is re-keyed to the
+   *  same deduped id at finalization (consistency across retries). */
+  const preemitIdAssignments = new Map<string, string>();
+  /** Pre-emit lookup: returns the deduped id for a raw provider id,
+   *  minting (and remembering for the finalization) on first use. */
+  const preemitToolCallId = (raw: string): string => {
+    const assigned = preemitIdAssignments.get(raw);
+    if (assigned) return assigned;
+    let minted: string;
+    if (!seenToolCallIds.has(raw)) {
+      minted = raw;
+    } else {
+      let n = toolCallIdDupCounts.get(raw) ?? 0;
+      do {
+        n += 1;
+        minted = `${raw}_dup${n}`;
+      } while (seenToolCallIds.has(minted));
+      toolCallIdDupCounts.set(raw, n);
+    }
+    seenToolCallIds.add(minted);
+    preemitIdAssignments.set(raw, minted);
+    return minted;
+  };
+  /** Finalization lookup: consumes the pre-emit's assignment when present
+   *  (same call), else mints a fresh unique id. */
+  const freshToolCallId = (raw: string): string => {
+    const assigned = preemitIdAssignments.get(raw);
+    if (assigned) {
+      preemitIdAssignments.delete(raw);
+      return assigned;
+    }
+    if (!seenToolCallIds.has(raw)) {
+      seenToolCallIds.add(raw);
+      return raw;
+    }
+    let n = toolCallIdDupCounts.get(raw) ?? 0;
+    let minted: string;
+    do {
+      n += 1;
+      minted = `${raw}_dup${n}`;
+    } while (seenToolCallIds.has(minted));
+    toolCallIdDupCounts.set(raw, n);
+    seenToolCallIds.add(minted);
+    return minted;
+  };
   // TRANSIENT RETRY POLICY (Browser-Tool Reliability PRD §9/§15/§19): the
   // turn has NO wall-clock budget and NO attempt cap for TRANSPORT-class
   // failures (network, dead wire, stream cut, provider stream error, JSON
@@ -3344,6 +3449,11 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               content: state.content,
               thinking: state.thinking || undefined,
               reasoning: state.reasoning || undefined,
+              // PARTS TOO (compaction PRD §6 refresh survival): the streamed
+              // timeline — thinking, tool cards AND compaction activity
+              // entries — rides every checkpoint, so a refresh mid-turn
+              // restores the full activity bar, not just the flat text.
+              parts: assistantParts,
               toolCalls: allToolCalls,
               modelName: lastServedModel,
               isStreaming: true,
@@ -3355,6 +3465,20 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       })
       .catch(() => undefined);
   };
+
+  // ── AUTOMATIC CONTEXT COMPACTION STATE (PRD "Automatic Context
+  //    Compaction at 128K Tokens") — this turn's Context Manager. The
+  //    calibration anchors the char heuristic on the provider's OWN
+  //    usage.prompt_tokens reports (PRD §2: never rely exclusively on
+  //    character counts); the threshold is model-aware (smaller context
+  //    windows trigger proportionally earlier, PRD §8.10). Compaction
+  //    swaps `messages` in place BEFORE the round's request is built, so
+  //    the model simply "gains" context (PRD §9).
+  const tokenCalibration = new TokenCalibration();
+  const compactionThreshold = effectiveCompactionThreshold(opts.provider.model);
+  let compactionCountThisTurn = 0;
+  let lastCompactionRound = -1;
+  let previousCompactedMarkdown: string | null = null;
 
   while (round < ROUND_HARD_CEILING) {
     round += 1;
@@ -3426,6 +3550,215 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       }
     }
 
+    // ── AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction
+    //    at 128K Tokens") ────────────────────────────────────────────────
+    // Measure BEFORE the request is built so it can NEVER overflow (PRD §2:
+    // "do not wait for an API context-length error"). At a SAFE CHECKPOINT —
+    // the round boundary, after the previous round's tool results landed —
+    // so no tool execution is interrupted and no result is duplicated on
+    // resume. Re-compaction requires at least one round since the last one
+    // (PRD §8.4 "threshold reached immediately after compaction": a tail
+    // that alone exceeds the threshold continues un-compacted for a round
+    // instead of thrashing).
+    // NOTE: `messages` ALREADY carries the system prompt as its first entry
+    // (buildPriorMessages prepends it), so the separate systemPrompt argument
+    // is EMPTY here — passing it again would double-count the bytes. The
+    // tools JSON rides the request body and is counted once.
+    const contextTokensBefore = measureContextTokens({
+      systemPrompt: "",
+      messages,
+      tools,
+      calibration: tokenCalibration,
+    });
+    if (
+      contextTokensBefore >= compactionThreshold &&
+      round > lastCompactionRound + 1
+    ) {
+      compactionCountThisTurn += 1;
+      lastCompactionRound = round;
+      const compactionId = `compaction_${nanoid(10)}`;
+      const compactionStartedAt = Date.now();
+      // Persist the activity into the turn's timeline (the part survives in
+      // the Dexie checkpoint — refresh keeps the entry, PRD §6).
+      assistantParts.push({
+        id: `p-${compactionId}`,
+        type: "compaction",
+        compaction: {
+          id: compactionId,
+          status: "running",
+          tokensBefore: contextTokensBefore,
+          threshold: compactionThreshold,
+        },
+        round,
+        roundStartedAt: compactionStartedAt,
+      });
+      emit({
+        type: "context_compaction_started",
+        data: {
+          compaction_id: compactionId,
+          tokens_before: contextTokensBefore,
+          threshold: compactionThreshold,
+          model: roundProvider.model,
+          compaction_index: compactionCountThisTurn,
+        },
+        timestamp: nowISO(),
+      });
+      logWarn(
+        "agent",
+        `Context limit reached (${contextTokensBefore.toLocaleString()} tokens ≥ ${compactionThreshold.toLocaleString()}) — compacting with ${roundProvider.model} (cycle #${compactionCountThisTurn})`,
+        { context: { round, model: roundProvider.model, tokens: contextTokensBefore } },
+      );
+
+      // THE COMPACTION CALL — the SAME provider/base URL/API key/model the
+      // turn is already using (PRD §3 Step 2). Up to 3 attempts (initial +
+      // 2 retries); the ORIGINAL context is only swapped after a VALID
+      // summary exists (PRD §6: preserve the original until validation
+      // succeeds).
+      let compactionOutcome: {
+        markdown: string;
+        tokensAfter: number;
+      } | null = null;
+      let compactionError: string | null = null;
+      for (let attempt = 1; attempt <= 3 && !compactionOutcome; attempt++) {
+        try {
+          const result = await callCompactionModel({
+            provider: roundProvider,
+            instruction: buildCompactionInstruction(previousCompactedMarkdown),
+            contextMessages: messages,
+            signal,
+          });
+          const validation = validateCompactedMarkdown(result.markdown);
+          if (!validation.ok) {
+            throw new Error(
+              `the summary was missing required sections: ${validation.missing.join(", ")}`,
+            );
+          }
+          const { rebuilt } = rebuildContextAfterCompaction(messages, result.markdown);
+          compactionOutcome = {
+            markdown: result.markdown,
+            tokensAfter: estimateCompactedTokens("", rebuilt, tools),
+          };
+        } catch (err) {
+          if (signal?.aborted) break;
+          compactionError = err instanceof Error ? err.message : String(err);
+          logWarn("agent", `Context compaction attempt ${attempt}/3 failed: ${compactionError}`, {
+            context: { round, model: roundProvider.model },
+          });
+        }
+      }
+
+      const compactionPart = assistantParts.find(
+        (p) => p.type === "compaction" && p.compaction?.id === compactionId,
+      );
+      if (compactionOutcome) {
+        // Swap the ACTIVE context (PRD §3 Step 4): system/developer
+        // instructions, the original user request, the compacted Markdown
+        // and the recent tail survive; tool schemas ride the request body
+        // unchanged. The UI timeline history (parts) is untouched.
+        const { rebuilt } = rebuildContextAfterCompaction(
+          messages,
+          compactionOutcome.markdown,
+        );
+        messages.length = 0;
+        messages.push(...rebuilt);
+        previousCompactedMarkdown = compactionOutcome.markdown;
+        if (compactionPart?.type === "compaction" && compactionPart.compaction) {
+          compactionPart.compaction = {
+            ...compactionPart.compaction,
+            status: "completed",
+            tokensAfter: compactionOutcome.tokensAfter,
+            model: roundProvider.model,
+            resumedAt: Date.now(),
+          };
+        }
+        emit({
+          type: "context_compaction_completed",
+          data: {
+            compaction_id: compactionId,
+            tokens_before: contextTokensBefore,
+            tokens_after: compactionOutcome.tokensAfter,
+            model: roundProvider.model,
+            compaction_index: compactionCountThisTurn,
+          },
+          timestamp: nowISO(),
+        });
+        emit({
+          type: "agent_resumed",
+          data: { compaction_id: compactionId },
+          timestamp: nowISO(),
+        });
+      } else {
+        // FAILURE (PRD §6): the original context is INTACT — nothing was
+        // swapped. The turn ends with the honest error; the user can retry
+        // (the next attempt re-runs compaction with the same config).
+        if (compactionPart?.type === "compaction" && compactionPart.compaction) {
+          compactionPart.compaction = {
+            ...compactionPart.compaction,
+            status: "error",
+            model: roundProvider.model,
+            error: compactionError ?? "compaction failed",
+          };
+        }
+        emit({
+          type: "context_compaction_failed",
+          data: {
+            compaction_id: compactionId,
+            tokens_before: contextTokensBefore,
+            error: compactionError ?? "compaction failed",
+            compaction_index: compactionCountThisTurn,
+          },
+          timestamp: nowISO(),
+        });
+        const failureCopy = `Context compaction failed after 3 attempts (${compactionError}). The conversation context is preserved — try sending the request again, or switch to a model with a larger context window.`;
+        emit({
+          type: "error",
+          data: { message: failureCopy },
+          timestamp: nowISO(),
+        });
+        await conversationService.saveAgentCheckpoint(
+          conversationId,
+          opts.userId,
+          assistantMessageId,
+          {
+            parentId: userMessageRowId,
+            role: "assistant",
+            content: failureCopy,
+            parts: assistantParts,
+            toolCalls: allToolCalls,
+            modelName: lastServedModel,
+            isStreaming: false,
+            generation: generationSummary(true),
+          },
+        );
+        emit({ type: "complete", timestamp: nowISO() });
+        turnActive = false;
+        return {
+          conversationId,
+          assistantMessageId,
+          content: failureCopy,
+          thinking: lastAssistantThinking,
+          reasoning: lastAssistantReasoning,
+          toolCalls: allToolCalls,
+          usage: lastUsage,
+          stopReason: "compaction_failed",
+        };
+      }
+    }
+
+    // The RAW heuristic for the exact wire payload this round is about to
+    // send (post-compaction when compaction ran) — the anchor reference for
+    // the provider's usage report after the round.
+    let preRoundToolTokens = 0;
+    for (const t of tools) {
+      try {
+        preRoundToolTokens += estimateTokens(JSON.stringify(t));
+      } catch {
+        /* skip */
+      }
+    }
+    const preRoundHeuristicEstimate =
+      estimateTokensForMessages(messages) + preRoundToolTokens;
+
     let roundResult: RoundResult;
     const roundAttemptStart = Date.now();
     try {
@@ -3440,6 +3773,8 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         roundNumber: round,
         reasoningReplay,
         onStreamProgress,
+        dedupeToolCallId: freshToolCallId,
+        preemitToolCallId,
       });
       // Router health: a completed round is a success — reset the error
       // streak + record the round latency (the routing tie-break).
@@ -3678,6 +4013,8 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             roundNumber: round,
             reasoningReplay,
             onStreamProgress,
+            dedupeToolCallId: freshToolCallId,
+            preemitToolCallId,
           });
           if (routerCandidates && previousRouterKey) {
             reportResult(previousRouterKey, {
@@ -3711,6 +4048,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               parentId: userMessageRowId,
               role: "assistant",
               content: `(error: context limit reached. Full chat saved to /chats folder. ${retryMsg})`,
+              parts: assistantParts,
               toolCalls: allToolCalls,
               modelName: lastServedModel,
               isStreaming: false,
@@ -3796,6 +4134,21 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     }
 
     if (roundResult.usage) lastUsage = roundResult.usage;
+    // PROVIDER-ANCHORED CALIBRATION (compaction PRD §2/§8.11): the usage
+    // report describes THIS round's request — the one built from the same
+    // `messages` we measured before the request. Anchoring the heuristic on
+    // the provider's own prompt_tokens keeps the compaction estimator
+    // tracking the real tokenizer (a drifting gateway tokenizer is
+    // corrected within one round, before it can overflow the window).
+    if (typeof roundResult.usage?.promptTokens === "number") {
+      tokenCalibration.anchor(
+        roundResult.usage.promptTokens,
+        // The heuristic for the same wire payload (pre-compaction snapshot:
+        // measureContextTokens of `messages` + system + tools, uncalibrated
+        // estimate) — see the pre-round measurement above.
+        preRoundHeuristicEstimate,
+      );
+    }
     // A productive round proves the provider window is open — reset the
     // rate-limit wait ladder (Persistent Execution PRD §8).
     rateLimitRetriesThisTurn = 0;

@@ -82,7 +82,30 @@ export const ThinkingBar = React.memo(function ThinkingBar({
   startedAt,
   endedAt,
 }: ThinkingBarProps) {
-  const [open, setOpen] = useState(false);
+  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29: "same for
+  // thinking — the thinking is auto enlarged and auto collapse on end"):
+  // a bar that mounts (or flips) into the LIVE state opens so the reasoning
+  // streams visibly; the live→settled transition folds it back into the
+  // thin "Thought for Ns" row. Manual toggles DURING the live run are
+  // honored — the settle only folds bars the auto-expand opened
+  // (manualDuringRun). Render-time "adjust state when a prop changes"
+  // pattern (React docs) — no effect, no cascading renders.
+  const [open, setOpen] = useState(isStreaming);
+  const [prevStreaming, setPrevStreaming] = useState(isStreaming);
+  const [manualDuringRun, setManualDuringRun] = useState(false);
+  if (isStreaming !== prevStreaming) {
+    setPrevStreaming(isStreaming);
+    if (isStreaming) {
+      setManualDuringRun(false);
+      setOpen(true);
+    } else if (!manualDuringRun) {
+      setOpen(false);
+    }
+  }
+  const toggle = () => {
+    if (isStreaming) setManualDuringRun(true);
+    setOpen(!open);
+  };
 
   const sentences = useMemo(() => splitSentences(text), [text]);
   const joined = useMemo(() => sentences.join(" "), [sentences]);
@@ -123,7 +146,7 @@ export const ThinkingBar = React.memo(function ThinkingBar({
         type="button"
         aria-expanded={open}
         aria-label={`Toggle ${liveLabel.toLowerCase()}`}
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         className="group/think mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-start text-sm font-medium text-foreground/75 transition-colors glass-chip-hover outline-none"
       >
         {/* Leading glyph — same geometry as the ToolTimeline's step icons

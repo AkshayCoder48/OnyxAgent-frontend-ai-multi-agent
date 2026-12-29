@@ -146,7 +146,29 @@ export interface ToolCall {
   endedAt?: number;
 }
 
-export type MessagePartType = "thinking" | "text" | "tool" | "reasoning";
+export type MessagePartType = "thinking" | "text" | "tool" | "reasoning" | "compaction";
+
+/** AUTOMATIC CONTEXT COMPACTION — the persistent timeline entry for one
+ *  compaction cycle (PRD "Automatic Context Compaction at 128K"). Rendered
+ *  as a dedicated activity card inside the ActivityBar timeline; persisted
+ *  with the assistant row (parts) so the entry survives refreshes. */
+export interface CompactionPartData {
+  /** Stable compaction identifier (ties the started/completed events). */
+  id: string;
+  status: "running" | "completed" | "error";
+  /** Measured context tokens when the threshold triggered. */
+  tokensBefore: number;
+  /** Measured tokens after the swap (completed only). */
+  tokensAfter?: number;
+  /** The threshold that triggered (model-aware). */
+  threshold?: number;
+  /** The model that performed the compaction (the turn's selected model). */
+  model?: string;
+  /** Failure copy (error only). */
+  error?: string;
+  /** When the agent resumed (completed only). */
+  resumedAt?: number;
+}
 
 /** One ordered segment of an assistant turn. */
 export interface MessagePart {
@@ -156,6 +178,8 @@ export interface MessagePart {
   content?: string;
   /** Tool invocation for "tool" parts. */
   toolCall?: ToolCall;
+  /** Compaction cycle for "compaction" parts (PRD 128K compaction). */
+  compaction?: CompactionPartData;
   /** 1-based agent round this part belongs to (multi-round turns).
    *  Parts from different rounds NEVER merge into one reasoning panel —
    *  each round renders its own panel with its own timing. */
@@ -264,6 +288,16 @@ export type WSEventType =
   | "todo_event"
   | "context_usage"
   | "context_compacted"
+  /** AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction at
+   *  128K Tokens") — real backend lifecycle events emitted by the runtime
+   *  at the 128K threshold (and by the sandbox runner, mapped through
+   *  sandbox-stream-events). Every event carries generation_id + a stable
+   *  compaction_id. */
+  | "context_compaction_started"
+  | "context_compaction_progress"
+  | "context_compaction_completed"
+  | "context_compaction_failed"
+  | "agent_resumed"
   | "llm_started"
   | "llm_completed"
   | "rate_limited";

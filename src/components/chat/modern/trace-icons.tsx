@@ -844,6 +844,43 @@ export const GenericToolIcon: React.FC<{ className?: string }> = ({
 
 // ── The universal dispatcher — same switch shape as the supplied ToolIcon ──
 
+/** AUTOMATIC CONTEXT COMPACTION (PRD 128K §4) — the stacked-layers glyph:
+ *  three offset rounded squares, the layered "context compressed into one"
+ *  shape (same 18×18 canvas + ink weights as the family above). */
+export const LayersIcon: React.FC<{ className?: string }> = ({
+  className = "w-[17px] h-[17px]",
+}) => (
+  <svg
+    viewBox="0 0 18 18"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M9 2.4L15.2 5.5L9 8.6L2.8 5.5L9 2.4Z"
+      fill="currentColor"
+      opacity="0.85"
+    />
+    <path
+      d="M2.8 9.1L9 12.2L15.2 9.1"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      opacity="0.65"
+    />
+    <path
+      d="M2.8 12.4L9 15.5L15.2 12.4"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      opacity="0.45"
+    />
+  </svg>
+);
+
 /**
  * ToolIcon — the supplied implementation's dispatcher, extended to every
  * registered tool family. Unknown names fall back to the generic wrench
@@ -908,6 +945,10 @@ export const ToolIcon: React.FC<{
       return <DocScanIcon className={className} />;
     case "ask_user":
       return <UserIcon className={className} />;
+    case "compaction":
+      // AUTOMATIC CONTEXT COMPACTION (PRD 128K §4): the layered-squares
+      // glyph — the same shape the Activity-lane CompactionCard leads with.
+      return <LayersIcon className={className} />;
     default:
       return <GenericToolIcon className={className} />;
   }

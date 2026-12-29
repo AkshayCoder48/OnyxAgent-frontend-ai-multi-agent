@@ -111,23 +111,31 @@ export function ChatEmptyState({ onPick }: ChatEmptyStateProps) {
 
         {/* Prompt cards — two-line descriptions on EVERY viewport
             (UI-stabilization PRD §13.2): the mobile cards are full-width
-            (grid-cols-1) with plenty of room, and the old
-            line-clamp-1 cut every description mid-sentence on phones —
-            the audit's "only the Search-the-web card truncates" report.
-            line-clamp's own ellipsis marks the rare overflow. */}
+            (grid-cols-1) with plenty of room; line-clamp's own ellipsis
+            marks the rare overflow.
+            ICON/TITLE CENTERING (mobile "icons sit higher than their text"
+            report): the icon used to be a fixed-margin sibling of the whole
+            2-line text block (items-start + mt-0.5) — geometrically aligned
+            with the title only at the DEFAULT font scale. At Android system
+            font scales (WebView textZoom) the title's line height grows and
+            the fixed margin pinned the icon visually HIGH. The icon rides
+            INSIDE the title's own items-center row, so it is exactly
+            centered with its title text at ANY font scale. */}
         <div className="stagger-in mt-3 grid w-full grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2 sm:gap-3">
           {PROMPTS.map((p) => (
             <button
               key={p.title}
               onClick={() => onPick(p.prompt)}
-              className="glass-card hover-lift ripple-tap mb-press group flex items-start gap-2.5 rounded-xl border border-border p-2.5 text-left sm:p-3.5 sm:gap-3"
+              className="glass-card hover-lift ripple-tap mb-press group flex items-center gap-2.5 rounded-xl border border-border p-2.5 text-left sm:p-3.5 sm:gap-3"
             >
-              <p.icon className={`mt-0.5 h-4 w-4 shrink-0 ${p.color} group-hover:scale-110 transition-transform`} />
-              <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium">{p.title}</div>
-                <div className="mt-0.5 text-xs text-muted-foreground line-clamp-2">{p.prompt}</div>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5 sm:gap-0">
+                <div className="flex items-center gap-2.5 sm:gap-3">
+                  <p.icon className={`h-4 w-4 shrink-0 ${p.color} group-hover:scale-110 transition-transform`} />
+                  <div className="text-sm font-medium">{p.title}</div>
+                </div>
+                <div className="text-xs text-muted-foreground line-clamp-2">{p.prompt}</div>
               </div>
-              <ArrowUpRight className="ml-auto h-4 w-4 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+              <ArrowUpRight className="ml-auto h-4 w-4 shrink-0 self-center text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
             </button>
           ))}
         </div>
