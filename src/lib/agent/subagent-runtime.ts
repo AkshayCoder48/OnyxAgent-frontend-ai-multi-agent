@@ -1201,14 +1201,17 @@ You have the SAME tool access as the main agent — everything granted to it is 
       // the main runtime's bracket parser): when the subagent's provider
       // downgrades history to toolText, the model writes its tool calls as
       // "[Calling <name> with <args>]" text lines. Convert them into real
-      // tool calls (they flow into the normal buffer execution path below)
-      // and strip the raw lines so internal payloads never surface in the
-      // subagent panel output.
+      // tool calls (they flow into the buffer execution path below) and
+      // strip the raw lines from the round/turn text so internal payloads
+      // never surface in the subagent output.
       if (toolCallsBuffer.every((tc) => !tc.function.name)) {
         const subToolNames = new Set(allTools.map((t) => t.name));
-        const bracket = parseBracketToolCalls(accumulatedText, subToolNames);
+        const bracket = parseBracketToolCalls(roundText, subToolNames);
         if (bracket) {
-          accumulatedText = bracket.cleanText;
+          // Replace the round's text tail with the cleaned version (both
+          // the round accumulator and the cross-round turn accumulator).
+          fullTurnText = fullTurnText.slice(0, Math.max(0, fullTurnText.length - roundText.length)) + bracket.cleanText;
+          roundText = bracket.cleanText;
           if (bracket.toolCalls.length > 0 && config.toolsEnabled) {
             for (const tc of bracket.toolCalls) {
               toolCallsBuffer.push({
@@ -1221,7 +1224,7 @@ You have the SAME tool access as the main agent — everything granted to it is 
                 .sessions.find((x) => x.id === sid)
                 ?.messages.find((m) => m.id === assistantMsgId);
               useSubagentStore.getState().updateMessage(sid, assistantMsgId, {
-                content: stripFunctionCallTags(accumulatedText),
+                content: stripFunctionCallTags(fullTurnText),
                 toolCalls: [
                   ...(currentMsg?.toolCalls ?? []),
                   {
@@ -1235,7 +1238,7 @@ You have the SAME tool access as the main agent — everything granted to it is 
             }
           }
           useSubagentStore.getState().updateMessage(sid, assistantMsgId, {
-            content: stripFunctionCallTags(accumulatedText),
+            content: stripFunctionCallTags(fullTurnText),
             isStreaming: true,
           });
         }
