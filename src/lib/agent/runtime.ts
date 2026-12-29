@@ -73,17 +73,6 @@ import {
   nextStrictGatewayStep,
   wireAllowsTools,
 } from "@/lib/agent/wire-compat";
-import {
-  TokenCalibration,
-  buildCompactionInstruction,
-  callCompactionModel,
-  effectiveCompactionThreshold,
-  estimateCompactedTokens,
-  estimateTokensForMessages,
-  measureContextTokens,
-  rebuildContextAfterCompaction,
-  validateCompactedMarkdown,
-} from "@/lib/agent/context-compaction";
 import { estimateTokens } from "@/lib/agent/context/token-counter";
 import { logError, logWarn } from "@/lib/client-logger";
 import { extractStreamError, isAbortLikeError } from "@/lib/agent/stream-guards";
@@ -92,7 +81,7 @@ import {
   unknownToolResult,
   type NormalizedToolCall,
 } from "@/lib/agent/tool-call-normalize";
-import { manageContext } from "@/lib/agent/context/context-manager";
+import { manageContext, HISTORY_WINDOW_MESSAGES } from "@/lib/agent/context/context-manager";
 import { resolveModelContext } from "@/lib/agent/context/model-context";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
 import { maybeAskUserGate, withAskUserField, ASK_BEFORE_EXEC_PROMPT } from "@/lib/agent/ask-before-exec";
@@ -197,8 +186,7 @@ export interface AgentTurnResult {
     | "loop_detected"
     | "aborted"
     | "error"
-    | "no_provider"
-    | "compaction_failed";
+    | "no_provider";
 }
 
 // ROUND BUDGET (Persistent Execution PRD §3): MAX_ROUNDS is a SOFT budget
@@ -3029,18 +3017,19 @@ ${genuiThemePromptBlock(readChatTheme())}`;
       `(tools=${registeredTools.length}, digest=${enhancedSystemPrompt.includes("## TOOL DIGEST") ? "injected" : "MISSING"})`,
   );
 
-  // CONTEXT WINDOW MANAGEMENT — the Onyx Context Manager (Infinite Context
-  // PRD §3–§14): history is no longer a crude fixed slice. The FULL text
-  // history (tool_calls already excluded below) goes through a budget-aware
-  // tiered compaction: cheap cleanup → long-message trims → sliding window
-  // with first-user-message + recent preservation → extractive digest →
-  // emergency minimum. Tool roles never reach the request (pair safety,
-  // PRD §22), the persistent Dexie history is NEVER deleted (compaction
-  // only shapes the ACTIVE context, PRD §6), and the handoff letter remains
-  // the dynamic fallback when a provider still rejects the request.
-  const DEFAULT_MAX_HISTORY = 80; // bounded default window (cost control, PRD §36)
-  const preCappedHistory = history.length > DEFAULT_MAX_HISTORY
-    ? history.slice(-DEFAULT_MAX_HISTORY)
+  // CONTEXT WINDOW MANAGEMENT — the Onyx Context Manager, MANUAL MODE (the
+  // composer context meter design): the runtime NEVER silently drops,
+  // trims or summarizes a message. The bounded recent window still applies
+  // (HISTORY_WINDOW_MESSAGES, cost control PRD §36) and tool roles never
+  // reach the request (pair safety, PRD §22), but what the model receives
+  // is exactly the history the user sees. The manager returns the honest
+  // usage flags (status / overflowUnfixable) that drive the composer's
+  // context meter; when the window fills the UI blocks sending and the
+  // user compresses explicitly (the Compress button rewrites history via
+  // planManualCompaction). The handoff letter remains the dynamic fallback
+  // when a provider still rejects the request.
+  const preCappedHistory = history.length > HISTORY_WINDOW_MESSAGES
+    ? history.slice(-HISTORY_WINDOW_MESSAGES)
     : history;
   const contextHistory: Array<{
     role: "user" | "assistant" | "system";
@@ -3067,6 +3056,7 @@ ${genuiThemePromptBlock(readChatTheme())}`;
     tools: tools.map((t) => t.function ?? {}),
     history: contextHistory,
     model: opts.provider.model,
+    mode: "manual",
   });
   // Managed messages minus the LEADING system prompt (buildPriorMessages
   // prepends that itself); any compaction digest stays as a system note.
@@ -3466,19 +3456,13 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       .catch(() => undefined);
   };
 
-  // ── AUTOMATIC CONTEXT COMPACTION STATE (PRD "Automatic Context
-  //    Compaction at 128K Tokens") — this turn's Context Manager. The
-  //    calibration anchors the char heuristic on the provider's OWN
-  //    usage.prompt_tokens reports (PRD §2: never rely exclusively on
-  //    character counts); the threshold is model-aware (smaller context
-  //    windows trigger proportionally earlier, PRD §8.10). Compaction
-  //    swaps `messages` in place BEFORE the round's request is built, so
-  //    the model simply "gains" context (PRD §9).
-  const tokenCalibration = new TokenCalibration();
-  const compactionThreshold = effectiveCompactionThreshold(opts.provider.model);
-  let compactionCountThisTurn = 0;
-  let lastCompactionRound = -1;
-  let previousCompactedMarkdown: string | null = null;
+  // (AUTOMATIC CONTEXT COMPACTION REMOVED — user directive 2026-12-29: no
+  //  silent AI-summarized context swaps mid-turn, no "Context compaction
+  //  failed after 3 attempts" dead-ends. Context management is USER-DIRECTED
+  //  now: the composer's context meter shows the projected usage of the next
+  //  request against the SELECTED model's window, the manual Compress button
+  //  rewrites the conversation at any time, and sending is blocked at 100%.
+  //  See src/lib/chat/context-usage.ts + manual-compaction.ts.)
 
   while (round < ROUND_HARD_CEILING) {
     round += 1;
@@ -3550,215 +3534,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       }
     }
 
-    // ── AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction
-    //    at 128K Tokens") ────────────────────────────────────────────────
-    // Measure BEFORE the request is built so it can NEVER overflow (PRD §2:
-    // "do not wait for an API context-length error"). At a SAFE CHECKPOINT —
-    // the round boundary, after the previous round's tool results landed —
-    // so no tool execution is interrupted and no result is duplicated on
-    // resume. Re-compaction requires at least one round since the last one
-    // (PRD §8.4 "threshold reached immediately after compaction": a tail
-    // that alone exceeds the threshold continues un-compacted for a round
-    // instead of thrashing).
-    // NOTE: `messages` ALREADY carries the system prompt as its first entry
-    // (buildPriorMessages prepends it), so the separate systemPrompt argument
-    // is EMPTY here — passing it again would double-count the bytes. The
-    // tools JSON rides the request body and is counted once.
-    const contextTokensBefore = measureContextTokens({
-      systemPrompt: "",
-      messages,
-      tools,
-      calibration: tokenCalibration,
-    });
-    if (
-      contextTokensBefore >= compactionThreshold &&
-      round > lastCompactionRound + 1
-    ) {
-      compactionCountThisTurn += 1;
-      lastCompactionRound = round;
-      const compactionId = `compaction_${nanoid(10)}`;
-      const compactionStartedAt = Date.now();
-      // Persist the activity into the turn's timeline (the part survives in
-      // the Dexie checkpoint — refresh keeps the entry, PRD §6).
-      assistantParts.push({
-        id: `p-${compactionId}`,
-        type: "compaction",
-        compaction: {
-          id: compactionId,
-          status: "running",
-          tokensBefore: contextTokensBefore,
-          threshold: compactionThreshold,
-        },
-        round,
-        roundStartedAt: compactionStartedAt,
-      });
-      emit({
-        type: "context_compaction_started",
-        data: {
-          compaction_id: compactionId,
-          tokens_before: contextTokensBefore,
-          threshold: compactionThreshold,
-          model: roundProvider.model,
-          compaction_index: compactionCountThisTurn,
-        },
-        timestamp: nowISO(),
-      });
-      logWarn(
-        "agent",
-        `Context limit reached (${contextTokensBefore.toLocaleString()} tokens ≥ ${compactionThreshold.toLocaleString()}) — compacting with ${roundProvider.model} (cycle #${compactionCountThisTurn})`,
-        { context: { round, model: roundProvider.model, tokens: contextTokensBefore } },
-      );
-
-      // THE COMPACTION CALL — the SAME provider/base URL/API key/model the
-      // turn is already using (PRD §3 Step 2). Up to 3 attempts (initial +
-      // 2 retries); the ORIGINAL context is only swapped after a VALID
-      // summary exists (PRD §6: preserve the original until validation
-      // succeeds).
-      let compactionOutcome: {
-        markdown: string;
-        tokensAfter: number;
-      } | null = null;
-      let compactionError: string | null = null;
-      for (let attempt = 1; attempt <= 3 && !compactionOutcome; attempt++) {
-        try {
-          const result = await callCompactionModel({
-            provider: roundProvider,
-            instruction: buildCompactionInstruction(previousCompactedMarkdown),
-            contextMessages: messages,
-            signal,
-          });
-          const validation = validateCompactedMarkdown(result.markdown);
-          if (!validation.ok) {
-            throw new Error(
-              `the summary was missing required sections: ${validation.missing.join(", ")}`,
-            );
-          }
-          const { rebuilt } = rebuildContextAfterCompaction(messages, result.markdown);
-          compactionOutcome = {
-            markdown: result.markdown,
-            tokensAfter: estimateCompactedTokens("", rebuilt, tools),
-          };
-        } catch (err) {
-          if (signal?.aborted) break;
-          compactionError = err instanceof Error ? err.message : String(err);
-          logWarn("agent", `Context compaction attempt ${attempt}/3 failed: ${compactionError}`, {
-            context: { round, model: roundProvider.model },
-          });
-        }
-      }
-
-      const compactionPart = assistantParts.find(
-        (p) => p.type === "compaction" && p.compaction?.id === compactionId,
-      );
-      if (compactionOutcome) {
-        // Swap the ACTIVE context (PRD §3 Step 4): system/developer
-        // instructions, the original user request, the compacted Markdown
-        // and the recent tail survive; tool schemas ride the request body
-        // unchanged. The UI timeline history (parts) is untouched.
-        const { rebuilt } = rebuildContextAfterCompaction(
-          messages,
-          compactionOutcome.markdown,
-        );
-        messages.length = 0;
-        messages.push(...rebuilt);
-        previousCompactedMarkdown = compactionOutcome.markdown;
-        if (compactionPart?.type === "compaction" && compactionPart.compaction) {
-          compactionPart.compaction = {
-            ...compactionPart.compaction,
-            status: "completed",
-            tokensAfter: compactionOutcome.tokensAfter,
-            model: roundProvider.model,
-            resumedAt: Date.now(),
-          };
-        }
-        emit({
-          type: "context_compaction_completed",
-          data: {
-            compaction_id: compactionId,
-            tokens_before: contextTokensBefore,
-            tokens_after: compactionOutcome.tokensAfter,
-            model: roundProvider.model,
-            compaction_index: compactionCountThisTurn,
-          },
-          timestamp: nowISO(),
-        });
-        emit({
-          type: "agent_resumed",
-          data: { compaction_id: compactionId },
-          timestamp: nowISO(),
-        });
-      } else {
-        // FAILURE (PRD §6): the original context is INTACT — nothing was
-        // swapped. The turn ends with the honest error; the user can retry
-        // (the next attempt re-runs compaction with the same config).
-        if (compactionPart?.type === "compaction" && compactionPart.compaction) {
-          compactionPart.compaction = {
-            ...compactionPart.compaction,
-            status: "error",
-            model: roundProvider.model,
-            error: compactionError ?? "compaction failed",
-          };
-        }
-        emit({
-          type: "context_compaction_failed",
-          data: {
-            compaction_id: compactionId,
-            tokens_before: contextTokensBefore,
-            error: compactionError ?? "compaction failed",
-            compaction_index: compactionCountThisTurn,
-          },
-          timestamp: nowISO(),
-        });
-        const failureCopy = `Context compaction failed after 3 attempts (${compactionError}). The conversation context is preserved — try sending the request again, or switch to a model with a larger context window.`;
-        emit({
-          type: "error",
-          data: { message: failureCopy },
-          timestamp: nowISO(),
-        });
-        await conversationService.saveAgentCheckpoint(
-          conversationId,
-          opts.userId,
-          assistantMessageId,
-          {
-            parentId: userMessageRowId,
-            role: "assistant",
-            content: failureCopy,
-            parts: assistantParts,
-            toolCalls: allToolCalls,
-            modelName: lastServedModel,
-            isStreaming: false,
-            generation: generationSummary(true),
-          },
-        );
-        emit({ type: "complete", timestamp: nowISO() });
-        turnActive = false;
-        return {
-          conversationId,
-          assistantMessageId,
-          content: failureCopy,
-          thinking: lastAssistantThinking,
-          reasoning: lastAssistantReasoning,
-          toolCalls: allToolCalls,
-          usage: lastUsage,
-          stopReason: "compaction_failed",
-        };
-      }
-    }
-
     // The RAW heuristic for the exact wire payload this round is about to
     // send (post-compaction when compaction ran) — the anchor reference for
     // the provider's usage report after the round.
-    let preRoundToolTokens = 0;
-    for (const t of tools) {
-      try {
-        preRoundToolTokens += estimateTokens(JSON.stringify(t));
-      } catch {
-        /* skip */
-      }
-    }
-    const preRoundHeuristicEstimate =
-      estimateTokensForMessages(messages) + preRoundToolTokens;
-
     let roundResult: RoundResult;
     const roundAttemptStart = Date.now();
     try {
@@ -4134,21 +3912,6 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     }
 
     if (roundResult.usage) lastUsage = roundResult.usage;
-    // PROVIDER-ANCHORED CALIBRATION (compaction PRD §2/§8.11): the usage
-    // report describes THIS round's request — the one built from the same
-    // `messages` we measured before the request. Anchoring the heuristic on
-    // the provider's own prompt_tokens keeps the compaction estimator
-    // tracking the real tokenizer (a drifting gateway tokenizer is
-    // corrected within one round, before it can overflow the window).
-    if (typeof roundResult.usage?.promptTokens === "number") {
-      tokenCalibration.anchor(
-        roundResult.usage.promptTokens,
-        // The heuristic for the same wire payload (pre-compaction snapshot:
-        // measureContextTokens of `messages` + system + tools, uncalibrated
-        // estimate) — see the pre-round measurement above.
-        preRoundHeuristicEstimate,
-      );
-    }
     // A productive round proves the provider window is open — reset the
     // rate-limit wait ladder (Persistent Execution PRD §8).
     rateLimitRetriesThisTurn = 0;

@@ -4,7 +4,6 @@ import { create, createStore, type StoreApi } from "zustand";
 import type { AskUserQuestion, ChatMessage, MessagePart, ToolCall } from "@/types";
 import { canMergeIntoLastTextPart } from "@/lib/agent/timeline";
 import type { CompactionMeta, ContextUsage } from "@/lib/agent/context/context-manager";
-import type { CompactionPartData } from "@/types/chat";
 
 function newPartId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -642,73 +641,6 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       return { messages } as Partial<S>;
     });
 
-  /** AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction at
-   *  128K Tokens"): add the persistent timeline entry for one compaction
-   *  cycle (the running state) — the dedicated activity card inside the
-   *  ActivityBar timeline. Idempotent on compaction id. */
-  const addCompactionPart = (
-    messageId: string,
-    compaction: CompactionPartData,
-    round?: number,
-  ) =>
-    set((state: S) => {
-      const idx = state.messages.findIndex((m) => m.id === messageId);
-      if (idx === -1) return {} as Partial<S>;
-
-      const msg = state.messages[idx]!;
-      const existing = (msg.parts ?? []).find(
-        (p) => p.type === "compaction" && p.compaction?.id === compaction.id,
-      );
-      if (existing) return {} as Partial<S>; // replay guard — one entry per cycle
-
-      const messages = [...state.messages];
-      messages[idx] = {
-        ...msg,
-        parts: [
-          ...(msg.parts ?? []),
-          {
-            id: `p-${compaction.id}`,
-            type: "compaction" as const,
-            compaction,
-            round,
-            roundStartedAt: Date.now(),
-          },
-        ],
-      };
-      persist(messages);
-      return { messages } as Partial<S>;
-    });
-
-  /** Update a compaction entry (completed/error transition) in place. */
-  const updateCompactionPart = (
-    messageId: string,
-    compactionId: string,
-    patch: Partial<CompactionPartData>,
-  ) =>
-    set((state: S) => {
-      const idx = state.messages.findIndex((m) => m.id === messageId);
-      if (idx === -1) return {} as Partial<S>;
-
-      const msg = state.messages[idx]!;
-      if (!msg.parts) return {} as Partial<S>;
-      const hit = msg.parts.find(
-        (p) => p.type === "compaction" && p.compaction?.id === compactionId,
-      );
-      if (!hit) return {} as Partial<S>;
-
-      const messages = [...state.messages];
-      messages[idx] = {
-        ...msg,
-        parts: msg.parts.map((p) =>
-          p === hit && p.compaction
-            ? { ...p, compaction: { ...p.compaction, ...patch } }
-            : p,
-        ),
-      };
-      persist(messages);
-      return { messages } as Partial<S>;
-    });
-
   return {
     addMessage,
     removeMessage,
@@ -727,8 +659,6 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
     updateToolCallPartByPart,
     rewindRoundParts,
     appendToolStreamingOutput,
-    addCompactionPart,
-    updateCompactionPart,
   };
 }
 

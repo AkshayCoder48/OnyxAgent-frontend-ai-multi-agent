@@ -148,10 +148,13 @@ export interface ToolCall {
 
 export type MessagePartType = "thinking" | "text" | "tool" | "reasoning" | "compaction";
 
-/** AUTOMATIC CONTEXT COMPACTION — the persistent timeline entry for one
- *  compaction cycle (PRD "Automatic Context Compaction at 128K"). Rendered
- *  as a dedicated activity card inside the ActivityBar timeline; persisted
- *  with the assistant row (parts) so the entry survives refreshes. */
+/** LEGACY COMPACTION ENTRY (the retired automatic feature): the
+ *  persistent timeline entry for one historical compaction cycle. The
+ *  automatic system was REMOVED (user directive 2026-12-29 — context
+ *  management is now the composer meter + manual Compress button); this
+ *  part type + its renderer stay so rows persisted during the feature's
+ *  life keep rendering. Rendered as a dedicated activity card inside the
+ *  ActivityBar timeline. */
 export interface CompactionPartData {
   /** Stable compaction identifier (ties the started/completed events). */
   id: string;
@@ -288,16 +291,10 @@ export type WSEventType =
   | "todo_event"
   | "context_usage"
   | "context_compacted"
-  /** AUTOMATIC CONTEXT COMPACTION (PRD "Automatic Context Compaction at
-   *  128K Tokens") — real backend lifecycle events emitted by the runtime
-   *  at the 128K threshold (and by the sandbox runner, mapped through
-   *  sandbox-stream-events). Every event carries generation_id + a stable
-   *  compaction_id. */
-  | "context_compaction_started"
-  | "context_compaction_progress"
-  | "context_compaction_completed"
-  | "context_compaction_failed"
-  | "agent_resumed"
+  // (AUTOMATIC CONTEXT COMPACTION REMOVED — user directive 2026-12-29: the
+  //  context_compaction_* / agent_resumed WSEvents no longer exist. The
+  //  persisted "compaction" MessagePart + its renderer stay so rows written
+  //  during the retired feature's life keep rendering.)
   | "llm_started"
   | "llm_completed"
   | "rate_limited";

@@ -669,6 +669,80 @@ export const conversationService = {
     return ids;
   },
 
+  /**
+   * MANUAL COMPACTION (the composer Compress button): delete an EXPLICIT
+   * set of message rows by id (the oldest messages folded into the
+   * digest) with the same artifact cleanup as deleteMessagesFrom —
+   * tool_calls, ratings, chart specs, search index. Returns the ids that
+   * were actually deleted.
+   */
+  async deleteMessagesByIds(conversationId: string, ids: string[]): Promise<string[]> {
+    if (ids.length === 0) return [];
+    const owned = await db.messages
+      .where("conversation_id")
+      .equals(conversationId)
+      .primaryKeys();
+    const ownedSet = new Set(owned as string[]);
+    const doomed = ids.filter((id) => ownedSet.has(id));
+    if (doomed.length === 0) return [];
+    await db
+      .transaction("rw", [db.messages, db.tool_calls, db.message_ratings, db.chart_specs], async () => {
+        await db.tool_calls.where("message_id").anyOf(doomed).delete();
+        await db.message_ratings.where("message_id").anyOf(doomed).delete();
+        await db.chart_specs.where("message_id").anyOf(doomed).delete();
+        await db.messages.bulkDelete(doomed);
+      });
+    for (const id of doomed) {
+      try {
+        await removeMessageFromIndex(id);
+      } catch {
+        // best-effort — the searcher lazily purges orphans
+      }
+    }
+    await bumpConversationTimestamp(conversationId);
+    return doomed;
+  },
+
+  /**
+   * MANUAL COMPACTION: insert the context digest row at the HEAD of the
+   * kept messages (created_at just BEFORE the anchor row, so the digest
+   * reads first) — role "user" so every gateway replays it. Deliberately
+   * does NOT touch last_message_preview (the digest is context, not the
+   * latest turn). Returns the created row's id.
+   */
+  async insertContextDigest(
+    conversationId: string,
+    digest: string,
+    beforeMessageId: string,
+  ): Promise<string> {
+    await assertConversationExists(conversationId);
+    const anchor = await db.messages.get(beforeMessageId);
+    const anchorTs = anchor?.created_at ? Date.parse(String(anchor.created_at)) : NaN;
+    // One millisecond before the anchor — strictly first in created_at
+    // order (ISO strings sort lexicographically with the same format).
+    const ts = Number.isFinite(anchorTs)
+      ? new Date(anchorTs - 1).toISOString()
+      : new Date().toISOString();
+    const id = `ctx_${nanoid()}`;
+    await db.messages.add({
+      id,
+      conversation_id: conversationId,
+      role: "user",
+      content: digest,
+      created_at: ts,
+      model_name: null,
+      tokens_used: null,
+      tool_calls: [],
+      files: [],
+      thinking: null,
+      reasoning: null,
+      parts: null,
+      generation: null,
+    } as unknown as MessageRow);
+    await bumpConversationTimestamp(conversationId);
+    return id;
+  },
+
   async delete(id: string): Promise<void> {
     // Search index first — orphan rows must never outlive the conversation.
     try {

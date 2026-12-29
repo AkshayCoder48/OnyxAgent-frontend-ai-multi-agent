@@ -118,6 +118,14 @@ export interface ManageContextInput {
    *  caller's history is expected to already include the current input).
    *  Never set by the runtime itself. */
   fixedTokensOverride?: number;
+  /** "auto" (default, back-compat): the tiered compaction silently shapes
+   *  what the model sees. "manual" (the foreground runtime's mode since
+   *  the composer context meter shipped): NO message is silently dropped,
+   *  trimmed or summarized — the history passes through untouched and the
+   *  usage/status flags tell the UI the honest state so the user can
+   *  compress explicitly (the Compress button) or stop sending. The
+   *  emergency tier still sets overflowUnfixable, but nothing is dropped. */
+  mode?: "auto" | "manual";
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +141,10 @@ const COMPACT_THRESHOLD = 0.9;
 const EMERGENCY_THRESHOLD = 0.95;
 /** Messages of recent context always preserved by the sliding window. */
 const KEEP_RECENT_MESSAGES = 16;
+/** The bounded history window the runtime sends (PRD §36 cost control) —
+ *  also the meter's projection window. Shared so the composer meter and
+ *  the request builder can never disagree about what "the context" is. */
+export const HISTORY_WINDOW_MESSAGES = 80;
 /** Single ancient messages longer than this get head+tail trimmed. */
 const LONG_MESSAGE_CHARS = 12_000;
 /** Head/tail excerpt sizes when trimming a long ancient message. */
@@ -264,6 +276,55 @@ export function manageContext(input: ManageContextInput): ManagedContext {
         modelSource: modelInfo.source,
         modelLabel: modelInfo.label,
         overflowUnfixable: false,
+      },
+      compaction: cleanupApplied ? { ...compaction, applied: true, level: "cleanup" } : compaction,
+    };
+  }
+
+  // ── MANUAL MODE (the composer context meter design): NO silent
+  // compaction — no message is trimmed, dropped or summarized. The full
+  // history passes through so what the model sees is exactly what the user
+  // sees; the usage flags below carry the honest state (status escalates
+  // monitor → prepare → compact → emergency, and overflowUnfixable marks a
+  // window the fixed system+tools weight ALONE crowds out). The UI meters
+  // this, blocks sending at 100% and offers the explicit Compress button
+  // (planManualCompaction) — the agent runtime never rewrites history on
+  // its own in this mode.
+  if (input.mode === "manual") {
+    const ratio = ratioWith(historyTokensRaw);
+    // OVERFLOW HONESTY (same check as the auto path's tail): when even the
+    // emergency minimum (system + first user + last exchange) could not
+    // fit, compaction cannot fix it — the meter says so instead of
+    // pretending a Compress click would help.
+    const firstUser = history.find((m) => m.role === "user");
+    const lastUser = [...history].reverse().find((m) => m.role === "user");
+    const lastAssistant = [...history].reverse().find((m) => m.role === "assistant");
+    const emergencyTokens =
+      (input.systemPrompt ? estimateTokens(input.systemPrompt) : 0) +
+      (firstUser && firstUser !== lastUser ? estimateTokens(trimLongMessage(firstUser.content)) : 0) +
+      (lastAssistant ? estimateTokens(trimLongMessage(lastAssistant.content)) : 0) +
+      (lastUser ? estimateTokens(lastUser.content) : 0);
+    const overflowUnfixable =
+      (systemTokens + toolsTokens + currentInputTokens) >= inputBudget ||
+      emergencyTokens >= inputBudget;
+    return {
+      messages: [
+        ...(input.systemPrompt ? [{ role: "system" as const, content: input.systemPrompt }] : []),
+        ...history,
+      ],
+      usage: {
+        systemTokens,
+        toolsTokens,
+        historyTokens: historyTokensRaw,
+        inputTokens: currentInputTokens,
+        inputBudget,
+        contextWindow: modelInfo.contextWindow,
+        reservedOutput: modelInfo.reservedOutput,
+        usagePercentage: Math.min(ratio, 1.5),
+        status: statusFor(ratio),
+        modelSource: modelInfo.source,
+        modelLabel: modelInfo.label,
+        overflowUnfixable,
       },
       compaction: cleanupApplied ? { ...compaction, applied: true, level: "cleanup" } : compaction,
     };
@@ -405,3 +466,120 @@ export function manageContext(input: ManageContextInput): ManagedContext {
 }
 
 export { resolveModelContext };
+
+// ---------------------------------------------------------------------------
+// MANUAL COMPACTION PLANNER (the composer Compress button).
+// ---------------------------------------------------------------------------
+
+/** A conversation row reduced to what compaction planning needs (the store's
+ *  ChatMessage or a Dexie row both fit — id + role + text). */
+export interface CompactableMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+}
+
+export interface ManualCompactionPlan {
+  /** Row ids to KEEP (in order): the recent tail + the original task. */
+  keepIds: string[];
+  /** Row ids to DROP (in order): everything compacted into the digest. */
+  dropIds: string[];
+  /** The L4 extractive digest that replaces the dropped rows. Empty string
+   *  when nothing would be dropped (nothing to compact). */
+  digest: string;
+  /** Projected input-budget ratio AFTER the rewrite (digest + kept). */
+  ratioAfter: number;
+  /** The same ratio BEFORE (matches the meter). */
+  ratioBefore: number;
+  /** inputBudget of the selected model (contextWindow - reserve - margin). */
+  inputBudget: number;
+  /** Resolved context window of the selected model. */
+  contextWindow: number;
+  /** Human label for the model's window (the meter shows it). */
+  modelLabel: string;
+}
+
+/**
+ * Plan the EXPLICIT user-triggered compaction for a conversation (the
+ * composer's Compress button): drop the oldest messages beyond the recent
+ * tail (always preserving the FIRST user message — the original task) and
+ * replace them with the deterministic L4 extractive digest. Kept messages
+ * are NEVER content-trimmed — the user's own recent words survive verbatim.
+ *
+ * Pure function — the caller owns persistence (Dexie rewrite) and the
+ * follow-up turn. `fixedTokens` is the measured system+tools weight (from
+ * the last managed snapshot) so the projection matches what the runtime
+ * will actually send.
+ */
+export function planManualCompaction(input: {
+  /** History rows, oldest first (user/assistant text). */
+  history: CompactableMessage[];
+  /** The selected model id — its context window sets the budget. */
+  model: string;
+  /** Measured system+tools token weight of a request (snapshot) or an
+   *  estimate; the digest + kept rows are measured against the budget
+   *  that's left. */
+  fixedTokens: number;
+}): ManualCompactionPlan {
+  const modelInfo = resolveModelContext(input.model);
+  const inputBudget = Math.max(
+    2048,
+    Math.floor(modelInfo.contextWindow - modelInfo.reservedOutput - modelInfo.contextWindow * SAFETY_MARGIN_RATIO),
+  );
+  const rows = input.history.filter((m) => m.content && m.content.trim().length > 0);
+  const historyTokens = rows.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+  const ratioBefore = (input.fixedTokens + historyTokens) / inputBudget;
+
+  // The keep set mirrors the auto L3 window: the recent tail always, plus
+  // the FIRST user message (the original task, PRD §46).
+  const firstUserIdx = rows.findIndex((m) => m.role === "user");
+  const keepIdx = new Set<number>();
+  for (let i = Math.max(0, rows.length - KEEP_RECENT_MESSAGES); i < rows.length; i++) {
+    keepIdx.add(i);
+  }
+  if (firstUserIdx >= 0) keepIdx.add(firstUserIdx);
+
+  const keep: CompactableMessage[] = [];
+  const dropped: CompactableMessage[] = [];
+  rows.forEach((row, i) => (keepIdx.has(i) ? keep : dropped).push(row));
+
+  // Nothing older than the tail to compact? The plan is a no-op (the UI
+  // reports "nothing to compress"). An EXPLICIT user click compresses at
+  // ANY usage level — unlike the auto tiers, manual compaction is user
+  // intent, not a threshold.
+  if (dropped.length === 0) {
+    return {
+      keepIds: rows.map((m) => m.id),
+      dropIds: [],
+      digest: "",
+      ratioAfter: ratioBefore,
+      ratioBefore,
+      inputBudget,
+      contextWindow: modelInfo.contextWindow,
+      modelLabel: modelInfo.label,
+    };
+  }
+
+  const digest = buildDigest(dropped);
+  const ratioAfter =
+    (input.fixedTokens + digestTokens(digest, keep)) / inputBudget;
+
+  return {
+    keepIds: keep.map((m) => m.id),
+    dropIds: dropped.map((m) => m.id),
+    digest,
+    ratioAfter,
+    ratioBefore,
+    inputBudget,
+    contextWindow: modelInfo.contextWindow,
+    modelLabel: modelInfo.label,
+  };
+}
+
+/** Tokens of the compacted history: the digest + the kept rows. */
+function digestTokens(digest: string, keep: CompactableMessage[]): number {
+  return (
+    (digest ? estimateTokens(digest) : 0) +
+    keep.reduce((sum, m) => sum + estimateTokens(m.content), 0)
+  );
+}

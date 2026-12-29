@@ -63,6 +63,32 @@ describe("composer redesign (PRD §5)", () => {
     expect(container.querySelector(".border-t")).toBeNull();
   });
 
+  it("CONTEXT FULL blocks the send (user directive): button disabled + submit refuses", () => {
+    const { onSend } = setup({ contextBlocked: true });
+    // The send button is disabled and says why.
+    const send = screen.getByRole("button", { name: "Context full — compress to continue" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    // Enter on a typed message does NOT reach onSend.
+    const textarea = screen.getByLabelText(/Reply to OnyxAgent/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "please send me" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    // Typing stays enabled (drafts survive the block).
+    expect(textarea.disabled).toBe(false);
+    expect(textarea.value).toBe("please send me");
+  });
+
+  it("context full lifts when the flag clears (send works again)", () => {
+    const { onSend, rerender } = setup({ contextBlocked: true });
+    rerender(
+      React.createElement(ChatInput, { onSend, isConnected: true, contextBlocked: false }),
+    );
+    const textarea = screen.getByLabelText(/Reply to OnyxAgent/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "hello again" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("hello again", undefined, undefined);
+  });
+
   it("offline chip appears ONLY when disconnected", () => {
     const { rerender } = setup();
     expect(screen.queryByText("Offline")).toBeNull();

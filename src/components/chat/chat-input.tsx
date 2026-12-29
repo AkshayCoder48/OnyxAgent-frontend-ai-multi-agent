@@ -57,6 +57,12 @@ interface ChatInputProps {
   /** Composer placeholder. "Message OnyxAgent…" on a brand-new empty chat,
    *  "Reply to OnyxAgent…" once a conversation exists. */
   placeholder?: string;
+  /** CONTEXT FULL (user-directed context management): the projected context
+   *  of the next request has reached 100% of the selected model's window.
+   *  Sending is BLOCKED (the send button disables + Enter shows the
+   *  explanation) — the user must Compress (the meter's button) or pick a
+   *  larger-context model. Typing stays enabled so drafts survive. */
+  contextBlocked?: boolean;
 }
 
 /**
@@ -101,6 +107,7 @@ export const ChatInput = memo(function ChatInput({
   onThinkingEffortChange,
   privateKeyboard = false,
   placeholder = "Reply to OnyxAgent… or type / for commands",
+  contextBlocked = false,
 }: ChatInputProps) {
   const privateKeyboardProps = useMemo(
     () => getPrivateKeyboardProps(Boolean(privateKeyboard)),
@@ -199,6 +206,27 @@ export const ChatInput = memo(function ChatInput({
     [],
   );
 
+  /** Guarded send — the ONLY path to the AI. When the projected context of
+   *  the next request has hit 100% of the selected model's window, every
+   *  send-shaped action (message, slash-command prompt, /image shorthand)
+   *  is blocked with the explanation; client-side commands (/clear, /new,
+   *  settings…) still run — they never touch the context. Typing stays
+   *  enabled so drafts survive. Returns false when blocked (the caller
+   *  keeps its draft). */
+  const guardedSend = useCallback(
+    (outgoing: string, fileIds?: string[], files?: FileUploadResponse[]): boolean => {
+      if (contextBlocked) {
+        toast.error(
+          "Context is full — compress the conversation (the Compress button above the composer) or switch to a larger-context model to continue.",
+        );
+        return false;
+      }
+      onSend(outgoing, fileIds, files);
+      return true;
+    },
+    [contextBlocked, onSend],
+  );
+
   const runSlashCommand = useCallback(
     (cmd: SlashCommand, argsOverride?: string) => {
       if (cmd.action.kind === "client") {
@@ -227,12 +255,12 @@ export const ChatInput = memo(function ChatInput({
       }
       const fileIds = attachedFiles.length > 0 ? attachedFiles.map((f) => f.id) : undefined;
       const files = attachedFiles.length > 0 ? attachedFiles : undefined;
-      onSend(cmd.action.replaceWith, fileIds, files);
+      if (!guardedSend(cmd.action.replaceWith, fileIds, files)) return;
       setMessage("");
       setAttachedFiles([]);
       pulseComposer();
     },
-    [attachedFiles, onSend, slashContext, pulseComposer, argsForCommand, message],
+    [attachedFiles, guardedSend, slashContext, pulseComposer, argsForCommand, message],
   );
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -267,7 +295,7 @@ export const ChatInput = memo(function ChatInput({
     if (imageShorthand) {
       const fileIds = attachedFiles.length > 0 ? attachedFiles.map((f) => f.id) : undefined;
       const files = attachedFiles.length > 0 ? attachedFiles : undefined;
-      onSend(trimmed, fileIds, files);
+      if (!guardedSend(trimmed, fileIds, files)) return;
       setMessage("");
       setAttachedFiles([]);
       clearQuote();
@@ -285,7 +313,7 @@ export const ChatInput = memo(function ChatInput({
 
     const fileIds = attachedFiles.length > 0 ? attachedFiles.map((f) => f.id) : undefined;
     const files = attachedFiles.length > 0 ? attachedFiles : undefined;
-    onSend(outgoing, fileIds, files);
+    if (!guardedSend(outgoing, fileIds, files)) return;
     setMessage("");
     setAttachedFiles([]);
     clearQuote();
@@ -377,7 +405,7 @@ export const ChatInput = memo(function ChatInput({
     }
   }, []);
 
-  const canSend = message.trim().length > 0 || attachedFiles.length > 0;
+  const canSend = (message.trim().length > 0 || attachedFiles.length > 0) && !contextBlocked;
   const isStopMode = Boolean((bgExecutionPhase === "running" || isProcessing) && onStop);
 
   return (
@@ -610,8 +638,8 @@ export const ChatInput = memo(function ChatInput({
                   mobileKeyboardOpen ? "rounded-xl px-3.5" : "rounded-full px-2.5",
                   canSend && !disabled && "shadow-sm",
                 )}
-                title="Send message"
-                aria-label="Send message"
+                title={contextBlocked ? "Context full — compress to continue" : "Send message"}
+                aria-label={contextBlocked ? "Context full — compress to continue" : "Send message"}
               >
                 <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.5} />
                 <span

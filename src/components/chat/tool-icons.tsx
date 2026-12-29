@@ -347,12 +347,15 @@ const CATEGORY_DRAWINGS: Record<
   python: (r) => (
     <>
       {/* Top snake: full-width top bar + tail down the left column. */}
-      <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" />
-      {/* Bottom snake: exact 180° rotation of the top snake about (10,10). */}
-      <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" transform="rotate(180 10 10)" />
-      {/* Eyes — filled dots, one per snake head (diagonal placement). */}
-      <circle cx={13} cy={5.35} r={0.95} fill="currentColor" stroke="none" />
-      <circle cx={7} cy={14.65} r={0.95} fill="currentColor" stroke="none" />
+      {/* OPTICAL CENTERING: the two-snake ink sits ~0.7u above center. */}
+      <g transform="translate(0 0.7)">
+        <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" />
+        {/* Bottom snake: exact 180° rotation of the top snake about (10,10). */}
+        <path d="M6.6 3H13.4A2.2 2.2 0 0 1 15.6 5.2V5.5A2.2 2.2 0 0 1 13.4 7.7H9.2V10A2.4 2.4 0 0 1 4.4 10V5.2A2.2 2.2 0 0 1 6.6 3Z" transform="rotate(180 10 10)" />
+        {/* Eyes — filled dots, one per snake head (diagonal placement). */}
+        <circle cx={13} cy={5.35} r={0.95} fill="currentColor" stroke="none" />
+        <circle cx={7} cy={14.65} r={0.95} fill="currentColor" stroke="none" />
+      </g>
       <RunningDot cx={13} cy={5.35} running={r} />
     </>
   ),
@@ -553,26 +556,35 @@ const CATEGORY_DRAWINGS: Record<
   upload: (r) => (
     <>
       {/* SIZE NORMALIZATION (§7): full-height arrow + wider tray. */}
-      <path d="M10 14V4.2m0 0L6.2 8M10 4.2 13.8 8" />
-      <path d="M3.5 14v1.6A1.6 1.6 0 0 0 5.1 17.2h9.8a1.6 1.6 0 0 0 1.6-1.6V14" />
+      {/* OPTICAL CENTERING: the arrow+tray ink sat low in the 20×20 box. */}
+      <g transform="translate(0 -0.7)">
+        <path d="M10 14V4.2m0 0L6.2 8M10 4.2 13.8 8" />
+        <path d="M3.5 14v1.6A1.6 1.6 0 0 0 5.1 17.2h9.8a1.6 1.6 0 0 0 1.6-1.6V14" />
+      </g>
       <RunningDot cx={10} cy={15.6} running={r} />
     </>
   ),
   // Download — file transfer downward
   download: (r) => (
     <>
-      <path d="M10 4.6V12m0 0 3.2-3.2M10 12 6.8 8.8" />
-      <path d="M4 14v1.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V14" />
+      {/* OPTICAL CENTERING: the arrow+tray ink sat low in the 20×20 box. */}
+      <g transform="translate(0 -0.8)">
+        <path d="M10 4.6V12m0 0 3.2-3.2M10 12 6.8 8.8" />
+        <path d="M4 14v1.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V14" />
+      </g>
       <RunningDot cx={10} cy={15.5} running={r} />
     </>
   ),
   // Chart
   chart: (r) => (
     <>
-      <path d="M3.5 16.5h13" />
-      <path d="M6 13.5v-4M9.6 13.5V6M13.2 13.5v-6.6" />
+      {/* OPTICAL CENTERING: the bar ink sat low in the 20×20 box. */}
+      <g transform="translate(0 -1.25)">
+        <path d="M3.5 16.5h13" />
+        <path d="M6 13.5v-4M9.6 13.5V6M13.2 13.5v-6.6" />
+        <path d="M14.4 4.6h3.2M16 3v3.2" opacity={r ? 1 : 0} />
+      </g>
       <RunningDot cx={16} cy={5.4} running={r} />
-      <path d="M14.4 4.6h3.2M16 3v3.2" opacity={r ? 1 : 0} />
     </>
   ),
   // Map
@@ -605,7 +617,10 @@ const CATEGORY_DRAWINGS: Record<
   // Skill
   skill: (r) => (
     <>
-      <path d="M10 3 8.2 7.6 3.5 9.4l4.7 1.8L10 15.8l1.8-4.6 4.7-1.8-4.7-1.8L10 3Z" />
+      {/* OPTICAL CENTERING: the spark ink sat high in the 20×20 box. */}
+      <g transform="translate(0 0.6)">
+        <path d="M10 3 8.2 7.6 3.5 9.4l4.7 1.8L10 15.8l1.8-4.6 4.7-1.8-4.7-1.8L10 3Z" />
+      </g>
       <RunningDot cx={14.4} cy={14.4} running={r} />
     </>
   ),
@@ -640,8 +655,11 @@ const CATEGORY_DRAWINGS: Record<
     <>
       {/* SIZE NORMALIZATION (§7): a full-height question mark — the old
           4-unit-wide mark read far smaller than the thinking glyph. */}
-      <path d="M5.8 6.8a4.2 4.2 0 1 1 6.1 3.3c-1.4.8-2 1.6-2 2.9" />
-      <circle cx={10} cy={15.6} r={1} fill="currentColor" stroke="none" />
+      {/* OPTICAL CENTERING: the mark ink sat low-left in the 20×20 box. */}
+      <g transform="translate(0.02 0.61)">
+        <path d="M5.8 6.8a4.2 4.2 0 1 1 6.1 3.3c-1.4.8-2 1.6-2 2.9" />
+        <circle cx={10} cy={15.6} r={1} fill="currentColor" stroke="none" />
+      </g>
       <RunningDot cx={14.6} cy={5} running={r} />
     </>
   ),
@@ -706,9 +724,12 @@ const CATEGORY_DRAWINGS: Record<
     <>
       {/* SIZE NORMALIZATION (§7): a full-size key + value row — the old
           2.6-unit key head read tiny next to the thinking glyph. */}
-      <circle cx="6" cy="7.5" r="3" />
-      <path d="M9 7.5h7M13.2 7.5V14.5" />
-      <path d="M10.8 14.5h4.8" />
+      {/* OPTICAL CENTERING: the key+row ink sat high-left in the 20×20 box. */}
+      <g transform="translate(0.5 0.5)">
+        <circle cx="6" cy="7.5" r="3" />
+        <path d="M9 7.5h7M13.2 7.5V14.5" />
+        <path d="M10.8 14.5h4.8" />
+      </g>
       <RunningDot cx={14.4} cy={7.5} running={r} />
     </>
   ),
