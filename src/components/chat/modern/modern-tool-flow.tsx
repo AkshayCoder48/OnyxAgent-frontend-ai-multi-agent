@@ -57,6 +57,7 @@ import {
 } from "./trace-grouping";
 import { AgentActivityTrace } from "./agent-trace";
 import { ChevronIcon, SummaryCheckListIcon } from "./trace-icons";
+import { IconCell } from "../icon-cell";
 
 export interface ModernToolFlowProps {
   message: ChatMessage;
@@ -72,20 +73,36 @@ export interface ModernToolFlowProps {
 /** A ticking wall-clock seconds counter for a live section (display
  *  only — real elapsed time from the section's own start stamp, never
  *  a simulated duration). Inactive sections report undefined (the
- *  consumer only reads the value while running). */
+ *  consumer only reads the value while running).
+ *
+ *  BACKGROUND-TAB HYGIENE (PRD §7): a hidden tab gets its timers
+ *  throttled to ~1/minute, so a 1s ticker there burns wake-up budget
+ *  without ever painting. The interval PAUSES while the tab is hidden
+ *  and restarts on the visibility return — the value recomputes from
+ *  Date.now(), so the seconds are correct the instant the tab is back
+ *  (never a stale frozen count). */
 function useRunningSeconds(
   active: boolean,
   startedAt: number | undefined,
 ): number | undefined {
   const [seconds, setSeconds] = useState<number | undefined>(undefined);
+  const [tabVisible, setTabVisible] = useState(true);
   useEffect(() => {
-    if (!active) return;
+    if (typeof document === "undefined") return;
+    const onVis = () => setTabVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVis);
+    onVis();
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+  useEffect(() => {
+    if (!active || !tabVisible) return;
     const anchor = startedAt ?? Date.now();
-    const t = window.setInterval(() => {
+    const tick = () =>
       setSeconds(Math.max(0, Math.round((Date.now() - anchor) / 1000)));
-    }, 1000);
+    tick();
+    const t = window.setInterval(tick, 1000);
     return () => window.clearInterval(t);
-  }, [active, startedAt]);
+  }, [active, startedAt, tabVisible]);
   return active ? seconds : undefined;
 }
 
@@ -102,6 +119,12 @@ const WorkedSection = React.memo(function WorkedSection({
   steps: TraceStep[];
   workedMs: number | null;
   thoughtMs: number | null;
+  /** EFFECTIVE section liveness — the flow computes it from the shared
+   *  grouping (a live step OR the live tail of a still-streaming turn,
+   *  see ModernToolFlow) so the section stays "Working" for its ENTIRE
+   *  actual execution lifecycle: an individual tool result NEVER settles
+   *  the section, and the blue orb + "Working" summary swap to the
+   *  checklist + "Worked" ONLY at genuine completion. */
   isRunning: boolean;
   startedAt: number | undefined;
   turnLive: boolean;
@@ -280,7 +303,9 @@ function ParentWorkedSection({
             className="h-[26px] flex items-center justify-center transition-colors"
             style={{ color: "var(--trace-muted)" }}
           >
-            <SummaryCheckListIcon className="w-[17px] h-[17px]" />
+            <IconCell name="summary-checklist">
+              <SummaryCheckListIcon className="w-[17px] h-[17px]" />
+            </IconCell>
           </div>
           {open && <div className="w-[1.25px] h-[5px] bg-[var(--trace-rail)] mt-[1px]" />}
         </div>
@@ -338,12 +363,35 @@ export const ModernToolFlow = React.memo(function ModernToolFlow({
     [segments],
   );
 
+  // THE LIVE TAIL (Work Lifecycle PRD §3): a worked section stays
+  // "Working" for its ENTIRE actual execution lifecycle — an individual
+  // tool-call result NEVER settles the section, and the between-tools
+  // gap (thinking after a tool returned, before the next event arrives)
+  // is still genuine ongoing execution. The segment the turn can still
+  // grow (the LAST segment, while the whole turn streams) therefore
+  // keeps its Working state — the blue orb stays, the summary says
+  // "Working Ns" — until the real agent lifecycle ends the turn. A
+  // section that normal assistant text already INTERRUPTED is closed by
+  // that interruption (it can never grow again), so only the tail gets
+  // the extension. This also keeps multiple independent work processes
+  // honest: finished sections settle on their own stamps; the tail
+  // follows the turn.
+  const lastWorkedIndex = useMemo(() => {
+    let idx = -1;
+    segments.forEach((s, i) => {
+      if (s.kind === "worked") idx = i;
+    });
+    return idx;
+  }, [segments]);
+  const isLiveTail = (index: number): boolean =>
+    turnLive && index === segments.length - 1 && index === lastWorkedIndex;
+
   // Whole-message fallback span when a section itself has no stamps.
   const messageSpanMs = message.generation?.durationMs ?? null;
 
   if (segments.length === 0) return null;
 
-  const renderSegment = (seg: WorkedSegment) =>
+  const renderSegment = (seg: WorkedSegment, index: number) =>
     seg.kind === "text" ? (
       <React.Fragment key={seg.partId}>{renderText(seg)}</React.Fragment>
     ) : (
@@ -352,7 +400,7 @@ export const ModernToolFlow = React.memo(function ModernToolFlow({
         steps={seg.steps}
         workedMs={seg.workedMs}
         thoughtMs={seg.thoughtMs}
-        isRunning={seg.isRunning}
+        isRunning={seg.isRunning || isLiveTail(index)}
         startedAt={seg.startedAt}
         turnLive={turnLive}
         fallbackWorkedMs={messageSpanMs}
@@ -382,16 +430,16 @@ export const ModernToolFlow = React.memo(function ModernToolFlow({
     const metrics = parentMetricsFor(parentSegments, message);
     return (
       <>
-        {leading.map(renderSegment)}
+        {leading.map((seg, i) => renderSegment(seg, i))}
         <ParentWorkedSection metrics={metrics}>
-          {parentSegments.map(renderSegment)}
+          {parentSegments.map((seg, i) => renderSegment(seg, firstWorked + i))}
         </ParentWorkedSection>
-        {trailing.map(renderSegment)}
+        {trailing.map((seg, i) => renderSegment(seg, lastWorked + 1 + i))}
       </>
     );
   }
 
   // Live turn OR a single/zero-section execution: the individual Worked
   // sections and the normal messages render directly (no parent).
-  return <>{segments.map(renderSegment)}</>;
+  return <>{segments.map((seg, i) => renderSegment(seg, i))}</>;
 });

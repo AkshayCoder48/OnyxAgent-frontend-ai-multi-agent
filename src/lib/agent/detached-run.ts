@@ -1424,18 +1424,40 @@ export function openExecEventStream(
       // transport is BUFFERED (a WebView hoarding the body). Abort + reopen
       // over XHR from the ?after= cursor: an idempotent replay, so no event
       // is lost or duplicated. The verdict sticks for the page session.
+      //
+      // BACKGROUND-TAB HYGIENE (PRD §7): the watchdog only runs while the
+      // tab is VISIBLE — a hidden tab's timers are throttled to ~1/minute,
+      // so a 2s watchdog there burns wake-up budget without ever painting,
+      // and a stream that went quiet only because the tab was hidden is NOT
+      // a buffered transport. On the visibility return the TAB-FREEZE NUDGE
+      // below re-establishes the connection immediately anyway.
       let lastByteAt = Date.now();
-      const watchdog = setInterval(() => {
-        if (closed || sawTerminalDone) {
-          clearInterval(watchdog);
-          return;
-        }
-        if (Date.now() - lastByteAt > 20_000) {
-          xhrForced = true;
-          clearInterval(watchdog);
-          ctrl.abort(); // the read throws → the backoff ladder reopens
-        }
-      }, 2_000);
+      let watchdog = 0;
+      const startWatchdogIfVisible = () => {
+        if (watchdog || closed || sawTerminalDone) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        watchdog = window.setInterval(() => {
+          if (closed || sawTerminalDone) {
+            clearInterval(watchdog);
+            watchdog = 0;
+            return;
+          }
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            // The tab hid mid-watch — pause; the visibility nudge owns
+            // reconnection from here.
+            clearInterval(watchdog);
+            watchdog = 0;
+            return;
+          }
+          if (Date.now() - lastByteAt > 20_000) {
+            xhrForced = true;
+            clearInterval(watchdog);
+            watchdog = 0;
+            ctrl.abort(); // the read throws → the backoff ladder reopens
+          }
+        }, 2_000);
+      };
+      startWatchdogIfVisible();
       let sawDone = false;
       try {
       const sseDecoder = createSseBlockDecoder(({ eventName, id, data }) => {
@@ -1504,7 +1526,10 @@ export function openExecEventStream(
           }
         }
       } finally {
-        clearInterval(watchdog);
+        if (watchdog) {
+          clearInterval(watchdog);
+          watchdog = 0;
+        }
       }
       // Stream ended (serverless lifetime cap / connection drop): reopen on
       // the backoff ladder unless a `done` block already handled it (the
@@ -1520,14 +1545,38 @@ export function openExecEventStream(
     }
   };
   void open();
-  // TAB-FREEZE NUDGE (same as openAgentEventStream): the user returning to
-  // a frozen tab reconnects immediately instead of waiting out the backoff
-  // ladder that was throttled to near-zero while hidden.
+  // TAB-FREEZE NUDGE (PRD §5–§7): a hidden tab gets its timers frozen
+  // (throttled to ~1/minute, and a page frozen by the browser stops
+  // entirely), so the backoff ladder's pending `setTimeout(open, …)` can
+  // sit minutes away when the user returns — and the connection that was
+  // open when the tab hid may be silently dead (the serverless window
+  // rolled over, the OS reclaimed the socket while the page was frozen
+  // — a resumed `reader.read()` can hang forever without ever
+  // settling). On the visibility return: ABORT whatever connection is
+  // still attached (an idempotent kill — the reopen replays from the
+  // ?after= cursor, so no event is lost or duplicated) and reconnect
+  // IMMEDIATELY with the backoff reset to its floor. The UI catches up
+  // the missed events right away instead of sitting on a stale
+  // checkpoint until a throttled timer finally fires.
+  let nudging = false;
   const onVisible = () => {
     if (document.visibilityState !== "visible") return;
     if (closed || sawTerminalDone) return;
-    retryDelayMs = 500;
-    void open();
+    if (nudging) return; // one nudge at a time — the reopen is idempotent anyway
+    nudging = true;
+    try {
+      retryDelayMs = 500;
+      // A live-healthy stream is cheap to cycle: abort + reopen from the
+      // cursor is an idempotent replay. A dead/hung one is exactly what
+      // this is for.
+      activeCtrl?.abort();
+      activeCtrl = null;
+      void open().finally(() => {
+        nudging = false;
+      });
+    } catch {
+      nudging = false;
+    }
   };
   document.addEventListener("visibilitychange", onVisible);
   return () => {

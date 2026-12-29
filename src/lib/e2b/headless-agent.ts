@@ -602,6 +602,242 @@ class RetryBudget:
     def record_success(self, name, args):
         self.failures.pop(self.key(name, args), None)
 
+
+# ---------------------------------------------------------------------------
+# APPROACH-LOOP CONTROLLER (Anti-Repetition Inference PRD, 2026-12-29).
+#
+# The user-reported failure: the model generated dozens of NEARLY identical
+# sentences ("Let me try fetching the generator page through a different
+# approach / a different proxy / different headers…") — the literal
+# RetryBudget never tripped because the SECONDARY arguments differ each
+# time, and the TS-side exact-signature guard never fired because the
+# narration is re-worded every round. This controller watches the loop at
+# the APPROACH level:
+#
+#   · an APPROACH = (tool, primary target) — the URL host+path for web
+#     tools, the file path for file tools, the command head for terminals.
+#     Secondary variations (proxy, headers, method, retries) are the SAME
+#     approach: "fetch X through another proxy" is re-attempting X.
+#   · near-duplicate narration: Jaccard token-set similarity over the last
+#     rounds' narrations (stopwords stripped) — re-worded "Let me try…"
+#     variants score >= 0.6 against each other.
+#   · no-new-evidence rounds: narration near-duplicate + every approach
+#     this round already attempted before (or no tool call at all).
+#
+# Escalation (mirrors the TS guard's contract):
+#   first pattern  → inject the ATTEMPTED-APPROACHES memory (PRD §9 —
+#                    compact task-state: what was tried, what came back)
+#                    and demand a genuinely different action or an honest
+#                    BLOCKED report;
+#   pattern again  → STOP the turn with an honest limitation notice
+#                    listing the attempted approaches and their outcomes.
+#                    Never fabricated progress; the real history survives.
+#
+# Legitimate retries stay allowed: a genuinely different target, or a
+# successful different action in between, resets the counters.
+
+# Words that re-wording machines swap between — stripping them makes
+# "try fetching through a different proxy" and "attempt to fetch with
+# different headers" compare as (almost) the same token set.
+_APPROACH_STOPWORDS = frozenset((
+    "a", "an", "the", "this", "that", "these", "those", "it", "its",
+    "i", "ill", "will", "we", "you", "me", "my", "our", "let", "lets",
+    "try", "trying", "tried", "attempt", "attempting", "attempted",
+    "different", "another", "alternative", "other", "again", "now",
+    "next", "then", "also", "just", "simply", "please", "maybe",
+    "look", "looking", "check", "checking", "see", "seeing",
+    "fetch", "fetching", "get", "getting", "grab", "grabbing",
+    "examine", "examining", "inspect", "inspecting", "read", "reading",
+    "find", "finding", "search", "searching", "through", "via", "using",
+    "use", "using", "with", "without", "for", "to", "of", "on", "in",
+    "at", "by", "from", "and", "or", "but", "so", "if", "when", "while",
+    "approach", "method", "way", "strategy", "page", "site", "website",
+    "source", "code", "token", "first", "more", "carefully", "one",
+    # the route-variation words the re-wording machine swaps between
+    "proxy", "proxies", "header", "headers", "setting", "settings",
+    "route", "option", "variant", "once", "time", "new", "few", "moment",
+))
+
+def _narration_tokens(text):
+    """Stopword-stripped, lowercase content token set of a narration."""
+    words = _re.findall(r"[a-z0-9_]+", str(text or "").lower())
+    return frozenset(w for w in words if w not in _APPROACH_STOPWORDS and len(w) > 2)
+
+def _near_duplicate(a, b):
+    """Containment similarity: |A n B| / min(|A|, |B|). A narration whose
+    core tokens are a SUBSET of a previous round's (or vice versa) is the
+    same intent with extra variation words -- exactly the 'Let me try...
+    through a different proxy / with different headers' class. Jaccard
+    would score it 0.5 and miss it; containment scores it 1.0."""
+    if not a or not b:
+        return False
+    inter = len(a & b)
+    return inter / float(min(len(a), len(b))) >= NARRATION_SIMILARITY_THRESHOLD
+
+# Primary-target extractors: normalize the target so secondary-arg
+# variations collapse onto ONE approach key.
+def _primary_target(name, args):
+    a = args if isinstance(args, dict) else {}
+    for k in ("url", "link", "page", "address", "endpoint"):
+        v = a.get(k)
+        if isinstance(v, str) and v.strip():
+            m = _re.match(r"^https?://([^/?#]+)([^?#]*)", v.strip().lower())
+            if m:
+                host = m.group(1)
+                host = host[4:] if host.startswith("www.") else host
+                path = m.group(2).rstrip("/")
+                return host + path
+            return v.strip().lower().rstrip("/")
+    for k in ("path", "file_path", "file", "target", "name"):
+        v = a.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip().lstrip("./").lower()
+    for k in ("command", "cmd", "script", "code"):
+        v = a.get(k)
+        if isinstance(v, str) and v.strip():
+            head = " ".join(v.split()[:4]).lower()
+            return head
+    v = a.get("query") or a.get("q")
+    if isinstance(v, str) and v.strip():
+        return " ".join(v.split()[:8]).lower()
+    return _canonical_json(a)[:120]
+
+NARRATION_SIMILARITY_THRESHOLD = 0.6   # containment - same core tokens
+NEAR_DUP_WINDOW = 8                    # compare against the recent rounds
+MAX_APPROACH_ATTEMPTS = 3              # same (tool, target) re-attempts
+                                         # (matches RetryBudget: 2 advisories, then block)
+MAX_NO_EVIDENCE_ROUNDS = 3             # near-dup narration w/o new evidence
+
+class ApproachLoopController:
+    """Approach-level repetition detection (PRD §3/§5) — the narration and
+    retry layers above stay untouched; this one catches the NEAR-duplicate
+    class both of them miss."""
+
+    def __init__(self):
+        self.approaches = {}     # key -> {"attempts": int, "last_ok": bool}
+        self.recent_narrations = []  # list of frozenset tokens
+        self.no_evidence_streak = 0
+        self.nudged = False
+
+    def approach_key(self, name, args):
+        return str(name or "") + "|" + _primary_target(name, args)
+
+    def summarize_attempts(self, limit=10):
+        """The PRD §9 investigation memory — a compact, accurate list of
+        what was tried and what came back (never the whole history)."""
+        rows = []
+        for k, info in self.approaches.items():
+            if info["attempts"] < 1:
+                continue
+            tool, target = k.split("|", 1)
+            outcome = "ok" if info.get("last_ok") else "failed/unchanged"
+            rows.append((info["attempts"], tool, target, outcome))
+        rows.sort(key=lambda r: -r[0])
+        if not rows:
+            return "  (no tool approaches recorded this run)"
+        lines = []
+        for attempts, tool, target, outcome in rows[:limit]:
+            target = (target[:70] + "...") if len(target) > 70 else target
+            lines.append("  - %s -> %s (%d attempt(s), last outcome: %s)"
+                         % (tool, target, attempts, outcome))
+        return "\n".join(lines)
+
+    def record_round(self, narration, tool_calls, tool_results_ok):
+        """Call once per completed round with the round's narration and
+        the (name, args) calls it made plus which of them succeeded."""
+        calls = []
+        for tc in (tool_calls or []):
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            raw = fn.get("arguments")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except Exception:
+                    raw = {}
+            calls.append((fn.get("name") or "", raw or {}))
+        # Narration near-duplicate detection.
+        tokens = _narration_tokens(narration)
+        near_dup = False
+        if tokens:
+            for prev in self.recent_narrations[-NEAR_DUP_WINDOW:]:
+                if _near_duplicate(tokens, prev):
+                    near_dup = True
+                    break
+            self.recent_narrations.append(tokens)
+            if len(self.recent_narrations) > NEAR_DUP_WINDOW * 2:
+                self.recent_narrations = self.recent_narrations[-NEAR_DUP_WINDOW * 2:]
+        # Approach bookkeeping.
+        any_new_ok = False
+        any_new_target = False
+        for name, args in calls:
+            k = self.approach_key(name, args)
+            info = self.approaches.get(k)
+            if info is None:
+                any_new_target = True
+                info = {"attempts": 0, "last_ok": False}
+                self.approaches[k] = info
+            info["attempts"] += 1
+        for i, (name, args) in enumerate(calls):
+            k = self.approach_key(name, args)
+            ok = bool(tool_results_ok[i]) if i < len(tool_results_ok) else False
+            self.approaches[k]["last_ok"] = ok
+            if ok:
+                any_new_ok = True
+        # The streak: near-duplicate narration AND (no call at all, or no
+        # first-time approach, or nothing succeeded). Genuinely new work
+        # (a new target or a success) resets it.
+        repeated_only = (not calls) or (not any_new_target and not any_new_ok)
+        if near_dup and repeated_only:
+            self.no_evidence_streak += 1
+        else:
+            self.no_evidence_streak = 0
+
+    def evaluate(self):
+        """('allow', None) | ('nudge', message) | ('stop', message)."""
+        # Hard approach cap first: the same (tool, target) hammered even
+        # with narration changes is the reported failure class.
+        hot = [(k, v) for k, v in self.approaches.items() if v["attempts"] >= MAX_APPROACH_ATTEMPTS and not v.get("last_ok")]
+        if hot and not self.nudged:
+            self.nudged = True
+            return "nudge", self._nudge_message(hot)
+        if self.no_evidence_streak >= MAX_NO_EVIDENCE_ROUNDS and not self.nudged:
+            self.nudged = True
+            return "nudge", self._nudge_message(hot)
+        if ((hot and len(hot) >= 1 and self.no_evidence_streak >= 1)
+                or self.no_evidence_streak >= MAX_NO_EVIDENCE_ROUNDS + 2):
+            return "stop", self._stop_message(hot)
+        return "allow", None
+
+    def _nudge_message(self, hot):
+        lines = [
+            "[PROGRESS AUDIT — REPETITION DETECTED] The last rounds re-attempted "
+            "the same operation with different wording or minor argument changes, "
+            "without new successful results. Approaches already tried THIS RUN:",
+            self.summarize_attempts(),
+            "DO NOT attempt any of the above again unless you have NEW information "
+            "that changes the situation. Either (a) take a genuinely DIFFERENT "
+            "action — a different tool, a different TARGET, or a different strategy "
+            "for the obstacle — or (b) if every viable approach is exhausted, STOP "
+            "and give the final answer reporting the task as BLOCKED, listing what "
+            "you tried and the exact errors returned. Repeating a listed approach "
+            "again will end this run automatically.",
+        ]
+        return "\n".join(lines)
+
+    def _stop_message(self, hot):
+        rows = []
+        for k, v in sorted(hot, key=lambda kv: -kv[1]["attempts"])[:6]:
+            tool, target = k.split("|", 1)
+            target = (target[:70] + "...") if len(target) > 70 else target
+            rows.append("%s -> %s (%d attempts, no success)" % (tool, target, v["attempts"]))
+        detail = "; ".join(rows) if rows else "the same steps with no new evidence"
+        return ("Attempted approaches: " + detail
+                + ". The loop was stopped automatically to prevent endless "
+                  "repetition; nothing was lost — all completed work is above.")
+
+
 def _result_is_error(result):
     """True when a handler's result indicates failure: the runner's string
     convention ('error: …') or a structured {success: false} / {error: …}
@@ -5686,6 +5922,7 @@ def main():
 
     start_round = 1
     retry_budget = RetryBudget()
+    approach_loop = ApproachLoopController()
     resumed_run = False
 
     if can_resume:
@@ -5944,6 +6181,49 @@ def main():
             failure_code = "runner_error"
             break
 
+        # APPROACH-LOOP EVALUATION (Anti-Repetition PRD §5/§10): before the
+        # next inference round, check whether the previous rounds were
+        # near-duplicate narration / repeated (tool, target) attempts with
+        # no new evidence. First detection injects the attempted-approaches
+        # memory and demands a genuinely different action; persistence ends
+        # the turn with an honest limitation. A round only continues for a
+        # LEGITIMATE reason now — re-worded commentary is not one.
+        if round_no > 1:
+            verdict, verdict_payload = approach_loop.evaluate()
+            if verdict == "nudge":
+                emit_event("loop.approach_nudge", {
+                    "round": round_no,
+                    "approaches": len(approach_loop.approaches),
+                    "no_evidence_streak": approach_loop.no_evidence_streak,
+                })
+                messages.append({"role": "user", "content": verdict_payload})
+                write_json(HISTORY_PATH, messages)
+                write_checkpoint(round_no, "iteration_completed", messages)
+            elif verdict == "stop":
+                emit_event("loop.approach_stopped", {
+                    "round": round_no,
+                    "approaches": len(approach_loop.approaches),
+                    "no_evidence_streak": approach_loop.no_evidence_streak,
+                })
+                stop_note = (
+                    "\n\n---\n" + verdict_payload
+                )
+                last_assistant = None
+                for m in reversed(messages):
+                    if isinstance(m, dict) and m.get("role") == "assistant":
+                        last_assistant = m
+                        break
+                if last_assistant is not None and str(last_assistant.get("content") or "").strip():
+                    last_assistant["content"] = str(last_assistant.get("content") or "").rstrip() + stop_note
+                    final_text = last_assistant["content"]
+                else:
+                    messages.append({"role": "assistant", "content": verdict_payload})
+                    final_text = verdict_payload
+                write_json(HISTORY_PATH, messages)
+                write_checkpoint(round_no, "iteration_completed", messages, status="completed")
+                log("run %s stopped by the approach-loop controller on round %d" % (RUN_ID, round_no))
+                break
+
         entry = {"role": "assistant", "content": reply.get("content") or ""}
         reasoning = str(reply.get("reasoning") or "")
         if reasoning:
@@ -6051,6 +6331,7 @@ def main():
             break
 
         # Boundaries 3, 4, 5, 6 inside _execute_tool_batch
+        messages_len_before_batch = len(messages)
         cancelled = _execute_tool_batch(
             tool_calls,
             messages,
@@ -6059,6 +6340,15 @@ def main():
             prompt_preview,
             retry_budget,
         )
+        # APPROACH-LOOP RECORDING (Anti-Repetition PRD §4): this round's
+        # narration + the real dispatch outcomes feed the controller — the
+        # authoritative execution history drives the loop decision, never
+        # the narration alone.
+        _round_results_ok = []
+        for _m in messages[messages_len_before_batch:]:
+            if isinstance(_m, dict) and _m.get("role") == "tool":
+                _round_results_ok.append(not _result_is_error(_m.get("content")))
+        approach_loop.record_round(entry.get("content") or "", tool_calls, _round_results_ok)
         # Boundary 7: checkpoint AFTER completed agent iteration
         write_checkpoint(round_no, "iteration_completed", messages, pending_tool_calls=[])
         if cancelled:

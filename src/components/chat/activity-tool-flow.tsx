@@ -76,11 +76,32 @@ export const ActivityToolFlow = React.memo(function ActivityToolFlow({
     [segments],
   );
 
+  // THE LIVE TAIL (Work Lifecycle PRD §3 — the same rule the Modern flow
+  // applies): a worked section is LIVE for its ENTIRE actual execution
+  // lifecycle — an individual tool result NEVER settles the section, and
+  // the between-tools gap (thinking after a tool returned, before the
+  // next event arrives) is still genuine ongoing execution. While the
+  // whole turn streams, the LAST segment can still grow (more tools or
+  // thinking may join it, or a normal message may close it), so it keeps
+  // the timeline's live state (open + pulse, NO premature "Worked"
+  // stat) until the real agent lifecycle ends the turn. A section that
+  // normal assistant text already INTERRUPTED is closed by that
+  // interruption — only the tail gets the extension.
+  const lastWorkedIndex = useMemo(() => {
+    let idx = -1;
+    segments.forEach((s, i) => {
+      if (s.kind === "worked") idx = i;
+    });
+    return idx;
+  }, [segments]);
+  const isLiveTail = (index: number): boolean =>
+    turnLive && index === segments.length - 1 && index === lastWorkedIndex;
+
   if (segments.length === 0) return null;
 
   return (
     <>
-      {segments.map((seg) =>
+      {segments.map((seg, i) =>
         seg.kind === "text" ? (
           // A normal assistant message — an ordinary bubble at its exact
           // chronological position (never inside a Worked component).
@@ -90,7 +111,7 @@ export const ActivityToolFlow = React.memo(function ActivityToolFlow({
             key={seg.id}
             message={message}
             items={seg.items}
-            turnLive={turnLive && seg.isRunning}
+            turnLive={turnLive && (seg.isRunning || isLiveTail(i))}
             runKey={`${runKey}-${seg.id}`}
             fallbackDurationMs={workedCount > 1 ? null : undefined}
           />

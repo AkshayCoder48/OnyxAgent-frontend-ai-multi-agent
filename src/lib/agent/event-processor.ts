@@ -158,6 +158,10 @@ export class AgentEventProcessor {
   constructor(opts: AgentEventProcessorOptions) {
     this.opts = opts;
     this.store = opts.store;
+    // BACKGROUND-TAB CATCH-UP: flush buffered deltas the moment the tab
+    // becomes visible again (see installVisibilityFlush). Registered once,
+    // removed in dispose().
+    this.installVisibilityFlush();
   }
 
   /** The streaming assistant message id (stop/regenerate paths). */
@@ -312,6 +316,47 @@ export class AgentEventProcessor {
     this.hydrating = false;
     this.pendingReplayReset = false;
     this.clearPendingDeltaBuffers();
+    // BACKGROUND-TAB CATCH-UP (PRD §8): the visibility listener installed
+    // in the constructor goes away with the processor.
+    if (this.visibilityFlushHandler) {
+      document.removeEventListener("visibilitychange", this.visibilityFlushHandler);
+      this.visibilityFlushHandler = null;
+    }
+  }
+
+  // ── BACKGROUND-TAB CATCH-UP (PRD §8 "Preserve Genuine Real-Time
+  //    Streaming" + §5 “Background Tab UI Freezing”) ──────────────────
+  // While the tab is HIDDEN the browser throttles this page's timers to
+  // ~1/minute (and after 5+ minutes to once per minute AT BEST), so the
+  // delta flush timers (16–32ms steady cadence) effectively stop. Events
+  // keep arriving and accumulate in the buffers — the UI is then several
+  // SECONDS of deltas behind the moment the user returns, and stays
+  // behind until one of the throttled timers finally fires (the exact
+  // "stale activity, not reflected immediately" report). On the
+  // visibility RETURN the buffers flush SYNCHRONOUSLY: every delta that
+  // already arrived is in the store and rendered immediately, and the
+  // live edge resumes at its normal cadence. No event is fabricated —
+  // this only drains what genuinely arrived.
+  private visibilityFlushHandler: (() => void) | null = null;
+  private installVisibilityFlush(): void {
+    if (typeof document === "undefined" || this.visibilityFlushHandler) return;
+    this.visibilityFlushHandler = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!this.currentMessageId) return;
+      // Only when there is actually something buffered (a settled
+      // processor has empty buffers — a no-op flush).
+      if (
+        this.textDeltaBuffer === "" &&
+        this.thinkingBuffer === "" &&
+        this.reasoningBuffer === "" &&
+        this.toolArgBuffer.size === 0 &&
+        this.toolOutputBuffer.size === 0
+      ) {
+        return;
+      }
+      this.flush();
+    };
+    document.addEventListener("visibilitychange", this.visibilityFlushHandler);
   }
 
   // ── GATE HELPERS ────────────────────────────────────────────────────────

@@ -233,3 +233,67 @@ describe("ActivityToolFlow — §2.4: NEVER a final parent (Activity's permanent
     expect(screen.getAllByRole("button", { expanded: true }).length).toBeGreaterThan(0);
   });
 });
+
+// ── The Working lifecycle on the Activity side (PRD §3) ─────────────────────
+
+describe("ActivityToolFlow — no premature Worked claim while the turn is live", () => {
+  // THE USER BUG (Work Lifecycle PRD §3): a live turn whose LAST section
+  // has NO live steps (all tools settled, thinking closed) flipped the
+  // section's summary to "Worked Ns …" the moment its last tool settled
+  // — while the AI kept working. The live tail must stay in the live
+  // state (counts only, pulse — NO "Worked" duration claim) until the
+  // real agent lifecycle ends the turn.
+  const liveTailItems = [
+    think("th1"),
+    tool(tc("t1", "run_terminal")),
+    think("th2"),
+    tool(tc("t2", "read_file")),
+  ];
+
+  it("a LIVE tail with no live step shows NO 'Worked' stat (the pulse carries liveness)", () => {
+    render(
+      <ActivityToolFlow
+        message={baseMessage}
+        items={liveTailItems}
+        turnLive
+        renderText={makeRenderText([])}
+        runKey="activity-live"
+      />,
+    );
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    expect(screen.getByText(/tool call/)).toBeTruthy();
+    expect(screen.getByText(/thought/)).toBeTruthy();
+  });
+
+  it("the SAME items show the real 'Worked Ns' stat once the turn settles", () => {
+    render(
+      <ActivityToolFlow
+        message={baseMessage}
+        items={liveTailItems}
+        turnLive={false}
+        renderText={makeRenderText([])}
+        runKey="activity-settled"
+      />,
+    );
+    expect(screen.getByText(/^Worked/)).toBeTruthy();
+  });
+
+  it("an interrupted section settles on its own — only the tail stays live", () => {
+    render(
+      <ActivityToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal")),
+          text("a", "Note."),
+          tool(tc("t2", "read_file")),
+        ]}
+        turnLive
+        renderText={makeRenderText([])}
+        runKey="activity-mixed"
+      />,
+    );
+    // Section 1 (interrupted by the text) may claim its finished work;
+    // the live tail must NOT. Exactly ONE "Worked" claim.
+    expect(screen.getAllByText(/^Worked/).length).toBe(1);
+  });
+});

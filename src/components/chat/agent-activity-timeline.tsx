@@ -55,6 +55,7 @@ type IconComponent = React.ComponentType<{ className?: string }>;
 
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
+import { IconCell } from "./icon-cell";
 import {
   Check,
   ChevronRight,
@@ -81,6 +82,9 @@ interface RowSpec {
   icon: IconComponent;
   /** The icon's stroke color (e.g. text-blue-600). */
   iconClass: string;
+  /** The IconCell optical-correction key (the Tabler icon's shim name —
+   *  see INK_OPTICAL in ./icon-cell). */
+  tablerName: string;
 }
 
 /** The first meaningful argument for the row's monospace chip. */
@@ -141,6 +145,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Read file",
         mono: arg ? firstLine(arg) : null,
         icon: FileText,
+        tablerName: "file-text",
         iconClass: "text-blue-600 dark:text-blue-400",
       };
     case "write_file":
@@ -148,6 +153,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Created file",
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
+        tablerName: "pencil",
         iconClass: "text-rose-700 dark:text-rose-400",
       };
     case "edit_file":
@@ -155,6 +161,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Edited file",
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
+        tablerName: "pencil",
         iconClass: "text-rose-700 dark:text-rose-400",
       };
     case "delete_file":
@@ -162,6 +169,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Deleted file",
         mono: arg ? firstLine(arg) : null,
         icon: Pencil,
+        tablerName: "pencil",
         iconClass: "text-rose-700 dark:text-rose-400",
       };
     case "run_terminal":
@@ -170,6 +178,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Ran bash",
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
+        tablerName: "terminal",
         iconClass: "text-emerald-700 dark:text-emerald-400",
       };
     case "run_python":
@@ -177,6 +186,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Ran python",
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
+        tablerName: "terminal",
         iconClass: "text-emerald-700 dark:text-emerald-400",
       };
     case "search":
@@ -185,6 +195,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Searched",
         mono: arg ? firstLine(arg) : null,
         icon: Search,
+        tablerName: "search",
         iconClass: "text-sky-600 dark:text-sky-400",
       };
     case "web_fetch":
@@ -192,6 +203,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: "Fetched",
         mono: arg ? firstLine(arg) : null,
         icon: Globe,
+        tablerName: "globe",
         iconClass: "text-indigo-600 dark:text-indigo-400",
       };
     default:
@@ -200,6 +212,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
           label: "Ran skill",
           mono: arg ? firstLine(arg) : null,
           icon: Puzzle,
+        tablerName: "puzzle",
           iconClass: "text-violet-600 dark:text-violet-400",
         };
       }
@@ -207,6 +220,7 @@ function rowSpecFor(tc: ToolCall): RowSpec {
         label: toolDisplayName(n),
         mono: arg ? firstLine(arg) : null,
         icon: Terminal,
+        tablerName: "terminal",
         iconClass: "text-foreground/70",
       };
   }
@@ -280,12 +294,16 @@ function QuestionCard({ questions }: { questions: AskQuestion[] }) {
       {questions.map((q, i) => (
         <div key={i} className={i > 0 ? "border-t border-foreground/10 pt-2" : undefined}>
           <div className="flex items-start gap-2">
-            <HelpCircle className="text-foreground/40 mt-0.5 h-3.5 w-3.5 flex-none" aria-hidden />
+            <IconCell name="tabler-help-circle" vb={24} cell={14} size={14} className="mt-[3px]">
+              <HelpCircle className="text-foreground/40 h-3.5 w-3.5" />
+            </IconCell>
             <span className="text-foreground/60 text-[13px] leading-snug">{q.question}</span>
           </div>
           {q.answer ? (
             <div className="mt-1 flex items-start gap-2 pl-[22px]">
-              <Check className="text-blue-600 dark:text-blue-400 mt-0.5 h-3.5 w-3.5 flex-none" aria-hidden />
+              <IconCell name="tabler-check" vb={24} cell={14} size={14} className="mt-[3px]">
+                <Check className="text-blue-600 dark:text-blue-400 h-3.5 w-3.5" />
+              </IconCell>
               <span className="text-foreground text-[13px] leading-snug font-semibold">{q.answer}</span>
             </div>
           ) : null}
@@ -324,11 +342,14 @@ export interface AgentActivityTimelineProps {
 
 /**
  * The dedicated timeline column — ONE fixed 20px rail axis shared by every
- * row. The column centres its children, so the SVG's exact horizontal
- * centre IS the rail's X coordinate (the alignment fix): the connector
- * stub above + the stretching connector below run dead-centre through
- * every icon, and the icon never moves when descriptions wrap (the
- * content column grows independently).
+ * row. The column centres its children, so the ICON CELL's exact
+ * horizontal centre IS the rail's X coordinate (the alignment fix): the
+ * connector stub above + the stretching connector below run dead-centre
+ * through every icon, and the icon never moves when descriptions wrap (the
+ * content column grows independently). The icon itself rides the SHARED
+ * IconCell (20×20 cell, 17px glyph, optically centred artwork — see
+ * ./icon-cell) — the same system the Modern tool UI uses, so BOTH tool
+ * UIs follow ONE alignment rule for every activity type.
  */
 function RailCell({
   last,
@@ -343,13 +364,13 @@ function RailCell({
     <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
       {/* Connector coming from the row above (or the header stub) — 1.25px,
           the SAME rail width the Modern tool UI uses (SVG alignment PRD:
-          identical alignment rules across both tool UIs; was 1px here). */}
+          identical alignment rules across both tool UIs). */}
       <div className="w-[1.25px] h-[5px] shrink-0 bg-foreground/15" />
-      {/* The icon — centred in the fixed column; no chip, no background,
-          no border, no shadow: the naked SVG artwork. */}
-      <div className="flex h-[20px] w-[20px] shrink-0 items-center justify-center">
-        {children}
-      </div>
+      {/* The icon — the SHARED 20×20 IconCell centred in the fixed
+          column; no chip, no background, no border, no shadow: the naked
+          artwork, optically centred on the rail axis. The cell is passed
+          in BY THE ROW (each row knows its icon + optical key). */}
+      {children}
       {/* Connector continuing down to the next row — flex-1 stretches
           with the row (open detail drawers included) so the rail never
           breaks. Omitted on the last row. */}
@@ -450,9 +471,11 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
         <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
           <div className="text-foreground/55 group-hover:text-foreground/80 flex h-[26px] items-center justify-center transition-colors">
             {/* 17px glyph — the SAME artwork size as every other Activity
-                row icon AND the Modern tool UI (was 18px, the one outlier
-                in the icon system). */}
-            <List className="h-[17px] w-[17px]" />
+                row icon AND the Modern tool UI — inside the shared 20×20
+                IconCell (optically centred artwork). */}
+            <IconCell name="tabler-list" vb={24}>
+              <List className="h-[17px] w-[17px]" />
+            </IconCell>
           </div>
           {open && items.length > 0 && (
             <div className="h-[5px] w-[1.25px] bg-foreground/15" />
@@ -493,14 +516,21 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
               return (
                 <div key={it.partId} className="flex items-stretch">
                   <RailCell last={isLast}>
-                    <Sparkles
-                      className={cn(
-                        "text-foreground/45 h-[17px] w-[17px]",
-                        it.open && "animate-pulse",
-                      )}
-                    />
+                    <IconCell
+                      className={cn(it.open && "animate-pulse")}
+                      name="tabler-sparkles"
+                      vb={24}
+                    >
+                      <Sparkles className="text-foreground/45 h-[17px] w-[17px]" />
+                    </IconCell>
                   </RailCell>
-                  <div className="min-w-0 flex-1 pb-[3px]">
+                  {/* pt-[3px] aligns the text line's centre with the icon
+                      cell's centre: the rail column above the cell is the
+                      5px stub, the cell is 20px → the icon centre sits
+                      15px from the row's top; the row button is 24px
+                      tall, so pt-[3px] puts its text centre at
+                      3+12 = 15px — exactly the icon's centre. */}
+                  <div className="min-w-0 flex-1 pt-[3px] pb-[3px]">
                     <button
                       type="button"
                       aria-expanded={expanded}
@@ -535,7 +565,9 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
                 return (
                   <div key={it.partId} className="flex items-stretch">
                     <RailCell last={isLast}>
-                      <HelpCircle className="text-foreground/45 h-[17px] w-[17px]" />
+                      <IconCell name="tabler-help-circle" vb={24}>
+                        <HelpCircle className="h-[17px] w-[17px]" />
+                      </IconCell>
                     </RailCell>
                     <div className="min-w-0 flex-1 py-[3px]">
                       <QuestionCard questions={questions} />
@@ -592,11 +624,17 @@ function ToolRow({
   return (
     <div className="flex items-stretch">
       <RailCell last={isLast}>
-        <span className={cn("flex items-center justify-center", running && "animate-pulse")}>
+        <IconCell
+          className={cn(running && "animate-pulse")}
+          name={`tabler-${spec.tablerName}`}
+          vb={24}
+        >
           <spec.icon className={cn("h-[17px] w-[17px]", spec.iconClass)} />
-        </span>
+        </IconCell>
       </RailCell>
-      <div className="min-w-0 flex-1 pb-[3px]">
+      {/* pt-[3px] aligns the text line's centre with the icon cell's
+          centre (the same geometry as the thinking rows). */}
+      <div className="min-w-0 flex-1 pt-[3px] pb-[3px]">
         <button
           type="button"
           aria-expanded={expanded}

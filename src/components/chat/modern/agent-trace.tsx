@@ -33,6 +33,8 @@ import {
   ThinkingSparkleIcon,
   ToolIcon,
 } from "./trace-icons";
+import { IconCell } from "../icon-cell";
+import { cn } from "@/lib/utils";
 
 interface AgentActivityTraceProps {
   workedSeconds: number;
@@ -168,7 +170,9 @@ export const AgentActivityTrace: React.FC<AgentActivityTraceProps> = ({
                 <span className="relative inline-flex rounded-full h-[9px] w-[9px] bg-[#1653A3]" />
               </span>
             ) : (
-              <SummaryCheckListIcon className="w-[17px] h-[17px]" />
+              <IconCell name="summary-checklist">
+                <SummaryCheckListIcon className="w-[17px] h-[17px]" />
+              </IconCell>
             )}
           </div>
           {isExpanded && steps.length > 0 && (
@@ -209,16 +213,22 @@ export const AgentActivityTrace: React.FC<AgentActivityTraceProps> = ({
               return (
                 <div key={step.id} className="flex items-stretch px-1 -mx-1">
                   {/* Left Timeline Column — the fixed rail axis; the icon's
-                      exact centre shares the rail's X coordinate. */}
+                      exact centre shares the rail's X coordinate. The 20×20
+                      IconCell centres the ARTWORK (measured ink offsets) so
+                      the visible glyph — not just its SVG box — sits on the
+                      rail and on the row's text line. */}
                   <div className="w-5 shrink-0 flex flex-col items-center mr-2.5">
                     {/* Connector coming from row above */}
                     <div className="w-[1.25px] h-[5px] bg-[var(--trace-rail)] mb-[2px] shrink-0" />
 
-                    {/* Step Icon */}
-                    <div
-                      className={`h-[20px] flex items-center justify-center shrink-0 ${
-                        isStepRunning ? "animate-pulse" : ""
-                      }`}
+                    {/* Step Icon — the shared cell (17px glyph, 20px box) */}
+                    <IconCell
+                      className={cn(isStepRunning && "animate-pulse")}
+                      name={
+                        step.type === "thought"
+                          ? "thinking-sparkle"
+                          : `tool-${step.toolKind as TraceToolKind}`
+                      }
                     >
                       {step.type === "thought" ? (
                         <ThinkingSparkleIcon
@@ -230,7 +240,7 @@ export const AgentActivityTrace: React.FC<AgentActivityTraceProps> = ({
                           className="w-[17px] h-[17px]"
                         />
                       )}
-                    </div>
+                    </IconCell>
 
                     {/* Connector continuing down to next row (or alongside open details) */}
                     {!isLast && (
@@ -238,8 +248,14 @@ export const AgentActivityTrace: React.FC<AgentActivityTraceProps> = ({
                     )}
                   </div>
 
-                  {/* Step Content + Optional Nested Detail Card */}
-                  <div className="flex-1 min-w-0 pt-[3px]">
+                  {/* Step Content + Optional Nested Detail Card. The top
+                      padding aligns the text line's centre with the icon
+                      cell's centre: the rail column above the cell is
+                      5px stub + 2px gap, the cell is 20px → the icon
+                      centre sits 17px from the row's top; the row button
+                      is 24px tall, so pt-[5px] puts its text centre at
+                      5+12 = 17px — exactly the icon's centre. */}
+                  <div className="flex-1 min-w-0 pt-[5px]">
                     <button
                       type="button"
                       onClick={() => toggleStep(step.id)}

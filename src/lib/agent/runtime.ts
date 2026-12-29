@@ -291,6 +291,51 @@ function normalizeNarration(text: string): string {
     .trim();
 }
 
+// APPROACH-LEVEL NEAR-DUPLICATE (Anti-Repetition PRD §3, mirroring the
+// sandbox runner's ApproachLoopController): re-worded "Let me try…"
+// variants — "through a different approach / a different proxy / with
+// different headers" — differ from the exact string, so the equality
+// comparison above never fired on the reported failure class. Token-set
+// CONTAINMENT catches it: one round's content tokens being a subset of
+// the previous round's is the same intent with variation words added.
+const NARRATION_STOPWORDS = new Set([
+  "the", "a", "an", "this", "that", "it", "its", "i", "ill", "will",
+  "we", "you", "me", "my", "our", "let", "lets", "try", "trying",
+  "tried", "attempt", "attempting", "attempted", "different", "another",
+  "alternative", "other", "again", "now", "next", "then", "also",
+  "just", "simply", "please", "maybe", "look", "looking", "check",
+  "checking", "see", "seeing", "fetch", "fetching", "get", "getting",
+  "grab", "grabbing", "examine", "examining", "inspect", "inspecting",
+  "read", "reading", "find", "finding", "search", "searching",
+  "through", "via", "use", "using", "with", "without", "for", "to",
+  "of", "on", "in", "at", "by", "from", "and", "or", "but", "so",
+  "if", "when", "while", "approach", "method", "way", "strategy",
+  "page", "site", "website", "source", "code", "token", "first",
+  "more", "carefully", "one", "proxy", "proxies", "header", "headers",
+  "setting", "settings", "route", "option", "variant", "once", "time",
+  "new", "few", "moment",
+]);
+
+/** Content token set of a narration (stopwords stripped). */
+export function narrationTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const w of String(text || "").toLowerCase().match(/[a-z0-9_]+/g) ?? []) {
+    if (w.length > 2 && !NARRATION_STOPWORDS.has(w)) out.add(w);
+  }
+  return out;
+}
+
+/** Containment near-duplicate: |A∩B| / min(|A|,|B|) ≥ 0.6 — a subset
+ * relation between the content token sets (same core, extra variation
+ * words). NOT Jaccard: the re-worded variants score ~0.5 on Jaccard and
+ * slip past; containment scores 1.0. */
+export function narrationNearDuplicate(a: Set<string>, b: Set<string>): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  let inter = 0;
+  for (const w of a) if (b.has(w)) inter += 1;
+  return inter / Math.min(a.size, b.size) >= 0.6;
+}
+
 /** Stable signature of a round's tool calls (name + args, long strings
  * capped so big payloads still compare equal). */
 function roundToolSignature(
@@ -2953,6 +2998,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   let lastRoundSig: string | null = null;
   let roundRepeats = 1;
   let lastNarration = "";
+  let lastNarrationTokens = new Set<string>();
   let narrationRepeats = 1;
   let loopNudged = false;
 
@@ -3482,13 +3528,23 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     // REPETITION LOOP GUARD — update the round/narration repeat counters
     // (see the guard note at the top). Compared BEFORE any branch so both
     // the no-tool-call path and the tool-execution path see the same state.
+    // The narration comparison is EXACT equality OR near-duplicate
+    // containment (re-worded "Let me try…" variants — the Anti-Repetition
+    // PRD's reported class).
     {
       const narration = normalizeNarration(roundResult.content);
-      if (narration && narration === lastNarration) narrationRepeats += 1;
-      else {
+      const tokens = narrationTokens(roundResult.content);
+      const nearDup =
+        tokens.size > 0 &&
+        narrationNearDuplicate(tokens, lastNarrationTokens) &&
+        narration !== "";
+      if (narration && (narration === lastNarration || nearDup)) {
+        narrationRepeats += 1;
+      } else {
         lastNarration = narration;
         narrationRepeats = 1;
       }
+      lastNarrationTokens = tokens;
       const roundSig = narration + "|" + roundToolSignature(roundResult.toolCalls);
       if (roundSig === lastRoundSig) roundRepeats += 1;
       else {

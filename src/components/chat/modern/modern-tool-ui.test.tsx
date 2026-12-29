@@ -413,8 +413,11 @@ describe("ModernToolFlow", () => {
       />,
     );
     // While the turn is live the individual sections render directly —
-    // exactly TWO section summaries, no parent row.
-    expect(screen.getAllByText(/Worked/).length).toBe(2);
+    // NO parent row. The FIRST section (interrupted by the text) already
+    // finished its work → "Worked"; the LAST section is the turn's LIVE
+    // TAIL → "Working" for its entire lifecycle (PRD §3: an individual
+    // tool result never settles the parent work process).
+    expect(screen.getAllByText(/Worked/).length).toBe(1);
     expect(screen.queryByText(/sections/)).toBeNull();
     expect(screen.getByText("Intermediate explanation.")).toBeTruthy();
   });
@@ -642,5 +645,114 @@ describe("tool display store — the modern mode", () => {
     expect(useToolDisplayStore.getState().mode).toBe("modern");
     // Restore the default for other suites.
     useToolDisplayStore.getState().setMode("simple");
+  });
+});
+
+// ── The Working lifecycle + the blue orb (Work Lifecycle PRD §3/§4) ────────
+
+describe("ModernToolFlow — Working stays Working for the whole turn (§3/§4)", () => {
+  // THE USER BUG: a live turn whose LAST section has NO live steps (every
+  // tool completed, every thinking run closed) flipped to "Worked" + the
+  // checklist icon the moment the last tool settled — while the AI was
+  // still working between calls, and the blue orb was replaced by the
+  // checklist SVG.
+  const liveGapItems = [
+    think("th1"),
+    tool(tc("t1", "run_terminal", { command: "node --version" })),
+    think("th2"),
+    tool(tc("t2", "read_file", { path: "README.md" })),
+  ];
+
+  it("a LIVE turn keeps the tail section Working (no live step in it either)", () => {
+    const { container } = render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={liveGapItems}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // ONE section; its summary says Working — never a premature Worked.
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    expect(screen.getAllByText(/Working/).length).toBeGreaterThan(0);
+    // The BLUE ORB stays (the ping halo) — the checklist SVG never
+    // replaces it while the parent work process is still going.
+    const orb = container.querySelector(".animate-ping");
+    expect(orb).toBeTruthy();
+  });
+
+  it("the orb is NOT replaced when an individual tool call completes (§4)", () => {
+    // Even with a RUNNING tool + a settled one, the summary keeps the orb.
+    const { container } = render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          tool(tc("t2", "run_python", { code: "print(1)" }, { status: "running" })),
+        ]}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(container.querySelector(".animate-ping")).toBeTruthy();
+    expect(screen.queryByText(/Worked/)).toBeNull();
+  });
+
+  it("the SAME items settle to Worked + the checklist once the turn genuinely ends", () => {
+    const { container } = render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={liveGapItems}
+        turnLive={false}
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    expect(screen.getByText(/^Worked/)).toBeTruthy();
+    expect(screen.queryByText(/Working/)).toBeNull();
+    // The orb is gone — the summary glyph is the checklist SVG now.
+    expect(container.querySelector(".animate-ping")).toBeNull();
+    const summaryBtn = screen.getByRole("button", { name: /Worked/ });
+    expect(summaryBtn.querySelector("svg")).toBeTruthy();
+  });
+
+  it("a section interrupted by normal text does NOT extend (only the tail does)", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          tool(tc("t2", "web_search", { query: "q" })),
+          text("txt1", "Progress note."),
+          tool(tc("t3", "create_file", { path: "server.js" })),
+        ]}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // Section 1 (interrupted by the text) is DONE → Worked. The tail
+    // section is the live one → Working. One of each, no more.
+    expect(screen.getAllByText(/Worked/).length).toBe(1);
+    expect(screen.getAllByText(/Working/).length).toBe(1);
+  });
+
+  it("multiple independent sections keep their own states (one never finalizes another)", () => {
+    render(
+      <ModernToolFlow
+        message={baseMessage}
+        items={[
+          tool(tc("t1", "run_terminal", { command: "ls" })),
+          text("txt1", "First note."),
+          tool(tc("t2", "web_search", { query: "q" })),
+          text("txt2", "Second note."),
+          tool(tc("t3", "read_file", { path: "x" })),
+        ]}
+        turnLive
+        renderText={(it) => <p key={it.partId}>{it.text}</p>}
+      />,
+    );
+    // Sections 1 and 2 are interrupted (settled) → Worked ×2; the tail
+    // is live → Working ×1.
+    expect(screen.getAllByText(/Worked/).length).toBe(2);
+    expect(screen.getAllByText(/Working/).length).toBe(1);
   });
 });

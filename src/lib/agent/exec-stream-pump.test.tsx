@@ -159,3 +159,183 @@ describe("openExecEventStream (long-job window-rollover regression)", () => {
     close();
   });
 });
+
+// ── BACKGROUND-TAB RECOVERY (PRD "Fix Modern & Activity Tool UI, Work
+//    Lifecycle and Background Tab Synchronization" §5–§7) ─────────────────────
+
+describe("openExecEventStream (background-tab visibility recovery)", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let events: Array<Record<string, unknown>>;
+
+  /** A stream that delivers frames then HANGS (never resolves another
+   *  chunk, never closes) — the frozen-tab connection: the OS reclaimed
+   *  the socket while the page was hidden; the resumed read() promise
+   *  never settles. */
+  function hangingResponse(frames: string[]): Response {
+    let delivered = false;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (!delivered) {
+            delivered = true;
+            for (const f of frames) controller.enqueue(new TextEncoder().encode(f));
+          }
+          // NEVER close — the reader hangs forever.
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }
+
+  /** A stream that never delivers ANYTHING (silently dead). */
+  function deadResponse(): Response {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start() {
+          /* nothing, ever */
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }
+
+  function setVisibility(state: "visible" | "hidden") {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => state,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    events = [];
+    fetchMock = vi.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  const openPump = () =>
+    openExecEventStream(
+      { userId: "u1", conversationId: "c1", sandboxId: "sbx", sandboxIdRef: { current: "sbx" } },
+      "run_bg",
+      "x_bg",
+      (ev) => events.push(ev as Record<string, unknown>),
+    );
+
+  async function pump(ms: number) {
+    for (let t = 0; t < ms; t += 50) {
+      await vi.advanceTimersByTimeAsync(50);
+    }
+  }
+
+  it("the visibility return ABORTS a hung connection and replays the missed tail (no loss, no dupes)", async () => {
+    // Stream 1: event 1 arrives, then the connection hangs (tab frozen).
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(hangingResponse([agentFrame(1, "before-freeze")])),
+    );
+    // Stream 2 (the nudge's reopen): replays events 2..3 from the cursor.
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(sseResponse([agentFrame(2, "while"), agentFrame(3, "away")])),
+    );
+    fetchMock.mockImplementation(() => Promise.resolve(sseResponse([])));
+
+    const close = openPump();
+    await pump(1_000);
+    expect(events.map((e) => e.i)).toEqual([1]);
+
+    // The user returns to the tab → the nudge aborts the hung read and
+    // reopens IMMEDIATELY (not on the backoff ladder).
+    setVisibility("visible");
+    await pump(1_000);
+
+    // Exactly the missed events arrived, in order, no duplicates of #1.
+    expect(events.map((e) => (e as { i: number }).i)).toEqual([1, 2, 3]);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const reopenUrl = String(fetchMock.mock.calls[1][0]);
+    expect(reopenUrl).toContain("after=1");
+    close();
+  });
+
+  it("the visibility return recovers a SILENTLY dead stream (zero bytes, no close)", async () => {
+    fetchMock.mockImplementationOnce(() => Promise.resolve(deadResponse()));
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(sseResponse([agentFrame(1, "recovered")])),
+    );
+    fetchMock.mockImplementation(() => Promise.resolve(sseResponse([])));
+
+    const close = openPump();
+    await pump(1_000);
+    expect(events).toEqual([]);
+
+    setVisibility("visible");
+    await pump(1_000);
+
+    expect(events.map((e) => (e as { i: number }).i)).toEqual([1]);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    close();
+  });
+
+  it("the zero-first-byte watchdog does NOT fire while the tab is hidden (timer hygiene)", async () => {
+    // A dead silent stream while HIDDEN: the old 2s watchdog would abort
+    // + reopen from its throttled timer (burning the hidden tab's wake
+    // budget). The fixed watchdog pauses — the visibility return owns
+    // reconnection.
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    fetchMock.mockImplementation(() => Promise.resolve(deadResponse()));
+    const close = openPump();
+    // 40s of hidden time — past the 20s watchdog threshold.
+    await pump(40_000);
+    // Still exactly ONE connection: no watchdog-driven reopen.
+    expect(fetchMock.mock.calls.length).toBe(1);
+    close();
+  });
+
+  it("hidden transitions alone never reopen; the visible return does", async () => {
+    fetchMock.mockImplementationOnce(() => Promise.resolve(hangingResponse([agentFrame(1, "x")])));
+    fetchMock.mockImplementationOnce(() => Promise.resolve(sseResponse([agentFrame(2, "y")])));
+    fetchMock.mockImplementation(() => Promise.resolve(sseResponse([])));
+
+    const close = openPump();
+    await pump(1_000);
+    const callsBefore = fetchMock.mock.calls.length;
+
+    setVisibility("hidden");
+    await pump(2_000);
+    // Hidden alone must not cycle the connection.
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+
+    setVisibility("visible");
+    await pump(1_000);
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(events.map((e) => (e as { i: number }).i)).toEqual([1, 2]);
+    close();
+  });
+
+  it("a terminal done seen before the visibility return never reopens (idempotent end)", async () => {
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        sseResponse([
+          agentFrame(1, "final"),
+          doneFrame({ status: "COMPLETED", job: null }),
+        ]),
+      ),
+    );
+    const close = openPump();
+    await pump(1_000);
+    setVisibility("visible");
+    await pump(2_000);
+    expect(fetchMock.mock.calls.length).toBe(1);
+    close();
+  });
+});
