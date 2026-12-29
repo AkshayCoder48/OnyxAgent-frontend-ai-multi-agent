@@ -264,8 +264,9 @@ describe("Dexie v3 → v4 upgrade", () => {
     // turn handoff store); v13 adds the [conversation_id+created_at]
     // compound index on messages (windowed hydration — the large-
     // conversation perf fix); v14 adds skill_registry (unified skill
-    // registry) and v15 adds workspace_snapshots (Workspace Time Machine).
-    expect(app.verno).toBe(15);
+    // registry), v15 adds workspace_snapshots (Workspace Time Machine) and
+    // v16 DROPS the retired runner tables (frontend-only architecture).
+    expect(app.verno).toBe(16);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");

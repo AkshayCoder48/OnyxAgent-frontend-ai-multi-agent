@@ -290,87 +290,7 @@ export interface WorkspaceSnapshotRow {
 }
 
 
-/** Detached sandbox-agent run (the "close and resume" architecture): the
- *  orchestration loop runs INSIDE the E2B sandbox as a nohup Python process,
- *  so it survives the browser closing. One row per started run; the row is
- *  the client's durable pointer to (sandboxId, run state, seed size) — the
- *  sync-on-return path uses it to know which history entries are NEW and
- *  which results were already written back into the conversation. */
-export interface DetachedRunRow {
-  id: string;
-  user_id: string;
-  conversation_id: string;
-  sandbox_id: string;
-  status: "starting" | "running" | "completed" | "failed" | "stopped" | "synced";
-  prompt: string;
-  /** Number of seed messages written into the run config — everything in
-   *  chat_history.json at index >= seed_count is NEW output to sync. */
-  seed_count: number;
-  provider_model: string;
-  chat_url: string;
-  started_at: number;
-  updated_at: number;
-  finished_at?: number | null;
-  error?: string | null;
-  /** Dexie message id of the synced assistant result (dedupe guard). */
-  result_message_id?: string | null;
-  /** The FULL run config (seed messages included) — the client-side
-   *  fallback bundle for exec_recover (AI Runner Stability PRD §4/§5):
-   *  when the server mirror is cold (fresh serverless instance, closed
-   *  tab), recovery rebuilds the bundle from this instead of failing with
-   *  no_persisted_checkpoint. */
-  run_config?: Record<string, unknown> | null;
-  /** Set when the run was stopped because the user DELETED the messages it
-   *  was rendering into (delete-from-here during generation): the landing
-   *  then writes NOTHING — a late completion must never recreate deleted
-   *  messages (message-simplification PRD §8). */
-  cancel_reason?: "messages_deleted" | null;
-  /** True when this run was started by the detached ("sandbox runs") send
-   *  toggle rather than a mid-turn adoption. Only affects the honest-failure
-   *  copy shown when no result was produced. */
-  handoff?: boolean;
-  /** Task 41 (unified execution engine): when set, the run executes inside
-   *  its OWN per-execution directory (.onyx/exec/<exec_id>/ — isolated
-   *  events/history/meta/result) through the unified controller instead of
-   *  the legacy single-run paths. Rows without it keep the legacy lane. */
-  exec_id?: string | null;
-}
 
-/** A scheduled task's CLIENT MIRROR (Task 41 — unified scheduled engine).
- *  The authoritative definition lives in the sandbox registry
- *  (.onyx/sched/registry.json — covered by the /home/user backup); this row
- *  is the UI's instant local copy + the rebuild handle if the sandbox is
- *  ever lost entirely. NEVER stores the provider api_key (secrets stay in
- *  the sandbox). */
-export interface ScheduledTaskRow {
-  id: string;
-  user_id: string;
-  /** The task's dedicated persistent chat (a real conversation — the task's
-   *  occurrence results land into it, and user messages typed into it are
-   *  queued to the sandbox task chat). */
-  conversation_id: string;
-  name: string;
-  instructions: string;
-  /** JSON.stringify of the ScheduleSpec (once|interval|daily|weekly|monthly|cron). */
-  schedule: string;
-  timezone: string;
-  enabled: boolean;
-  misfire_policy: "run_missed" | "skip";
-  has_provider: boolean;
-  provider_model: string | null;
-  created_at: number;
-  updated_at: number;
-  /** Mirrored scheduler bookkeeping (refreshed from the daemon on sync). */
-  next_run_at?: number | null;
-  last_run_at?: number | null;
-  last_run_state?: string | null;
-  last_occurrence_id?: string | null;
-  /** created_at (epoch ms) of the last user message pushed to the sandbox inbox. */
-  last_inbox_at?: number;
-  /** Dexie message id of the task prompt (the instructions — id-excluded
-   *  from the inbox push; it already lives in the registry definition). */
-  prompt_message_id?: string;
-}
 
 /** Client mirror of a per-execution record (Task 41). The authoritative
  *  meta/events/result live inside the sandbox; this row gives the UI instant
@@ -409,21 +329,6 @@ export interface InterruptedTurnRow {
   updated_at: number;
 }
 
-export interface ExecutionRow {
-  id: string;
-  user_id: string;
-  conversation_id: string;
-  sandbox_id: string;
-  exec_type: string;
-  state: string;
-  prompt: string;
-  started_at: number;
-  updated_at: number;
-  finished_at?: number | null;
-  error?: string | null;
-  error_code?: string | null;
-  result_message_id?: string | null;
-}
 
 // ---------------------------------------------------------------------------
 // The database class — versions below keep the historical upgrade chain
@@ -451,10 +356,10 @@ export class AppDatabase extends Dexie {
   project_memories!: Table<ProjectMemoryItem, string>;
   approval_requests!: Table<ApprovalRequest, string>;
   message_search_index!: Table<MessageSearchRow, string>;
-  detached_runs!: Table<DetachedRunRow, string>;
-  executions!: Table<ExecutionRow, string>;
-  scheduled_tasks!: Table<ScheduledTaskRow, string>;
-  interrupted_turns!: Table<InterruptedTurnRow, string>;
+  // (retired at schema v16) detached_runs!: Table<DetachedRunRow, string>;
+  // (retired at schema v16) executions!: Table<ExecutionRow, string>;
+  // (retired at schema v16) scheduled_tasks!: Table<ScheduledTaskRow, string>;
+  // (retired at schema v16) interrupted_turns!: Table<InterruptedTurnRow, string>;
   skill_registry!: Table<SkillRegistryRow, string>;
   workspace_snapshots!: Table<WorkspaceSnapshotRow, string>;
 
@@ -723,6 +628,18 @@ export class AppDatabase extends Dexie {
     // in Dexie.
     this.version(15).stores({
       workspace_snapshots: "&id, user_id, conversation_id, kind, created_at",    });
+
+    // Version 16: FRONTEND-ONLY ARCHITECTURE — the background-execution
+    // infrastructure is retired (Cloudflare Worker lane, E2B headless
+    // runner, OAR runtime, scheduler). Their tables are dropped and their
+    // rows deleted; conversations, messages, settings, keys, workspaces
+    // and every other user datum are untouched (PRD §13).
+    this.version(16).stores({
+      detached_runs: null,
+      executions: null,
+      scheduled_tasks: null,
+      interrupted_turns: null,
+    });
   }
 }
 
@@ -796,14 +713,8 @@ export async function wipeAllData(): Promise<void> {
     d.project_memories.clear(),
     d.approval_requests.clear(),
     d.message_search_index.clear(),
-    // (2026-12-21 hacker-audit) The v13 tables were missing from the
-    // factory reset — stale sandbox-run metadata, scheduled tasks and
-    // interrupted-turn bookkeeping SURVIVED a "reset" and could be
-    // re-adopted on the next login.
-    d.detached_runs.clear(),
-    d.executions.clear(),
-    d.scheduled_tasks.clear(),
-    d.interrupted_turns.clear(),
+    // (retired at schema v16 — the runner tables were dropped with their
+    // rows; nothing background-related survives a reset.)
   ]);
 }
 
@@ -861,24 +772,7 @@ export async function wipeUserData(userId: string): Promise<void> {
   await d.mcp_servers.where("user_id").equals(userId).delete();
   await d.custom_tools.where("user_id").equals(userId).delete();
   await d.skills.where("user_id").equals(userId).delete();
-  // COMPLETE WIPE (pre-launch audit 12.3): every remaining table that
-  // carries this user's data — background-run rows, scheduled tasks and
-  // interrupted-turn bookkeeping. Defensive optional access: a table added
-  // by a newer schema version (or absent in an old one) must never abort
-  // the wipe.
-  await Promise.all(
-    [
-      d.detached_runs.where("user_id").equals(userId).delete(),
-      (d as unknown as { scheduled_tasks?: { where: (k: string) => { equals: (v: string) => { delete: () => Promise<void> } } } })
-        .scheduled_tasks?.where("user_id")
-        .equals(userId)
-        ?.delete(),
-      (d as unknown as { interrupted_turns?: { where: (k: string) => { equals: (v: string) => { delete: () => Promise<void> } } } })
-        .interrupted_turns?.where("user_id")
-        .equals(userId)
-        ?.delete(),
-    ].map((p) => p?.catch(() => undefined)),
-  );
+
   await d.conversations.where("user_id").equals(userId).delete();
   await d.users.delete(userId);
 }

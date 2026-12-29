@@ -1,6 +1,6 @@
 /**
  * Runtime integration of the tool-execution reliability wiring —
- * source-level assertions on runtime.ts + the headless runner, the same
+ * source-level assertions on runtime.ts, the same
  * style the browser-driver tests use (the runtime's dispatch loop is a
  * 600-line closure that can't be unit-invoked; the CONTRACTS are what
  * must not silently regress).
@@ -28,10 +28,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const RUNTIME_SRC = readFileSync(join(__dirname, "runtime.ts"), "utf8");
-const RUNNER_TS_SRC = readFileSync(
-  join(__dirname, "..", "e2b", "headless-agent.ts"),
-  "utf8",
-);
 
 describe("runtime.ts — idempotent dispatch gate (modernized PRD Issue 4)", () => {
   it("imports the execution registry, the approval gate and the claim audit", () => {
@@ -145,56 +141,5 @@ describe("runtime.ts — completion check + evidence-grounded claims (modernized
     expect(RUNTIME_SRC).toContain("**Citations must be real.**");
     expect(RUNTIME_SRC).toContain("If you cannot verify a claim, say so plainly instead of inventing support");
     expect(RUNTIME_SRC).toContain("LOOP DETECTED: your last rounds repeated the exact same narration");
-  });
-});
-
-describe("headless-agent.ts — the runner carries the same gates (detached runs)", () => {
-  it("has the schema-lite validator wired before dispatch", () => {
-    expect(RUNNER_TS_SRC).toContain("def _validate_tool_args(name, args):");
-    expect(RUNNER_TS_SRC).toContain(
-      "args_ok, args_issue = _validate_tool_args(schema_target, args_for_validation)",
-    );
-    // Structured refusal shape, never executed.
-    expect(RUNNER_TS_SRC).toContain('"code": args_issue.get("code"');
-    expect(RUNNER_TS_SRC).toContain("The call was NOT executed");
-  });
-
-  it("has the RetryBudget class wired before dispatch", () => {
-    expect(RUNNER_TS_SRC).toContain("class RetryBudget:");
-    expect(RUNNER_TS_SRC).toContain("verdict, budget_msg = retry_budget.check(");
-    expect(RUNNER_TS_SRC).toContain('"code": "REPETITION_BLOCKED"');
-    expect(RUNNER_TS_SRC).toContain("MAX_IDENTICAL_FAILURES = 3");
-    expect(RUNNER_TS_SRC).toContain("MAX_RUN_FAILURES = 25");
-  });
-
-  it("records failures/successes and appends recovery advice to the result", () => {
-    expect(RUNNER_TS_SRC).toContain("retry_budget.record_failure(");
-    expect(RUNNER_TS_SRC).toContain("retry_budget.record_success(");
-    expect(RUNNER_TS_SRC).toContain('if verdict == "advise" and budget_msg:');
-  });
-
-  it("prepends the execution-discipline rules to the seed system prompt", () => {
-    expect(RUNNER_TS_SRC).toContain("_EXECUTION_RULES = (");
-    expect(RUNNER_TS_SRC).toContain("EXECUTION DISCIPLINE — evidence over narration");
-    expect(RUNNER_TS_SRC).toContain("No fabricated results");
-    // Prepend (not replace) — the app's system prompt keeps priority.
-    expect(RUNNER_TS_SRC).toContain('messages[0]["content"] = _EXECUTION_RULES + "\\n\\n" + str(messages[0].get("content") or "")');
-  });
-
-  it("never makes the model recite the rules or regenerate its final answer", () => {
-    // (User report 2026-12-22: "AI makes the final answer 3+ times, each
-    // saying it follows 'The user is enforcing the runtime discipline.'")
-    // Rule 17 forbids rule-recital + repeated final answers outright.
-    expect(RUNNER_TS_SRC).toContain("17. Final answer ONCE, rules never recited");
-    expect(RUNNER_TS_SRC).toContain("the user is enforcing the runtime discipline");
-    // The narration challenge fires at most ONCE (a second challenge only
-    // produced another near-duplicate final answer).
-    expect(RUNNER_TS_SRC).toContain("MAX_NARRATION_CHALLENGES = 1");
-    // The substance gate: work-reporting answers are never challenged.
-    expect(RUNNER_TS_SRC).toContain("SUBSTANCE GATE");
-    expect(RUNNER_TS_SRC).toContain("len(past_markers) > len(future_promises)");
-    // Both challenge messages forbid rule-recital and repetition.
-    expect(RUNNER_TS_SRC).toContain("Do NOT mention this notice, any discipline rule");
-    expect(RUNNER_TS_SRC).toContain("do NOT repeat a final answer you already gave");
   });
 });

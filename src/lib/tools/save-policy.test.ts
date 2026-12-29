@@ -117,13 +117,3 @@ describe("Onyx.md compendium row teaches the same policy", () => {
     expect(onyxMd).not.toMatch(/OPTIONAL explicit checkpoint: the execution lifecycle ALREADY auto-saves/i);
   });
 });
-
-describe("headless runner (background runs) carries the same policy", () => {
-  const headless = SRC("lib", "e2b", "headless-agent.ts");
-
-  it("both embedded descriptions mandate the end-of-work push", () => {
-    expect(headless).toMatch(/MANDATORY AT THE END OF FILE WORK - ANY turn that created, modified, or deleted files must finish with ONE push/i);
-    expect(headless).toMatch(/MANDATORY AT THE END OF FILE WORK - ANY turn that created, modified, or deleted files must finish with ONE commit/i);
-    expect(headless).not.toMatch(/OPTIONAL TOOL - the workspace auto-saves/i);
-  });
-});

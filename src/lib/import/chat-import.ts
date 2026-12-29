@@ -1098,9 +1098,6 @@ export async function exportAllLocalData(userId: string): Promise<{
   const messageRatings = await safeToArray(() =>
     db.message_ratings.where("user_id").equals(userId).toArray(),
   );
-  const scheduledTasks = await safeToArray(() =>
-    db.scheduled_tasks.where("user_id").equals(userId).toArray(),
-  );
 
   const parts: BlobPart[] = [];
   parts.push(
@@ -1134,8 +1131,6 @@ export async function exportAllLocalData(userId: string): Promise<{
       JSON.stringify(projectMemories) +
       ',"messageRatings":' +
       JSON.stringify(messageRatings) +
-      ',"scheduledTasks":' +
-      JSON.stringify(scheduledTasks) +
       ',"opfsFiles":[',
   );
 
@@ -1269,7 +1264,6 @@ export async function importAllLocalData(
     ["slashCommands", db.user_slash_commands],
     ["projects", db.projects],
     ["messageRatings", db.message_ratings],
-    ["scheduledTasks", db.scheduled_tasks],
   ];
 
   for (const [key, table] of userScopedTables) {

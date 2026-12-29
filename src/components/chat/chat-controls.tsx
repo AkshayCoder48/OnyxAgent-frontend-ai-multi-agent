@@ -12,7 +12,6 @@ import { Button, Input, Popover, PopoverContent, PopoverTrigger } from "@/compon
 import { useConversationStore, useChatStore, useAuthStore } from "@/stores";
 import { useToolDisplayStore, type ToolDisplayMode } from "@/stores/tool-display-store";
 import { useExperimentalStore } from "@/stores/experimental-store";
-import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useProviders } from "@/hooks/use-data";
 import { useAppLocale } from "@/hooks/use-app-locale";
 import {

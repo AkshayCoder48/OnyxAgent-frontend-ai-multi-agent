@@ -264,10 +264,4 @@ describe("wiring — downloads + tool cadence", () => {
     expect(TOOL).toContain("?.trim().slice(0, 200)");
   });
 
-  it("SSE opens are visible in the net log (reconnect storms are diagnosable)", () => {
-    const DETACHED = read("src/lib/agent/detached-run.ts");
-    expect(DETACHED).toContain('noteNet("sse_open", 0, 0, 0)');
-    const CLIENT = read("src/lib/e2b/client.ts");
-    expect(CLIENT).toContain("noteNet(action, Date.now() - netT0, res.status");
-  });
 });

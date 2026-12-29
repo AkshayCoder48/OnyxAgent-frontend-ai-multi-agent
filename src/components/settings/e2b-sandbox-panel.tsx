@@ -66,7 +66,7 @@ export function E2BSandboxPanel() {
         });
         return;
       }
-      const res = await fetch("/api/sandbox", {
+      const res = await fetch("/api/e2b/sandbox", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apiKey: key, action: "fresh_sandbox" }),

@@ -46,14 +46,8 @@ const PUBLIC_PREFIXES = [
 /** Same-origin check for the token gate: the request either carries the
  * app's own Origin header, or looks like a browser same-origin GET
  * (Sec-Fetch-Site: same-origin + Sec-Fetch-Site's sibling fingerprint
- * headers browsers always send). Server cron lanes (vercel.json) cannot
- * set headers, so the sandbox tick lane stays reachable via its own
- * SCHED_TICK_SECRET check inside the route. */
+ * headers browsers always send). */
 function isOwnAppRequest(req: NextRequest): boolean {
-  // vercel.json cron lane: the route itself enforces SCHED_TICK_SECRET.
-  if (req.nextUrl.pathname === "/api/sandbox" && req.nextUrl.searchParams.has("tick")) {
-    return true;
-  }
   const origin = req.headers.get("origin");
   if (origin) {
     const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";

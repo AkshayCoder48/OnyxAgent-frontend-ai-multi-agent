@@ -15,7 +15,6 @@ import type {
 } from "@/types";
 import { useConversationStore, useResearchStore } from "@/stores";
 import { messageOwnershipVerified, logChatIntegrity } from "@/lib/chat/integrity";
-import { useDetachedRunStore } from "@/stores/detached-run-store";
 import {
   AUTO_ROUTER_PROVIDER_ID,
   type RouterCandidate,
@@ -31,10 +30,6 @@ import {
 } from "@/lib/agent/execution-hub";
 import { chatCompletionsUrl, listUsableProviders, resolveProviderForModel } from "@/lib/agent/provider-resolution";
 import { kiloAnonProvider } from "@/lib/agent/kilo-anon";
-import {
-  recordProofEvent,
-  recordProofStatus,
-} from "@/lib/agent/execution-proof";
 import { mergeRefreshedRows, RefreshSequence } from "@/lib/agent/chat-row-refresh";
 import { CONVERSATION_WINDOW_SIZE } from "@/hooks/use-conversations";
 import {
@@ -108,12 +103,9 @@ async function waitForAuthUser(timeoutMs: number): Promise<string | null> {
   return state.user?.id ?? null;
 }
 
-// ── Detached (E2B sandbox) run helpers ─────────────────────────────────────
-// Shared by the live detached send path (runDetachedTurn) and the
-// reattach-on-return orphan effect below.
 
 /** Rewrite the conversation's rows into the chat store — the live progress
- *  + landing refresh for detached runs (only when the user is viewing the
+ *  + landing refresh for agent runs (only when the user is viewing the
  *  conversation). */
 // STALE-RESPONSE GUARD (the overnight-revert fix, 2026-12-09): a refresh
 // whose DB read STARTED before a landing (or any newer refresh) can
@@ -128,7 +120,7 @@ async function refreshConversationRows(conversationId: string, userId: string): 
     // WINDOWED REFRESH: same tail window the open path hydrates — the
     // landing repaint only ever concerns the conversation's newest rows
     // (a 5,000-message conversation used to fully re-materialize here on
-    // every detached-run landing).
+    // every run landing).
     const refreshed = await conversationService.getMessagesTail(
       conversationId,
       CONVERSATION_WINDOW_SIZE,
@@ -189,162 +181,6 @@ async function refreshConversationRows(conversationId: string, userId: string): 
     // best-effort — rows refresh on the next poll / load instead
   }
 }
-
-// (writeBubbleStatus — REMOVED. It wrote status/placeholder text INTO the
-// message row's parts; the PRD's response-integrity rules (§3) require
-// loading indicators to live OUTSIDE the assistant content and never
-// persist as the final message. The ActivityBar's live caption narrates
-// every background state now.)
-
-/**
- * DETACHED-LANE CHECKPOINTER (PRD §3 "persist generated content
- * incrementally"): the foreground loop checkpoints its streamed message to
- * Dexie every ~2.5s (runtime.ts's saveAgentCheckpoint), but the DETACHED
- * lane — where every E2B turn actually runs — had NO such writer: the
- * bubble row stayed EMPTY in Dexie for the whole run, so a mid-run
- * refresh rendered a blank bubble and the landing's preserve-the-streamed
- * -state evidence never triggered (the reported "The run completed
- * without producing a response." over a full streamed answer). This
- * checkpointer gives the detached lane the same throttled incremental
- * persistence: every ~2.5s of streamed events, the adopted bubble's
- * CURRENT streamed state (content, reasoning, tool cards, parts) is
- * upserted as an is_streaming checkpoint. Serialized writes (each waits
- * for the previous); failures are non-fatal (the next tick retries).
- */
-function makeDetachedCheckpointer(
-  store: { getState: () => { messages: ChatMessage[] } },
-  userId: string,
-  conversationId: string,
-): {
-  /** Throttled (~2.5s) — the steady-state SSE checkpoint. */
-  checkpoint: (messageId: string | null) => void;
-  /** IMMEDIATE + awaited — the FINALIZING write (flushBeforeLand): the
-   *  complete streamed state lands in Dexie before the landing reads it.
-   *  Serialized behind any in-flight throttled write; bypasses the
-   *  throttle (the run is over — there is no "later tick" to wait for). */
-  flushNow: (messageId: string | null) => Promise<void>;
-  /** PERMANENT STOP — the adoption has landed. No later tick may ever
-   *  write again: a trailing SSE event (the bridge draining its tail
-   *  after the landing) fires checkpoint() one last time, and its write
-   *  would OVERWRITE the landed row with the exec store's mid-replay
-   *  state — the reported "enter the ui after the bg run finished and it
-   *  deletes all the reasoning and text, keeps only the tool call". */
-  dispose: () => void;
-} {
-  let lastAt = 0;
-  let disposed = false;
-  let chain: Promise<void> = Promise.resolve();
-  const write = async (messageId: string): Promise<void> => {
-    if (disposed) return;
-    const msg = store.getState().messages.find((m) => m.id === messageId);
-    if (!msg || msg.isStreaming === false || msg.isHydrating === true) return;
-    const { conversationService } = await import("@/lib/services");
-    // NEVER CLOBBER A LANDED ROW — the exec store's message keeps
-    // isStreaming:true forever on the sandbox lane (the terminal
-    // response.completed event is deliberately unmapped, so nothing
-    // settles the store-side flag), which made the store-side guard
-    // above blind exactly when it mattered: the landing had already
-    // rewritten the Dexie row (is_streaming:false + the full response),
-    // and the trailing checkpoint then OVERWROTE it with the thinner
-    // in-flight state. The DEXIE row is the landing's exclusive property
-    // once it is settled — a checkpoint may only ever write while the row
-    // still says it is streaming.
-    // NEVER RESURRECT A DELETED ROW (the regenerate+refresh duplicate
-    // fix, 2026-12-20): when the row is GONE (a regenerate deleted the
-    // doomed tail mid-write), saveAgentCheckpoint's upsert would RECREATE
-    // it as an is_streaming shell — the deleted response then reappears
-    // above the regenerated one after the next refresh. A missing row is
-    // treated exactly like a settled one: hands off.
-    const currentRow = await conversationService
-      .getMessageById(messageId)
-      .catch(() => null);
-    if (!currentRow || (currentRow as { is_streaming?: boolean }).is_streaming !== true) {
-      return;
-    }
-    await conversationService.saveAgentCheckpoint(
-      conversationId,
-      userId,
-      messageId,
-      {
-        content: msg.content ?? "",
-        thinking: msg.thinking || undefined,
-        reasoning: msg.reasoning || undefined,
-        parts: msg.parts ?? [],
-        toolCalls: (msg.toolCalls ?? []).map((tc) => ({
-          id: tc.id,
-          name: tc.name,
-          args: (tc.args ?? {}) as Record<string, unknown>,
-          result: tc.result,
-          status: tc.status === "running" ? "running" : tc.status === "error" ? "error" : "completed",
-        })),
-        isStreaming: true,
-      },
-    );
-  };
-  return {
-    checkpoint: (messageId) => {
-      if (!messageId || !conversationId || disposed) return;
-      const now = Date.now();
-      if (now - lastAt < 2_500) return;
-      lastAt = now;
-      chain = chain.then(() => write(messageId)).catch(() => {
-        // non-fatal — the next tick (or the landing) retries
-      });
-    },
-    flushNow: (messageId) => {
-      if (!messageId || !conversationId || disposed) return Promise.resolve();
-      const p = chain.then(() => write(messageId));
-      chain = p.catch(() => undefined);
-      return p;
-    },
-    dispose: () => {
-      disposed = true;
-      // Let any in-flight write finish; the Dexie guard inside write()
-      // already refuses to touch a settled row, so the drained write is
-      // at worst a no-op.
-      chain = Promise.resolve();
-    },
-  };
-}
-
-/** After a detached adoption lands, the exec store's bubble must SHOW the
- *  landed state and stop "working": the sandbox lane never emits the
- *  processor's terminal events (response.completed is deliberately
- *  unmapped), so the store-side message stays isStreaming:true with the
- *  mid-replay view — the live paint then contradicts the database (the
- *  reported "enter the ui after the bg run finished and it deletes all
- *  the reasoning and text, keeps only the tool call"). The LANDED Dexie
- *  row is the authority — sync the store's copy from it, best-effort. */
-async function settleExecBubbleFromRow(
-  execution: { store: { getState: () => { updateMessage: (id: string, updater: (m: ChatMessage) => ChatMessage) => void } } },
-  bubbleId: string | null,
-  conversationId: string,
-  userId: string,
-): Promise<void> {
-  if (!bubbleId) return;
-  try {
-    const { conversationService } = await import("@/lib/services");
-    const row = await conversationService.getMessageById(bubbleId);
-    if (!row) return; // messages deleted mid-run — nothing to show
-    const { conversationMessageToChatMessage } = await import("@/lib/conversation-to-chat");
-    const landed = conversationMessageToChatMessage(
-      row as Parameters<typeof conversationMessageToChatMessage>[0],
-    );
-    execution.store.getState().updateMessage(bubbleId, (m) => ({
-      ...m,
-      ...landed,
-      isStreaming: false,
-    }));
-  } catch {
-    // best-effort — the DB read path repaints the view anyway
-  }
-}
-
-/** Map sandbox runner stream events → the processor vocabulary: the shared,
- *  unit-tested mapper lives in lib/agent/sandbox-stream-events.ts (imported
- *  below) so the live send path and the reattach-on-return path feed the
- *  processor identically. */
-
 
 /**
  * Backendless chat hook — now a thin adapter over the ExecutionHub.
@@ -564,7 +400,7 @@ export function useChat(options: UseChatOptions = {}) {
       // no longer hits a hard refusal — the turn runs on the built-in
       // ANONYMOUS KILO gateway, executed from INSIDE the E2B sandbox (the
       // gateway is not browser-CORS-callable, so doSend's fork forces the
-      // detached lane whenever a sandbox key exists — personal or the
+      // the turn runs in the browser through the streaming chat proxy.
       // server's managed E2B_API_KEY).
       const zeroConfig = providers.length === 0 ? kiloAnonProvider() : null;
       // SINGLE SOURCE OF TRUTH (model-desync PRD): the chat store's
@@ -761,610 +597,6 @@ export function useChat(options: UseChatOptions = {}) {
     [],
   );
 
-  /**
-   * DETACHED SANDBOX TURN ("close and resume") — the E2B variant of
-   * doSend's tail. Instead of running the in-browser agent loop (which
-   * dies with the tab), this persists the user message, hands the prompt +
-   * history + provider config to the headless runner INSIDE the E2B sandbox
-   * (a detached process that survives the app closing — the server resets
-   * the sandbox window to 24h on start, and pause/rotation guards protect
-   * live runners), then adopts the run live: the placeholder bubble shows
-   * progress and the finished work (tool parts + final text) lands in it.
-   * Reload / close cannot cut the run — the reattach effect adopts it again
-   * from the persisted Dexie row.
-   */
-  const runDetachedTurn = useCallback(
-    async (
-      userId: string,
-      convId: string,
-      execution: ExecutionRecord,
-      opts: AgentTurnOptions,
-      fileIds?: string[],
-      /** Pre-resolved effective workspace key (PRD §5: resolved ONCE per
-       *  send in doSend — this lane used to re-resolve it, paying a vault
-       *  read + connection check again). Falls back to a fresh resolution
-       *  when a legacy caller omits it. */
-      resolvedE2BKey?: string | null,
-    ) => {
-      const { toast } = await import("sonner");
-      // ACTIONABLE INFRASTRUCTURE ERRORS: raw backend messages about the
-      // Cloudflare free-tier Durable Objects quota say nothing to a user.
-      // This exact 500 surfaced in production (2026-12-26) as the whole
-      // failure text of a chat turn — map it to what the user can DO about
-      // it. (The quota resets at 00:00 UTC; Workers Paid removes the cap.)
-      const humanizeFailure = (message: string): string => {
-        if (message.includes("Durable Objects free tier")) {
-          return (
-            "Cloudflare's free-tier daily limit for Durable Objects is used up for today — " +
-            "the agent can't run until it resets at midnight UTC. " +
-            "You can upgrade the Cloudflare account to Workers Paid ($5/mo, 1M+ requests/day) to remove the cap entirely."
-          );
-        }
-        return message;
-      };
-
-      const failTurn = (message: string) => {
-        execution.processor.handle({
-          type: "error",
-          data: { message: humanizeFailure(message) },
-        });
-        executionHub.finishExecution(execution.id, "failed");
-        // RECONCILE WITH THE DB (message-simplification PRD §3): a failed
-        // regenerate/edit start must NOT restore an older response — the
-        // retired rows are really gone (destructive replace). The refresh
-        // just reconciles the live store with the persisted rows so the
-        // honest failure notice lands in the right place.
-        void refreshConversationRows(convId, userId);
-      };
-
-      // ONE detached run per sandbox at a time — a second would overwrite
-      // the run config + collide on chat_history.json.
-      const active = useDetachedRunStore.getState().runs[convId];
-      if (active && (active.status === "running" || active.status === "starting")) {
-        failTurn(
-          "A sandbox run is already active in this chat — wait for it to finish or press Stop, then send again.",
-        );
-        return;
-      }
-
-      // ── PROVIDER RESOLUTION — the user's own BYOK provider when one is
-      // configured, otherwise the built-in KILO ANONYMOUS gateway
-      // (zero-configuration sandbox AI — no user provider needed; verified
-      // live: anonymous tool-calling + streaming on the :free tier). The
-      // sandbox runner calls whichever gateway from INSIDE the sandbox.
-      const provider = opts.provider;
-      let chatUrl: string;
-      let runApiKey: string;
-      let runModel: string;
-      let runFallbackModels: readonly string[] = [];
-      if (opts.providerIsAnonymous) {
-        // The zero-config default (buildTurnOptions injected it): use the
-        // FULL kilo config including the concrete :free fallback models —
-        // the virtual tier id reroutes server-side and concrete ids rotate.
-        const kilo = kiloAnonProvider();
-        chatUrl = chatCompletionsUrl(kilo.baseUrl);
-        runApiKey = kilo.apiKey; // anonymous — no Authorization header
-        runModel = kilo.model;
-        runFallbackModels = kilo.fallbackModels;
-      } else if (provider.baseUrl?.trim()) {
-        chatUrl = chatCompletionsUrl(provider.baseUrl, provider.noPrefix);
-        runApiKey = provider.apiKey ?? "";
-        runModel = provider.model;
-      } else {
-        const kilo = kiloAnonProvider();
-        chatUrl = chatCompletionsUrl(kilo.baseUrl);
-        runApiKey = kilo.apiKey; // anonymous — no Authorization header
-        runModel = kilo.model;
-        runFallbackModels = kilo.fallbackModels;
-      }
-
-      // RUNNER PROVIDER (the E2B Cloud Runner PRD §17): read once per turn,
-      // at dispatch time — "oar" routes through the user's own runtime
-      // (branch below), "e2b" routes the turn through the E2B Cloud Runner
-      // (the agent loop executes INSIDE the sandbox; the browser is only an
-      // observer), "existing" keeps the default workspace lane. Running
-      // jobs are never migrated.
-      const { settingsService } = await import("@/lib/services");
-      const execMode = await settingsService.getExecutionMode(userId);
-
-      // No E2B key → honest FALLBACK to the in-browser loop (a sandbox run
-      // needs a sandbox). The toggle stays on; adding a key in Settings →
-      // API Keys makes the next send detached again.
-      // E2B CLOUD RUNNER EXCEPTION: when the E2B runner is selected the
-      // browser must NEVER silently own the loop (PRD §20) — the REAL E2B
-      // key (vault or server env) authorizes the direct bridge, and a
-      // missing key is an honest failure, not a foreground fallback.
-      let e2bKey: string | null;
-      if (execMode === "e2b") {
-        e2bKey = await (await import("@/lib/e2b/env-key")).getEffectiveE2BKey(userId);
-        if (!e2bKey) {
-          failTurn(
-            "E2B Cloud Runner is selected but no E2B API key is available — add one in Settings → API Keys → E2B Sandbox (or set E2B_API_KEY on the server).",
-          );
-          return;
-        }
-      } else {
-        e2bKey =
-          resolvedE2BKey !== undefined
-            ? resolvedE2BKey
-            : await (await import("@/lib/workspace/env-key")).getEffectiveE2BKey(userId);
-        if (!e2bKey) {
-          toast.warning("No E2B sandbox key — running in this tab instead", {
-            description:
-              "Add one in Settings → API Keys to run background turns inside your sandbox.",
-          });
-          execution.processor.handle({
-            type: "model_request_start",
-            data: { round: 1, generation_id: opts.generationId ?? nanoid() },
-          });
-          executionHub.runForeground(execution.id, opts);
-          return;
-        }
-      }
-
-      // THE SEED — the FLAT conversation (message-simplification PRD): the
-      // DB IS the active conversation — one row per position, no sibling
-      // branches, nothing retired hiding in the rows. For regenerate/edit
-      // turns (reuseUserMessageId) the seed stops AT the reused prompt —
-      // everything that followed it was destructively deleted before this
-      // turn started; a normal send seeds the whole list.
-      let history: Array<{ role: string; content: string }> = [];
-      let userRowId: string | null =
-        typeof opts.reuseUserMessageId === "string" ? opts.reuseUserMessageId : null;
-      try {
-        // WINDOWED FETCH: buildDetachedSeedRows slices the last
-        // SEED_MAX_MESSAGES (30) rows anyway — fetching more than a small
-        // tail here wasted a full sort + joins per send on large chats.
-        const rows = await conversationService.getMessagesTail(convId, 60, userId);
-        const { buildDetachedSeedRows, buildDetachedHistory } = await import(
-          "@/lib/agent/detached-run"
-        );
-        const seedRows = buildDetachedSeedRows(rows, {
-          reuseUserMessageId: userRowId,
-        });
-        // PERSISTENT AGENT MEMORY: buildDetachedHistory renders the
-        // assistant rows' TOOL parts (name + args + result excerpt) into
-        // compact activity blocks — without this the next submission
-        // carried text only and the model started every message with no
-        // memory of its own tool work (re-reading Onyx.md, re-discovering
-        // files, repeating research on every turn).
-        history = buildDetachedHistory(seedRows);
-      } catch {
-        // empty seed (first message) — fine
-      }
-
-      // THE USER ROW: a regenerate/edit turn reuses the EXISTING user row
-      // (never a second copy of the prompt); a normal send appends one.
-      if (!userRowId) {
-        try {
-          const added = await conversationService.addMessage(convId, userId, {
-            role: "user",
-            content: opts.userMessage,
-            fileIds,
-          });
-          userRowId = added.id;
-        } catch (err) {
-          console.warn("[useChat] detached: failed to persist the user message", err);
-        }
-      }
-
-      // INSTANT WORKING STATE: create and adopt the streaming assistant bubble
-      // BEFORE dispatching to the sandbox so the UI transitions to "Working"
-      // in 0ms instead of appearing stopped/idle during sandbox boot/deploy.
-      let bubbleId: string | null = null;
-      try {
-        const placeholder = await conversationService.addMessage(convId, userId, {
-          role: "assistant",
-          content: "",
-          parts: [],
-        });
-        await conversationService.updateMessage(placeholder.id, {
-          is_streaming: true,
-        } as never);
-        bubbleId = placeholder.id;
-      } catch (err) {
-        console.warn("[useChat] detached: placeholder bubble could not be persisted", err);
-      }
-      const pendingGenerationId = `pending_${convId}_${Date.now()}`;
-      if (bubbleId) {
-        execution.processor.adoptStreamingMessage(bubbleId, pendingGenerationId);
-      }
-
-      const cleanupFailedPlaceholder = async () => {
-        if (!bubbleId) return;
-        execution.store.getState().removeMessage(bubbleId);
-        try {
-          const { getDB } = await import("@/lib/db");
-          await getDB().messages.delete(bubbleId);
-        } catch {
-          // best-effort
-        }
-      };
-
-      // Dispatch to the sandbox (deploy → run config → detached launch →
-      // durable Dexie row + store mirror).
-      const { startDetachedRun, adoptDetachedRun } = await import(
-        "@/lib/agent/detached-run"
-      );
-
-      // ── EXECUTION ROUTER (OAR — Onyx Agent Runtime PRD §3/§16) ─────────
-      // Mode "oar" routes NEW turns through the user's own runtime (their
-      // phone/PC on this network); the existing lane below stays
-      // byte-identical and remains the default. Running jobs are never
-      // migrated — the mode is read once per turn, at dispatch time
-      // (execMode above, shared with the E2B Cloud Runner gate).
-      if (execMode === "oar") {
-        const oarConn = await settingsService.getOarConnection(userId);
-        const oarServerUrl = oarConn.serverUrl;
-        const oarToken = oarConn.token;
-        if (!oarServerUrl || !oarToken) {
-          await cleanupFailedPlaceholder();
-          failTurn(
-            "OAR mode is selected but the server URL / auth token is not configured (Settings → Onyx Agent Runtime).",
-          );
-          return;
-        }
-        // Same bridgeable-tools + HF resolution the existing lane does.
-        const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
-        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/workspace/headless-constants");
-        let oarBridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
-        try {
-          oarBridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
-        } catch {
-          oarBridgeTools = [];
-        }
-        let oarHfToken: string | null = null;
-        let oarHfRepo: string | null = null;
-        try {
-          oarHfToken = (await settingsService.getDecryptedHfToken(userId)) ?? null;
-          const s = await settingsService.get(userId);
-          oarHfRepo = (s.hf_repo ?? "").trim() || null;
-        } catch {
-          oarHfToken = null;
-          oarHfRepo = null;
-        }
-
-        const { startOarRun, openOarEventStream, bindSharedSandboxSlot } = await import(
-          "@/lib/oar/oar-run"
-        );
-        let oarStarted: Awaited<ReturnType<typeof startOarRun>>;
-        try {
-          oarStarted = await startOarRun({
-            userId,
-            conversationId: convId,
-            prompt: opts.userMessage,
-            systemPrompt: `${opts.systemPrompt ?? ""}${opts.systemPrompt ? "\n\n" : ""}${ASK_BEFORE_EXEC_PROMPT}`,
-            chatUrl,
-            apiKey: runApiKey,
-            model: runModel,
-            fallbackModels: runFallbackModels,
-            temperature: opts.temperature ?? null,
-            history,
-            maxRounds: 400,
-            appUrl:
-              typeof window !== "undefined" && window.location?.origin
-                ? window.location.origin
-                : "",
-            hfToken: oarHfToken,
-            hfRepo: oarHfRepo,
-            bridgeTools: oarBridgeTools,
-            askMode: useAskBeforeExecMode.getState().active,
-            oar: { serverUrl: oarServerUrl, token: oarToken },
-          });
-        } catch (err) {
-          await cleanupFailedPlaceholder();
-          failTurn(
-            `Failed to start the OAR run: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          return;
-        }
-        if (!oarStarted.ok || !oarStarted.jobId) {
-          await cleanupFailedPlaceholder();
-          failTurn(`OAR run failed to start: ${oarStarted.error ?? "unknown error"}`);
-          return;
-        }
-
-        // Claim the placeholder + first generation marker (same as the
-        // existing lane — the OAR stream feeds the SAME processors).
-        const oarGenerationId = oarStarted.runId;
-        if (bubbleId) {
-          execution.processor.adoptStreamingMessage(bubbleId, oarGenerationId);
-        }
-        execution.processor.handle({
-          type: "model_request_start",
-          data: { round: 1, generation_id: oarGenerationId, model: runModel },
-        });
-
-        const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
-        const oarFeed = sandboxEventFeeder(execution.processor, oarGenerationId);
-        const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
-        const oarDispatchBridge = makeBridgeDispatcher({
-          userId,
-          conversationId: convId,
-          sandboxId: oarStarted.sandboxId,
-          processor: execution.processor,
-          aiApiKey: runApiKey,
-        });
-        const oarCheckpoint = makeDetachedCheckpointer(execution.store, userId, convId);
-
-        const oarResult = await adoptDetachedRun({
-          userId,
-          conversationId: convId,
-          messageId: bubbleId,
-          sandboxId: oarStarted.sandboxId,
-          getLiveStreamedState: () => {
-            const msgs = execution.store.getState().messages;
-            const mine = [...msgs].reverse().find((m) => m.role === "assistant");
-            if (!mine) return null;
-            return {
-              content: mine.content ?? "",
-              thinking: mine.thinking ?? "",
-              parts: (mine.parts ?? []) as import("@/types").MessagePart[],
-            };
-          },
-          isCancelled: () => false,
-          isPaused: () => isRunPaused(convId),
-          // THE OAR EVENT SOURCE: the runtime's SSE stream replaces the
-          // app's serverless bridge; every consumer downstream (feeder,
-          // bridge dispatcher, checkpointer) is unchanged.
-          openEventStream: (onEvent) =>
-            openOarEventStream(
-              { serverUrl: oarServerUrl, token: oarToken },
-              oarStarted.jobId!,
-              0,
-              onEvent,
-              {
-                onSandboxId: (sbxId) => {
-                  void (async () => {
-                    try {
-                      const { getEffectiveE2BKey } = await import("@/lib/e2b/env-key");
-                      const key = await getEffectiveE2BKey(userId);
-                      if (key) bindSharedSandboxSlot(key, sbxId);
-                    } catch {
-                      /* best-effort binding */
-                    }
-                  })();
-                },
-                onSequence: (seq) => {
-                  void (async () => {
-                    try {
-                      const { getDB } = await import("@/lib/db");
-                      const row = await getDB().detached_runs.get(oarGenerationId);
-                      if (row?.run_config) {
-                        await getDB().detached_runs.update(oarGenerationId, {
-                          run_config: {
-                            ...row.run_config,
-                            oar_last_sequence: seq,
-                          } as unknown as Record<string, unknown>,
-                        });
-                      }
-                    } catch {
-                      /* resume cursor persistence is best-effort */
-                    }
-                  })();
-                },
-              },
-            ),
-          flushBeforeLand: async () => {
-            execution.processor.flush();
-            await oarCheckpoint.flushNow(bubbleId);
-          },
-          onEvent: (ev) => {
-            oarFeed(ev);
-            oarDispatchBridge(ev);
-            oarCheckpoint.checkpoint(bubbleId);
-          },
-          onProgress: async (st) => {
-            recordProofStatus(st);
-            useDetachedRunStore.getState().patchRun(convId, {});
-            await refreshConversationRows(convId, userId);
-          },
-        });
-        oarCheckpoint.dispose();
-        if (!oarResult.cancelled && bubbleId) {
-          await settleExecBubbleFromRow(execution, bubbleId, convId, userId);
-        }
-        executionHub.finishExecution(
-          execution.id,
-          oarResult.status === "completed" ? "completed" : "failed",
-        );
-        await refreshConversationRows(convId, userId);
-        return;
-      }
-
-      let started: Awaited<ReturnType<typeof startDetachedRun>>;
-      try {
-        const { collectBridgeableTools } = await import("@/lib/agent/browser-tool-bridge");
-        const { RUNNER_NATIVE_TOOL_NAMES } = await import("@/lib/workspace/headless-constants");
-        let bridgeTools: Awaited<ReturnType<typeof collectBridgeableTools>> = [];
-        try {
-          bridgeTools = collectBridgeableTools(new Set(RUNNER_NATIVE_TOOL_NAMES));
-        } catch {
-          bridgeTools = [];
-        }
-        // NATIVE HF WORKSPACE TOOLS (v20 — "commit to hf" with no browser):
-        // resolve the decrypted token + optional repo override from the
-        // vault at dispatch so the runner can execute push_workspace /
-        // retrieve_workspace natively. Failure is non-fatal: the run
-        // simply keeps those tools bridged to the open app session.
-        let hfToken: string | null = null;
-        let hfRepo: string | null = null;
-        try {
-          const { settingsService } = await import("@/lib/services");
-          hfToken = (await settingsService.getDecryptedHfToken(userId)) ?? null;
-          const settings = await settingsService.get(userId);
-          hfRepo = (settings.hf_repo ?? "").trim() || null;
-        } catch {
-          hfToken = null;
-          hfRepo = null;
-        }
-        started = await startDetachedRun({
-          userId,
-          conversationId: convId,
-          // RUNNER PROVIDER STAMP (the E2B Cloud Runner PRD): "e2b"
-          // submits through the E2B-direct bridge (the agent loop executes
-          // inside the sandbox itself); the default stays on the workspace
-          // lane. The key was resolved per-lane above (the REAL E2B key
-          // for "e2b", the workspace sentinel otherwise).
-          runner: execMode === "e2b" ? "e2b" : "cloudflare",
-          prompt: opts.userMessage,
-          // ASK-BEFORE-EXECUTE (detached lane): the runner's prompt is the
-          // SHORT framework prompt — it never carried the ask_user contract
-          // (only the fg runtime's toolKnowledgeBase did). Append the shared
-          // section so the model learns the SAME field in both lanes, and
-          // flag the user's mode so the runner-side gate applies the
-          // no-bypass rule to sandbox-native tools too.
-          systemPrompt: `${opts.systemPrompt ?? ""}${opts.systemPrompt ? "\n\n" : ""}${ASK_BEFORE_EXEC_PROMPT}`,
-          chatUrl,
-          apiKey: runApiKey,
-          model: runModel,
-          fallbackModels: runFallbackModels,
-          temperature: opts.temperature ?? null,
-          history,
-          maxRounds: 400,
-          // PRD §5: the pre-resolved key rides along — startDetachedRun no
-          // longer re-resolves it.
-          e2bKey,
-          appUrl:
-            typeof window !== "undefined" && window.location?.origin
-              ? window.location.origin
-              : "",
-          hfToken,
-          hfRepo,
-          bridgeTools,
-          askMode: useAskBeforeExecMode.getState().active,
-        });
-      } catch (err) {
-        await cleanupFailedPlaceholder();
-        failTurn(
-          `Failed to start the sandbox run: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-        return;
-      }
-      if (!started.ok) {
-        await cleanupFailedPlaceholder();
-        failTurn(`Sandbox run failed to start: ${started.error ?? "unknown error"}`);
-        return;
-      }
-
-      // Re-key the already-visible placeholder bubble to the real runId so
-      // every streamed round, tool card and token lands in this SAME message.
-      const generationId = started.runId;
-      // CLAIM the placeholder row BEFORE the first generation event (the
-      // reattach path's pattern): the streamed timeline renders into THIS
-      // bubble — never a second row spawned below it, and never an
-      // orphaned "working" bubble the landing has to clean up. The claim
-      // resets the row to an empty slate; every streamed event appends
-      // into it. (Adopting FIRST also means the model_request_start below
-      // REUSES this row instead of creating its own.)
-      if (bubbleId) {
-        execution.processor.adoptStreamingMessage(bubbleId, generationId);
-      }
-      execution.processor.handle({
-        type: "model_request_start",
-        data: { round: 1, generation_id: generationId, model: runModel },
-      });
-
-      // REAL-TIME EVENT BRIDGE (V2 PRD §4/§5): the SSE stream forwards the
-      // runner's events (reasoning.delta, response.delta, tool.started,
-      // tool.result, round markers) into the processor THROUGH THE SAME
-      // MAPPER the reattach path uses — the detached turn renders exactly
-      // like a foreground one (reasoning blocks, tool cards, streamed
-      // text). No background-card framing on an ordinary send: the
-      // execution just feels like normal streaming.
-      const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
-      const feed = sandboxEventFeeder(execution.processor, generationId);
-      // BROWSER BRIDGE: bridged registry tools (ask_user, memories, skills,
-      // MCP, custom tools) execute in THIS tab; their results write back
-      // into the sandbox where the runner's poll picks them up.
-      const { makeBridgeDispatcher } = await import("@/lib/agent/bridge-dispatch");
-      const dispatchBridgeCall = makeBridgeDispatcher({
-        userId,
-        conversationId: convId,
-        sandboxId: started.sandboxId,
-        processor: execution.processor,
-        aiApiKey: runApiKey,
-      });
-
-      // VIEWER-ONLY POLL LOOP (V2 PRD §3/§10): the execution runs inside
-      // the E2B sandbox as a detached process — this loop only POLLS its
-      // durable record (exec_get) as a watchdog for the terminal landing
-      // (the run survives refresh, close, offline by itself). The live
-      // view comes from onEvent; the poll never writes streamed content.
-      // INCREMENTAL CHECKPOINT (PRD §3): every ~2.5s of streamed events the
-      // adopted bubble's state lands in Dexie — a mid-run refresh renders
-      // the checkpointed partial, and the landing's preserve-the-streamed
-      // -state evidence has real rows to find.
-      const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, convId);
-      const result = await adoptDetachedRun({
-        userId,
-        conversationId: convId,
-        messageId: bubbleId,
-        sandboxId: started.sandboxId,
-        isCancelled: () => false,
-        isPaused: () => isRunPaused(convId),
-        // FINALIZING (the missing-tail fix): drain the SSE, push the
-        // processor's buffered deltas into the store, then persist the
-        // store's COMPLETE streamed message as the final checkpoint —
-        // the landing's settle-in-place then keeps the FULL answer, not
-        // the ≤2.5s-stale throttled copy.
-        flushBeforeLand: async () => {
-          execution.processor.flush();
-          await checkpointStreamed.flushNow(bubbleId);
-        },
-        // LIVE-STATE SOURCE (the 0.5s-wipe fix): the landing reads the
-        // in-memory streamed message directly — independent of the
-        // flushBeforeLand Dexie round-trip, which is best-effort.
-        getLiveStreamedState: () => {
-          const msgs = execution.store.getState().messages;
-          const mine = [...msgs].reverse().find((m) => m.role === "assistant");
-          if (!mine) return null;
-          return {
-            content: mine.content ?? "",
-            thinking: mine.thinking ?? "",
-            parts: (mine.parts ?? []) as import("@/types").MessagePart[],
-          };
-        },
-        onEvent: (ev) => {
-          feed(ev);
-          dispatchBridgeCall(ev);
-          checkpointStreamed.checkpoint(bubbleId);
-        },
-        onProgress: async (st) => {
-          recordProofStatus(st);
-          // ADOPTION HEARTBEAT (workspace-lock fix, MASTER PRD Part 10):
-          // every poll tick re-confirms this run is alive so its workspace
-          // lock lease stays fresh — a stale run must never keep the
-          // filesystem locked after the AI stops.
-          useDetachedRunStore.getState().patchRun(convId, {});
-          // The poll NEVER rewrites the streaming row's parts (that would
-          // clobber the streamed timeline the processor owns) —
-          // refreshConversationRows protects live streaming rows and only
-          // repaints the settled ones. The landing rewrites the row
-          // authoritatively at terminal.
-          await refreshConversationRows(convId, userId);
-        },
-      });
-      // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix): the
-      // landing owns the row now — stop the checkpointer (a trailing SSE
-      // tick must not overwrite the landed row with the exec store's
-      // thinner in-flight copy) and settle the exec store's bubble with
-      // the LANDED state BEFORE finishExecution syncs the global store.
-      checkpointStreamed.dispose();
-      if (!result.cancelled && bubbleId) {
-        await settleExecBubbleFromRow(execution, bubbleId, convId, userId);
-      }
-      executionHub.finishExecution(
-        execution.id,
-        result.status === "completed" ? "completed" : "failed",
-      );
-      await refreshConversationRows(convId, userId);
-    },
-    [],
-  );
-
   const doSend = useCallback(
     async (
       content: string,
@@ -1444,7 +676,7 @@ export function useChat(options: UseChatOptions = {}) {
       // detector is DETERMINISTIC and client-side: when the outgoing message
       // itself asks for argument review/confirmation, the ask-before-execute
       // MODE switches on before the turn is dispatched. The no-bypass rule
-      // then gates EVERY tool call in the turn (both lanes — the detached
+      // then gates EVERY tool call in the turn (the browser loop's
       // run config carries ask_mode, the fg gate reads the same store), so
       // the feature no longer depends on the model noticing anything.
       try {
@@ -1502,41 +734,26 @@ export function useChat(options: UseChatOptions = {}) {
         });
       }
 
-      // RESOLVE THE WORKSPACE KEY ONCE PER SEND (PRD §5 — round-start
-      // latency): the old flow resolved the effective key up to FOUR times
-      // per turn (upload staging → detached-mode check → runDetachedTurn →
-      // startDetachedRun), each paying a vault read + connection check. ONE
-      // promise starts now and is awaited at each consumer, so the
-      // provider-options build below overlaps it instead of serializing.
-      const e2bKeyPromise: Promise<string | null> = import("@/lib/workspace/env-key").then(
+      // RESOLVE THE E2B SANDBOX KEY ONCE PER SEND (upload staging): ONE
+      // promise starts now so the provider-options build below overlaps it
+      // instead of serializing.
+      const e2bKeyPromise: Promise<string | null> = import("@/lib/e2b/env-key").then(
         ({ getEffectiveE2BKey }) => getEffectiveE2BKey(userId),
       );
 
-      // STAGE ATTACHED FILES INTO THE E2B SANDBOX BEFORE DISPATCH (AI
-      // Runner Stability PRD §8): the detached runner executes INSIDE the
-      // sandbox — every attached file must already be at
-      // uploads/<fileId>/<name> when the runner's first read_file runs.
-      // Two former failure modes fixed here:
-      //   1. the gate was the VAULT key only, while the runner uses the
-      //      EFFECTIVE key (server sentinel included) — server-key users
-      //      never had files staged at all ("AI not getting uploaded files");
-      //   2. the mirror was fire-and-forget and RACED the detached
-      //      dispatch — the runner could read_file before the write landed.
+      // STAGE ATTACHED FILES INTO THE E2B SANDBOX BEFORE THE TURN: the
+      // browser-owned agent loop's native file tools (read_file,
+      // run_terminal, …) read from the shared E2B sandbox, so every attached
+      // file must already be at uploads/<fileId>/<name> when the first
+      // read_file runs. AWAIT: staging completes before the turn starts
+      // (the old fire-and-forget mirror raced the first tool call).
       // The canonical browser-side access path (read_uploaded_file) still
       // works without a sandbox.
       if (fileIds && fileIds.length > 0) {
         try {
-          const e2bKey = await e2bKeyPromise;
-          // E2B RUNNER / NO-CLOUDFLARE USERS: staging falls back to the
-          // REAL E2B key (the uploads mirror targets the E2B-direct
-          // sandbox with it — mirrorSandboxClient handles both keys). A
-          // Cloudflare-less E2B Cloud Runner user otherwise never staged
-          // attachments and the sandbox runner could not read files.
-          const stageKey =
-            e2bKey ?? (await (await import("@/lib/e2b/env-key")).getEffectiveE2BKey(userId));
+          const stageKey = await e2bKeyPromise;
           if (stageKey) {
             const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
-            // AWAIT: staging completes before the turn is dispatched.
             await Promise.all(
               fileIds.map(async (fid) => {
                 try {
@@ -1595,53 +812,18 @@ export function useChat(options: UseChatOptions = {}) {
         opts.reuseUserMessageId = turnOpts.reuseUserMessageId;
       }
 
-      // ── DETACHED SANDBOX RUN MODE (V2 persistent execution PRD §2) ──────
-      // With an E2B key, EVERY turn executes inside the sandbox as a
-      // detached runner: all model API calls + tool operations run in E2B
-      // and the frontend is only a real-time viewer — the SSE bridge feeds
-      // the runner's events into the SAME processor/UI the fg loop uses
-      // (reasoning blocks, tool cards, streamed text), and refresh, close,
-      // offline or navigation only detach the viewer, never the execution
-      // (the reattach effect replays the full event log and resumes the
-      // live stream). The in-browser loop survives ONLY as the no-key
-      // fallback. The anonymous zero-config turn without a key fails
-      // honestly (the gateway has no browser-CORS lane).
-      let detachedMode = useDetachedRunStore.getState().detachedMode;
-      if (!detachedMode) {
-        const e2bKey = await e2bKeyPromise;
-        if (e2bKey) {
-          detachedMode = true;
-        } else {
-          // RUNNER-SELECTED LANES (the E2B Cloud Runner PRD §17): a
-          // selected cloud runner owns the turn even without the
-          // Cloudflare workspace key — its OWN key gate (real E2B key for
-          // the e2b runner, URL+token for OAR) lives in runDetachedTurn and
-          // fails honestly there. Without this the turn would silently
-          // fall to the in-browser loop while the user believes the cloud
-          // runner owns it.
-          const { settingsService } = await import("@/lib/services");
-          const selectedMode = await settingsService.getExecutionMode(userId);
-          if (selectedMode === "oar" || selectedMode === "e2b") {
-            detachedMode = true;
-          } else if (opts.providerIsAnonymous) {
-            execution.processor.handle({
-              type: "error",
-              data: {
-                message:
-                  "No AI provider and no Cloudflare Worker connected. Connect Cloudflare in Settings → API Keys → Cloudflare or configure an AI provider in Settings → Agent Settings.",
-              },
-            });
-            executionHub.finishExecution(execution.id, "failed");
-            return;
-          }
-        }
-      }
-      if (!detachedMode) {
-        execution.processor.handle({
-          type: "model_request_start",
-          data: { round: 1, generation_id: turnGenerationId },
-        });
-      }
+      // ── BROWSER-OWNED EXECUTION (frontend-only architecture) ──────────
+      // EVERY turn runs the full agent loop in this browser page: the
+      // fetch lives here, owned by the hub. It survives route changes and
+      // chat switches (nothing aborts it) and ends on completion or the
+      // explicit Stop. Closing the app stops the turn — the interrupted
+      // bubble is settled honestly on the next load (never a false
+      // "completed"). The zero-config anonymous provider runs here too
+      // (routed through the server-side streaming chat proxy).
+      execution.processor.handle({
+        type: "model_request_start",
+        data: { round: 1, generation_id: turnGenerationId },
+      });
       if (!convId) {
         const isTemporary = useConversationStore.getState().isTemporaryMode;
         const collapsed = content.replace(/\s+/g, " ").trim();
@@ -1673,20 +855,9 @@ export function useChat(options: UseChatOptions = {}) {
         }
       }
 
-      if (detachedMode) {
-        await runDetachedTurn(userId, convId!, execution, opts, fileIds, await e2bKeyPromise);
-        return;
-      }
-
-      // Foreground — the NO-KEY fallback ONLY (with an E2B key every turn
-      // is detached above): the fetch lives in the browser page, owned by
-      // the hub. It survives route changes/chat switches (nothing aborts
-      // it) and ends on completion or explicit Stop. A browser refresh
-      // closes fg turns — without a sandbox key there is nothing to
-      // continue in, so the row settles silently on the next load.
       executionHub.runForeground(execution.id, opts);
     },
-    [buildTurnOptions, conversationId, onConversationCreated, runDetachedTurn],
+    [buildTurnOptions, conversationId, onConversationCreated],
   );
 
   // ── HONEST TURN-START FAILURE (the eternal "Thinking" fix) ─────────────
@@ -1803,7 +974,7 @@ export function useChat(options: UseChatOptions = {}) {
       if (!convId) return;
 
       // (2026-12-21 bug-hunt) Arm the transition sentinel SYNCHRONOUSLY —
-      // the async preamble below (stopDetachedRun + Dexie deletes) can take
+      // the async preamble below (stops + Dexie deletes) can take
       // a while and isProcessing stays false throughout; a Send during that
       // window used to double-dispatch a second turn.
       turnTransitionRef.current = convId;
@@ -1820,40 +991,16 @@ export function useChat(options: UseChatOptions = {}) {
         for (const m of doomed) executionHub.getStore(existingExec.id)?.getState().removeMessage(m.id);
       }
 
-      // 2. Clear any stale localStorage stream ref + persist the replacement
+      // 2. Clear any legacy stream pointers + persist the replacement
       //    deletion BEFORE re-running, so prior run events/history can NEVER
       //    bleed into the regenerated response.
       void (async () => {
         try {
-          const { clearStreamRef } = await import("@/lib/agent/detached-run");
-          clearStreamRef(convId);
-        } catch {
-          // best-effort
-        }
-        // ZOMBIE-RUN GUARD (the regenerate+refresh duplicate fix,
-        // 2026-12-20): isProcessing only reflects executions THIS page
-        // knows about. A sandbox run can still be LIVE for the
-        // conversation after a refresh (the reattach effect has not
-        // adopted it yet, or adoption is pending) — regenerating into it
-        // dispatches a SECOND runner into the same sandbox slot, the two
-        // runs interleave on chat_history.json, and whichever lands last
-        // writes its (older) answer back — the reported "after
-        // regenerating a response and refreshing, the response I
-        // regenerated FROM reappears above the new one". Stop the live
-        // run first; the replacement turn then starts from a clean slot.
-        try {
-          const { getDetachedRunForConversation, stopDetachedRun } = await import(
-            "@/lib/agent/detached-run"
-          );
-          const userId = useAuthStore.getState().user?.id;
-          if (userId) {
-            const row = await getDetachedRunForConversation(userId, convId);
-            if (row && (row.status === "running" || row.status === "starting") && !row.result_message_id) {
-              await stopDetachedRun(userId, convId).catch(() => undefined);
-            }
+          if (typeof window !== "undefined" && window.localStorage) {
+            window.localStorage.removeItem(`onyx-bg-stream:${convId}`);
           }
         } catch {
-          // best-effort — the send path's own single-run guard still holds
+          // best-effort
         }
         try {
           const { conversationService } = await import("@/lib/services");
@@ -1892,7 +1039,7 @@ export function useChat(options: UseChatOptions = {}) {
           reuseUserMessageId: userMsg.id,
         });
       })().finally(() => {
-        // Failed before the send (stopDetachedRun threw, import broke):
+        // Failed before the send (a stop or Dexie write threw):
         // never leave the sentinel armed.
         if (turnTransitionRef.current === convId) turnTransitionRef.current = null;
       });
@@ -1976,23 +1123,10 @@ export function useChat(options: UseChatOptions = {}) {
       const convId = target.conversationId ?? conversationId ?? null;
 
       // 1. Stop any LIVE execution whose bubble is in the doomed tail —
-      //    a background/sandbox run finishing after the delete must never
-      //    recreate the deleted messages. The dual path mirrors
-      //    stopGeneration: the detached sandbox runner first (Stop must
-      //    kill the sandbox, not just the local execution), then the
-      //    in-page execution.
+      //    a run finishing after the delete must never recreate the deleted
+      //    messages.
       if (isProcessing && convId) {
-        const userId = useAuthStore.getState().user?.id;
-        const view = useDetachedRunStore.getState().runs[convId];
-        if (view && (view.status === "running" || view.status === "starting") && userId) {
-          // The reason marks the run row — the landing then guarantees a
-          // late completion NEVER recreates the deleted messages.
-          void import("@/lib/agent/detached-run").then((m) =>
-            m.stopDetachedRun(userId, convId!, { reason: "messages_deleted" }),
-          );
-        } else {
-          executionHub.stopFor(convId);
-        }
+        executionHub.stopFor(convId);
       }
 
       // 2. Optimistic live-view removal.
@@ -2027,56 +1161,15 @@ export function useChat(options: UseChatOptions = {}) {
     respondToAskUser(answers);
   }, []);
 
-  // ── STOP (explicit user action ONLY) ───────────────────────────────────
-  // (E2B pause/resume REMOVED — AI Runner Stability PRD §2: freezing the
-  // sandbox VM inside E2B was the legacy durable-filesystem mechanism.
-  // Interrupted runs continue via exec_recover on a replacement sandbox.)
-
-  // The paused probe for the adoption loops (both lanes): while paused the
-  // poll must not touch the sandbox at all.
-  const isRunPaused = useCallback(
-    (convId: string | null | undefined) =>
-      !!convId && useDetachedRunStore.getState().runs[convId]?.status === "paused",
-    [],
-  );
-
+  // ── STOP (explicit user action ONLY) ────────────────────────────────────────────────────────────────
+  // The single authoritative cancellation path: the hub aborts the
+  // browser-owned loop's fetch + tool executions and the interrupted
+  // message settles with its honest partial state.
   const stopGeneration = useCallback(() => {
     const convId = currentConversationIdFromStore ?? conversationId ?? null;
-    // DETACHED (E2B sandbox) RUN FIRST: Stop must kill the sandbox runner
-    // (not just the local execution). The adoption loop observes the
-    // runner's "stopped" marker, lands the partial work + an honest stopped
-    // note, and settles the execution itself.
-    if (convId) {
-      const view = useDetachedRunStore.getState().runs[convId];
-      if (view && (view.status === "running" || view.status === "starting")) {
-        const userId = useAuthStore.getState().user?.id;
-        if (userId) {
-          void import("@/lib/agent/detached-run").then((m) =>
-            m.stopDetachedRun(userId, convId!),
-          );
-          return;
-        }
-        // (2026-12-21 hacker-audit) COLD-RELOAD STOP: auth hasn't hydrated
-        // yet (a refresh + immediate Stop press) — the old code fell
-        // through to stopping only the local execution, and the E2B runner
-        // kept working, later landing its answer into a chat the user
-        // believed was stopped. Wait for auth, then kill the run.
-        void (async () => {
-          const uid = await waitForAuthUser(10_000);
-          if (uid) {
-            const m = await import("@/lib/agent/detached-run");
-            const stillLive = useDetachedRunStore.getState().runs[convId!];
-            if (stillLive && (stillLive.status === "running" || stillLive.status === "starting")) {
-              await m.stopDetachedRun(uid, convId!);
-            }
-          }
-        })();
-        return;
-      }
-    }
     // 1. The execution this hook started (new-chat turns may not be keyed
     //    in the registry yet). 2. Otherwise whatever runs for the viewed
-    //    conversation. Both routes kill the fg fetch AND the E2B job.
+    //    conversation.
     const activeId = activeExecIdRef.current;
     if (activeId) {
       activeExecIdRef.current = null;
@@ -2087,19 +1180,18 @@ export function useChat(options: UseChatOptions = {}) {
     }
   }, [conversationId, currentConversationIdFromStore]);
 
-  // ── ORPHANED-TURN SETTLE / DETACHED-RUN REATTACH (reload / re-entry) ────
-  // Idempotent: if an execution is already registered for the conversation
-  // we simply re-subscribe (the execSummary above). Navigating away NEVER
-  // stops it.
-  //
-  // A browser refresh / app cut while a DETACHED (E2B sandbox) run was in
-  // flight is NOT an interruption — the headless runner kept working inside
-  // the sandbox (detached process, 24h window, pause-on-timeout guards).
-  // On return the persisted Dexie `detached_runs` row (still running) is
-  // re-adopted: the interrupted bubble becomes a live status bubble and the
-  // finished work lands straight into it. Runs with no live row (the app
-  // died before the dispatch completed, or the run already synced) settle
-  // silently — no interruption notes in the chat (user directive).
+  // ── ORPHANED-TURN SETTLE (reload / re-entry) ───────────────────────────────────────────────
+  // Frontend-only architecture: agent execution lives in the browser page.
+  // A reload / app-closure while a turn was streaming IS an interruption —
+  // there is nothing running elsewhere to reattach to. On return:
+  //   · any still-streaming assistant row is settled honestly (its live
+  //     tool parts are marked interrupted, never "completed"),
+  //   · empty placeholder rows (a turn that died before dispatch) are
+  //     swept,
+  //   · legacy background-runner localStorage pointers are dropped so
+  //     they can never influence anything again.
+  // No interruption notes are appended to the chat (user directive
+  // 2026-11-14) — the interrupted tool state IS the honest marker.
   useEffect(() => {
     const turnId = currentConversationIdFromStore ?? conversationId ?? null;
     if (!turnId) return;
@@ -2108,294 +1200,20 @@ export function useChat(options: UseChatOptions = {}) {
     void (async () => {
       // AUTH-HYDRATION WAIT: on a cold reload the persisted auth store may
       // not have rehydrated when this effect first runs — poll until the
-      // store resolves (bounded), or re-adoption never happens.
+      // store resolves (bounded).
       const userId = await waitForAuthUser(10_000);
       if (!userId || cancelled) return;
-      // A stuck isStreaming (a foreground turn that crashed without clearing
-      // it) must not suppress detached-run reattachment for the whole
-      // session — at this point NO execution exists for this conversation
-      // (checked above), so the flag is stale unless a run for ANOTHER
-      // conversation (or a pending new-chat turn) is genuinely live. Clear
-      // it and reattach; a live execution elsewhere keeps it true via its
-      // own store.
+      // A stuck isStreaming (a turn that crashed without clearing it) is
+      // stale by definition at this point — NO execution exists for this
+      // conversation (checked above) and none elsewhere keeps the flag
+      // true. Clear it so the composer works again.
       if (useChatStore.getState().isStreaming) {
         if (executionHub.listRunning().length > 0) return;
         useChatStore.getState().setStreaming(false);
       }
       if (executionHub.getFor(turnId)) return;
 
-      // ── 1) DETACHED-RUN REATTACH — a sandbox run is still in flight. ──
-      try {
-        const { getDetachedRunForConversation, adoptDetachedRun, readStreamRef } =
-          await import("@/lib/agent/detached-run");
-        const row = await getDetachedRunForConversation(userId, turnId);
-        const liveRow =
-          row &&
-          (row.status === "running" || row.status === "starting") &&
-          !row.result_message_id
-            ? row
-            : null;
-        // LOST-ROW FALLBACK (PRD §7): the Dexie row can be MISSING (its
-        // write failed — quota, a locked DB, a failed upgrade; saveRunRow
-        // swallows the error) or a STALE settled row from an older run can
-        // survive while the new run's row write failed. The localStorage
-        // stream ref — written at dispatch and on every streamed event,
-        // independent of Dexie — still points at the live run. adopt from
-        // it; without this the adoption silently no-op'd and the bubble
-        // froze at its checkpoint forever (the reported "only a single
-        // reasoning block survived the refresh").
-        let fallbackRef: import("@/lib/agent/detached-run").BgStreamRef | null = null;
-        if (!liveRow) {
-          const ref = readStreamRef(turnId);
-          const fresh =
-            !!ref?.sandboxId &&
-            Date.now() - ref.updatedAt < 30 * 60_000; // BG_STREAM_REF_MAX_AGE_MS
-          // ALREADY-LANDED GUARD (the double-completion fix, 2026-12-09):
-          // the settled row means that run's landing ALREADY happened —
-          // its result_message_id is on the row and the landing cleared
-          // the ref. A ref that nonetheless survived (written by the
-          // event stream during a prior session's replay) and points at
-          // the SAME run must not re-adopt it: the second landing appends
-          // a DUPLICATE completed message (the reported "it showed
-          // another completed progress — double completion"). Ref-based
-          // adoption stays reserved for a run this row doesn't know (a
-          // newer dispatch whose row write failed). The landed pointer is
-          // dropped for good.
-          const refPointsAtLandedRun = !!row && (!ref?.runId || ref.runId === row.id);
-          if (fresh && !refPointsAtLandedRun) {
-            fallbackRef = ref;
-          } else if (ref && refPointsAtLandedRun) {
-            try {
-              const { clearStreamRef } = await import("@/lib/agent/detached-run");
-              clearStreamRef(turnId);
-            } catch {
-              // best-effort — a stale pointer can never adopt again anyway
-            }
-          }
-        }
-        if (liveRow || fallbackRef) {
-          // IMMEDIATE RESTORATION (PRD §5): parallelize the tail read, dynamic
-          // imports, and optional bridge key lookup so persisted messages and
-          // tool cards paint immediately and SSE reconnection starts without
-          // waiting on a sequential waterfall.
-          const [
-            rows,
-            { conversationMessageToChatMessage },
-            { sandboxEventFeeder },
-            { makeBridgeDispatcher },
-            reattachAiKey,
-          ] = await Promise.all([
-            conversationService.getMessagesTail(turnId, 60, userId),
-            import("@/lib/conversation-to-chat"),
-            import("@/lib/agent/sandbox-stream-events"),
-            import("@/lib/agent/bridge-dispatch"),
-            Promise.race<string | null>([
-              (async () => {
-                try {
-                  const providers = await listUsableProviders(userId);
-                  const active = providers.find((p) => p.is_active) ?? providers[0];
-                  return active ? ((await aiProviderService.getDecryptedApiKey(active.id)) ?? null) : null;
-                } catch {
-                  return null;
-                }
-              })(),
-              new Promise<null>((r) => setTimeout(() => r(null), 200)),
-            ]),
-          ]);
-          const streamingRows = rows.filter(
-            (r) =>
-              r.role === "assistant" &&
-              (r as { is_streaming?: boolean }).is_streaming === true,
-          );
-          const bubble = streamingRows[streamingRows.length - 1] ?? null;
-
-          // RESUME EXECUTION — register and seed immediately BEFORE opening
-          // the background SSE bridge so the user sees persisted content +
-          // active lifecycle status right away.
-          const execution = executionHub.createExecution({
-            conversationId: turnId,
-            mode: "background",
-            trigger: "resume",
-          });
-          // Resume adopts a LIVE turn — the isStreaming flag must reflect
-          // that (see the foreground mirror above).
-          useChatStore.getState().setStreaming(true);
-          executionHub.setLifecycleState(execution.id, "RECONNECTING", "reconnecting");
-          try {
-            execution.store.getState().replaceAllMessages(
-              rows.map((r) =>
-                conversationMessageToChatMessage({
-                  id: r.id,
-                  conversation_id: r.conversation_id,
-                  role: r.role,
-                  content: r.content,
-                  created_at: r.created_at,
-                  tool_calls: r.tool_calls,
-                  user_rating: r.user_rating,
-                  rating_count: r.rating_count,
-                  files: r.files,
-                  thinking: (r as { thinking?: string | null }).thinking,
-                  reasoning: (r as { reasoning?: string | null }).reasoning,
-                  parts: (r as { parts?: unknown[] | null }).parts as
-                    | import("@/types").MessagePart[]
-                    | null
-                    | undefined,
-                  generation: (r as { generation?: ChatMessage["generation"] }).generation,
-                  is_streaming: (r as { is_streaming?: boolean }).is_streaming,
-                  exec_summary: (r as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
-                }),
-              ),
-            );
-          } catch {
-            // best-effort — global store fallback remains active
-          }
-          // Non-blocking background sync of global rows (never delays SSE open)
-          void refreshConversationRows(turnId, userId).catch(() => undefined);
-
-          const resumeGenerationId =
-            liveRow?.exec_id ?? liveRow?.id ?? fallbackRef?.runId ?? `resume_${turnId}`;
-          if (bubble) {
-            execution.processor.adoptStreamingMessage(bubble.id, resumeGenerationId, {
-              hydrate: true,
-            });
-          }
-          const feed = sandboxEventFeeder(execution.processor, resumeGenerationId);
-          const checkpointStreamed = makeDetachedCheckpointer(execution.store, userId, turnId);
-          const flushBeforeLand = async () => {
-            execution.processor.flush();
-            await checkpointStreamed.flushNow(bubble?.id ?? null);
-          };
-          const getLiveStreamedState = () => {
-            const msgs = execution.store.getState().messages;
-            const mine = [...msgs].reverse().find((m) => m.role === "assistant");
-            if (!mine) return null;
-            return {
-              content: mine.content ?? "",
-              thinking: mine.thinking ?? "",
-              parts: (mine.parts ?? []) as import("@/types").MessagePart[],
-            };
-          };
-          const bridgeDispatch = makeBridgeDispatcher({
-            userId,
-            conversationId: turnId,
-            sandboxId: liveRow?.sandbox_id ?? fallbackRef?.sandboxId ?? null,
-            processor: execution.processor,
-            aiApiKey: reattachAiKey,
-          });
-          // OAR REATTACH (Onyx Agent Runtime PRD §10): rows dispatched to
-          // the user's own runtime (run_config.oar_job_id) resume from the
-          // runtime's event log at the last acknowledged sequence — the
-          // SAME replay-then-live contract, through the runtime's SSE
-          // instead of the app's serverless bridge. A reconnect NEVER
-          // creates a second job.
-          let oarSource: { openEventStream?: never } | {
-            openEventStream: (onEvent: (ev: never) => void) => (() => void) | null;
-          } = {};
-          const oarJobId = (liveRow?.run_config as { oar_job_id?: string } | undefined)
-            ?.oar_job_id;
-          if (oarJobId) {
-            try {
-              const { settingsService } = await import("@/lib/services");
-              const oarConn = await settingsService.getOarConnection(userId);
-              const oarUrl = oarConn.serverUrl;
-              const oarToken = oarConn.token;
-              if (oarUrl && oarToken) {
-                const oarAfterSeq =
-                  (liveRow?.run_config as { oar_last_sequence?: number } | undefined)
-                    ?.oar_last_sequence ?? 0;
-                const { openOarEventStream } = await import("@/lib/oar/oar-run");
-                oarSource = {
-                  openEventStream: ((
-                    onEvent: (ev: {
-                      i: number;
-                      type: string;
-                      ts: number;
-                      data: Record<string, unknown> | null;
-                    }) => void,
-                  ) => openOarEventStream(
-                    { serverUrl: oarUrl, token: oarToken },
-                    oarJobId,
-                    oarAfterSeq,
-                    onEvent,
-                  )) as never,
-                };
-              }
-            } catch {
-              // fall back to the app's own SSE bridge below
-            }
-          }
-          const result = await adoptDetachedRun({
-            userId,
-            conversationId: turnId,
-            messageId: bubble?.id ?? null,
-            sandboxId: liveRow?.sandbox_id ?? fallbackRef?.sandboxId ?? null,
-            getLiveStreamedState,
-            // HUB-OWNED CANCELLATION — NOT the effect closure's `cancelled`
-            // flag. On a cold reload the conversation store hydrates AFTER
-            // this effect first ran; the dep flip fires the cleanup (which
-            // flips the closure flag) while the adopt loop is mid-flight —
-            // the loop then returned "cancelled", NOTHING landed, and the
-            // effect's second run bailed on the already-registered execution
-            // (getFor(turnId)) → the run finished in the sandbox but the
-            // bubble froze at its checkpoint forever (the reported
-            // auto-stop). The loop now dies ONLY on an explicit user stop
-            // (stopGeneration → stopExecution → status "stopped") or on its
-            // own terminal landing; effect re-runs and unmounts (chat
-            // switches never cancel a run — spec §7/§29/§30) re-subscribe
-            // via the hub instead.
-            isCancelled: () =>
-              executionHub.getSummary(execution.id)?.status === "stopped",
-            isPaused: () => isRunPaused(turnId),
-            fallbackRef,
-            flushBeforeLand,
-            // OAR rows: the runtime's SSE replaces the app bridge (see the
-            // oarSource resolution above); existing rows keep it.
-            ...oarSource,
-            // THE LIVE/REPLAY BRIDGE: mapped events land in the processor
-            // (which owns the claimed bubble) — full-history replay first,
-            // then the live tail. browser_tool_call events ALSO ride to the
-            // bridge dispatcher (bridged registry tools execute here).
-            onEvent: (ev) => {
-              feed(ev);
-              bridgeDispatch(ev);
-              checkpointStreamed.checkpoint(bubble?.id ?? null);
-            },
-            onProgress: async (st) => {
-              recordProofStatus(st);
-              // ADOPTION HEARTBEAT (workspace-lock fix, MASTER PRD Part 10):
-              // every poll tick re-confirms this run is alive so its
-              // workspace lock lease stays fresh.
-              useDetachedRunStore.getState().patchRun(turnId, {});
-              // The poll NEVER rewrites the claimed bubble's parts (the
-              // replay owns the timeline; the empty-bubble liveness line
-              // above already covers the pre-replay window).
-              await refreshConversationRows(turnId, userId);
-            },
-          });
-          // NEVER-CLOBBER + PAINT CONSISTENCY (the bg-landing wipe fix):
-          // stop the checkpointer and settle the exec store's bubble with
-          // the LANDED row BEFORE finishExecution syncs the global store.
-          checkpointStreamed.dispose();
-          if (!result.cancelled) {
-            await settleExecBubbleFromRow(execution, bubble?.id ?? null, turnId, userId);
-          }
-          if (!result.cancelled) {
-            executionHub.finishExecution(
-              execution.id,
-              result.status === "completed" ? "completed" : "failed",
-            );
-          }
-          await refreshConversationRows(turnId, userId);
-          return;
-        }
-      } catch {
-        // best-effort — fall through to the silent settle below
-      }
-
-      // ── 2) NO LIVE RUN — settle any interrupted streaming rows ────────
-      // SILENTLY (user directive 2026-11-14 — the "This task was
-      // interrupted…" commentary is gone from the product; the user just
-      // continues with a new message).
+      // ── SETTLE INTERRUPTED STREAMING ROWS ─────────────────────────────
       try {
         const settledIds = await conversationService.settleInterruptedMessages(turnId);
         // STRANDED-BUBBLE SWEEP (regenerate+refresh fix family, 2026-12-20):
@@ -2407,17 +1225,26 @@ export function useChat(options: UseChatOptions = {}) {
         if (settledIds.length > 0 || sweptIds.length > 0) {
           await refreshConversationRows(turnId, userId);
         }
-        // No live row and no fresh ref reached this point — the localStorage
-        // recovery pointer (if any residue) is stale; drop it so it can never
-        // trigger a bogus adoption later.
-        try {
-          const { clearStreamRef } = await import("@/lib/agent/detached-run");
-          clearStreamRef(turnId);
-        } catch {
-          // best-effort
-        }
       } catch {
         // best-effort — the rows settle on the next load instead
+      }
+
+      // ── LEGACY RUNNER-POINTER CLEANUP (one-time, safe) ────────────────
+      // The retired background-runner architecture left stream/active
+      // pointers in localStorage. They mean nothing now — drop them so no
+      // stale pointer can ever resurface.
+      try {
+        if (typeof window !== "undefined" && window.localStorage) {
+          const legacyPrefixes = ["onyx-bg-stream:", "onyx-detached-active:", "onyx-sched-active:"];
+          const doomed: string[] = [];
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const k = window.localStorage.key(i);
+            if (k && legacyPrefixes.some((p) => k.startsWith(p))) doomed.push(k);
+          }
+          for (const k of doomed) window.localStorage.removeItem(k);
+        }
+      } catch {
+        // private mode — nothing to clean
       }
     })();
     return () => {

@@ -111,16 +111,11 @@ describe("HfHubClient", () => {
 vi.mock("@/lib/agent/execution-hub", () => ({
   useHubStore: { getState: () => ({ byExecution: hubExecutionState() }) },
 }));
-vi.mock("@/stores/detached-run-store", () => ({
-  useDetachedRunStore: { getState: () => ({ runs: detachedState() }) },
-}));
 vi.mock("./auto-persist", () => ({ isAutoPersisting: () => autoPersistingState() }));
 
 let hubRunning = false;
-let detachedRunning = false;
 let autoPersisting = false;
 const hubExecutionState = () => (hubRunning ? { e1: { status: "running" } } : {});
-const detachedState = () => (detachedRunning ? { c1: { status: "running" } } : {});
 const autoPersistingState = () => autoPersisting;
 
 import { acquireWorkspaceLease, releaseWorkspaceLease, withWorkspaceLease, WorkspaceLeaseError } from "./workspace-lease";
@@ -128,7 +123,6 @@ import { acquireWorkspaceLease, releaseWorkspaceLease, withWorkspaceLease, Works
 describe("workspace lease", () => {
   beforeEach(() => {
     hubRunning = false;
-    detachedRunning = false;
     autoPersisting = false;
     releaseWorkspaceLease();
   });
@@ -140,10 +134,7 @@ describe("workspace lease", () => {
     expect(res.reason).toMatch(/locked while the AI is working/);
   });
 
-  it("is refused while a detached run is live, or auto-persist runs", async () => {
-    detachedRunning = true;
-    expect((await acquireWorkspaceLease("push")).ok).toBe(false);
-    detachedRunning = false;
+  it("is refused while an automatic persistence pass runs", async () => {
     autoPersisting = true;
     expect((await acquireWorkspaceLease("push")).ok).toBe(false);
     autoPersisting = false;

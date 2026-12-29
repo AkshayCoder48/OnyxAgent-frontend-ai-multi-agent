@@ -13,13 +13,53 @@
  * API keys, bearer tokens, or credentials can NEVER appear in diagnostics.
  */
 import { create } from "zustand";
-import type { SandboxAgentStatus } from "@/lib/workspace/client";
-import type { SandboxStreamEvent } from "@/lib/agent/sandbox-stream-events";
 import {
   normalizeLifecycleState,
   type ExecutionLifecycleState,
 } from "@/lib/agent/execution-lifecycle";
 import type { TurnPerfBreakdown } from "@/lib/agent/turn-perf";
+
+/** Runner-vocabulary stream event shape (dev diagnostics panel input).
+ *  The browser-owned runtime no longer produces these — the store keeps the
+ *  ring buffer so the panel renders a clean idle state. */
+export interface SandboxStreamEvent {
+  run_id?: string | null;
+  i: number;
+  ts: number;
+  type: string;
+  data?: Record<string, unknown> | null;
+}
+
+/** Legacy agent-status snapshot shape (dev diagnostics panel input). */
+export interface SandboxAgentStatus {
+  state?: string;
+  status?: string;
+  stage?: string;
+  round?: number;
+  total_rounds?: number;
+  max_rounds?: number;
+  current_tool?: string;
+  finished_at?: number | null;
+  error?: string | null;
+  error_code?: string;
+  run_id?: string;
+  started_at?: number;
+  completed_at?: number;
+  last_progress_at?: number;
+  last_heartbeat_at?: number;
+  last_update?: number;
+  last_token_at?: number | null;
+  last_event_id?: number;
+  runner_pid?: number;
+  provider_request_id?: string;
+  exec_id?: string;
+  cancel_reason?: string;
+  /** idle | connecting | streaming | non_stream | failed. */
+  provider_stream?: string;
+  first_token_at?: number | null;
+  prompt_preview?: string | null;
+  degraded?: boolean;
+}
 
 export interface ProofEventRow {
   i: number;

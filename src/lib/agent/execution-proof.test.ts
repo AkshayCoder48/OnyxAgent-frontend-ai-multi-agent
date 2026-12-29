@@ -12,7 +12,7 @@ import {
   recordProofStatus,
   useExecutionProofStore,
 } from "./execution-proof";
-import type { SandboxStreamEvent } from "./sandbox-stream-events";
+import type { SandboxStreamEvent } from "./execution-proof";
 
 function ev(i: number, type: string, run_id: string, data?: Record<string, unknown>): SandboxStreamEvent {
   return { i, type, ts: 1_700_000_000_000 + i, run_id, data: data ?? null };

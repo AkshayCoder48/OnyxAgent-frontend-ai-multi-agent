@@ -23,7 +23,6 @@ import { conversationService } from "@/lib/services";
 const USER = "user_1";
 const read = (p: string) => readFileSync(resolve(process.cwd(), p), "utf8");
 const USE_CHAT = read("src/hooks/use-chat.ts");
-const DETACHED = read("src/lib/agent/detached-run.ts");
 
 async function seed(conv: string, rows: Array<{ role: "user" | "assistant"; content: string }>) {
   const ids: string[] = [];
@@ -199,19 +198,6 @@ describe("message simplification — regenerate / edit / delete / hydration (PRD
     }
   });
 
-  it("11 REGENERATE DURING BACKGROUND EXECUTION — a superseded generation lands NOTHING (the deleted-message guards)", async () => {
-    // SOURCE PINS (the landing runs inside the sandbox client — the repo's
-    // headless idiom): a run stopped by delete-from-here carries
-    // cancel_reason "messages_deleted" and the landing returns BEFORE any
-    // write; a claimed bubble that no longer exists lands nothing either.
-    expect(DETACHED).toContain('cancel_reason === "messages_deleted"');
-    expect(DETACHED).toMatch(/cancel_reason === "messages_deleted"[\s\S]{0,400}return \{ status: "stopped", cancelled: false \};/);
-    expect(DETACHED).toContain("const bubbleStillExists = await getDB().messages.get(input.messageId);");
-    expect(DETACHED).toMatch(/bubbleStillExists[\s\S]{0,200}return \{ status: "stopped", cancelled: false \};/);
-    // The delete flow passes the reason when it stops the run.
-    expect(USE_CHAT).toContain('m.stopDetachedRun(userId, convId!, { reason: "messages_deleted" })');
-  });
-
   it("12 TWO SIMULTANEOUS REGENERATIONS — the processing guard makes the second a no-op; the flat model leaves nothing to double-land", async () => {
     // SOURCE PIN: regenerate is blocked while an execution is live — two
     // racing regens cannot both dispatch.
@@ -234,20 +220,6 @@ describe("message simplification — regenerate / edit / delete / hydration (PRD
     void u0;
   });
 
-  it("13 DELETE DURING GENERATION — the deleted bubble never reappears (the landing's bubble-existence guard)", async () => {
-    // DB FACT: once the bubble row is deleted there is nothing to update —
-    // and the landing checks existence BEFORE writing, so a late completion
-    // cannot append a resurrected copy either.
-    const conv = (await conversationService.create(USER, "Chat")).id;
-    const [, aA] = await seed(conv, [
-      { role: "user", content: "Prompt." },
-      { role: "assistant", content: "" }, // the streaming placeholder
-    ]);
-    await conversationService.deleteMessagesFrom(conv, aA);
-    const gone = await db.messages.get(aA);
-    expect(gone).toBeUndefined(); // the guard's condition holds for real
-    expect(DETACHED).toContain("bubbleStillExists");
-  });
 });
 
 describe("the v12 migration — legacy branch data lands on the flat model (the root fix for 'old response reappears after refresh')", () => {
@@ -458,26 +430,4 @@ describe("the 2026-12-20 regenerate+refresh hardening (zombie runs, stranded bub
     expect(rows[0]!.id).toBe(u0);
   });
 
-  it("16 SOURCE PINS — the zombie-run stop, the no-resurrect checkpointer and the append-idempotent landing", async () => {
-    const regen = USE_CHAT.slice(
-      USE_CHAT.indexOf("const regenerate = useCallback("),
-      USE_CHAT.indexOf("const editUserMessage = useCallback("),
-    );
-    // Regenerate stops a live sandbox run for the conversation before
-    // dispatching the replacement turn (the zombie double-run).
-    expect(regen).toContain("getDetachedRunForConversation");
-    expect(regen).toMatch(/status === "running" \|\| row.status === "starting"[\s\S]{0,200}stopDetachedRun/);
-    // The positional fallback is wired after an anchor-miss.
-    expect(regen).toMatch(/removed\.length === 0[\s\S]{0,300}inclusive: false/);
-    // The stranded-bubble sweep runs on regenerate AND on the reattach settle.
-    expect(regen).toContain("deleteEmptyAssistantRows");
-    expect(USE_CHAT).toMatch(/settleInterruptedMessages\(turnId\)[\s\S]{0,400}deleteEmptyAssistantRows\(turnId\)/);
-    // The detached checkpointer treats a DELETED row exactly like a
-    // settled one — it can never resurrect the regenerated-away response.
-    expect(USE_CHAT).toMatch(/NEVER RESURRECT A DELETED ROW/);
-    expect(USE_CHAT).toMatch(/if \(!currentRow \|\| \(currentRow as \{ is_streaming\?: boolean \}\)\.is_streaming !== true\) \{\s*\n\s*return;\s*\n\s*\}/);
-    // The landing's append branch is idempotent per run (exec id stamp).
-    expect(DETACHED).toContain("APPEND IDEMPOTENCY");
-    expect(DETACHED).toMatch(/exec_summary\?\.execId ===\s*\n?\s*dedupeKey/);
-  });
 });

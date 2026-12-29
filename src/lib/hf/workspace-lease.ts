@@ -50,16 +50,14 @@ export class WorkspaceLeaseError extends Error {
 
 /** The lanes that may hold a workspace lock (all async-loaded modules). */
 async function collectLockInputs() {
-  const [{ useHubStore }, { useDetachedRunStore }, { isAutoPersisting }, { getWorkspaceLeaseState }] =
+  const [{ useHubStore }, { isAutoPersisting }, { getWorkspaceLeaseState }] =
     await Promise.all([
       import("@/lib/agent/execution-hub"),
-      import("@/stores/detached-run-store"),
       import("./auto-persist"),
       import("./workspace-lease-state"),
     ]);
   return {
     hubExecutions: Object.values(useHubStore.getState().byExecution ?? {}),
-    detachedRuns: Object.values(useDetachedRunStore.getState().runs ?? {}),
     userLease: getWorkspaceLeaseState(),
     autoPersisting: isAutoPersisting(),
   };

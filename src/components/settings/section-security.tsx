@@ -54,10 +54,10 @@ export function SectionSecurity() {
     let alive = true;
     void (async () => {
       try {
-        const res = await fetch("/api/sandbox");
+        const res = await fetch("/api/e2b/sandbox");
         if (!res.ok) return;
-        const data = (await res.json()) as { hasEnvKey?: boolean };
-        if (alive && typeof data.hasEnvKey === "boolean") setEnvKeyConfigured(data.hasEnvKey);
+        const data = (await res.json()) as { n?: boolean };
+        if (alive && typeof data.n === "boolean") setEnvKeyConfigured(data.n);
       } catch {
         // offline — the card keeps its "unknown" state
       }

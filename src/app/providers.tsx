@@ -282,15 +282,10 @@ export function Providers({ children }: ProvidersProps) {
             back empty/reset after a restart, the latest valid snapshot is
             restored automatically before the user has to ask. */}
         <AutoWorkspaceRetrieve />
-        {/* Task 41 — scheduled tasks: the app-side scheduler heartbeat. On
-            open (+ every 60s while visible) it ticks the sandbox daemon
-            (re-arming the engine + watchdog + the 24h window), refreshes
-            the task mirrors from the registry (the authority), and syncs
-            the task chats (inbox push + idempotent occurrence landing) so
-            anything that fired while the app was closed appears in its
-            chat. The daemon itself keeps firing with the app closed —
-            this only re-arms + reconciles when someone is looking. */}
-        <ScheduledTaskSync />
+        {/* RETIRED-RUNNER CLEANUP — idempotent one-time purge of the
+            background-execution settings records (Cloudflare deployment,
+            execution-mode selection, OAR connection). */}
+        <RetiredRunnerCleanup />
         <TooltipProvider>{children}</TooltipProvider>
         <Toaster richColors position="bottom-right" />
         {/* Global error nets — every capture lands in the log store, shown
@@ -302,50 +297,33 @@ export function Providers({ children }: ProvidersProps) {
 }
 
 // ---------------------------------------------------------------------------
-// SCHEDULED TASK SYNC (Task 41 — unified scheduled engine) — the app-side
-// scheduler heartbeat. The daemon inside the sandbox owns the firing (it
-// keeps working while the app is closed); this reconciles on return:
-//   · tick — re-arm the daemon + watchdog + the 24h window (idempotent,
-//     duplicate-proof — see sched_daemon.py's flock + deterministic ids);
-//   · refreshFromServer — heal the Dexie mirrors from the registry (the
-//     authority), re-registering mirrored tasks a rebuilt sandbox lost;
-//   · syncTaskChats — push user messages queued into task chats + land
-//     finished occurrences as idempotent assistant messages.
-// Runs on auth resolution + every 60s while the tab is visible.
+// RETIRED-RUNNER CLEANUP (frontend-only architecture PRD §13) — a one-time,
+// idempotent purge of the retired background-runner settings records
+// (Cloudflare Worker deployment, execution-mode selection, OAR connection).
+// Runs once when auth resolves; conversations, messages, providers, keys and
+// every other user datum are untouched.
 // ---------------------------------------------------------------------------
-function ScheduledTaskSync() {
+function RetiredRunnerCleanup() {
   useEffect(() => {
     let stopped = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
-
-    const beat = async () => {
-      if (stopped || typeof document === "undefined") return;
-      if (document.visibilityState === "hidden") return; // nothing to sync while hidden
+    const purge = async () => {
+      if (stopped) return;
       const { user, authResolved } = useAuthStore.getState();
       if (!authResolved || !user) return;
       try {
-        const { scheduleService } = await import("@/lib/scheduler/schedule-service");
-        // Cheap first: a local-mirror scan decides whether any task exists
-        // (a single Dexie read) — no sandbox traffic for task-free accounts.
-        const tasks = await scheduleService.listTasks(user.id);
-        if (tasks.length === 0) return;
-        await scheduleService.tick(user.id);
-        await scheduleService.refreshFromServer(user.id);
-        await scheduleService.syncTaskChats(user.id);
+        const { settingsService } = await import("@/lib/services");
+        await settingsService.purgeRetiredRunnerSettings(user.id);
       } catch {
-        // best-effort — the next beat retries (E2B down, sandbox paused…)
+        // best-effort — nothing depends on the purge finishing
       }
     };
-
     const unsubAuth = useAuthStore.subscribe((s, prev) => {
-      if (s.authResolved && s.authResolved !== prev.authResolved) void beat();
+      if (s.authResolved && s.authResolved !== prev.authResolved) void purge();
     });
-    void beat();
-    timer = setInterval(() => void beat(), 60_000);
+    void purge();
     return () => {
       stopped = true;
       unsubAuth();
-      if (timer) clearInterval(timer);
     };
   }, []);
   return null;

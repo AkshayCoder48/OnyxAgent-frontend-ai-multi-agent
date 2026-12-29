@@ -2,8 +2,8 @@
  * Retry-policy wiring tests (user directive: "make the app retry 5 times
  * if errors and detect the type of errors"): source pins proving the
  * central classifier + the 5-retry budget actually reach the call
- * surfaces — the foreground provider loop (runtime.ts) and the sandbox
- * runner (headless-agent.ts). (The Recall client surface was removed with
+ * surfaces — the foreground provider loop (runtime.ts). (The Recall client
+ * surface was removed with
  * the Knowledge Base in 3ec950f.) The behavioral unit tests
  * live in utils/retry.test.ts (the utility); these pins guard the
  * WIRING, the repo's established source-pin style.
@@ -15,7 +15,6 @@ import { isRetryableKind } from "./retry";
 
 const read = (rel: string) => readFileSync(rel, "utf8");
 const RUNTIME = read("src/lib/agent/runtime.ts");
-const RUNNER = read("src/lib/e2b/headless-agent.ts");
 
 describe("retry wiring — the foreground provider loop (runtime.ts)", () => {
   // MODERNIZED: the old classifyHttpStatus/PROVIDER_MAX_RETRIES=5 loop was
@@ -78,54 +77,5 @@ describe("retry wiring — the foreground provider loop (runtime.ts)", () => {
 
   it("gateway hiccups use a quick 2-retry ladder — the request never reached the model", () => {
     expect(RUNTIME).toContain("gatewayRetries === 1 ? 700 : 1600");
-  });
-});
-
-describe("retry wiring — the sandbox runner (headless-agent.ts)", () => {
-  it("retries up to FIVE times (6 total attempts)", () => {
-    expect(RUNNER).toContain("LLM_RETRIES = 6");
-  });
-
-  it("detects the error type before deciding to retry (_classify_llm_error)", () => {
-    expect(RUNNER).toContain("def _classify_llm_error(exc):");
-    // Retryable kinds.
-    expect(RUNNER).toMatch(/if status == 429:\s*\n\s*return "rate_limit"/);
-    expect(RUNNER).toMatch(/if code in \("provider_timeout", "network_error"\):/);
-    expect(RUNNER).toContain('return "empty_response"');
-    // Structural kinds return None — never retried.
-    expect(RUNNER).toMatch(/if code == "stream_interrupted":\s*\n\s*return None/);
-    expect(RUNNER).toMatch(/if code == "config_error":\s*\n\s*return None/);
-    expect(RUNNER).toMatch(/if status in \(408, 409\) or status >= 500:/);
-  });
-
-  it("carries the provider's Retry-After into the retry ladder", () => {
-    expect(RUNNER).toContain('err.retry_after = max(0.0, float(ra))');
-    expect(RUNNER).toMatch(/if kind == "rate_limit":\s*\n\s*ra = getattr\(exc, "retry_after", None\)/);
-    expect(RUNNER).toMatch(/min\(float\(ra\), 60\.0\)/);
-  });
-
-  it("reports the detected kind on every retry (provider.request_retry)", () => {
-    expect(RUNNER).toMatch(/"error_kind": kind,/);
-  });
-
-  it("NEVER re-sends a stream that already delivered content (the duplicate guard)", () => {
-    // DeltaBatcher.flush marks emission; llm_chat resets the slate per
-    // attempt; a failure after emission is typed stream_interrupted.
-    expect(RUNNER).toContain("_mark_content_emitted()");
-    expect(RUNNER).toContain("CONTENT_EMITTED[0] = False");
-    expect(RUNNER).toContain("if _llm_attempt_emitted():");
-    expect(RUNNER).toContain('None, "stream_interrupted")');
-  });
-
-  it("keeps the structural ladders (model fallback / stream-off / tool wire)", () => {
-    expect(RUNNER).toContain("rung 0 — missing/rotated model");
-    expect(RUNNER).toContain("rung A — explicit stream rejection");
-    expect(RUNNER).toMatch(/tool_choice.*dropped/);
-  });
-
-  it("empty responses are retryable but never duplicated (nothing was emitted)", () => {
-    expect(RUNNER).toContain(
-      '"empty streaming response from the model gateway", None, "empty_response"',
-    );
   });
 });

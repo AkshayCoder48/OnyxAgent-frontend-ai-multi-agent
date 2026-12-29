@@ -14,7 +14,6 @@
  */
 
 import { useEffect } from "react";
-import { frontendProtectedSandboxIds } from "@/lib/agent/detached-active";
 
 /** Module cache for the pagehide beacon: (decrypted key, known sandbox ids).
  *  Refreshed on mount + on visibility regain (the key decrypt is async and
@@ -122,15 +121,14 @@ const KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
 
 async function keepaliveKnownSandboxes(): Promise<void> {
   if (!cachedKey) return;
+  // Only a visible document holds sandbox timeout windows open — a hidden
+  // tab or a closed app lets the sandbox expire naturally (the workspace
+  // is restored from Hugging Face on the next open). There are no more
+  // background agent executions to protect.
   const isVisible =
     typeof document === "undefined" || document.visibilityState === "visible";
-  // When hidden / backgrounded / in Android floating window, NEVER hold idle
-  // sandboxes awake — ONLY extend timeout windows for sandboxes actively
-  // running a protected detached execution so E2B doesn't prematurely pause/expire.
-  const protectedIds = frontendProtectedSandboxIds();
-  const targets = isVisible
-    ? knownSandboxIds()
-    : knownSandboxIds().filter((id) => protectedIds.has(id));
+  if (!isVisible) return;
+  const targets = knownSandboxIds();
   for (const sandboxId of targets) {
     try {
       await fetch("/api/e2b/sandbox", {
@@ -182,18 +180,6 @@ export function SandboxLifecycleSync(): null {
     // to poll IMMEDIATELY — the UI resyncs with the authoritative execution
     // state in ~150ms instead of waiting out the throttled timer. Visibility
     // triggers SYNCHRONIZATION only; it never pauses or aborts execution.
-    // (The SSE lane additionally self-nudges on visible — the TAB-FREEZE
-    // reconnect in detached-run — this covers the poll watchdog.)
-    const resyncVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      void import("@/lib/agent/detached-run")
-        .then(({ wakeDetachedAdopters }) => wakeDetachedAdopters())
-        .catch(() => {
-          // module unavailable in this surface — nothing to wake
-        });
-    };
-    document.addEventListener("visibilitychange", resyncVisible);
-    window.addEventListener("pageshow", resyncVisible);
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("storage", refresh);
     // KEEPALIVE LOOP (visible sessions only — see keepaliveKnownSandboxes).
@@ -201,8 +187,6 @@ export function SandboxLifecycleSync(): null {
       void keepaliveKnownSandboxes();
     }, KEEPALIVE_INTERVAL_MS);
     return () => {
-      document.removeEventListener("visibilitychange", resyncVisible);
-      window.removeEventListener("pageshow", resyncVisible);
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("storage", refresh);
       clearInterval(keepaliveTimer);

@@ -4,16 +4,7 @@
   "regions": [
     "sin1"
   ],
-  "crons": [
-    {
-      "path": "/api/sandbox?tick=1",
-      "schedule": "23 3 * * *"
-    }
-  ],
   "functions": {
-    "src/app/api/sandbox/route.ts": {
-      "maxDuration": 300
-    },
     "src/app/api/chat-proxy/route.ts": {
       "maxDuration": 300
     }

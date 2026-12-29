@@ -34,7 +34,6 @@ import {
   vaultDecrypt,
   requireVault,
 } from "@/lib/crypto/vault";
-import type { CloudflareDeploymentRecord } from "@/lib/cloudflare/deployment-record";
 import { ONYXBASE_LEGACY_BASE_URLS, ONYXBASE_WORKSPACE_ID } from "@/lib/onyxbase/kv-client";
 // SEARCH INDEX (Task 2-b) — every message/conversation persistence site in
 // this service schedules the debounced, fire-and-forget search indexer so
@@ -705,27 +704,6 @@ export const conversationService = {
       await db.todo_lists.where("conversation_id").equals(id).delete();
     } catch {
       // Best-effort: orphan todo lists are inert.
-    }
-    // (2026-12-21 bug-hunt) SCHEDULED TASKS: deleting a task's chat left the
-    // Dexie mirror + the sandbox registry entry alive — the daemon kept
-    // firing occurrences forever (burning the captured provider snapshot),
-    // syncTaskChat then threw on the missing conversation and the per-
-    // occurrence catch swallowed it, with NO UI left to stop it (the panel
-    // lived inside the deleted chat). Route every orphaned task through
-    // the full deleteTask (mirror + sandbox registry).
-    try {
-      const rows = (await db.scheduled_tasks.where("conversation_id").equals(id).toArray()) as Array<{
-        id: string;
-        user_id?: string;
-      }>;
-      if (rows.length > 0) {
-        const { scheduleService } = await import("@/lib/scheduler/schedule-service");
-        for (const row of rows) {
-          await scheduleService.deleteTask(row.user_id ?? "", row.id).catch(() => false);
-        }
-      }
-    } catch {
-      // Best-effort: a dead sandbox registry entry is inert on its own.
     }
     await db.conversations.delete(id);
   },
@@ -2413,118 +2391,26 @@ export const settingsService = {
   },
 
   // -------------------------------------------------------------------------
-  // Cloudflare Workers & Queues — the deployment record (worker names, URLs,
-  // resource ids + signing secrets) lives HERE in the browser vault, exactly
-  // like the E2B / HF keys. The app server is STATELESS for Cloudflare: it
-  // runs on BYOK deployments without DATABASE_URL, so every /api/cloudflare
-  // route receives this record with each request instead of reading a DB.
+  // RETIRED-RUNNER LEGACY CLEANUP (frontend-only architecture PRD §13/§14):
+  // the Cloudflare Worker / E2B Cloud Runner / OAR background-execution
+  // infrastructure is gone. Their settings records are removed safely —
+  // nothing else in the extra bag is touched.
   // -------------------------------------------------------------------------
 
-  /** The user's Cloudflare deployment record, or null when not provisioned.
-   *  Secrets are vault-encrypted at rest and returned decrypted. */
-  async getCloudflareDeployment(userId: string): Promise<CloudflareDeploymentRecord | null> {
-    const row = await db.user_settings.where("user_id").equals(userId).first();
-    const stored = row?.extra?.cloudflare_deployment as
-      | {
-          accountId: string;
-          workerName: string;
-          workerUrl: string;
-          kvNamespaceId: string;
-          queueName: string;
-          dlqName: string;
-          hfRepo: string;
-          deploymentVersion: string;
-          buildId: string;
-          deploymentStatus: string;
-          healthStatus: string;
-          lastError: string;
-          lastDeployedAt: string | null;
-          lastHealthCheckAt: string | null;
-          lastSuccessfulJobAt: string | null;
-          apiTokenEnc?: string;
-          workerSecretEnc?: string;
-          hfTokenEnc?: string;
-        }
-      | undefined;
-    if (!stored || !stored.workerUrl || !stored.apiTokenEnc) return null;
-    try {
-      // Try to restore vault from session if not already unlocked.
-      if (!isVaultUnlocked()) {
-        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
-        await restoreVaultFromSession();
-      }
-      return {
-        accountId: stored.accountId,
-        apiToken: await vaultDecrypt(stored.apiTokenEnc),
-        workerAuthSecret: stored.workerSecretEnc ? await vaultDecrypt(stored.workerSecretEnc) : "",
-        workerName: stored.workerName,
-        workerUrl: stored.workerUrl,
-        kvNamespaceId: stored.kvNamespaceId,
-        queueName: stored.queueName,
-        dlqName: stored.dlqName,
-        hfToken: stored.hfTokenEnc ? await vaultDecrypt(stored.hfTokenEnc) : "",
-        hfRepo: stored.hfRepo,
-        deploymentVersion: stored.deploymentVersion,
-        buildId: stored.buildId,
-        deploymentStatus: stored.deploymentStatus,
-        healthStatus: stored.healthStatus,
-        lastError: stored.lastError,
-        lastDeployedAt: stored.lastDeployedAt,
-        lastHealthCheckAt: stored.lastHealthCheckAt,
-        lastSuccessfulJobAt: stored.lastSuccessfulJobAt,
-      };
-    } catch {
-      return null;
-    }
-  },
-
-  /** Persist the deployment record with vault-encrypted secrets. */
-  async saveCloudflareDeployment(userId: string, rec: CloudflareDeploymentRecord): Promise<void> {
-    let row = await db.user_settings.where("user_id").equals(userId).first();
-    if (!row) {
-      await this.get(userId);
-      row = await db.user_settings.where("user_id").equals(userId).first();
-    }
-    const [apiTokenEnc, workerSecretEnc, hfTokenEnc] = await Promise.all([
-      vaultEncrypt(rec.apiToken),
-      vaultEncrypt(rec.workerAuthSecret),
-      rec.hfToken ? vaultEncrypt(rec.hfToken) : Promise.resolve(""),
-    ]);
-    await db.user_settings.update(row!.id, {
-      extra: {
-        ...(row!.extra ?? {}),
-        cloudflare_deployment: {
-          accountId: rec.accountId,
-          workerName: rec.workerName,
-          workerUrl: rec.workerUrl,
-          kvNamespaceId: rec.kvNamespaceId,
-          queueName: rec.queueName,
-          dlqName: rec.dlqName,
-          hfRepo: rec.hfRepo,
-          deploymentVersion: rec.deploymentVersion,
-          buildId: rec.buildId,
-          deploymentStatus: rec.deploymentStatus,
-          healthStatus: rec.healthStatus,
-          lastError: rec.lastError,
-          lastDeployedAt: rec.lastDeployedAt,
-          lastHealthCheckAt: rec.lastHealthCheckAt,
-          lastSuccessfulJobAt: rec.lastSuccessfulJobAt,
-          apiTokenEnc,
-          workerSecretEnc,
-          hfTokenEnc,
-        },
-      },
-      updated_at: nowISO(),
-    });
-  },
-
-  /** Clear the deployment record (after Disconnect). */
-  async clearCloudflareDeployment(userId: string): Promise<void> {
+  /** One-time cleanup of retired runner settings (cloudflare_deployment,
+   *  execution_mode, oar_server_url, oar_token_encrypted). Idempotent. */
+  async purgeRetiredRunnerSettings(userId: string): Promise<void> {
     const row = await db.user_settings.where("user_id").equals(userId).first();
     if (!row) return;
-    const extra = { ...(row.extra ?? {}) };
+    const extra = { ...(row.extra ?? {}) } as Record<string, unknown>;
+    const before = Object.keys(extra).length;
     delete extra.cloudflare_deployment;
-    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+    delete extra.execution_mode;
+    delete extra.oar_server_url;
+    delete extra.oar_token_encrypted;
+    if (Object.keys(extra).length !== before) {
+      await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
+    }
   },
 
   /** Model defaults + generation prefs + activity log (all non-secret, in
@@ -2929,99 +2815,6 @@ export const settingsService = {
   async getSandboxMode(userId: string): Promise<"shared" | "separate"> {
     const settings = await this.get(userId);
     return settings.sandbox_mode ?? "shared";
-  },
-
-  // ── EXECUTION ARCHITECTURE (OAR — Onyx Agent Runtime PRD §3/§16) ──────
-  // Optional second execution lane. The default is "existing" and NO
-  // existing code path changes behavior — a mode switch only affects
-  // newly created jobs, never running ones.
-
-  /** The selected execution architecture: "existing" (default) | "oar"
-   *  | "e2b" (the E2B Cloud Runner — the agent loop executes inside the
-   *  E2B sandbox itself).
-   *
-   *  PERSISTENCE FIX (the E2B Cloud Runner PRD): this used to read the
-   *  PROJECTED get() shape, which never carried execution_mode — every
-   *  fresh read silently returned "existing", so a saved runner selection
-   *  never survived a page reload (the selector only APPEARED to stick
-   *  via its in-memory state). Read the raw row's extra bag, exactly like
-   *  getOarConnection below. */
-  async getExecutionMode(userId: string): Promise<"existing" | "oar" | "e2b"> {
-    const row = await db.user_settings.where("user_id").equals(userId).first();
-    const mode = (
-      (row?.extra ?? {}) as { execution_mode?: "existing" | "oar" | "e2b" }
-    ).execution_mode;
-    return mode === "oar" || mode === "e2b" ? mode : "existing";
-  },
-
-  /** Select the execution architecture. Purely a preference for NEW jobs —
-   * running jobs stay on whatever lane started them (no silent migration). */
-  async setExecutionMode(
-    userId: string,
-    mode: "existing" | "oar" | "e2b",
-  ): Promise<void> {
-    let row = await db.user_settings.where("user_id").equals(userId).first();
-    if (!row) {
-      await this.get(userId);
-      row = await db.user_settings.where("user_id").equals(userId).first();
-    }
-    if (!row) throw new Error("Could not initialize user settings");
-    const extra = { ...(row.extra ?? {}), execution_mode: mode };
-    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
-  },
-
-  /** The user's OAR server URL + bearer token (the token vault-encrypted,
-   * like every other secret in the settings bag). */
-  async getOarConnection(
-    userId: string,
-  ): Promise<{ serverUrl: string; token: string | null }> {
-    const row = await db.user_settings.where("user_id").equals(userId).first();
-    const extra = (row?.extra ?? {}) as {
-      oar_server_url?: string;
-      oar_token_encrypted?: string;
-    };
-    let token: string | null = null;
-    if (extra.oar_token_encrypted) {
-      try {
-        if (!isVaultUnlocked()) {
-          const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
-          await restoreVaultFromSession();
-        }
-        token = await vaultDecrypt(extra.oar_token_encrypted);
-      } catch {
-        token = null;
-      }
-    }
-    return { serverUrl: extra.oar_server_url ?? "", token };
-  },
-
-  /** Store (or clear, when values are empty) the OAR connection settings. */
-  async setOarConnection(userId: string, conn: { serverUrl: string; token: string }): Promise<void> {
-    let row = await db.user_settings.where("user_id").equals(userId).first();
-    if (!row) {
-      await this.get(userId);
-      row = await db.user_settings.where("user_id").equals(userId).first();
-    }
-    if (!row) throw new Error("Could not initialize user settings");
-    const prev = (row.extra ?? {}) as { oar_token_encrypted?: string };
-    const extra: Record<string, unknown> = {
-      ...(row.extra ?? {}),
-      oar_server_url: conn.serverUrl.trim(),
-    };
-    if (conn.token.trim()) {
-      extra.oar_token_encrypted = await vaultEncrypt(conn.token.trim());
-    } else {
-      extra.oar_token_encrypted = prev.oar_token_encrypted ?? null;
-    }
-    await db.user_settings.update(row.id, { extra, updated_at: nowISO() });
-  },
-
-  /** Whether an OAR token is present (for the settings card's status). */
-  async hasOarToken(userId: string): Promise<boolean> {
-    const row = await db.user_settings.where("user_id").equals(userId).first();
-    return Boolean(
-      ((row?.extra ?? {}) as { oar_token_encrypted?: string }).oar_token_encrypted,
-    );
   },
 
   /**

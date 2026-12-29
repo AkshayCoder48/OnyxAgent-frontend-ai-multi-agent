@@ -165,15 +165,6 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(src).toContain("## AUTONOMOUS CAPABILITY USE — never wait to be told");
   });
 
-  it("headless-agent.ts carries the same rules for detached runs", async () => {
-    const src = await import("node:fs").then((fs) =>
-      fs.readFileSync("src/lib/e2b/headless-agent.ts", "utf8"),
-    );
-    expect(src).toContain("AUTONOMOUS PROBLEM SOLVING");
-    expect(src).toContain("Solve the OBJECTIVE, not just the requested method");
-    expect(src).toContain("Forbidden passive exits");
-  });
-
   it("the browser is the cloak-browser SKILL in the master library (Task 65: tool removed)", async () => {
     const fs = await import("node:fs");
     // the skill ships in the library + is indexed

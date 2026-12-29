@@ -4,7 +4,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAppLocale } from "@/hooks/use-app-locale";
 import { toast } from "sonner";
-import { useDetachedRunStore } from "@/stores/detached-run-store";
 import { useChat } from "@/hooks";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { ChatEmptyState } from "./chat-empty-state";
@@ -12,7 +11,6 @@ import { ChatInput } from "./chat-input";
 import { MessageList } from "./message-list";
 import { PendingMessages } from "./pending-messages";
 import { ComposerTodoPanel } from "./composer-todo-panel";
-import { ScheduledTaskPanel } from "@/components/chat/scheduled-task-panel";
 import { PollinationsConfirmDialog } from "./pollinations-confirm";
 import { QuestionPrompt, ToolConfirmStack } from "@/components/ui";
 import type { ChatMessage, AskUserQuestion, AskUserAnswer } from "@/types";
@@ -430,12 +428,6 @@ export const ChatContainer = memo(function ChatContainer(
         const activeIds = new Set<string>();
         for (const exec of executionHub.listRunning()) {
           if (exec.conversationId) activeIds.add(exec.conversationId);
-        }
-        const detachedRuns = useDetachedRunStore.getState().runs;
-        for (const [cid, run] of Object.entries(detachedRuns)) {
-          if (run.status === "starting" || run.status === "running" || run.status === "paused") {
-            activeIds.add(cid);
-          }
         }
         const currId = useConversationStore.getState().currentConversationId;
         if (currId && useConversationStore.getState().isTemporaryMode) {
@@ -899,10 +891,7 @@ export const ChatContainer = memo(function ChatContainer(
       // checkpointer/landing saw "row gone → hands off" and SILENTLY
       // dropped the final answer.
       if (convId) {
-        const live =
-          executionHub.getFor(convId)?.status === "running" ||
-          useDetachedRunStore.getState().runs[convId]?.status === "running";
-        if (live) {
+        if (executionHub.getFor(convId)?.status === "running") {
           stopGeneration();
         }
       }
@@ -962,24 +951,9 @@ export const ChatContainer = memo(function ChatContainer(
     // lives in the command itself + the ask-before-exec middleware.)
   }), [currentConversationId, clearMessages, handleRegenerate, onOpenSettings, sendMessage, router, stopGeneration]);
 
-  // BACKGROUND EXECUTION PHASE (the pause PRD): with a live detached run the
-  // composer's primary button becomes Pause; when paused, Resume. The Stop
-  // square stays beside it — Cancel remains the explicit destructive action.
-  const bgRun = useDetachedRunStore((st) =>
-    currentConversationId ? st.runs[currentConversationId] : undefined,
-  );
-  const bgPhase =
-    bgRun?.status === "paused"
-      ? ("paused" as const)
-      : bgRun && (bgRun.status === "running" || bgRun.status === "starting")
-        ? ("running" as const)
-        : undefined;
-
   const hasRunningTemporaryExecution = Boolean(
     isTemporaryMode &&
       (isProcessing ||
-        bgPhase === "running" ||
-        bgPhase === "paused" ||
         (currentConversationId && executionHub.getFor(currentConversationId)?.status === "running")),
   );
 
@@ -1066,7 +1040,6 @@ export const ChatContainer = memo(function ChatContainer(
         onAnswerQuestions={sendAskUserResponses}
         onTodoAction={sendTodoAction}
         onStop={stopGeneration}
-        bgExecutionPhase={bgPhase}
         onRegenerate={handleRegenerate}
         onEditUserMessage={handleEditUserMessage}
         onDeleteFromMessage={handleDeleteFromMessage}
@@ -1140,7 +1113,6 @@ interface ChatUIProps {
   onAnswerQuestions?: (answers: AskUserAnswer[]) => void;
   onTodoAction?: (action: "dismiss" | "reset" | "snapshot") => void;
   onStop?: () => void;
-  bgExecutionPhase?: "running" | "paused";
   /** Message-action row (assistant-ui "Message actions"): re-run the turn
    *  that produced an assistant message. */
   onRegenerate?: (assistantMessageId: string) => void;
@@ -1346,7 +1318,6 @@ function ChatUI({
   onAnswerQuestions,
   onTodoAction,
   onStop,
-  bgExecutionPhase,
   onRegenerate,
   onEditUserMessage,
   onDeleteFromMessage,
@@ -1618,7 +1589,6 @@ function ChatUI({
               Run Now / Pause / Resume / Stop / Edit, and the live
               "Onyx is working…" state strip. Non-task chats render
               nothing (the panel self-hides). */}
-          <ScheduledTaskPanel />
           {/* COMPOSER DOCK — ONE unified container (PRD §5.2): the dock owns
               the border + the acc focus glow; no nested borders, no bottom
               strip, no separator. The composer's own bottom control bar
@@ -1646,7 +1616,6 @@ function ChatUI({
                 }
                 isProcessing={isProcessing}
                 onStop={onStop}
-                bgExecutionPhase={bgExecutionPhase}
                 slashContext={slashContext}
                 commands={slashCommands}
                 isConnected={isConnected}

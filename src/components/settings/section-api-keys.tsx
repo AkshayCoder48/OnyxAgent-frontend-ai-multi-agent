@@ -27,7 +27,6 @@ import { resolveOnyxBaseUrl, OnyxBaseKV } from "@/lib/onyxbase/kv-client";
 import { apiComposioConnect, looksLikeComposioKey } from "@/lib/composio/browser";
 import { cn } from "@/lib/utils";
 
-import { CloudflareKeySection } from "./cloudflare-key-section";
 import {
   PlatformLogo,
   resolvePlatformMark,
@@ -286,9 +285,8 @@ export function SectionApiKeys() {
   const pollinationsConnected = !!(settings as { pollinations_connected?: boolean } | null)?.pollinations_connected
     || pollinations.connectionStatus === "connected";
 
-  // ── E2B (restored 2026-12-24 follow-up PRD: E2B is the sandbox/code
-  //    execution engine again — Cloudflare orchestrates background jobs but
-  //    executes their code in E2B. The two rows are independent.) ─────────
+  // ── E2B (the sandbox/code execution engine behind the terminal, code and
+  //    file tools — the agent loop itself executes in the browser) ────────
   async function saveE2B() {
     const key = (values.e2b ?? "").trim();
     if (!key || !userId) return;
@@ -464,11 +462,6 @@ export function SectionApiKeys() {
       clearHfRepoCaches();
       const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
       invalidateHfProvider();
-      void fetch("/api/cloudflare/deployment", {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ userId, hfToken: token }),
-      }).catch(() => {});
       setValue("hf", "");
       toast.success("Hugging Face token saved");
     } catch (err) {
@@ -512,11 +505,6 @@ export function SectionApiKeys() {
       clearHfRepoCaches();
       const { invalidateHfProvider } = await import("@/lib/hf/hf-provider");
       invalidateHfProvider();
-      void fetch("/api/cloudflare/deployment", {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ userId, hfRepo: repo }),
-      }).catch(() => {});
       setValue("hfRepo", "");
       toast.success(repo ? "Snapshot repo updated" : "Snapshot repo reset to the default");
     } catch (err) {
@@ -618,14 +606,11 @@ export function SectionApiKeys() {
 
       <SectionCard
         title="Platform & app keys"
-        description="Cloudflare Workers (autonomous background execution), media, cloud storage, integrations and search — with the platform each key belongs to."
+        description="Media, cloud storage, integrations and search — with the platform each key belongs to."
       >
         <ul className="divide-y divide-border">
-          {/* ── Cloudflare Workers & Queues ── */}
-          <CloudflareKeySection userId={userId} hfRepo={(settings as { hf_repo?: string | null } | null)?.hf_repo ?? null} />
-
-          {/* ── E2B Sandbox (restored — follow-up PRD: independent from the
-              Cloudflare row; E2B executes, Cloudflare orchestrates) ── */}
+          {/* ── E2B Sandbox (the Linux execution engine behind the terminal,
+              code and file tools — browser-owned agent execution) ── */}
           <KeyRow
             platform="e2b"
             title="E2B Sandbox"
@@ -644,8 +629,8 @@ export function SectionApiKeys() {
             }
             description={
               flags.e2b && e2bSandboxCount !== null
-                ? `Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox — including background jobs (executed via E2B on Cloudflare's orchestrator). ${e2bSandboxCount} sandbox${e2bSandboxCount === 1 ? "" : "es"} running at last check.`
-                : "Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox — including background jobs (executed via E2B on Cloudflare's orchestrator)."
+                ? `Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox. ${e2bSandboxCount} sandbox${e2bSandboxCount === 1 ? "" : "es"} running at last check.`
+                : "Runs Python, terminal commands and the workspace filesystem in the remote Linux sandbox."
             }
           >
             <KeyInput

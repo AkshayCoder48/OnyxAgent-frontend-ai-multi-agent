@@ -38,9 +38,12 @@ import {
   AGENT_MD_VERSION as SHARED_AGENT_MD_VERSION,
   ONYX_MD_STAMP_PATH as SHARED_ONYX_MD_STAMP_PATH,
 } from "@/lib/agent/onyx-md";
-import { advanceEventCursor } from "@/lib/agent/event-cursor";
 import { MASTER_SKILLS, MASTER_SKILLS_VERSION } from "@/lib/agent/master-skills";
 import { ensureMasterSkillsInBackground } from "@/lib/e2b/attach-master-skills";
+// Detached process launcher — the run_terminal background:true tool lane
+// (a long build the AI starts keeps running inside the sandbox while the
+// app stays open; its log file is tailed on return).
+import { buildDetachedSpawnCommand } from "@/lib/e2b/detached-spawn";
 import { warmYandexServerInBackground } from "@/lib/search/yandex-sandbox";
 import {
   backupSandboxWorkspace,
@@ -66,60 +69,6 @@ import {
   setWipeGuardLogger,
   verifyHuggingFaceBackupAccess,
 } from "@/lib/e2b/workspace-backup";
-// HEADLESS SANDBOX AGENT ("close and resume"): the detached Python
-// orchestration loop + its protocol file paths. See
-// src/lib/e2b/headless-agent.ts for the full architecture notes.
-import {
-  HEADLESS_RUNNER_PY,
-  HEADLESS_RUNNER_VERSION,
-  RUNNER_PATH,
-  AGENT_DIR,
-  RUN_CONFIG_PATH,
-  RUNNER_VERSION_PATH,
-  CHAT_HISTORY_PATH,
-  AGENT_STATUS_PATH,
-  AGENT_EVENTS_PATH,
-  BACKGROUND_LOG_PATH,
-  SANDBOX_TODOS_PATH,
-  RUNNER_PGREP_PATTERN,
-  deployHeadlessRunner,
-} from "@/lib/e2b/headless-agent";
-// EXECUTION CONTROLLER (Task 41 — Unified Execution PRD): the unified
-// lifecycle owner for background turns + scheduled occurrences. The durable
-// state lives INSIDE the sandbox (per-exec dirs + the sched registry); this
-// controller is the stateless server-side logic driving it.
-import {
-  SCHED_PGREP_PATTERN,
-  execCreate,
-  execGet,
-  execEvents,
-  execCancel,
-  execOperations,
-  execList,
-  schedRegister,
-  schedList,
-  schedUpdate,
-  schedPause,
-  schedResume,
-  schedDelete,
-  schedRunNow,
-  schedQueue,
-  schedInbox,
-  schedHistory,
-  schedTaskChat,
-  schedTick,
-  EXEC_ROOT,
-} from "@/lib/e2b/exec-controller";
-import {
-  globalExecCheckpointMirror,
-  globalExecutionDiagnostics,
-  recoverExecutionInE2B,
-} from "@/lib/e2b/exec-recovery-manager";
-// (The retired use_browser tool's driver/boot.sh deploy lived here — the
-// browser now runs through the cloak-browser skill via run_python /
-// run_terminal; only the detached-spawn launcher below remains, used by
-// the headless-agent runner's background launch.)
-import { buildDetachedSpawnCommand } from "@/lib/e2b/detached-spawn";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -127,11 +76,11 @@ export const maxDuration = 300;
 
 const DEFAULT_CWD = "/home/user";
 const SANDBOX_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours — files persist for a full day
-// PERSISTENT-AGENT TIMEOUT: 24h (E2B's documented max) so a detached
-// headless-agent run keeps working long after the user closes the app. If
-// the account's tier rejects the 24h window the create falls back to 1h
-// (with onTimeout:"pause" + autoResume, even that never loses state — the
-// sandbox freezes at the limit and the next connect resumes in place).
+// LONG-WINDOW TIMEOUT: 24h (E2B's documented max) so an idle workspace
+// sandbox is not reaped mid-session. If the account's tier rejects the 24h
+// window the create falls back to 1h (with onTimeout:"pause", even that
+// never loses state — the sandbox freezes at the limit and the next
+// connect resumes in place).
 const SANDBOX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const SANDBOX_TIMEOUT_FALLBACK_MS = 60 * 60 * 1000;
 // ROTATION: E2B sandboxes have a 24h hard TTL. We rotate at 23h to avoid
@@ -506,14 +455,9 @@ function lookupCached(
 }
 
 /**
- * Resolve a sandbox WITHOUT ever creating one — for read-only agent
- * flows (agent_status polls, agent_stop, agent_ensure). Creating here was
- * the "everything auto-cancels after refreshing" amplifier: a status poll
- * with an empty/stale client slot minted a VIRGIN sandbox whose missing
- * agent_status.json read as "the run failed", instantly settling a live
- * handoff run as failed. This resolver instead returns null (an honest
- * "nothing to talk to yet") so the caller can keep waiting — the pagehide
- * handoff beacon may still be deploying into the real sandbox.
+ * Resolve a sandbox WITHOUT ever creating one — for read-only flows
+ * (lifecycle status, kill). Returns null (an honest "nothing to talk to
+ * yet") instead of minting a virgin sandbox from an empty client slot.
  *
  * Never kills anything either: an unreachable cached sandbox might be
  * PAUSED (E2B timeout pause freezes envd) — connect auto-resumes it, kill
@@ -996,63 +940,14 @@ async function performRotation(
     }
   }
 
-  // 1.5 LIVE-PROCESS GUARD — a live process on the old sandbox blocks the
-  //     rotation (see docblock). Re/adopt the live sandbox and return it
-  //     unchanged; the client re-stamps its rotation clock and retries
-  //     after the process finishes.
-  //
-  //     DETACHED-RUNNER + CRON GUARD: commands.list() only sees E2B-tracked
-  //     execs — a nohup'd headless runner (started via `commands.run('nohup
-  //     … &')`, whose wrapper already exited) and the cron daemon are
-  //     INVISIBLE to it. Probing both explicitly: rotation kills the
-  //     sandbox, which would kill an active background run / every
-  //     installed schedule.
+  // 1.5 LIVE-PROCESS GUARD — a live E2B-tracked command on the old sandbox
+  //     blocks the rotation (see docblock). Re/adopt the live sandbox and
+  //     return it unchanged; the client re-stamps its rotation clock and
+  //     retries after the process finishes. (The detached-runner/cron probe
+  //     is retired with the background-execution infrastructure — the
+  //     browser-owned loop has no processes inside the sandbox between
+  //     tool calls.)
   if (oldSandbox) {
-    try {
-      const bgProbe = await oldSandbox.commands.run(
-        `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo RUNNER; ` +
-          `out=$(grep -lE '"state": *"(queued|initializing|starting|running|thinking|executing_tools|waiting_tool|waiting_for_tool|checkpointing|reconnecting|recovering|cancel_requested)"' /home/user/.onyx/exec/*/meta.json 2>/dev/null | head -1); [ -n "$out" ] && echo EXEC_LIVE; ` +
-          `crontab -l 2>/dev/null | grep -q '/home/user' && echo CRON; true`,
-        { timeoutMs: 10_000 },
-      );
-      const bgOut = bgProbe.stdout ?? "";
-      if (bgOut.includes("RUNNER") || bgOut.includes("EXEC_LIVE") || bgOut.includes("CRON")) {
-        console.log(
-          `[sandbox] rotation SKIPPED — ${bgOut.includes("RUNNER") || bgOut.includes("EXEC_LIVE") ? "detached agent run" : "cron schedules"} active on ${oldSandbox.sandboxId}; the sandbox pauses at the E2B timeout instead and auto-resumes on next use`,
-        );
-        const liveBg = cached?.sandbox && oldSandbox === cached.sandbox ? cached.sandbox : oldSandbox;
-        const bgEntry: CacheEntry = {
-          sandbox: liveBg,
-          apiKey,
-          createdAt: Date.now(),
-          key,
-          verifiedAliveAt: Date.now(),
-          ...(cached?.agentMdVersion ? { agentMdVersion: cached.agentMdVersion } : {}),
-          ...(cached?.masterSkillsVersion ? { masterSkillsVersion: cached.masterSkillsVersion } : {}),
-        };
-        getCache(mode).set(key, bgEntry);
-        return { sandbox: liveBg, backedUp: 0, restored: 0, skipped: "running-commands" };
-      }
-    } catch {
-      // FAIL-SAFE: the background-work probe failed — we cannot prove the
-      // sandbox is idle, and rotation destroys state. Skip (same contract
-      // as the live-process guard below).
-      console.warn(
-        `[sandbox] rotation SKIPPED — background-work probe unavailable on ${oldSandbox.sandboxId}; the sandbox is left untouched`,
-      );
-      const liveProbeFail = cached?.sandbox && oldSandbox === cached.sandbox ? cached.sandbox : oldSandbox;
-      const probeFailEntry: CacheEntry = {
-        sandbox: liveProbeFail,
-        apiKey,
-        createdAt: Date.now(),
-        key,
-        verifiedAliveAt: Date.now(),
-        ...(cached?.agentMdVersion ? { agentMdVersion: cached.agentMdVersion } : {}),
-        ...(cached?.masterSkillsVersion ? { masterSkillsVersion: cached.masterSkillsVersion } : {}),
-      };
-      getCache(mode).set(key, probeFailEntry);
-      return { sandbox: liveProbeFail, backedUp: 0, restored: 0, skipped: "running-commands" };
-    }
     try {
       const running = await oldSandbox.commands.list();
       const blocking = running.filter((c) => isBlockingProcess(c));
@@ -1252,8 +1147,8 @@ function sanitizeEnvs(raw: unknown): Record<string, string> | undefined {
 
 /**
  * Read + JSON-parse a small protocol file (null when absent/invalid).
- * (deployHeadlessRunner moved to src/lib/e2b/headless-agent.ts in Task 41 —
- * the exec controller + sched daemon deploy the runner too.)
+ * (The retired headless-runner deploy moved out with the background-execution
+ * infrastructure — sandbox create is tool-execution only now.)
  */
 async function readJsonFile(sandbox: Sandbox, path: string): Promise<unknown> {
   try {
@@ -1301,7 +1196,7 @@ async function createAndCacheSandbox(
     // crashed sandbox files" reappearing after a reset (any later connect
     // auto-resumed the frozen old sandbox). The sandbox now simply dies at
     // timeout; durable files live in Hugging Face (restore-on-create below)
-    // and the AI runner resumes from its last committed checkpoint on a
+    // and the workspace is restored from Hugging Face snapshots on a
     // replacement sandbox (exec_recover).
     return await Sandbox.create({
       apiKey,
@@ -1792,8 +1687,7 @@ function resolveApiKey(clientKey: unknown, req?: Request): string {
 //      configured? The client uses this to enable sandbox features (file
 //      tools) without the key ever crossing the wire.
 //   2. SSE AGENT-EVENT BRIDGE (?stream=1): the real-time sandbox → UI
-//      transport (PRD "Real-Time Sandbox-to-UI Streaming"). The headless
-//      runner appends structured events to /home/user/agent_events.jsonl;
+//      transport (PRD "Real-Time Sandbox-to-UI Streaming"). Tool exec output
 //      this endpoint tails the file and forwards each new line as an SSE
 //      `agent` event whose id is the event's `i` — so a reconnect (or a
 //      page refresh) replays exactly the missing tail via Last-Event-ID.
@@ -1803,91 +1697,6 @@ function resolveApiKey(clientKey: unknown, req?: Request): string {
 //      so an active run is never wiped mid-response).
 export async function GET(req: NextRequest): Promise<Response> {
   const url = new URL(req.url);
-
-  // ── EXTERNAL SCHEDULER HEARTBEAT (Task 41, PRD §5) ─────────────────────
-  // GET /api/sandbox?tick=1 — the always-on heartbeat for scheduled tasks
-  // while nobody has the app open: a Vercel/GitHub cron or any 1-minute
-  // external pinger drives it. Scope (honest, by design):
-  //   · It serves deployments with a SERVER E2B_API_KEY env var (the
-  //     server key's own sandboxes — including every sandbox created with
-  //     the USE_SERVER_ENV vault sentinel).
-  //   · Vault-key users' sandboxes are driven by the app-open heartbeat +
-  //     the daemon + cron watchdog inside the sandbox (the 24h window) —
-  //     the server has no key to reach them, and it never pretends to.
-  // The tick arms ONLY sandboxes that actually carry schedules (a registry
-  // with tasks) — an idle sandbox is never kept alive by it.
-  if (url.searchParams.get("tick") === "1") {
-    // Anonymous-drive guard (2026-12-21 bug-hunt): each tick spends a
-    // Sandbox.list + connect cycle on the operator's E2B quota — an
-    // anonymous internet caller must not be able to fire it at will.
-    //   · SCHED_TICK_SECRET set → it is REQUIRED (vercel.json cron carries
-    //     it as ?secret=…);
-    //   · unset → the lane is restricted to same-origin/local callers and
-    //     rate-limited per IP (self-host schedulers hit it from the box).
-    const tickIp = clientIpFrom(req);
-    const tickLimit = checkRateLimit(`sched-tick:${tickIp}`, 6, 60_000);
-    if (!tickLimit.ok) return tooManyRequests(tickLimit.retryAfterSec);
-    const secret = process.env.SCHED_TICK_SECRET?.trim();
-    if (secret) {
-      const provided = url.searchParams.get("secret") ?? req.headers.get("x-tick-secret");
-      if (provided !== secret) {
-        return NextResponse.json({ ok: false, error: "invalid tick secret" }, { status: 401 });
-      }
-    } else if (!gateServerEnvKey(req).allowed) {
-      return NextResponse.json(
-        {
-          ok: false,
-          reason: "tick_secret_required",
-          note: "Set SCHED_TICK_SECRET on the server (and pass ?secret=… from the cron) to drive scheduler ticks from outside; vault-key sandboxes tick on every app open.",
-        },
-        { status: 401 },
-      );
-    }
-    const envKey = process.env.E2B_API_KEY?.trim();
-    if (!envKey) {
-      return NextResponse.json({
-        ok: false,
-        reason: "no_env_key",
-        note: "Set E2B_API_KEY (and optionally SCHED_TICK_SECRET) on the server for external scheduler ticks; vault-key sandboxes tick on every app open.",
-      });
-    }
-    try {
-      const { schedTick, SCHED_REGISTRY_PATH } = await import("@/lib/e2b/exec-controller");
-      const readReg = async (sandboxId: string) => {
-        const sbx = await Sandbox.connect(sandboxId, { apiKey: envKey });
-        try {
-          const raw = await sbx.files.read(SCHED_REGISTRY_PATH, { format: "text" });
-          const reg = JSON.parse(raw) as { tasks?: unknown[] };
-          return Array.isArray(reg.tasks) ? (reg.tasks.length as number) : 0;
-        } catch {
-          return 0; // no registry (or unreadable) — nothing to schedule
-        }
-      };
-      const paginator = Sandbox.list({ apiKey: envKey, limit: 50 });
-      const page = await paginator.nextItems();
-      let ticked = 0;
-      let withSchedules = 0;
-      for (const info of page) {
-        const meta = (info as unknown as { metadata?: Record<string, string> }).metadata ?? {};
-        if (meta["onyx-app"] !== "onyx") continue;
-        const sandboxId = info.sandboxId;
-        try {
-          const taskCount = await readReg(sandboxId);
-          if (taskCount <= 0) continue;
-          withSchedules++;
-          const sbx = await Sandbox.connect(sandboxId, { apiKey: envKey });
-          const result = await schedTick(sbx, {});
-          ticked += result.ok === true ? 1 : 0;
-        } catch {
-          // best-effort per sandbox — a paused/expired sandbox skips this tick
-        }
-      }
-      return NextResponse.json({ ok: true, ticked, withSchedules, inspected: page.length });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      return NextResponse.json({ ok: false, error: errMsg }, { status: 500 });
-    }
-  }
 
   // ── BINARY FILE / FOLDER DOWNLOAD (the broken-download fix, 2026-12-09) ──
   // GET /api/sandbox?download=1&path=<rel>&zip=1&key=…&conversationId=…&mode=…
@@ -2033,252 +1842,22 @@ export async function GET(req: NextRequest): Promise<Response> {
     }
   }
 
-  if (url.searchParams.get("stream") !== "1") {
-    return NextResponse.json({
-      hasEnvKey: !!process.env.E2B_API_KEY?.trim(),
-      // Workspace persistence: server-side env fallback is configured —
-      // the UI hides the BYOK hint when the user already has coverage.
-      hasEnvBackup: !!(
-        process.env.WORKSPACE_BACKUP_HF_TOKEN?.trim() &&
-        process.env.WORKSPACE_BACKUP_HF_REPO?.trim()
-      ),
-    });
-  }
-
-  // Key via header (the Task 41 fetch-based SSE reader) OR the legacy URL
-  // param (old cached bundles). The header keeps the E2B key out of server
-  // access logs entirely.
-  const apiKey = resolveApiKey(
-    req.headers.get("x-e2b-key") ?? url.searchParams.get("key"),
-    req,
-  );
-  if (!apiKey) {
-    return NextResponse.json({ error: "Missing apiKey" }, { status: 401 });
-  }
-  const conversationId = url.searchParams.get("conversationId");
-  const mode = url.searchParams.get("mode") === "separate" ? "separate" : "shared";
-  const clientSandboxId = url.searchParams.get("sandboxId");
-  // EXEC-SCOPED STREAM (Task 41): ?stream=1&exec=<id> tails THAT execution's
-  // own event log (per-execution isolation — concurrent executions never
-  // interleave), with the same Last-Event-ID/?after= replay semantics.
-  const execParam = url.searchParams.get("exec") ?? "";
-  const execScoped = /^[A-Za-z0-9_-]{4,80}$/.test(execParam) ? execParam : "";
-  const streamEventsPath = execScoped ? `${EXEC_ROOT}/${execScoped}/events.jsonl` : AGENT_EVENTS_PATH;
-  const streamMetaPath = execScoped ? `${EXEC_ROOT}/${execScoped}/meta.json` : AGENT_STATUS_PATH;
-  const afterRaw = Number(url.searchParams.get("after") ?? req.headers.get("last-event-id") ?? -1);
-  let after = Number.isFinite(afterRaw) ? Math.trunc(afterRaw) : -1;
-  if (after < -1) after = -1;
-
-  const encoder = new TextEncoder();
-  const sseHeaders: Record<string, string> = {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache, no-transform",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-  };
-
-  // NON-CREATING: the bridge must never mint a fresh sandbox. Nothing to
-  // resolve → a `done` marker with noSandbox lets the client fall back to
-  // its status-poll watchdog (which owns the vanished-sandbox grace).
-  const sandbox = await resolveExistingSandbox(apiKey, conversationId, mode, clientSandboxId);
-  if (!sandbox) {
-    const canRecover = execScoped ? globalExecCheckpointMirror.hasRecoverableBundle(execScoped) : false;
-    const body = `event: done\ndata: ${JSON.stringify({ noSandbox: true, canRecover })}\n\n`;
-    return new Response(body, { status: 200, headers: sseHeaders });
-  }
-
-  const STREAM_POLL_OPENING_MS = 60; // first-token window: run-start latency matters most
-  const STREAM_POLL_OPENING_FOR_MS = 4_000;
-  const STREAM_POLL_ACTIVE_MS = 120;
-  const STREAM_POLL_IDLE_MS = 220;
-  const STREAM_HEARTBEAT_MS = 15_000;
-  const STREAM_KEEPALIVE_MS = 4 * 60_000; // extend the sandbox timeout every 4 min
-  const STREAM_MAX_LIFETIME_MS = 240_000; // hard cap — EventSource reconnects w/ Last-Event-ID
-  const startedAt = Date.now();
-  let lastBeatAt = 0;
-  let lastKeepaliveAt = 0;
-
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let closed = false;
-      const send = (chunk: string) => {
-        if (closed) return;
-        try {
-          controller.enqueue(encoder.encode(chunk));
-        } catch {
-          closed = true;
-        }
-      };
-
-      // BYTE-OFFSET TAIL (PRD §5/§7 — streaming latency): the bridge used to
-      // re-read + re-parse the ENTIRE events.jsonl on every tick — the per-
-      // poll cost grew with the run's whole history (a 30-min run paid a
-      // full-file JSON.parse of thousands of lines every 120 ms — exactly
-      // the "streaming feels delayed / progressively slower" profile).
-      // Now each poll slices only the bytes appended since the last fully
-      // consumed line; the cursor (`after`) stays the 1-based event id, so
-      // reconnect replay semantics are unchanged.
-      let byteOffset = 0;
-
-      while (!closed && !req.signal.aborted && Date.now() - startedAt < STREAM_MAX_LIFETIME_MS) {
-        let emittedThisTick = false;
-        try {
-          // Tail the event log + read status/meta in parallel to halve RTT.
-          // Events read: gzip first (JSONL compresses ~10×, cutting the
-          // per-poll transfer cost) with a plain-read fallback — an envd
-          // that predates the gzip param must never look like "no events"
-          // (that would silently stall the stream). An empty file reads ""
-          // either way, so the fallback only ever fires on a real failure.
-          const [text, metaOrStatus] = await Promise.all([
-            (async (): Promise<string> => {
-              try {
-                const gz = await sandbox.files
-                  .read(streamEventsPath, { format: "text", gzip: true } as never)
-                  .catch(() => "");
-                if (gz) return gz;
-                return await sandbox.files
-                  .read(streamEventsPath, { format: "text" })
-                  .catch(() => "");
-              } catch {
-                return "";
-              }
-            })(),
-            readJsonFile(sandbox, streamMetaPath).catch(() => null),
-          ]);
-
-          if (typeof text === "string" && text.length > 0) {
-            // The file can only grow within one live run — if it SHRANK it
-            // was reset (fresh exec log): restart from byte 0 and replay per
-            // the client's `after` cursor, exactly like a first poll.
-            if (text.length < byteOffset) {
-              byteOffset = 0;
-            }
-            if (text.length > byteOffset) {
-              const slice = text.slice(byteOffset);
-              const lines = slice.split("\n");
-              // A trailing element after split is only complete when the
-              // slice ended on a newline; a torn (mid-append) tail line is
-              // popped and re-read next tick.
-              let tornTail = "";
-              if (lines.length > 0 && lines[lines.length - 1] !== "") {
-                tornTail = lines.pop() ?? "";
-              } else {
-                lines.pop(); // drop the empty trailing element
-              }
-              const complete = lines.filter((l) => l.trim());
-              if (complete.length > 0) {
-                const step = advanceEventCursor(complete, after);
-                if (step.events.length > 0) {
-                  emittedThisTick = true;
-                  for (const ev of step.events) {
-                    send(`id: ${ev.id}\nevent: agent\ndata: ${ev.line}\n\n`);
-                    after = ev.id;
-                  }
-                }
-                // Advance past ALL fully consumed complete lines — even
-                // when nothing was forwarded (an up-to-date cursor must not
-                // cause the whole file to be re-parsed on every poll).
-                byteOffset += slice.length - tornTail.length;
-              }
-            }
-          }
-
-          let terminal = false;
-          let terminalState: string | null = null;
-          if (execScoped) {
-            const meta = metaOrStatus as { state?: string } | null;
-            terminalState = meta?.state ?? null;
-            terminal =
-              terminalState === "completed" ||
-              terminalState === "failed" ||
-              terminalState === "cancelled";
-          } else {
-            const status = metaOrStatus as { status?: string } | null;
-            terminalState = status?.status ?? null;
-            terminal =
-              terminalState === "completed" ||
-              terminalState === "failed" ||
-              terminalState === "stopped";
-          }
-          if (execScoped && emittedThisTick) {
-            // Keep external checkpoint mirror fresh while streaming (throttled
-            // internally) so permanent sandbox loss preserves recent checkpoints.
-            void globalExecCheckpointMirror.syncFromSandbox(sandbox, execScoped).catch(() => {});
-          }
-          if (terminal) {
-            if (execScoped) {
-              void globalExecCheckpointMirror.syncFromSandbox(sandbox, execScoped, { force: true }).catch(() => {});
-            }
-            send(`event: done\ndata: ${JSON.stringify({ status: terminalState })}\n\n`);
-            break;
-          }
-
-          const now = Date.now();
-          if (now - lastBeatAt >= STREAM_HEARTBEAT_MS) {
-            lastBeatAt = now;
-            send(`: heartbeat ${now}\n\n`);
-          }
-          if (now - lastKeepaliveAt >= STREAM_KEEPALIVE_MS) {
-            lastKeepaliveAt = now;
-            try {
-              await sandbox.setTimeout(SANDBOX_TIMEOUT_MS);
-            } catch {
-              try {
-                await sandbox.setTimeout(SANDBOX_TIMEOUT_FALLBACK_MS);
-              } catch {
-                // best-effort — the run survives a pause + auto-resume anyway
-              }
-            }
-          }
-        } catch {
-          // A poll failed (sandbox pausing, network blip) — back off briefly
-          // and retry; only the terminal/done or the cap closes the stream.
-        }
-        // OPENING BURST: the first seconds after connect cover run start →
-        // first token — the latency the user actually feels. Poll fast while
-        // the stream is young, then settle to the active/idle cadence.
-        const opening = Date.now() - startedAt < STREAM_POLL_OPENING_FOR_MS;
-        await new Promise((r) =>
-          setTimeout(
-            r,
-            opening
-              ? STREAM_POLL_OPENING_MS
-              : emittedThisTick
-                ? STREAM_POLL_ACTIVE_MS
-                : STREAM_POLL_IDLE_MS,
-          ),
-        );
-      }
-      if (!closed) {
-        try {
-          controller.close();
-        } catch {
-          // already closed by cancel()
-        }
-      }
-    },
-  });
-
-  return new Response(stream, { headers: sseHeaders });
+  return NextResponse.json({ error: "Unknown GET action" }, { status: 400 });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// POST-JOB AUTO-PERSISTENCE (PRD §7.1): every completed mutating AI job
+// POST-JOB AUTO-PERSISTENCE (PRD §7.1): every completed mutating sandbox job
 // ends in a durable snapshot. Actions run on the serverless route, so the
 // push happens in `after()` — after the response is flushed, the platform
 // keeps the function alive for it (maxDuration 300). A 2s debounce
 // coalesces bursts; the engine's byte-identical dedup makes unchanged
 // jobs free; the wipe guard + self-heal below make a wiped sandbox
-// restore its snapshot instead of overwriting it. Works identically for
-// foreground tool calls, detached/background runs and jobs cut mid-work
-// (whatever completed before the cut is what gets pushed).
+// restore its snapshot instead of overwriting it.
 // ─────────────────────────────────────────────────────────────────────────────
 const POST_JOB_MUTATING_ACTIONS = new Set([
-  "exec", "run_python", "run_python_stream", "exec_stream", "exec_create", "bg_exec",
+  "exec", "run_python", "run_python_stream", "exec_stream", "bg_exec",
   "write_file", "batch_write", "batch_write_bytes", "delete_file", "create_folder",
-  "restore_files", "agent_start", "agent_stop", "agent_deploy",
-  "sched_register", "sched_run_now", "sched_update", "sched_delete",
-  "sched_pause", "sched_resume", "sched_tick",
+  "restore_files",
 ]);
 const POST_JOB_DEBOUNCE_MS = 2_000;
 const postJobPending = new Map<string, Promise<void>>();
@@ -2324,7 +1903,7 @@ function schedulePostJobCheckpoint(opts: {
   after(() => run);
 }
 
-// Wipe-guard trips land in the checkpoint event log (observability, PRD §16).
+// Wipe-guard trips in the checkpoint event log (observability, PRD §16).
 setWipeGuardLogger((workspaceKey, trigger, fileCount) => {
   logCheckpointEvent({
     event: "wipe_guard_refused_push",
@@ -3463,376 +3042,15 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // ── DETACHED SANDBOX AGENT ("close and resume") ──────────────────────
-      // The orchestration loop runs INSIDE the sandbox as a nohup-detached
-      // Python process (headless_runner.py). The browser only starts it and
-      // syncs the results from chat_history.json / agent_status.json when
-      // the user returns — closing the app does NOT stop the run (the E2B
-      // sandbox keeps executing for up to 24h on E2B's cloud).
-
-      case "agent_deploy": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        await deployHeadlessRunner(sandbox);
-        return NextResponse.json({
-          sandboxId: sandbox.sandboxId,
-          deployed: true,
-          version: HEADLESS_RUNNER_VERSION,
-        });
-      }
-
-      case "agent_start": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        // 24H WINDOW FROM RUN START — without this the run inherits whatever
-        // window remained (a sandbox created hours ago, or a 1h tier cap)
-        // and E2B auto-pauses it mid-run while the user is away (the "came
-        // back and it was paused" report, 2026-10-22). The E2B lifecycle
-        // resets the countdown on each explicit setTimeout.
-        try {
-          await sandbox.setTimeout(SANDBOX_TIMEOUT_MS);
-        } catch {
-          await sandbox.setTimeout(SANDBOX_TIMEOUT_FALLBACK_MS).catch(() => {});
-        }
-        // Config arrives as a pre-serialized JSON string (the client builds
-        // it; the server never re-shapes it — one source of truth).
-        const configRaw = typeof args.config === "string" ? args.config : JSON.stringify(args.config ?? null);
-        let config: Record<string, unknown>;
-        try {
-          config = JSON.parse(configRaw) as Record<string, unknown>;
-        } catch {
-          return NextResponse.json({ error: "Run config is not valid JSON" }, { status: 400 });
-        }
-        if (!config || typeof config.prompt !== "string" || !config.prompt.trim()) {
-          return NextResponse.json({ error: "Run config is missing the prompt" }, { status: 400 });
-        }
-        if (typeof config.chat_url !== "string" || !/^https?:\/\//.test(config.chat_url)) {
-          return NextResponse.json({ error: "Run config is missing a valid chat_url" }, { status: 400 });
-        }
-        // IDEMPOTENT LAUNCH (PRD §4 — no duplicate generations): a re-fired
-        // dispatch (pagehide-beacon re-send, client retry) used to launch a
-        // SECOND runner process for the SAME run_id — two processes
-        // interleaving rounds against one history + one event log (observed
-        // in background.log: the same run_id "starting" twice). If this
-        // EXACT run is already live (config on disk matches the incoming
-        // run_id + a runner process exists + the status file belongs to this
-        // run and is non-terminal), the start is a no-op.
-        const incomingRunId = typeof config.run_id === "string" ? config.run_id : "";
-        if (incomingRunId) {
-          const existingCfg = (await readJsonFile(sandbox, RUN_CONFIG_PATH)) as { run_id?: string } | null;
-          if (existingCfg?.run_id === incomingRunId) {
-            let alreadyAlive = false;
-            try {
-              const aliveProbe = await sandbox.commands.run(
-                `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo 1 || echo 0`,
-                { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-              );
-              alreadyAlive = (aliveProbe.stdout ?? "").trim() === "1";
-            } catch {
-              // best-effort — a failed probe just means the normal launch path
-            }
-            if (alreadyAlive) {
-              const existingStatus = (await readJsonFile(sandbox, AGENT_STATUS_PATH)) as {
-                run_id?: string;
-                status?: string;
-              } | null;
-              if (
-                existingStatus?.run_id === incomingRunId &&
-                (existingStatus?.status === "running" || existingStatus?.status === "starting")
-              ) {
-                console.log(`[sandbox] agent_start IDEMPOTENT SKIP — run ${incomingRunId} already live`);
-                return NextResponse.json({ sandboxId: sandbox.sandboxId, started: true, already: "running" });
-              }
-            }
-          }
-        }
-        // ── EARLY DURABLE WRITES (the refresh-race fix) ──────────────────
-        // The pagehide beacon fires this and the page immediately reloads;
-        // the returning mount-sync's first agent_status poll used to beat
-        // these writes (they sat AFTER deploy) and read "no status + no
-        // runner" as "the run failed" — the everything-auto-cancels bug.
-        // The starting status + run config now land BEFORE the (slower)
-        // deploy so any poll that can see the sandbox at all already sees
-        // an honest "starting"; the run config also makes a killed beacon
-        // recoverable (agent_ensure relaunches from it).
-        const runId = typeof config.run_id === "string" ? config.run_id : "";
-        try {
-          const starting = {
-            status: "starting",
-            stage: "starting",
-            run_id: runId,
-            last_update: Date.now(),
-            started_at: Date.now(),
-            finished_at: null,
-            error: null,
-          };
-          await sandbox.files.write(AGENT_STATUS_PATH, JSON.stringify(starting, null, 2));
-        } catch {
-          // best-effort — the runner overwrites this within a second
-        }
-        try {
-          await sandbox.files.write(RUN_CONFIG_PATH, configRaw);
-          // The config carries the provider API key — keep it private to
-          // the sandbox user.
-          await sandbox.commands.run(`chmod 600 ${RUN_CONFIG_PATH}`).catch(() => {});
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          return NextResponse.json({ error: `Failed to write the run config: ${errMsg}` }, { status: 500 });
-        }
-        // Deploy (version-stamped, cheap when current) BEFORE launching.
-        await deployHeadlessRunner(sandbox);
-        try {
-          // DETACHED LAUNCH — the Popen(start_new_session) launcher: the
-          // command returns in ~1s while the runner keeps executing inside
-          // the sandbox. (The previous `nohup … &` shape made the direct
-          // commands.run wait 15s for its descendant and then throw
-          // TimeoutError — the runner survived only by accident, and the
-          // same kick through a PTY KILLS the target outright. See
-          // buildDetachedSpawnCommand in detached-spawn.ts.)
-          const result = await sandbox.commands.run(
-            buildDetachedSpawnCommand({
-              cwd: DEFAULT_CWD,
-              argv: ["python3", RUNNER_PATH],
-              logPath: BACKGROUND_LOG_PATH,
-            }) + " && echo started",
-            { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-          );
-          const started = (result.stdout ?? "").includes("started") && (result.exitCode ?? 0) === 0;
-          console.log(`[sandbox] headless agent launched (sandbox=${sandbox.sandboxId}, started=${started})`);
-          return NextResponse.json({ sandboxId: sandbox.sandboxId, started });
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          return NextResponse.json({ error: `Failed to launch the runner: ${errMsg}` }, { status: 500 });
-        }
-      }
-
-      case "agent_ensure": {
-        // RECOVERY for a handoff whose pagehide beacon died before the
-        // runner launched (serverless function killed mid-deploy — e.g. a
-        // paused sandbox whose auto-resume exceeded the function window).
-        // The beacon writes run.json + a starting status BEFORE deploying,
-        // so this action can finish the job: relaunch the runner FROM the
-        // persisted run config, run_id-guarded and staleness-fenced so a
-        // beacon that is merely still deploying is never double-launched.
-        const ensureRunId = typeof args.run_id === "string" ? args.run_id : "";
-        if (!ensureRunId) {
-          return NextResponse.json({ error: "Missing run_id" }, { status: 400 });
-        }
-        const ensureSandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!ensureSandbox) {
-          return NextResponse.json({ ensured: false, reason: "sandbox-unreachable", sandboxId: "" });
-        }
-        const runCfg = (await readJsonFile(ensureSandbox, RUN_CONFIG_PATH)) as { run_id?: string } | null;
-        if (!runCfg || runCfg.run_id !== ensureRunId) {
-          // No matching run config — either a NEWER run took over this
-          // sandbox (never stomp it) or the beacon died before writing it
-          // (nothing to relaunch from — honest failure after the grace).
-          return NextResponse.json({ ensured: false, reason: "no-matching-run", sandboxId: ensureSandbox.sandboxId });
-        }
-        // Runner already alive → nothing to do.
-        let ensureAlive = false;
-        try {
-          const probe = await ensureSandbox.commands.run(
-            `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo 1 || echo 0`,
-            { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-          );
-          ensureAlive = (probe.stdout ?? "").trim() === "1";
-        } catch {
-          // best-effort — treat as not alive, the staleness fence decides
-        }
-        if (ensureAlive) {
-          return NextResponse.json({ ensured: true, already: "running", sandboxId: ensureSandbox.sandboxId });
-        }
-        const ensureState = (await readJsonFile(ensureSandbox, AGENT_STATUS_PATH)) as {
-          status?: string;
-          last_update?: number;
-        } | null;
-        const ensureStatus = ensureState?.status;
-        if (ensureStatus === "completed" || ensureStatus === "failed" || ensureStatus === "stopped") {
-          return NextResponse.json({ ensured: true, already: ensureStatus, sandboxId: ensureSandbox.sandboxId });
-        }
-        // STALENESS FENCE: a fresh "starting" status means the beacon (or a
-        // just-booted runner) is still in flight — relaunching now would
-        // double-run the turn. Only a status untouched for 45s (>> the 10s
-        // serverless window — the beacon can no longer be alive) plus a
-        // dead runner is genuinely a run that never started.
-        const ensureLastUpdate = typeof ensureState?.last_update === "number" ? ensureState.last_update : 0;
-        if (ensureStatus && Date.now() - ensureLastUpdate < 45_000) {
-          return NextResponse.json({ ensured: true, already: "starting", sandboxId: ensureSandbox.sandboxId });
-        }
-        // Relaunch: fresh starting status → (re)deploy → nohup launch.
-        try {
-          try {
-            await ensureSandbox.setTimeout(SANDBOX_TIMEOUT_MS);
-          } catch {
-            await ensureSandbox.setTimeout(SANDBOX_TIMEOUT_FALLBACK_MS).catch(() => {});
-          }
-          const starting = {
-            status: "starting",
-            stage: "starting",
-            run_id: ensureRunId,
-            last_update: Date.now(),
-            started_at: Date.now(),
-            finished_at: null,
-            error: null,
-          };
-          await ensureSandbox.files.write(AGENT_STATUS_PATH, JSON.stringify(starting, null, 2));
-          await deployHeadlessRunner(ensureSandbox);
-          const result = await ensureSandbox.commands.run(
-            buildDetachedSpawnCommand({
-              cwd: DEFAULT_CWD,
-              argv: ["python3", RUNNER_PATH],
-              logPath: BACKGROUND_LOG_PATH,
-            }) + " && echo started",
-            { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-          );
-          const launched = (result.stdout ?? "").includes("started") && (result.exitCode ?? 0) === 0;
-          console.log(`[sandbox] agent_ensure relaunched run ${ensureRunId} (sandbox=${ensureSandbox.sandboxId}, launched=${launched})`);
-          return NextResponse.json({ ensured: true, launched, sandboxId: ensureSandbox.sandboxId });
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          return NextResponse.json({ ensured: false, reason: `relaunch-failed: ${errMsg}`, sandboxId: ensureSandbox.sandboxId });
-        }
-      }
-
-      case "agent_status": {
-        // NON-CREATING: a status poll must never mint a fresh sandbox — a
-        // virgin sandbox has no agent_status.json and reads as "failed",
-        // which instantly auto-cancelled live handoff runs (the refresh
-        // bug). When nothing is resolvable we return noSandbox so the
-        // caller keeps waiting inside its grace window instead.
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({
-            sandboxId: "",
-            noSandbox: true,
-            status: null,
-            history: null,
-            logTail: null,
-            sandboxTodos: null,
-            runnerAlive: false,
-          });
-        }
-        const includeHistory = args.include_history === true;
-        const status = await readJsonFile(sandbox, AGENT_STATUS_PATH);
-        const history = includeHistory
-          ? ((await readJsonFile(sandbox, CHAT_HISTORY_PATH)) as unknown[] | null)
-          : null;
-        const sandboxTodos = await readJsonFile(sandbox, SANDBOX_TODOS_PATH);
-        // Log tail (bounded) for the live strip.
-        let logTail: string | null = null;
-        try {
-          const tail = await sandbox.commands.run(
-            `tail -c 4096 ${BACKGROUND_LOG_PATH} 2>/dev/null || true`,
-            { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-          );
-          logTail = (tail.stdout ?? "").trim() || null;
-        } catch {
-          // best-effort
-        }
-        // Runner liveness (bracket pattern never matches the probe itself).
-        let runnerAlive = false;
-        try {
-          const probe = await sandbox.commands.run(
-            `pgrep -f "${RUNNER_PGREP_PATTERN}" >/dev/null 2>&1 && echo 1 || echo 0`,
-            { cwd: DEFAULT_CWD, timeoutMs: 15_000 },
-          );
-          runnerAlive = (probe.stdout ?? "").trim() === "1";
-        } catch {
-          // best-effort
-        }
-        return NextResponse.json({
-          sandboxId: sandbox.sandboxId,
-          status,
-          history: Array.isArray(history) ? history : null,
-          logTail,
-          sandboxTodos: Array.isArray(sandboxTodos) ? sandboxTodos : null,
-          runnerAlive,
-        });
-      }
-
-      case "agent_events": {
-        // The event-log reader behind the SSE bridge: returns the events
-        // AFTER `args.after` (0-based line index) plus a status snapshot.
-        // Used by the reattach path to replay a run's tail in one shot when
-        // the SSE bridge is unavailable (or for tests).
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({
-            sandboxId: "",
-            noSandbox: true,
-            events: [],
-            status: null,
-            lastEventId: null,
-          });
-        }
-        const afterRaw = Math.trunc(Number(args.after ?? -1));
-        const after = Number.isFinite(afterRaw) && afterRaw >= -1 ? afterRaw : -1;
-        let text = "";
-        try {
-          text = await sandbox.files.read(AGENT_EVENTS_PATH, { format: "text" });
-        } catch {
-          // No events file yet — an empty stream is a valid answer.
-        }
-        const lines = text ? text.split("\n").filter((l) => l.trim()) : [];
-        // Same 1-based-event-id cursor semantics as the SSE bridge (see
-        // advanceEventCursor): the old `slice(after + 1)` treated the cursor
-        // as a 0-based line index and skipped the first event after it.
-        const step = advanceEventCursor(lines, after);
-        const events: unknown[] = [];
-        for (const ev of step.events) {
-          events.push(JSON.parse(ev.line));
-        }
-        const status = await readJsonFile(sandbox, AGENT_STATUS_PATH);
-        return NextResponse.json({
-          sandboxId: sandbox.sandboxId,
-          events,
-          status,
-          lastEventId: step.cursor,
-        });
-      }
-
-      case "agent_stop": {
-        // NON-CREATING (see agent_status): stopping must never mint a fresh
-        // sandbox just to write a stopped marker into it. Unreachable →
-        // honest ok:false; the client settles its local run row regardless.
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ sandboxId: "", ok: false, unreachable: true });
-        }
-        try {
-          await sandbox.commands.run(`pkill -f "${RUNNER_PGREP_PATTERN}" 2>/dev/null; echo done`, {
-            cwd: DEFAULT_CWD,
-            timeoutMs: 15_000,
-          });
-        } catch {
-          // best-effort — the runner may already be gone
-        }
-        // Record the stop so a later sync doesn't wait on "running" forever.
-        try {
-          const stopped = {
-            status: "stopped",
-            stage: "stopped",
-            last_update: Date.now(),
-            finished_at: Date.now(),
-            error: null,
-          };
-          await sandbox.files.write(AGENT_STATUS_PATH, JSON.stringify(stopped, null, 2));
-        } catch {
-          // best-effort
-        }
-        console.log(`[sandbox] headless agent stopped (sandbox=${sandbox.sandboxId})`);
-        return NextResponse.json({ sandboxId: sandbox.sandboxId, ok: true });
-      }
-
       case "bg_exec": {
-        // DETACHED TERMINAL JOB — run_terminal with background:true (the
-        // E2B-native background lane; the Trigger.dev redispatch was
-        // removed 2026-11-15). The command runs in the sandbox as its own
-        // session via buildDetachedSpawnCommand — the launcher returns in
-        // ~1s while the job keeps running after the app closes (see the
-        // TimeoutError probe notes at agent_start). A fresh 24h window is
-        // armed from job start so the E2B lifetime cap can never cut the
-        // job mid-run; on timeout the sandbox auto-PAUSES (freeze) and
-        // resumes on the next connect.
+        // DETACHED TERMINAL JOB — run_terminal with background:true. The
+        // command runs in the sandbox as its own session via
+        // buildDetachedSpawnCommand — the launcher returns in ~1s while the
+        // job keeps running in the sandbox. A fresh 24h window is armed from
+        // job start so the E2B lifetime cap can never cut the job mid-run;
+        // on timeout the sandbox auto-PAUSES (freeze) and resumes on the
+        // next connect. (The AGENT LOOP stays browser-owned — this is a
+        // terminal-tool capability, not orchestration.)
         const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
         try {
           await sandbox.setTimeout(SANDBOX_TIMEOUT_MS);
@@ -3854,15 +3072,10 @@ export async function POST(req: NextRequest) {
             cwd: DEFAULT_CWD,
             timeoutMs: 15_000,
           });
-          // Job marker (audit + discoverability: ls .onyx/bg).
           await sandbox.files.write(
             statusPath,
             JSON.stringify({ task_id: taskId, command, cwd, started_at: Date.now() }, null, 2),
           );
-          // The wrapper ALWAYS appends the exit marker: the log's last
-          // `__ONYX_BG_EXIT__:<code>` line marks completion (a dead process
-          // with no marker = killed/crashed). bash -c receives the command
-          // as ONE argv element — no shell re-interpretation of its body.
           const wrapped = `${command}\n__ONYX_BG_EXIT__:$?`;
           await sandbox.commands.run(
             buildDetachedSpawnCommand({
@@ -3882,6 +3095,8 @@ export async function POST(req: NextRequest) {
           );
         }
       }
+
+      // ── WORKSPACE BACKUP (sandbox file persistence) ────────────────────
 
       case "backup_files": {
         // Download ALL files from the sandbox at /home/user (recursive) so
@@ -4169,184 +3384,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, killed });
       }
 
-      // ═══════════════════════════════════════════════════════════════════
-      // EXECUTION CONTROLLER (Task 41 — Unified Execution PRD). The unified
-      // lifecycle surface: background turns + scheduled occurrences run
-      // through the same runner with per-execution state. See
-      // src/lib/e2b/exec-controller.ts for the architecture notes.
-      // ═══════════════════════════════════════════════════════════════════
-
-      case "exec_create": {
-        const execArgs = args as { executionId?: string; config: Record<string, unknown> };
-        const launchOn = async (sb: Sandbox) => {
-          const enrichedConfig = {
-            ...(execArgs.config ?? {}),
-            sandbox_id: sb.sandboxId,
-          };
-          const created = await execCreate(sb, {
-            executionId: execArgs.executionId,
-            config: enrichedConfig,
-          });
-          const createdExecId = String(created.executionId ?? execArgs.executionId ?? "");
-          if (createdExecId) {
-            try {
-              globalExecCheckpointMirror.saveInitialRun({
-                executionId: createdExecId,
-                conversationId,
-                sandboxMode,
-                sandboxId: sb.sandboxId,
-                runConfig: enrichedConfig,
-                meta: {
-                  exec_id: createdExecId,
-                  sandbox_id: sb.sandboxId,
-                  conversation_id: conversationId ?? "",
-                  state: created.queued ? "queued" : "starting",
-                  created_at: Date.now(),
-                  updated_at: Date.now(),
-                },
-              });
-            } catch {
-              // best-effort mirror — never blocks execution launch
-            }
-          }
-          return created;
-        };
-        try {
-          const sandbox = await getSandbox(
-            apiKey,
-            conversationId,
-            sandboxMode,
-            clientSandboxId,
-            body.forceFreshSandbox === true,
-          );
-          return NextResponse.json(await launchOn(sandbox));
-        } catch (e) {
-          if (!isDeadSandboxError(e)) throw e;
-          console.warn(
-            `[sandbox] exec_create: dead sandbox handle (${e instanceof Error ? e.message : String(e)}) — dropping entry and retrying on a fresh sandbox`,
-          );
-          getCache(sandboxMode).delete(cacheKey(apiKey, conversationId, sandboxMode));
-          const fresh = await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
-          return NextResponse.json(await launchOn(fresh));
-        }
-      }
-
-      case "exec_get": {
-        // NON-CREATING: an execution query must never mint a sandbox.
-        const execId = String(args.executionId ?? "");
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({
-            executionId: execId,
-            notFound: true,
-            noSandbox: true,
-            canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
-            mirroredSummary: execId ? globalExecCheckpointMirror.getSanitizedSummary(execId) : null,
-          });
-        }
-        const result = await execGet(
-          sandbox,
-          args as { executionId: string; includeHistory?: boolean },
-        );
-        if (execId && !result.notFound) {
-          void globalExecCheckpointMirror.syncFromSandbox(sandbox, execId).catch(() => {});
-        }
-        return NextResponse.json({
-          ...result,
-          sandboxId: sandbox.sandboxId,
-          canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
-        });
-      }
-
-      case "exec_events": {
-        const execId = String(args.executionId ?? "");
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({
-            executionId: execId,
-            events: [],
-            cursor: -1,
-            noSandbox: true,
-            canRecover: execId ? globalExecCheckpointMirror.hasRecoverableBundle(execId) : false,
-            terminal: false,
-          });
-        }
-        const result = await execEvents(sandbox, args as { executionId: string; after?: number });
-        if (execId) {
-          void globalExecCheckpointMirror.syncFromSandbox(sandbox, execId).catch(() => {});
-        }
-        return NextResponse.json(result);
-      }
-
-      case "exec_recover": {
-        const execId = String(args.executionId ?? "");
-        const lastSandboxId =
-          typeof args.lastSandboxId === "string" && args.lastSandboxId.trim()
-            ? args.lastSandboxId.trim()
-            : clientSandboxId ?? null;
-        const recovery = await recoverExecutionInE2B({
-          executionId: execId,
-          lastSandboxId,
-          conversationId,
-          sandboxMode,
-          fallbackRunConfig:
-            args.fallbackRunConfig && typeof args.fallbackRunConfig === "object"
-              ? (args.fallbackRunConfig as Record<string, unknown>)
-              : null,
-          maxRecoveryAttempts:
-            typeof args.maxRecoveryAttempts === "number" ? args.maxRecoveryAttempts : undefined,
-          connectSandbox: async (sid: string) => {
-            try {
-              const sb = await Sandbox.connect(sid, { apiKey });
-              const key = cacheKey(apiKey, conversationId, sandboxMode);
-              getCache(sandboxMode).set(key, {
-                sandbox: sb,
-                apiKey,
-                createdAt: Date.now(),
-                key,
-                verifiedAliveAt: Date.now(),
-              });
-              return sb;
-            } catch {
-              return null;
-            }
-          },
-          createReplacementSandbox: async () => {
-            getCache(sandboxMode).delete(cacheKey(apiKey, conversationId, sandboxMode));
-            return await createAndCacheSandbox(apiKey, conversationId, sandboxMode);
-          },
-        });
-        return NextResponse.json(recovery);
-      }
-
-      case "exec_diagnostics": {
-        const execId = String(args.executionId ?? "");
-        return NextResponse.json({
-          executionId: execId,
-          summary: execId ? globalExecCheckpointMirror.getSanitizedSummary(execId) : null,
-          diagnostics: execId ? globalExecutionDiagnostics.list(execId) : [],
-        });
-      }
-
-      case "exec_cancel": {
-        const execId = String(args.executionId ?? "");
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (execId) {
-          globalExecCheckpointMirror.markUserCancelled(execId, sandbox?.sandboxId ?? clientSandboxId ?? null);
-        }
-        if (!sandbox) {
-          return NextResponse.json({ executionId: execId, cancelled: true, noSandbox: true });
-        }
-        const result = await execCancel(sandbox, args as { executionId: string; force?: boolean });
-        return NextResponse.json(result);
-      }
-
-      // EXEC PAUSE/RESUME REMOVED (AI Runner Stability PRD §2/§5): pausing
-      // a run froze the whole sandbox VM inside E2B (legacy persistence).
-      // A user-paused logical task now simply lands its last committed
-      // state — the exec lane's checkpoint mirror + HF snapshots make any
-      // later continuation resume from the last committed point on a fresh
-      // sandbox via exec_recover.
+      // ── WORKSPACE SNAPSHOTS (Hugging Face persistence) ──────────────────
 
       case "backup_snapshot": {
         const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
@@ -4424,115 +3462,6 @@ export async function POST(req: NextRequest) {
           sandboxId: sandbox.sandboxId,
           ...result,
         });
-      }
-
-      case "exec_operations": {
-        // NON-CREATING (like exec_get): the inspector must never mint a sandbox.
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ executionId: args.executionId, operations: [], count: 0, notFound: true, noSandbox: true });
-        }
-        const result = await execOperations(sandbox, args as { executionId: string });
-        return NextResponse.json(result);
-      }
-
-      case "exec_list": {
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ executions: [], noSandbox: true });
-        }
-        const result = await execList(sandbox, args as { conversationId?: string; limit?: number });
-        return NextResponse.json(result);
-      }
-
-      // ═══════════════════════════════════════════════════════════════════
-      // SCHEDULER (Task 41): registry-driven durable scheduling inside the
-      // sandbox; the daemon fires while the app is closed. See
-      // src/lib/e2b/sched-daemon.ts.
-      // ═══════════════════════════════════════════════════════════════════
-
-      case "sched_register": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await schedRegister(sandbox, args as { task: Record<string, unknown> });
-        return NextResponse.json(result);
-      }
-
-      case "sched_list": {
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ ok: false, tasks: [], noSandbox: true });
-        }
-        const result = await schedList(sandbox, args as { includeQueue?: boolean });
-        return NextResponse.json(result);
-      }
-
-      case "sched_update":
-      case "sched_pause":
-      case "sched_resume": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result =
-          action === "sched_pause"
-            ? await schedPause(sandbox, args as { id: string })
-            : action === "sched_resume"
-              ? await schedResume(sandbox, args as { id: string })
-              : await schedUpdate(sandbox, args as { id: string; fields: Record<string, unknown> });
-        return NextResponse.json(result);
-      }
-
-      case "sched_delete": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await schedDelete(sandbox, args as { id: string });
-        return NextResponse.json(result);
-      }
-
-      case "sched_queue": {
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ rows: [], noSandbox: true });
-        }
-        const result = await schedQueue(sandbox, args as { state?: string });
-        return NextResponse.json(result);
-      }
-
-      case "sched_run_now": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await schedRunNow(sandbox, args as { id: string });
-        return NextResponse.json(result);
-      }
-
-      case "sched_inbox": {
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await schedInbox(
-          sandbox,
-          args as { taskId: string; messages: { client_id?: string; content: string; ts?: number }[] },
-        );
-        return NextResponse.json(result);
-      }
-
-      case "sched_history": {
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ ok: false, runs: [], noSandbox: true });
-        }
-        const result = await schedHistory(sandbox, args as { taskId?: string; limit?: number });
-        return NextResponse.json(result);
-      }
-
-      case "sched_task_chat": {
-        const sandbox = await resolveExistingSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        if (!sandbox) {
-          return NextResponse.json({ ok: false, messages: [], noSandbox: true });
-        }
-        const result = await schedTaskChat(sandbox, args as { taskId: string });
-        return NextResponse.json(result);
-      }
-
-      case "sched_tick": {
-        // THE EXTERNAL HEARTBEAT: the app while open, a Vercel/GitHub cron,
-        // or any 1-minute external pinger. Idempotent + duplicate-proof.
-        const sandbox = await getSandbox(apiKey, conversationId, sandboxMode, clientSandboxId);
-        const result = await schedTick(sandbox, args as { action?: string });
-        return NextResponse.json(result);
       }
 
       case "test_backup": {
