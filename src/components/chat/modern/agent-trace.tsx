@@ -158,9 +158,14 @@ export const AgentActivityTrace: React.FC<AgentActivityTraceProps> = ({
             style={{ color: "var(--trace-muted)" }}
           >
             {isRunning ? (
-              <span className="relative flex h-3.5 w-3.5 items-center justify-center">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400/50 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-[#1653A3]" />
+              /* The blue orb — the Working indicator for the WHOLE execution
+                 (PRD §4): it only ever swaps out at a genuine terminal state.
+                 ORB/OPTICAL ALIGNMENT (SVG alignment PRD): the orb artwork
+                 renders in the SAME 17px glyph box as the settled checklist
+                 icon (was 14px — the swap visibly shifted the icon column). */
+              <span className="relative flex w-[17px] h-[17px] items-center justify-center">
+                <span className="animate-ping absolute inline-flex h-[13px] w-[13px] rounded-full bg-blue-400/50 opacity-75" />
+                <span className="relative inline-flex rounded-full h-[9px] w-[9px] bg-[#1653A3]" />
               </span>
             ) : (
               <SummaryCheckListIcon className="w-[17px] h-[17px]" />

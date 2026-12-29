@@ -408,6 +408,14 @@ interface MessageItemProps {
    *  all of them caused 100+ concurrent filter animations and a visible
    *  first-paint stall on long threads. */
   animateEntrance?: boolean;
+  /** WORK-LIFECYCLE AUTHORITY (Working→Worked PRD §3): true when the
+   *  conversation's authoritative execution is RUNNING and this message
+   *  is its streaming target (the newest assistant bubble). While set, the
+   *  tool timelines stay "Working" and the blue orb is NEVER swapped —
+   *  individual tool-call completion cannot finalize the parent process
+   *  (the bars used to flip to "Worked" mid-run whenever the local
+   *  isStreaming/isHydrating flags were briefly false). */
+  executionLive?: boolean;
   /** Wired to the inline todo panel's "Cut" (dismiss) button. */
   onTodoDismiss?: () => void;
   /** Message-action row (assistant-ui "Message actions"): re-run the turn
@@ -965,6 +973,7 @@ export const MessageItem = React.memo(function MessageItem({
   groupPosition,
   showTodoPanel = false,
   animateEntrance = true,
+  executionLive,
   onTodoDismiss,
   onRegenerate,
   onEditUserMessage,
@@ -1029,7 +1038,17 @@ export const MessageItem = React.memo(function MessageItem({
     );
   }, [message.parts, message.toolCalls]);
 
-  const isTurnLive = Boolean(message.isStreaming) || Boolean(message.isHydrating) || hasLiveTools;
+  // WORK-LIFECYCLE AUTHORITY (Working→Worked PRD §3): the execution's own
+  // state is authoritative — while the conversation's execution is running
+  // and this message is its streaming target, the turn is LIVE even if the
+  // local flags (isStreaming/isHydrating) are briefly false during landing,
+  // hydration recovery or checkpoint repaints. A single tool call finishing
+  // must NEVER finalize the parent work process.
+  const isTurnLive =
+    Boolean(message.isStreaming) ||
+    Boolean(message.isHydrating) ||
+    hasLiveTools ||
+    Boolean(executionLive);
 
   const hasSources = sources.length > 0 && !isTurnLive;
   // SOURCE QUOTATION REMOVED (user PRD 2026-12-20 §3): the chips no longer
@@ -1164,7 +1183,13 @@ export const MessageItem = React.memo(function MessageItem({
       <div
         data-quoteable={isUser ? undefined : "true"}
         className={cn(
-          "min-w-0 space-y-2",
+          // VERTICAL-GAP PRD: space-y-1.5 (was space-y-2) — the collapsed
+          // Worked timeline must sit INLINE in the conversation flow, not
+          // float as a separated block: 6px between the activity bars and
+          // the surrounding paragraphs keeps a compact, continuous stream.
+          // Paragraph readability is owned by the markdown <p> margins,
+          // not by this wrapper spacing.
+          "min-w-0 space-y-1.5",
           isUser
             ? "flex max-w-[90%] flex-col items-end sm:max-w-[85%]"
             : "w-full max-w-full",

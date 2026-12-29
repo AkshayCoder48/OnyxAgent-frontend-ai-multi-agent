@@ -64,7 +64,7 @@ import type { Sandbox } from "@e2b/code-interpreter";
  *  cancelled — the stage-tagged errors the PRD demands instead of generic
  *  "Execution failed"). Runs WITHOUT exec_id keep the legacy paths —
  *  byte-compatible with old clients and the existing landing paths. */
-export const HEADLESS_RUNNER_VERSION = 24; // 24: universal ask_user field + runner-side confirm gate (PRD-A); 23: unified `search` (Yandex-local-first chain) replaces the ddg-search proxy legs
+export const HEADLESS_RUNNER_VERSION = 25; // 25: DeltaBatcher first-token flush (PRD §7 real-time streaming); 24: universal ask_user field + runner-side confirm gate (PRD-A); 23: unified `search` (Yandex-local-first chain) replaces the ddg-search proxy legs
 
 export const RUNNER_PATH = "/home/user/headless_runner.py";
 export const AGENT_DIR = "/home/user/.onyx/agent";
@@ -233,7 +233,7 @@ def configure_paths(cfg):
         pass
     return True
 
-RUNNER_VERSION = 24
+RUNNER_VERSION = 25
 # USER DIRECTIVE: "remove the limit of 24 rounds" — the round budget is now
 # effectively unlimited; the real bound is the wall-clock execution window.
 MAX_ROUNDS_DEFAULT = 400
@@ -1167,6 +1167,11 @@ class DeltaBatcher:
         self.etype = etype
         self.buf = []
         self.size = 0
+        # FIRST-TOKEN FLUSH (PRD §7 — real-time streaming): the opening
+        # fragment of a round emits IMMEDIATELY — perceived latency is
+        # dominated by time-to-first-token; never hold the first fragment
+        # hostage to the size/time thresholds.
+        self.first = True
         # Initialize to NOW: a zero epoch made "now() - last_flush >= 0.35"
         # always true, so the FIRST token flushed alone as its own event (the
         # reported "only one word of thinking" artifact).
@@ -1175,12 +1180,13 @@ class DeltaBatcher:
     def add(self, text):
         self.buf.append(text)
         self.size += len(text)
-        if self.size >= 16 or (now() - self.last_flush) >= 0.04:
+        if self.first or self.size >= 16 or (now() - self.last_flush) >= 0.04:
             self.flush()
 
     def flush(self):
         if not self.buf:
             return
+        self.first = False
         text = "".join(self.buf)
         self.buf = []
         self.size = 0

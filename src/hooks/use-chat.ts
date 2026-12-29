@@ -780,6 +780,11 @@ export function useChat(options: UseChatOptions = {}) {
       execution: ExecutionRecord,
       opts: AgentTurnOptions,
       fileIds?: string[],
+      /** Pre-resolved effective workspace key (PRD §5: resolved ONCE per
+       *  send in doSend — this lane used to re-resolve it, paying a vault
+       *  read + connection check again). Falls back to a fresh resolution
+       *  when a legacy caller omits it. */
+      resolvedE2BKey?: string | null,
     ) => {
       const { toast } = await import("sonner");
       // ACTIONABLE INFRASTRUCTURE ERRORS: raw backend messages about the
@@ -856,8 +861,10 @@ export function useChat(options: UseChatOptions = {}) {
       // No E2B key → honest FALLBACK to the in-browser loop (a sandbox run
       // needs a sandbox). The toggle stays on; adding a key in Settings →
       // API Keys makes the next send detached again.
-      const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
-      const e2bKey = await getEffectiveE2BKey(userId);
+      const e2bKey =
+        resolvedE2BKey !== undefined
+          ? resolvedE2BKey
+          : await (await import("@/lib/workspace/env-key")).getEffectiveE2BKey(userId);
       if (!e2bKey) {
         toast.warning("No E2B sandbox key — running in this tab instead", {
           description: "Add one in Settings → API Keys to run background turns inside your sandbox.",
@@ -1184,6 +1191,9 @@ export function useChat(options: UseChatOptions = {}) {
           temperature: opts.temperature ?? null,
           history,
           maxRounds: 400,
+          // PRD §5: the pre-resolved key rides along — startDetachedRun no
+          // longer re-resolves it.
+          e2bKey,
           appUrl:
             typeof window !== "undefined" && window.location?.origin
               ? window.location.origin
@@ -1461,6 +1471,16 @@ export function useChat(options: UseChatOptions = {}) {
         });
       }
 
+      // RESOLVE THE WORKSPACE KEY ONCE PER SEND (PRD §5 — round-start
+      // latency): the old flow resolved the effective key up to FOUR times
+      // per turn (upload staging → detached-mode check → runDetachedTurn →
+      // startDetachedRun), each paying a vault read + connection check. ONE
+      // promise starts now and is awaited at each consumer, so the
+      // provider-options build below overlaps it instead of serializing.
+      const e2bKeyPromise: Promise<string | null> = import("@/lib/workspace/env-key").then(
+        ({ getEffectiveE2BKey }) => getEffectiveE2BKey(userId),
+      );
+
       // STAGE ATTACHED FILES INTO THE E2B SANDBOX BEFORE DISPATCH (AI
       // Runner Stability PRD §8): the detached runner executes INSIDE the
       // sandbox — every attached file must already be at
@@ -1475,8 +1495,7 @@ export function useChat(options: UseChatOptions = {}) {
       // works without a sandbox.
       if (fileIds && fileIds.length > 0) {
         try {
-          const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
-          const e2bKey = await getEffectiveE2BKey(userId);
+          const e2bKey = await e2bKeyPromise;
           if (e2bKey) {
             const { getUpload, mirrorUploadToSandbox } = await import("@/lib/uploads/registry");
             // AWAIT: staging completes before the turn is dispatched.
@@ -1551,8 +1570,7 @@ export function useChat(options: UseChatOptions = {}) {
       // honestly (the gateway has no browser-CORS lane).
       let detachedMode = useDetachedRunStore.getState().detachedMode;
       if (!detachedMode) {
-        const { getEffectiveE2BKey } = await import("@/lib/workspace/env-key");
-        const e2bKey = await getEffectiveE2BKey(userId);
+        const e2bKey = await e2bKeyPromise;
         if (e2bKey) {
           detachedMode = true;
         } else if (opts.providerIsAnonymous) {
@@ -1605,7 +1623,7 @@ export function useChat(options: UseChatOptions = {}) {
       }
 
       if (detachedMode) {
-        await runDetachedTurn(userId, convId!, execution, opts, fileIds);
+        await runDetachedTurn(userId, convId!, execution, opts, fileIds, await e2bKeyPromise);
         return;
       }
 

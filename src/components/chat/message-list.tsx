@@ -4,6 +4,7 @@ import * as React from "react";
 import type { ChatMessage } from "@/types";
 import { MessageItem } from "./message-item";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
+import { useExecutionFor } from "@/lib/agent/execution-hub";
 import { SelectionToolbar } from "@/components/assistant-ui/elements";
 import { useQuoteStore } from "@/stores";
 import {
@@ -156,6 +157,27 @@ function hasResearchPart(message: ChatMessage): boolean {
 export const MessageList = React.memo(function MessageList({ messages, conversationKey, onTodoDismiss, onRegenerate, onEditUserMessage, onDeleteFromMessage, onLoadEarlier, hasOlderMessages, isLoadingEarlier }: MessageListProps) {
   const groupPositions = useGroupPositions(messages);
   const setQuote = useQuoteStore((s) => s.setQuote);
+  // ── WORK-LIFECYCLE AUTHORITY (Working→Worked PRD §3) ─────────────────────
+  // The tool timelines' live state must answer to the AUTHORITATIVE
+  // execution state, not just the message's local flags. A message can
+  // look settled (isStreaming/isHydrating false, every visible tool call
+  // completed) while the conversation's execution is STILL RUNNING
+  // (background landing, hydration recovery, checkpoint repaints) — the
+  // local flags alone flipped the parent Worked bar mid-run. While the
+  // execution is running, the NEWEST assistant message (the streaming
+  // target) stays live.
+  const execConversationId =
+    messages.length > 0
+      ? messages[messages.length - 1]?.conversationId ?? null
+      : null;
+  const execution = useExecutionFor(execConversationId);
+  const executionRunning = execution?.status === "running";
+  const lastAssistantMessageId = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.role === "assistant") return messages[i]!.id;
+    }
+    return null;
+  }, [messages]);
   // VIRTUALIZED WINDOW: only the measured viewport slice of the thread
   // mounts, between exact pixel spacers (see message-virtualizer.ts).
   const listRef = React.useRef<HTMLDivElement>(null);
@@ -258,6 +280,11 @@ export const MessageList = React.memo(function MessageList({ messages, conversat
                 groupPosition={groupPos}
                 showTodoPanel={!!todoOwnerId && message.id === todoOwnerId}
                 animateEntrance={animate}
+                executionLive={
+                  executionRunning &&
+                  message.role === "assistant" &&
+                  message.id === lastAssistantMessageId
+                }
                 onTodoDismiss={onTodoDismiss}
                 onRegenerate={onRegenerate}
                 onEditUserMessage={onEditUserMessage}

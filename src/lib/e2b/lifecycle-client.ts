@@ -174,6 +174,26 @@ export function SandboxLifecycleSync(): null {
       void refreshLifecycleCache();
       void keepaliveKnownSandboxes();
     };
+    // ── BACKGROUND-TAB RESYNC (PRD §6/§7 — background-tab freeze) ────────
+    // Browser timers throttle to ~1/minute in hidden tabs, so a background
+    // chat's 2s adopt-watchdog collapses while the cloud execution keeps
+    // running. The moment the tab becomes visible (or the page is restored
+    // from the bfcache via pageshow), wake every active detached adopt loop
+    // to poll IMMEDIATELY — the UI resyncs with the authoritative execution
+    // state in ~150ms instead of waiting out the throttled timer. Visibility
+    // triggers SYNCHRONIZATION only; it never pauses or aborts execution.
+    // (The SSE lane additionally self-nudges on visible — the TAB-FREEZE
+    // reconnect in detached-run — this covers the poll watchdog.)
+    const resyncVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void import("@/lib/agent/detached-run")
+        .then(({ wakeDetachedAdopters }) => wakeDetachedAdopters())
+        .catch(() => {
+          // module unavailable in this surface — nothing to wake
+        });
+    };
+    document.addEventListener("visibilitychange", resyncVisible);
+    window.addEventListener("pageshow", resyncVisible);
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("storage", refresh);
     // KEEPALIVE LOOP (visible sessions only — see keepaliveKnownSandboxes).
@@ -181,6 +201,8 @@ export function SandboxLifecycleSync(): null {
       void keepaliveKnownSandboxes();
     }, KEEPALIVE_INTERVAL_MS);
     return () => {
+      document.removeEventListener("visibilitychange", resyncVisible);
+      window.removeEventListener("pageshow", resyncVisible);
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("storage", refresh);
       clearInterval(keepaliveTimer);

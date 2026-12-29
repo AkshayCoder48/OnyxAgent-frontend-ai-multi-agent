@@ -341,8 +341,10 @@ function RailCell({
 }) {
   return (
     <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
-      {/* Connector coming from the row above (or the header stub). */}
-      <div className="w-px h-[5px] shrink-0 bg-foreground/15" />
+      {/* Connector coming from the row above (or the header stub) — 1.25px,
+          the SAME rail width the Modern tool UI uses (SVG alignment PRD:
+          identical alignment rules across both tool UIs; was 1px here). */}
+      <div className="w-[1.25px] h-[5px] shrink-0 bg-foreground/15" />
       {/* The icon — centred in the fixed column; no chip, no background,
           no border, no shadow: the naked SVG artwork. */}
       <div className="flex h-[20px] w-[20px] shrink-0 items-center justify-center">
@@ -351,7 +353,7 @@ function RailCell({
       {/* Connector continuing down to the next row — flex-1 stretches
           with the row (open detail drawers included) so the rail never
           breaks. Omitted on the last row. */}
-      {!last && <div className="w-px min-h-[5px] flex-1 bg-foreground/15" />}
+      {!last && <div className="w-[1.25px] min-h-[5px] flex-1 bg-foreground/15" />}
     </div>
   );
 }
@@ -447,10 +449,13 @@ export const AgentActivityTimeline = React.memo(function AgentActivityTimeline({
       >
         <div className="mr-2.5 flex w-5 shrink-0 flex-col items-center" aria-hidden>
           <div className="text-foreground/55 group-hover:text-foreground/80 flex h-[26px] items-center justify-center transition-colors">
-            <List className="h-[18px] w-[18px]" />
+            {/* 17px glyph — the SAME artwork size as every other Activity
+                row icon AND the Modern tool UI (was 18px, the one outlier
+                in the icon system). */}
+            <List className="h-[17px] w-[17px]" />
           </div>
           {open && items.length > 0 && (
-            <div className="h-[5px] w-px bg-foreground/15" />
+            <div className="h-[5px] w-[1.25px] bg-foreground/15" />
           )}
         </div>
         <div className="flex h-[26px] min-w-0 flex-1 items-center justify-between gap-2">

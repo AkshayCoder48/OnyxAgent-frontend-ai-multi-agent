@@ -20,7 +20,8 @@ describe("headless runner tool.result event payload (v18+)", () => {
     // fastfail fix).
     // v24: universal ask_user field + runner-side confirm gate (PRD-A).
     expect(HEADLESS_RUNNER_VERSION).toBeGreaterThanOrEqual(20);
-    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 24");
+    // v25: DeltaBatcher first-token flush (PRD §7 real-time streaming).
+    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 25");
   });
 
   it("never slices the tool.result event payload to 4000 chars", () => {

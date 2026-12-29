@@ -2087,6 +2087,8 @@ export async function GET(req: NextRequest): Promise<Response> {
     return new Response(body, { status: 200, headers: sseHeaders });
   }
 
+  const STREAM_POLL_OPENING_MS = 60; // first-token window: run-start latency matters most
+  const STREAM_POLL_OPENING_FOR_MS = 4_000;
   const STREAM_POLL_ACTIVE_MS = 120;
   const STREAM_POLL_IDLE_MS = 220;
   const STREAM_HEARTBEAT_MS = 15_000;
@@ -2108,20 +2110,77 @@ export async function GET(req: NextRequest): Promise<Response> {
         }
       };
 
+      // BYTE-OFFSET TAIL (PRD §5/§7 — streaming latency): the bridge used to
+      // re-read + re-parse the ENTIRE events.jsonl on every tick — the per-
+      // poll cost grew with the run's whole history (a 30-min run paid a
+      // full-file JSON.parse of thousands of lines every 120 ms — exactly
+      // the "streaming feels delayed / progressively slower" profile).
+      // Now each poll slices only the bytes appended since the last fully
+      // consumed line; the cursor (`after`) stays the 1-based event id, so
+      // reconnect replay semantics are unchanged.
+      let byteOffset = 0;
+
       while (!closed && !req.signal.aborted && Date.now() - startedAt < STREAM_MAX_LIFETIME_MS) {
         let emittedThisTick = false;
         try {
           // Tail the event log + read status/meta in parallel to halve RTT.
+          // Events read: gzip first (JSONL compresses ~10×, cutting the
+          // per-poll transfer cost) with a plain-read fallback — an envd
+          // that predates the gzip param must never look like "no events"
+          // (that would silently stall the stream). An empty file reads ""
+          // either way, so the fallback only ever fires on a real failure.
           const [text, metaOrStatus] = await Promise.all([
-            sandbox.files.read(streamEventsPath, { format: "text" }).catch(() => ""),
+            (async (): Promise<string> => {
+              try {
+                const gz = await sandbox.files
+                  .read(streamEventsPath, { format: "text", gzip: true } as never)
+                  .catch(() => "");
+                if (gz) return gz;
+                return await sandbox.files
+                  .read(streamEventsPath, { format: "text" })
+                  .catch(() => "");
+              } catch {
+                return "";
+              }
+            })(),
             readJsonFile(sandbox, streamMetaPath).catch(() => null),
           ]);
-          const lines = text ? text.split("\n").filter((l) => l.trim()) : [];
-          const step = advanceEventCursor(lines, after);
-          if (step.events.length > 0) emittedThisTick = true;
-          for (const ev of step.events) {
-            send(`id: ${ev.id}\nevent: agent\ndata: ${ev.line}\n\n`);
-            after = ev.id;
+
+          if (typeof text === "string" && text.length > 0) {
+            // The file can only grow within one live run — if it SHRANK it
+            // was reset (fresh exec log): restart from byte 0 and replay per
+            // the client's `after` cursor, exactly like a first poll.
+            if (text.length < byteOffset) {
+              byteOffset = 0;
+            }
+            if (text.length > byteOffset) {
+              const slice = text.slice(byteOffset);
+              const lines = slice.split("\n");
+              // A trailing element after split is only complete when the
+              // slice ended on a newline; a torn (mid-append) tail line is
+              // popped and re-read next tick.
+              let tornTail = "";
+              if (lines.length > 0 && lines[lines.length - 1] !== "") {
+                tornTail = lines.pop() ?? "";
+              } else {
+                lines.pop(); // drop the empty trailing element
+              }
+              const complete = lines.filter((l) => l.trim());
+              if (complete.length > 0) {
+                const step = advanceEventCursor(complete, after);
+                if (step.events.length > 0) {
+                  emittedThisTick = true;
+                  for (const ev of step.events) {
+                    send(`id: ${ev.id}\nevent: agent\ndata: ${ev.line}\n\n`);
+                    after = ev.id;
+                  }
+                }
+                // Advance past ALL fully consumed complete lines — even
+                // when nothing was forwarded (an up-to-date cursor must not
+                // cause the whole file to be re-parsed on every poll).
+                byteOffset += slice.length - tornTail.length;
+              }
+            }
           }
 
           let terminal = false;
@@ -2175,8 +2234,19 @@ export async function GET(req: NextRequest): Promise<Response> {
           // A poll failed (sandbox pausing, network blip) — back off briefly
           // and retry; only the terminal/done or the cap closes the stream.
         }
+        // OPENING BURST: the first seconds after connect cover run start →
+        // first token — the latency the user actually feels. Poll fast while
+        // the stream is young, then settle to the active/idle cadence.
+        const opening = Date.now() - startedAt < STREAM_POLL_OPENING_FOR_MS;
         await new Promise((r) =>
-          setTimeout(r, emittedThisTick ? STREAM_POLL_ACTIVE_MS : STREAM_POLL_IDLE_MS),
+          setTimeout(
+            r,
+            opening
+              ? STREAM_POLL_OPENING_MS
+              : emittedThisTick
+                ? STREAM_POLL_ACTIVE_MS
+                : STREAM_POLL_IDLE_MS,
+          ),
         );
       }
       if (!closed) {

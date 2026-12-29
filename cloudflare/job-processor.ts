@@ -167,7 +167,7 @@ async function callModel(
  * the event log sane — a 20s generation produces ~160 events, not ~1500 —
  * while staying far below human-perceptible latency.
  */
-const STREAM_COALESCE_MS = 250;
+const STREAM_COALESCE_MS = 120;
 const STREAM_COALESCE_MAX_EVENTS = 12;
 
 /** Streaming delta accumulation — one flush per coalescing window. */
@@ -220,6 +220,20 @@ export class StreamEventCoalescer {
     // dropping every delta after the first of each 120ms window: a
     // 1152-char answer streamed only 287 chars of text_delta events.)
     this.pending.push({ type, data });
+    // FIRST-TOKEN FLUSH (PRD §7): a round's OPENING delta forwards
+    // immediately — time-to-first-token dominates perceived latency, so
+    // the first event of a round never waits out the coalescing window.
+    // The comment above said "~120ms" while the code waited up to 250ms;
+    // the first-token case is now exempt entirely and the window itself
+    // is tightened to match the documented cadence.
+    const isFirstOfRound =
+      !this.timer &&
+      (type === "thinking_delta" || type === "text_delta") &&
+      this.pending.length === 1;
+    if (isFirstOfRound) {
+      void this.flush();
+      return;
+    }
     // Early flush: a dense burst (fast token stream) must not sit in the
     // window — flush the moment the batch grows past the bound.
     if (this.pending.length >= STREAM_COALESCE_MAX_EVENTS) {

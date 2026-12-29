@@ -141,7 +141,12 @@ describe("AI Runner Stability PRD — uploads reach the AI", () => {
       USE_CHAT.indexOf("STAGE ATTACHED FILES"),
       USE_CHAT.indexOf("// Build the runtime options"),
     );
-    expect(mirrorBlock).toContain("getEffectiveE2BKey");
+    // PRD §5 (round-start latency): the effective key resolves ONCE per
+    // send (e2bKeyPromise, started just above the staging block) and the
+    // mirror AWAITS that same resolution — the old block re-resolved
+    // getEffectiveE2BKey itself.
+    expect(USE_CHAT).toContain("e2bKeyPromise");
+    expect(mirrorBlock).toContain("await e2bKeyPromise");
     expect(mirrorBlock).toContain("await Promise.all");
     // The vault-only gate is gone from the staging path.
     expect(mirrorBlock).not.toContain("getDecryptedSandboxKey");

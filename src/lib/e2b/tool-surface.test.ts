@@ -204,6 +204,7 @@ describe("tool surface parity audit (the E2B tool-calling fix)", () => {
   });
 
   it("ASK-BEFORE-EXECUTE: the runner version is stamped for redeploy", () => {
-    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 24");
+    // v25: DeltaBatcher first-token flush (PRD §7 real-time streaming).
+    expect(HEADLESS_RUNNER_PY).toContain("RUNNER_VERSION = 25");
   });
 });

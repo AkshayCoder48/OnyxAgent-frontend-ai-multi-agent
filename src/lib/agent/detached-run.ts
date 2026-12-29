@@ -477,6 +477,11 @@ export interface StartDetachedRunInput {
    *  ids rotate over time). */
   fallbackModels?: readonly string[];
   temperature?: number | null;
+  /** Pre-resolved effective workspace key (PRD §5 — round-start latency):
+   *  the sender already resolved it for the lane decision; resolving again
+   *  here paid a second vault read + connection check on every send.
+   *  Undefined → resolve as before. */
+  e2bKey?: string | null;
   /** Prior conversation history (Dexie rows) — used for the seed. */
   history: Array<{ role: string; content: string }>;
   maxRounds?: number;
@@ -600,7 +605,7 @@ export async function startDetachedRun(
   // (rows without exec_id) keeps the old single-run paths — old rows still
   // re-adopt after this upgrade.
   const execId = `x_${nanoid(12)}`;
-  const e2bKey = await getEffectiveE2BKey(input.userId);
+  const e2bKey = input.e2bKey !== undefined ? input.e2bKey : await getEffectiveE2BKey(input.userId);
   if (!e2bKey) {
     return {
       ok: false,
@@ -844,6 +849,52 @@ const ADOPT_POLL_MS = 2000;
  *  startup events (round.started, the first reasoning deltas) usually
  *  arrive within a second, and an early poll catches a failed start fast. */
 const ADOPT_FIRST_POLL_MS = 150;
+
+// ── BACKGROUND-TAB WAKE SIGNAL (PRD §6/§7 — background-tab freeze) ───────
+// Hidden tabs throttle setTimeout to ~1/minute, so a backgrounded tab's 2s
+// adopt-watchdog collapses to ~1 poll/min while the cloud execution keeps
+// running — recovery actions (sandbox-loss detection needs 2 consecutive
+// no-sandbox polls) can take minutes. When the page becomes visible again,
+// `wakeDetachedAdopters()` pokes every active adopt loop to poll
+// IMMEDIATELY — the tab resyncs in ~150ms, not at the next throttled tick.
+const adoptWakeListeners = new Set<() => void>();
+
+/** Wake every active adopt loop (visibilitychange → visible / pageshow). */
+export function wakeDetachedAdopters(): void {
+  for (const fn of [...adoptWakeListeners]) {
+    try {
+      fn();
+    } catch {
+      // a broken listener never blocks the others
+    }
+  }
+}
+
+/** Subscribe an adopt loop's wake callback; returns the unsubscribe. */
+function onDetachedAdoptWake(fn: () => void): () => void {
+  adoptWakeListeners.add(fn);
+  return () => {
+    adoptWakeListeners.delete(fn);
+  };
+}
+
+/** A wake-raceable sleep: resolves after `ms` OR immediately when the
+ *  background-tab wake fires — whichever comes first. */
+function sleepPollOrWake(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      off();
+      clearTimeout(timer);
+      resolve();
+    };
+    const off = onDetachedAdoptWake(finish);
+    const timer = setTimeout(finish, ms);
+  });
+}
+
 /** Consecutive "no sandbox resolvable" polls tolerated before failing. */
 const ADOPT_NO_SANDBOX_GRACE = 15;
 /** SUSTAINED-STALL GRACE (V2 continuation fix): a hung runner keeps its
@@ -1807,10 +1858,13 @@ export async function adoptDetachedRun(
         noSandboxStreak = 0;
         deadStreak = 0;
         deadWhileRunningStreak = 0;
-        await new Promise((r) => setTimeout(r, 5000));
+        // BACKGROUND-TAB WAKE (PRD §6/§7): the paused sleep is wake-raceable
+        // so returning to the tab polls immediately instead of at the next
+        // throttled tick.
+        await sleepPollOrWake(5000);
         continue;
       }
-      await new Promise((r) => setTimeout(r, firstPoll ? ADOPT_FIRST_POLL_MS : ADOPT_POLL_MS));
+      await sleepPollOrWake(firstPoll ? ADOPT_FIRST_POLL_MS : ADOPT_POLL_MS);
       firstPoll = false;
       if (input.isCancelled()) return { status: "completed", cancelled: true };
 
@@ -2127,7 +2181,18 @@ export function assembleTextFromEvents(
           ? chunk.content
           : "";
     currentRoundText = appendDedupDelta(currentRoundText, piece);
+    // FINAL-TAIL RECOVERY (PRD §4): text arriving AFTER a tool call is the
+    // final answer segment, NOT an aborted tool round — clear the tool
+    // marker so the answer survives. The old code kept lastRoundHadTool
+    // through post-tool text and returned "" for every run whose answer
+    // streamed after a mid-round tool (the "response not showing" /
+    // repeat-the-question failure class: the answer was assembled away, so
+    // the next turn re-asked what had already been done).
+    if (piece) lastRoundHadTool = false;
   }
+  // Only a segment that ENDED on tool calls (tool calls with no final text
+  // after them) is an incomplete round — its buffered text is narration of
+  // an in-flight loop, not an answer.
   if (sawAnyTool && lastRoundHadTool) return "";
   return currentRoundText;
 }
