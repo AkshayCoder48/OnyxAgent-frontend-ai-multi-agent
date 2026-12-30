@@ -203,7 +203,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
           // LIVE GLYPH (user directive 2026-12-20): the glowing pulse circle
           // is replaced by the shape-morphing MorphGlyph (circle → square →
           // triangle — a calm "working" animation before the summary text).
-          <MorphGlyph size={13} />
+          <MorphGlyph size={12} />
         ) : failedGen ? (
           <CircleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden />
         ) : (
@@ -242,7 +242,13 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         open={panelOpen}
         unmountWhenClosed
         instant
-        renderContent={() => <div className="space-y-2 pt-1">{children}</div>}
+        renderContent={() => (
+          // SPACING RHYTHM (2026-12-30 fix pass): space-y-2 + pt-2 matches
+          // the ToolTimeline disclosure's gap-2/pt-2 exactly — the whole
+          // stack (summary bar, thinking bars, tool groups) shares ONE
+          // vertical rhythm in both UI variants.
+          <div className="space-y-2 pt-2">{children}</div>
+        )}
       />
     </div>
   );

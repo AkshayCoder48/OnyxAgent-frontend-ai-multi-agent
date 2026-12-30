@@ -223,3 +223,54 @@ describe("detectNoProgressLoop — PRD §13 thresholds", () => {
     expect(LOOP_THRESHOLDS.consecutiveIdenticalFailures).toBe(3);
   });
 });
+
+// ── PRD 3 (2026-12-30): RETRY CONTINUITY ───────────────────────────────────
+describe("retry continuity (PRD 3): only the failed operation is retried, with a visible retrying state", () => {
+  it("a fresh claim matching a FAILED call's signature marks the failed record 'retrying' and returns it as retryOf", () => {
+    const reg = new ExecutionRegistry();
+    const args = { path: "a.txt" };
+    // First attempt fails.
+    const first = reg.claimExecution({ toolCallId: "call-1", taskId: "t1", toolName: "edit_file", args });
+    expect(first.ok).toBe(true);
+    reg.settleExecution("call-1", "failed", { error: { code: "X" } });
+
+    // The retry arrives under a NEW id with the SAME signature.
+    const retry = reg.claimExecution({ toolCallId: "call-2", taskId: "t1", toolName: "edit_file", args });
+    expect(retry.ok).toBe(true);
+    if (retry.ok) {
+      expect(retry.retryOf?.toolCallId).toBe("call-1");
+      expect(retry.retryOf?.state).toBe("retrying");
+    }
+    // The failed record visibly flips to retrying.
+    expect(reg.getRecord("call-1")?.state).toBe("retrying");
+  });
+
+  it("different signatures never mark retrying (independent calls stay independent)", () => {
+    const reg = new ExecutionRegistry();
+    const a = reg.claimExecution({ toolCallId: "c1", taskId: "t1", toolName: "edit_file", args: { path: "a" } });
+    expect(a.ok).toBe(true);
+    reg.settleExecution("c1", "failed", { error: {} });
+    // A DIFFERENT operation (other args) is not a retry of the failed one.
+    const other = reg.claimExecution({ toolCallId: "c2", taskId: "t1", toolName: "edit_file", args: { path: "b" } });
+    expect(other.ok).toBe(true);
+    if (other.ok) expect(other.retryOf).toBeNull();
+    expect(reg.getRecord("c1")?.state).toBe("failed");
+  });
+
+  it("when the retried attempt settles, the old retrying record follows its outcome (never stuck on retrying)", () => {
+    const reg = new ExecutionRegistry();
+    const args = { path: "a.txt" };
+    reg.claimExecution({ toolCallId: "r1", taskId: "t1", toolName: "edit_file", args });
+    reg.settleExecution("r1", "failed", { error: {} });
+    reg.claimExecution({ toolCallId: "r2", taskId: "t1", toolName: "edit_file", args });
+    expect(reg.getRecord("r1")?.state).toBe("retrying");
+    // The retry SUCCEEDS → the old failed-then-retried card settles completed.
+    reg.settleExecution("r2", "completed", { ok: true });
+    expect(reg.getRecord("r1")?.state).toBe("completed");
+    expect(reg.getRecord("r2")?.state).toBe("completed");
+  });
+
+  it("the singleton exports markRetrying for explicit callers", () => {
+    expect(typeof executionRegistry.markRetrying).toBe("function");
+  });
+});

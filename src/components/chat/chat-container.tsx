@@ -46,8 +46,6 @@ import {
 // conversation the RUNTIME creates mid-turn is claimed for the active
 // project (see handleConversationCreated).
 import { useActiveProject, useProjectsStore } from "@/lib/projects/store";
-import { ContextMeter } from "./context-meter";
-import { projectContextUsage, FIXED_TOKENS_BASELINE } from "@/lib/chat/context-usage";
 import { claimConversationForProject } from "@/components/projects/project-conversations";
 import { ProjectEmptyState } from "@/components/projects/project-empty-state";
 
@@ -1334,26 +1332,6 @@ function ChatUI({
   // populate THIS composer) instead of the generic welcome.
   const activeProject = useActiveProject();
 
-  // CONTEXT METER (user-directed context management): the projection runs
-  // once per ChatUI render — the meter bar renders it and the same `full`
-  // flag blocks the composer's send. Uses the SELECTED model's window and
-  // the measured system+tools weight from the last managed snapshot.
-  const selectedModelForContext = useChatStore((s) => s.selectedModel);
-  const lastManagedContext = useChatStore((s) => s.lastManagedContext);
-  const contextFixedTokens =
-    lastManagedContext && lastManagedContext.model === selectedModelForContext
-      ? lastManagedContext.usage.systemTokens + lastManagedContext.usage.toolsTokens
-      : FIXED_TOKENS_BASELINE;
-  const contextUsage = useMemo(
-    () =>
-      projectContextUsage({
-        messages,
-        model: selectedModelForContext ?? "",
-        fixedTokensOverride: contextFixedTokens,
-      }),
-    [messages, selectedModelForContext, contextFixedTokens],
-  );
-
   // PERF (streaming-perf PRD): these two were inline closures recreated on
   // every ChatUI render — i.e. on EVERY store flush while streaming. They
   // flowed into MessageList → MessageItem and ChatControls, defeating the
@@ -1624,17 +1602,6 @@ function ChatUI({
           <div className="composer-dock mb-morph relative z-[2] rounded-2xl input-focus-glow">
             <BorderBeam />
             <div className="px-2.5 py-2.5 sm:px-4 sm:py-3.5">
-              {/* CONTEXT METER — the context-usage bar (of the SELECTED
-                  model's window) with the manual Compress button. Lives at
-                  the top of the dock: visible before the composer, out of
-                  the textarea's way, full-width. */}
-              <ContextMeter
-                usage={contextUsage}
-                fixedTokens={contextFixedTokens}
-                conversationId={conversationId ?? null}
-                sendMessage={(content) => sendMessage(content)}
-                disabled={isProcessing}
-              />
               <ChatInput
                 key={conversationId ?? "new-chat"}
                 onSend={sendMessage}
@@ -1657,7 +1624,6 @@ function ChatUI({
                 onTemperatureChange={onTemperatureChange}
                 onThinkingEffortChange={onThinkingEffortChange}
                 privateKeyboard={privateKeyboard}
-                contextBlocked={contextUsage.full}
               />
             </div>
           </div>

@@ -57,10 +57,15 @@ import { nanoid } from "nanoid";
 // ── record shape ───────────────────────────────────────────────────────────
 
 /** Lifecycle states of a real execution (PRD §9 — every execution has a
- *  REAL status; "completed" is only ever set by an actual result). */
+ *  REAL status; "completed" is only ever set by an actual result).
+ *  PRD 3 (2026-12-30, retry continuity): "retrying" marks a FAILED record
+ *  whose OPERATION is being re-attempted under a fresh tool-call id — the
+ *  UI surfaces a retry indicator on the failed card while the new attempt
+ *  runs, and the old record settles honestly when the attempt lands. */
 export type ExecutionState =
   | "queued"
   | "running"
+  | "retrying"
   | "completed"
   | "failed"
   | "cancelled"
@@ -156,7 +161,7 @@ export class ExecutionRegistry {
     /** True when the provider re-issued an id it already used (retry). */
     isRetry?: boolean;
   }):
-    | { ok: true; record: ExecutionRecord }
+    | { ok: true; record: ExecutionRecord; /** PRD 3: the FAILED record this claim retries (marked "retrying"), when the signature matched. */ retryOf: ExecutionRecord | null }
     | {
         ok: false;
         reason: "already_completed" | "already_running";
@@ -195,7 +200,7 @@ export class ExecutionRegistry {
       existing.state = "running";
       existing.startedAt = Date.now();
       existing.completedAt = null;
-      return { ok: true, record: existing };
+      return { ok: true, record: existing, retryOf: null };
     }
 
     const record: ExecutionRecord = {
@@ -215,7 +220,16 @@ export class ExecutionRegistry {
     };
     this.byToolCallId.set(input.toolCallId, record);
     this.pushToTask(record);
-    return { ok: true, record };
+    // PRD 3 (retry continuity): a fresh claim that matches a FAILED call's
+    // signature within the same task is a RETRY of that failed operation —
+    // surface it on the failed record (the new record executes normally).
+    const retryOf = this.markMatchingFailedAsRetrying(
+      input.taskId,
+      input.toolName,
+      record.argsHash,
+      input.toolCallId,
+    );
+    return { ok: true, record, retryOf };
   }
 
   private pushToTask(record: ExecutionRecord): void {
@@ -226,6 +240,47 @@ export class ExecutionRegistry {
       for (const r of evicted) this.byToolCallId.delete(r.toolCallId);
     }
     this.byTask.set(record.taskId, list);
+  }
+
+  /** PRD 3 (retry continuity): mark a FAILED record as being re-attempted
+   *  (a fresh claim with the same tool + args re-issued it). The record
+   *  stays in the task history with state "retrying" so the UI can show a
+   *  retry indicator on the failed card; it settles to completed/failed
+   *  normally when the new attempt lands (the NEW record carries the
+   *  outcome). No-ops for unknown ids or non-failed states. */
+  markRetrying(toolCallId: string): ExecutionRecord | null {
+    const record = this.byToolCallId.get(toolCallId);
+    if (!record || record.state !== "failed") return null;
+    record.state = "retrying";
+    return record;
+  }
+
+  /** PRD 3: when a FRESH claim arrives whose (toolName + argsHash) matches a
+   *  FAILED record in the SAME task, mark that failed record "retrying" —
+   *  the caller gets the fresh record as usual (it will execute), and the
+   *  failed attempt's card gains its retry indicator. Returns the marked
+   *  record (null when nothing matched). */
+  private markMatchingFailedAsRetrying(
+    taskId: string,
+    toolName: string,
+    argsHash: string,
+    excludeToolCallId: string,
+  ): ExecutionRecord | null {
+    const list = this.byTask.get(taskId);
+    if (!list) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const r = list[i]!;
+      if (
+        r.toolCallId !== excludeToolCallId &&
+        r.state === "failed" &&
+        r.toolName === toolName &&
+        r.argsHash === argsHash
+      ) {
+        r.state = "retrying";
+        return r;
+      }
+    }
+    return null;
   }
 
   /** Record the outcome of an owned execution (§12.1: only actual results
@@ -240,6 +295,24 @@ export class ExecutionRegistry {
     record.state = state;
     record.result = result;
     record.completedAt = Date.now();
+    // PRD 3 (retry continuity): settle any "retrying" records this attempt
+    // was retrying — the failed-then-retried operation's OLD card follows
+    // the new attempt's outcome (completed → completed; failed → failed),
+    // never stuck on "retrying" forever.
+    const siblings = this.byTask.get(record.taskId);
+    if (siblings) {
+      for (const r of siblings) {
+        if (
+          r !== record &&
+          r.state === "retrying" &&
+          r.toolName === record.toolName &&
+          r.argsHash === record.argsHash
+        ) {
+          r.state = state;
+          r.completedAt = record.completedAt;
+        }
+      }
+    }
     // Wake anyone waiting on the in-flight result (§12.2).
     const waiters = this.waiters.get(toolCallId);
     if (waiters) {

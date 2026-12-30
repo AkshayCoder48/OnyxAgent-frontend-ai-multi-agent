@@ -136,10 +136,21 @@ describe("runtime.ts — completion check + evidence-grounded claims (modernized
     expect(block).toContain("unsupported execution claim(s)");
   });
 
-  it("the system prompt carries the evidence-over-narration rules", () => {
-    expect(RUNTIME_SRC).toContain("never claim a capability ran without its real result in hand");
-    expect(RUNTIME_SRC).toContain("**Citations must be real.**");
-    expect(RUNTIME_SRC).toContain("If you cannot verify a claim, say so plainly instead of inventing support");
+  it("the evidence-over-narration rules live in Onyx.md (PRD 2 §B migration) and the runtime keeps the loop guard", async () => {
+    // 2026-12-30: the instruction text MIGRATED from the inline system
+    // prompt into Onyx.md (the complete operating manual the lightweight
+    // bootstrap points at). The runtime keeps only the LOOP DETECTED guard.
+    const onyxMd = await import("node:fs").then((fs) =>
+      fs.readFileSync("Onyx.md", "utf8"),
+    );
+    expect(onyxMd).toContain("never claim a capability ran without its real result in hand");
+    expect(onyxMd).toContain("**Citations must be real.**");
+    expect(onyxMd).toContain("If you cannot verify a claim, say so plainly instead of inventing support");
+    // The bundled copy the sandbox writes must stay in sync with the file.
+    const { ONYX_MD } = await import("./onyx-md");
+    expect(ONYX_MD).toContain("never claim a capability ran without its real result in hand");
     expect(RUNTIME_SRC).toContain("LOOP DETECTED: your last rounds repeated the exact same narration");
+    // The bootstrap must point the model at the manual.
+    expect(RUNTIME_SRC).toContain("ONYX.MD — YOUR COMPLETE OPERATING MANUAL");
   });
 });

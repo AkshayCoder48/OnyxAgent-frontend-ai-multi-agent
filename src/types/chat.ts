@@ -120,7 +120,9 @@ export interface ToolCall {
    *  pending (queued) · running · awaiting_approval (HITL gate) ·
    *  completed (an actual result arrived — dispatch alone never completes
    *  a call) · error (failed) · cancelled (the task was interrupted before
-   *  the call finished) · timed_out. */
+   *  the call finished) · timed_out · retrying (PRD 3: a FAILED operation
+   *  being re-attempted — the card shows a retry indicator while the new
+   *  attempt runs). */
   status:
     | "pending"
     | "running"
@@ -128,7 +130,8 @@ export interface ToolCall {
     | "completed"
     | "error"
     | "cancelled"
-    | "timed_out";
+    | "timed_out"
+    | "retrying";
   /**
    * Live stdout/stderr chunks streamed from the tool while it's still
    * running. Populated by `tool_output` WSEvents. The UI's

@@ -32,6 +32,7 @@ import {
   Search,
   Settings,
   Share2,
+  Sparkles,
   SquarePen,
   TextSearch,
   Trash2,
@@ -43,6 +44,7 @@ import {
   OPEN_CONVERSATION_EVENT,
 } from "@/lib/chat-events";
 import { ShareDialog } from "./share-dialog";
+import { SummarizeChatDialog } from "./summarize-chat-dialog";
 import { RunningExecutionsSection } from "./running-executions";
 import { ExportDialog } from "@/components/export/export-dialog";
 import { MoveToProjectDialog } from "@/components/projects/move-to-project-dialog";
@@ -124,6 +126,9 @@ interface ConversationItemProps {
   onRename: (id: string, title: string) => void;
   onShare: (id: string) => void;
   onExport: (id: string) => void;
+  /** "Summarize This Chat" — opens the manual on-demand summary dialog
+   *  (current provider/model; read-only, never modifies the chat). */
+  onSummarize: (id: string) => void;
 }
 
 const ConversationItem = memo(function ConversationItem({
@@ -137,6 +142,7 @@ const ConversationItem = memo(function ConversationItem({
   onRename,
   onShare,
   onExport,
+  onSummarize,
 }: ConversationItemProps) {
   const t = useTranslations("chat");
   // PORTAL POP-UP MENU: the old in-row `absolute` popover was clipped by
@@ -188,7 +194,7 @@ const ConversationItem = memo(function ConversationItem({
       return;
     }
     const MENU_W = 176; // w-44
-    const MENU_H = 360; // 7 items ≈ 7×48 + padding
+    const MENU_H = 410; // 8 items ≈ 8×48 + padding
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let left = rect.right - MENU_W;
@@ -247,6 +253,7 @@ const ConversationItem = memo(function ConversationItem({
         { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
+        { key: "summarize", icon: Sparkles, label: "Summarize This Chat", run: () => onSummarize(conversation.id) },
         { key: "restore", icon: ArchiveRestore, label: "Restore", run: () => onUnarchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ]
@@ -255,6 +262,7 @@ const ConversationItem = memo(function ConversationItem({
         { key: "move-project", icon: FolderInput, label: "Move to project", run: () => onMoveToProject(conversation.id) },
         { key: "share", icon: Share2, label: t("share"), run: () => onShare(conversation.id) },
         { key: "export", icon: Download, label: "Export", run: () => onExport(conversation.id) },
+        { key: "summarize", icon: Sparkles, label: "Summarize This Chat", run: () => onSummarize(conversation.id) },
         { key: "archive", icon: Archive, label: t("archive"), run: () => onArchive(conversation.id) },
         { key: "delete", icon: Trash2, label: t("delete"), danger: true, run: () => onDelete(conversation.id) },
       ];
@@ -449,6 +457,7 @@ const ConversationList = memo(function ConversationList({
   const [view, setView] = useState<ConversationView>("active");
   const [shareConversationId, setShareConversationId] = useState<string | null>(null);
   const [exportConversationId, setExportConversationId] = useState<string | null>(null);
+  const [summarizeConversationId, setSummarizeConversationId] = useState<string | null>(null);
   const [moveProjectId, setMoveProjectId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [importingChat, setImportingChat] = useState(false);
@@ -540,6 +549,7 @@ const ConversationList = memo(function ConversationList({
   // the SAME references — the row threads its own conversation.id through.
   const handleShare = useCallback((id: string) => setShareConversationId(id), []);
   const handleExport = useCallback((id: string) => setExportConversationId(id), []);
+  const handleSummarize = useCallback((id: string) => setSummarizeConversationId(id), []);
   const handleMoveToProject = useCallback((id: string) => setMoveProjectId(id), []);
   const moveTargetConv = useMemo(
     () => (moveProjectId ? all.find((c) => c.id === moveProjectId) ?? null : null),
@@ -753,6 +763,7 @@ const ConversationList = memo(function ConversationList({
                         onRename={onRename}
                         onShare={handleShare}
                         onExport={handleExport}
+                        onSummarize={handleSummarize}
                       />
                     ))}
                   </div>
@@ -786,6 +797,20 @@ const ConversationList = memo(function ConversationList({
           open={!!exportConversationId}
           onOpenChange={(open) => {
             if (!open) setExportConversationId(null);
+          }}
+        />
+      )}
+      {/* SUMMARIZE THIS CHAT (2026-12-30): manual on-demand summary —
+          current provider/model, read-only, never modifies the chat. */}
+      {summarizeConversationId && (
+        <SummarizeChatDialog
+          conversationId={summarizeConversationId}
+          conversationTitle={
+            all.find((c) => c.id === summarizeConversationId)?.title || "Chat"
+          }
+          open={!!summarizeConversationId}
+          onOpenChange={(open) => {
+            if (!open) setSummarizeConversationId(null);
           }}
         />
       )}

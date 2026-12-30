@@ -421,8 +421,14 @@ async function runSubagentLoop(
     // the tool digest (every tool + availability rules) + the LIVE tool
     // names for this session, so subagent tool knowledge matches the main
     // agent's.
+    // PRD 2 §B (2026-12-30): the full instruction set is centralized in
+    // /home/user/Onyx.md (the main agent's lightweight bootstrap points at
+    // the same file). Subagents share the sandbox + file system — they are
+    // pointed at the manual and CAN read it with their own read_file.
     const subagentBasePrompt =
-      subagent.systemPrompt || `You are ${subagent.name}, a subagent. ${subagent.description}`;
+      subagent.systemPrompt ||
+      `You are ${subagent.name}, a subagent. ${subagent.description}
+Your complete operating manual (execution policies, full tool compendium, incremental writing rules, GenUI reference) is the SAME file the main agent reads: /home/user/Onyx.md. Read it with read_file when a task needs more than the tool digest below. Never create a duplicate copy of those instructions in workspace files.`;
     // FULL-PARITY TOOL SURFACE (user directive 2026-11-25: subagents "can
     // use everything granted anything just like the main agent"): the
     // subagent's tool surface is built with the EXACT same scoping inputs as

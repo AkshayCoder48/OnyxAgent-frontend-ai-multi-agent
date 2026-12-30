@@ -1,6 +1,7 @@
 export { useAuthStore, resetInitState } from "./auth-store";
 export { useThemeStore } from "./theme-store";
 export { useExperimentalStore } from "./experimental-store";
+export { useAgentGuardSettings } from "./agent-guard-settings";
 export { useSidebarStore } from "./sidebar-store";
 export { useChatStore } from "./chat-store";
 export { useChatSidebarStore } from "./chat-sidebar-store";

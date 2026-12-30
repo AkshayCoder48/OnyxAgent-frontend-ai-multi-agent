@@ -161,8 +161,11 @@ describe("runtime integration — the wiring contract (source-level)", () => {
     expect(src).toContain("LOOP_NUDGE_MESSAGE");
     expect(src).toContain("COMPLETION CHECK: your last response contained no tool calls");
     expect(src).toContain("auditExecutionClaims(");
-    // The autonomous-use prompt rules remain in the fg prompt.
-    expect(src).toContain("## AUTONOMOUS CAPABILITY USE — never wait to be told");
+    // PRD 2 §B (2026-12-30): the autonomous-use prompt rules MIGRATED from
+    // the inline system prompt to Onyx.md (the lightweight bootstrap points
+    // at the file). The runtime must still point the model at the manual.
+    expect(src).toContain("ONYX.MD — YOUR COMPLETE OPERATING MANUAL");
+    expect(src).toContain("**FIRST ACTION of every conversation: ");
   });
 
   it("the browser is the cloak-browser SKILL in the master library (Task 65: tool removed)", async () => {

@@ -57,6 +57,10 @@ export function lifecycleEventForToolCall(tc: ToolCall): ActivityEventType {
       return "tool.completed";
     case "error":
       return "tool.failed";
+    case "retrying":
+      // PRD 3 (retry continuity): a failed operation being re-attempted —
+      // still in-flight from the lifecycle's point of view.
+      return "tool.started";
     case "cancelled":
       return "tool.cancelled";
     case "timed_out":

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import type { LucideIcon, LucideProps } from "lucide-react";
 import type { ToolCall } from "@/types";
 import {
@@ -107,9 +107,19 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
   groupKey,
   turnId = null,
 }: ToolRunTimelineProps) {
-  // §10 fold semantics: only the user's click (or the approval pin) changes
-  // the fold — new events update counts/labels in place and never reopen.
+  // AUTO-EXPAND (PRD 2 §A, 2026-12-30 fix) — three rules:
+  //   1. A run that STARTS executing (idle→live) auto-OPENS so every
+  //      arriving tool call is immediately visible; growth WITHIN a live
+  //      run never re-forces the fold (the counts update in place —
+  //      PRD1 §10's no-reopen rule stays intact for mid-run growth).
+  //   2. The user's click ALWAYS wins: a manual fold mid-run is respected
+  //      for the rest of the run (and a manually-opened settled group
+  //      stays open — the settle transition only folds groups it opened
+  //      itself).
+  //   3. An approval pin overrides everything (interactive cards never
+  //      hide behind a fold).
   const [open, setOpen] = useState(false);
+  const [userTouched, setUserTouched] = useState(false);
 
   // Deduplicate by tool_call_id and drop pre-emit placeholders (PRD1 §7:
   // model-generated intentions that were never dispatched never count).
@@ -160,6 +170,25 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
     () => records.some((r) => isLiveToolStatus(r.toolCall.status)),
     [records],
   );
+  // Transition-driven auto-open/auto-fold (render-time adjustment — same
+  // pattern the ToolStackGroup state machine uses). Only the idle→live and
+  // live→settled EDGES move the fold, and only while the user hasn't taken
+  // manual control of this group.
+  const [prevLive, setPrevLive] = useState(groupLive);
+  if (groupLive !== prevLive) {
+    setPrevLive(groupLive);
+    if (groupLive) {
+      // New execution activity arrived — show it immediately.
+      if (!userTouched) setOpen(true);
+    } else if (!userTouched) {
+      // The run settled — fold back to the summary bar.
+      setOpen(false);
+    }
+  }
+  const handleOpenChange = useCallback((next: boolean) => {
+    setUserTouched(true);
+    setOpen(next);
+  }, []);
   // Native shimmer while the group is executing, or while the turn is live
   // and this is the last group (it may still grow).
   const streaming = groupLive || (turnLive && isLastGroup);
@@ -249,7 +278,7 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
           visibleSteps={0}
           streaming={streaming}
           open={panelOpen}
-          onOpenChange={setOpen}
+          onOpenChange={handleOpenChange}
           restingLabel={restingLabel}
           activeLabel={activeLabel}
           stats={[]}
@@ -278,7 +307,7 @@ export const ToolRunTimeline = React.memo(function ToolRunTimeline({
         visibleSteps={steps.length}
         streaming={streaming}
         open={panelOpen}
-        onOpenChange={setOpen}
+        onOpenChange={handleOpenChange}
         restingLabel={restingLabel}
         activeLabel={activeLabel}
         stats={[]}

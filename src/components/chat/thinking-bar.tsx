@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -157,18 +157,26 @@ export const ThinkingBar = React.memo(function ThinkingBar({
         />
         {isStreaming ? (
           // LIVE: the label itself shimmers (identical motion language to
-          // the ToolTimeline's active label).
-          <ShimmerLabel active className="relative inline-block leading-none">
+          // the ToolTimeline's active label). leading-5 matches the settled
+          // label's text-sm line box — the baseline no longer jumps when
+          // the live→settled swap happens (2026-12-30 fix pass).
+          <ShimmerLabel active className="relative inline-block leading-5">
             {liveLabel}…
           </ShimmerLabel>
         ) : (
-          <span className="min-w-0 truncate tabular-nums" title={settledLabel}>
+          <span className="min-w-0 truncate leading-5 tabular-nums" title={settledLabel}>
             {settledLabel}
           </span>
         )}
+        {/* CHEVRON ALIGNMENT (2026-12-30 fix pass): same size, color and
+            rotation transition as the WorkedProcess / ToolStackGroup
+            chevrons — class-driven rotate (no inline style) so the timing
+            curve is identical everywhere. */}
         <ChevronRight
-          className="ml-auto size-3.5 shrink-0 opacity-60 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]"
-          style={open ? { transform: "rotate(90deg)" } : undefined}
+          className={cn(
+            "text-muted-foreground/80 ml-auto size-3.5 shrink-0 transition-transform duration-200 ease-out",
+            open && "rotate-90",
+          )}
           aria-hidden
         />
       </button>

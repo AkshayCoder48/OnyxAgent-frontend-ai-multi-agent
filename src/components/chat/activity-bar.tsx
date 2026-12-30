@@ -317,7 +317,7 @@ export const ActivityBar = React.memo(function ActivityBar({
           // LIVE GLYPH (user directive 2026-12-20): the old glowing pulse
           // circle is replaced by the shape-morphing MorphGlyph — a calm
           // circle→square→triangle "working" animation.
-          <MorphGlyph size={13} />
+          <MorphGlyph size={12} />
         ) : failed ? (
           <CircleAlert className="text-destructive h-3.5 w-3.5 shrink-0" aria-hidden />
         ) : (
@@ -328,7 +328,7 @@ export const ActivityBar = React.memo(function ActivityBar({
         )}
         <span
           className={cn(
-            "line-clamp-2 min-w-0 break-words text-sm font-medium",
+            "min-w-0 truncate text-sm font-medium",
             failed ? "text-destructive/90" : "text-muted-foreground",
           )}
         >

@@ -21,7 +21,7 @@ import {
 
 import { useConversations } from "@/hooks";
 import { useSettings } from "@/hooks/use-data";
-import { useAuthStore } from "@/stores";
+import { useAuthStore, useAgentGuardSettings } from "@/stores";
 import { ROUTES } from "@/lib/constants";
 import type { UserSettings } from "@/types";
 import { MoreOptions } from "@/components/settings/more-options";
@@ -99,6 +99,10 @@ export function SectionAgentSettings() {
   const [envValuesLoaded, setEnvValuesLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [hydrated, setHydrated] = React.useState(false);
+  // GUARD SETTINGS (persisted per-browser, independent of the server-side
+  // settings object): "Prevent Automatic Compaction" — default ON.
+  const preventCompaction = useAgentGuardSettings((s) => s.preventAutomaticCompaction);
+  const setPreventCompaction = useAgentGuardSettings((s) => s.setPreventAutomaticCompaction);
 
   // Hydrate form when settings load
   React.useEffect(() => {
@@ -251,6 +255,28 @@ export function SectionAgentSettings() {
             onEnabledChange={setSystemPromptEnabled}
           />
         </div>
+      </section>
+
+      <Separator />
+
+      {/* ── Context integrity guards ── */}
+      <section className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <Label htmlFor="prevent-compaction">Prevent automatic compaction</Label>
+          <p className="text-muted-foreground text-xs">
+            On by default. Onyx never compresses, summarizes, or trims your
+            conversation history behind your back — the automatic
+            context-compaction system is removed. Keep this on to block any
+            future code path that would reintroduce it. Manual actions (like
+            “Summarize This Chat”) are never affected — they never modify the
+            original conversation.
+          </p>
+        </div>
+        <Switch
+          id="prevent-compaction"
+          checked={preventCompaction}
+          onCheckedChange={setPreventCompaction}
+        />
       </section>
 
       <Separator />

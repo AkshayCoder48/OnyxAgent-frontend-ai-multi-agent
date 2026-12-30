@@ -272,6 +272,21 @@ interface IconSystemProps {
 
 const STROKE = 1.5;
 
+/**
+ * INK NORMALIZATION (2026-12-30 dual-UI alignment fix): the category
+ * drawings live on a 20×20 stage with ~3 units of internal whitespace on
+ * every side (ink ≈ [3,17] of 20 = 70% fill). The Lucide glyphs beside
+ * them (Brain/Check/Chevron) span ≈ [2,22] of 24 = 83% fill — so at the
+ * SAME rendered box (14px) the tool icons read visibly smaller and the
+ * timeline rows looked misaligned. The wrapper group below scales every
+ * drawing 1.08× about the stage center: ink becomes [1.4,18.6] ≈ 86%
+ * fill — 12.0px ink in a 14px box vs Lucide's 11.67px (a 3% optical
+ * difference, imperceptible). Safety: the widest ink (including the
+ * 1.5px stroke's outer edge at 2.25 → 17.75) maps to [1.83,18.17], still
+ * inside the 20×20 stage — nothing clips.
+ */
+const INK_SCALE_TRANSFORM = "translate(10 10) scale(1.08) translate(-10 -10)";
+
 /** Shared svg chrome: viewBox 20, currentColor, round caps. */
 function Svg({
   size = 16,
@@ -294,7 +309,7 @@ function Svg({
       aria-hidden={label ? undefined : true}
       role="img"
     >
-      {children}
+      <g transform={INK_SCALE_TRANSFORM}>{children}</g>
     </svg>
   );
 }

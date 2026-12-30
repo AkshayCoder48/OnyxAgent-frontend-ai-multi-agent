@@ -44,7 +44,7 @@ export function ThinkingIndicator({
     >
       {/* Leading liveness glyph — the shape-morphing MorphGlyph (aria-hidden:
           status TEXT is the accessible signal). */}
-      {showDot && <MorphGlyph size={13} />}
+      {showDot && <MorphGlyph size={12} />}
       {/* STATIC status text — keyed on its own content so a NEW status
           fades in once, then sits still. LIVE captions can be longer (the
           model's own reasoning sentence): wrap to two lines instead of

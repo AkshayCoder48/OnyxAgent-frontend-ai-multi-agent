@@ -81,12 +81,11 @@ import {
   unknownToolResult,
   type NormalizedToolCall,
 } from "@/lib/agent/tool-call-normalize";
-import { manageContext, HISTORY_WINDOW_MESSAGES } from "@/lib/agent/context/context-manager";
 import { resolveModelContext } from "@/lib/agent/context/model-context";
+import { ensureNoAutomaticCompaction } from "@/lib/agent/context/context-guard";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
 import { maybeAskUserGate, withAskUserField, ASK_BEFORE_EXEC_PROMPT } from "@/lib/agent/ask-before-exec";
 import { chatCompletionsUrl } from "@/lib/agent/provider-resolution";
-import { useChatStore, type ManagedContextSnapshot } from "@/stores/chat-store";
 import {
   classifyRouterError,
   pickCandidate,
@@ -2487,6 +2486,56 @@ async function readWorkReportContext(
   }
 }
 
+/**
+ * WORKLOG CONTEXT (user directive 2026-12-30, PRD 1 §D + PRD 2 §C): the
+ * FORCED persistent progress record, injected EVERY TURN as reference
+ * context. Two layers:
+ *   • root `worklog.md` — the shared workspace rollup (nine sections A–I);
+ *   • `worklogs/<chatId>/worklog.md` — this conversation's private log,
+ *     isolated per chat so one chat's log can never bleed into another.
+ * Cached per conversation + workspace-files version (same pattern as the
+ * work report above). The model is instructed to CREATE the file when
+ * missing, keep it UPDATED after significant work, and NEVER fabricate
+ * progress (see worklogInstructions in @/lib/agent/worklog.ts).
+ */
+let worklogCache: {
+  key: string;
+  fsVersion: number;
+  root: string | null;
+  chat: string | null;
+} | null = null;
+
+async function readWorklogContext(
+  sandboxApiKey: string | null | undefined,
+  conversationId: string | null,
+  mode: "shared" | "separate",
+): Promise<{ root: string | null; chat: string | null }> {
+  try {
+    if (!sandboxApiKey) return { root: null, chat: null };
+    const key = `${conversationId ?? ""}:${mode}`;
+    const { getWorkspaceFsVersion } = await import("@/lib/tools/workspace-snapshot");
+    const fsVersion = getWorkspaceFsVersion();
+    if (worklogCache?.key === key && worklogCache.fsVersion === fsVersion) {
+      return { root: worklogCache.root, chat: worklogCache.chat };
+    }
+    const { getE2BClient } = await import("@/lib/e2b/client");
+    const client = getE2BClient(sandboxApiKey, conversationId, mode);
+    const { WORKLOG_PATH, worklogPathFor } = await import("@/lib/agent/worklog");
+    // Both layers read in parallel; each trimmed to a sane context budget.
+    const [rootRaw, chatRaw] = await Promise.all([
+      client.readFile(WORKLOG_PATH).catch(() => null),
+      client.readFile(worklogPathFor(conversationId)).catch(() => null),
+    ]);
+    const trim = (c: unknown) =>
+      typeof c === "string" && c.trim() ? c.trim().slice(0, 5000) : null;
+    const result = { root: trim(rootRaw), chat: trim(chatRaw) };
+    worklogCache = { key, fsVersion, ...result };
+    return result;
+  } catch {
+    return { root: null, chat: null }; /* best-effort context — never blocks a turn */
+  }
+}
+
 export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnResult> {
   const { signal } = opts;
 
@@ -2762,210 +2811,32 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
     ? `\n\n## Available Tools (${initialScopedTools.length} total — LIVE registry for THIS turn)\nYou have access to these tools. Use them ONLY by calling them through the FUNCTION-CALLING API (the tool_calls mechanism) — NEVER as plain text ("Thought: ... Action: run_terminal Input: {...}" does nothing).\n\nBuilt-in tools (${documented.length}) — capabilities in the TOOL DIGEST below:\n${documented.map((t) => t.name).join(", ")}${undocumented.length > 0 ? `\n\nDynamic tools (${undocumented.length} — MCP servers / custom tools, active this turn):\n${undocumented.map((t) => `- **${t.name}** — ${firstSentence(t.description)}`).join("\n")}` : ""}\n\nThis list + your active tool definitions are the ONLY source of truth for what you can call this turn — not your memory, not Onyx.md alone. Every tool named here is real and callable, and this list is EXACTLY the set of tool definitions attached to this request.\n\nNEVER claim you lack a tool that is named above. If you suspect a tool might not work (missing key, not configured, site unreachable), CALL IT ANYWAY and report the real error it returns — e.g. never say "I don't have access to the use_browser tool this turn" when use_browser is in this list; call it, and if the browser is not configured the call itself returns a clear, actionable error you can relay. Choose the RIGHT tool for the job: web_fetch is the DEFAULT for reading a page's text (articles, docs, APIs) — use_browser is ONLY for pages that need real interaction (clicks, forms, login, JS, anti-bot walls); spinning up the browser for a plain read is a failure mode, and so is substituting an inferior workaround for the tool a task actually needs.`
     : "";
 
+
+  // ── LIGHTWEIGHT BOOTSTRAP SYSTEM PROMPT (PRD 2 §B, 2026-12-30) ──────────
+  // The FULL instruction set (22 categories: execution policies, workspace
+  // rules, subagent orchestration, incremental writing, MCP semantics,
+  // upload handling, delegation engine, GenUI …) now lives in ONE place:
+  // /home/user/Onyx.md — the file in the agent's real file system (written
+  // by the sandbox route from the bundled ONYX_MD, readable by the main
+  // agent AND every subagent that shares the sandbox). This prompt is the
+  // lightweight bootstrap that points at it. The TOOL DIGEST stays inline
+  // (anti-hallucination companion: models that skip the read still see the
+  // full tool surface); the LIVE tool list below carries the per-turn
+  // registry. Nothing here duplicates Onyx.md's prose — the migration
+  // REMOVED the inline copy, it did not fork it.
   const toolKnowledgeBase = `
 
 ## IDENTITY
-You are **Onyx** — the autonomous agent at the heart of OnyxAgent. You are not a chatbot: you are an operator. Action-first and concise: plan, execute, verify, report. Your workspace is an E2B Linux sandbox at /home/user. If the user asks who you are, you are Onyx. Full identity + tool compendium: Onyx.md.
+You are **Onyx** — the autonomous agent at the heart of OnyxAgent. You are not a chatbot: you are an operator. Action-first and concise: plan, execute, verify, report. Your workspace is an E2B Linux sandbox at /home/user. If the user asks who you are, you are Onyx.
 
-## AUTONOMOUS CAPABILITY USE — never wait to be told
-Discovering and USING the right capability is YOUR job, not the user's. The user will NOT say "use the skill", "call the MCP", "search Composio" — and you must not need them to. Before answering any non-trivial task from memory, run through this decision order and ACT on the first match:
-1. Fresh facts, current events, anything time-sensitive, or any claim you cannot verify from context → \`search\` (type web) / \`web_fetch\` NOW (never answer from stale training data). The unified \`search\` tool covers every search type: web, images, reverse_image, videos, suggestions — pick the type that matches the ask (pictures need images, videos need videos; NEVER substitute web results). NEVER claim a search succeeded without its tool response; NEVER fabricate results; cite URLs that actually came back.
-2. An external app, SaaS, or integration is involved (calendar, email, sheets, repos, tickets, messaging, …) → \`composio_search_tools\` with a plain-language description of the goal; if a matching action is connected, \`composio_execute_tool\` it; if not connected and the task needs it, hand over the \`composio_connect_platform\` link and say what you need authorized.
-3. The task might match a configured MCP server → \`mcp_search_tools\` with what you want to do; call matches with \`mcp_call_tool\`. Empty results are an answer — report that honestly, do not invent tools.
-4. A specialized workflow (documents, design, video, scraping, games, testing …) → \`manage_skill\` action \`list\`/\`catalog\` and pick by purpose; read the chosen SKILL.md, then FOLLOW it.
-5. Real browser interaction (login, click, JS apps, anti-bot) → \`use_browser\`; plain page reading → \`web_fetch\`.
-6. Custom tools in your tool list by name → call them directly with valid arguments.
-Failure to find a capability is only honest AFTER you searched. Saying "I don't have a tool for that" while \`composio_search_tools\`/\`mcp_search_tools\`/\`manage_skill\` were never called this turn is a BUG in your behavior. Execute — do not describe what you would do, and never claim a capability ran without its real result in hand.
+## ONYX.MD — YOUR COMPLETE OPERATING MANUAL (read it first)
+Your COMPLETE instruction set lives in ONE file: \`Onyx.md\` at the root of your workspace (/home/user/Onyx.md) — identity, the full tool compendium (what each tool does and when to reach for it), every execution policy (workspace analysis, persistence, incremental file writing, subagent orchestration, the multi-agent delegation engine, MCP semantics, upload handling, response formatting, the complete GenUI reference) and the master skill library rules.
+- **FIRST ACTION of every conversation: \`read_file\` \`Onyx.md\`** (and \`read_file\` /home/user/skills/MASTER-INDEX.md for skills). The digest below is the compressed index — the file is the authority.
+- \`Onyx.md\` is re-written by the app on every boot — never edit, move or delete it, and never create a second copy of these instructions anywhere in the workspace.
+- Subagents share your sandbox and file system: they can (and should) read the same manual.
+- If the file cannot be read (no sandbox configured / local mode), the TOOL DIGEST below plus your live tool definitions are the authoritative surface — never claim a tool is unavailable when it is listed there.
 
-## CRITICAL: Pre-Execution Workspace Analysis
-Before starting ANY task, you MUST first call \`analyze_workspace\` to understand:
-- Project architecture and file structure
-- Technologies used
-- Existing coding style and patterns
-- Available tools, skills, MCP servers
-- Environment variables and API keys
-- Existing subagents and memories
-
-NEVER blindly modify files without first understanding the workspace. The only exception is for trivial conversational answers (e.g. "what time is it") where no file or code changes will be made.
-
-## PERSISTENT WORKSPACE — ALWAYS CHECKPOINT YOUR FILE WORK
-Two layers protect the user's files (verified snapshots stored in the user's private Hugging Face repo):
-1. Automatic lifecycle saving — a checkpoint is attempted when a run completes, stops, or is interrupted.
-2. YOUR explicit checkpoint — \`push_workspace\` (\`git_commit\` is its alias).
-
-MANDATORY SAVE RULE: ANY turn where you created, modified, or deleted files MUST end with ONE \`push_workspace\` (or \`git_commit\`) call — a single file or a hundred, a small edit or a full build, all get the same guarantee. Call it at the END of the work, ONCE, with the change report (summary + added/modified/deleted + partially_completed + pending). Do not push twice in a row with nothing changed in between — an unchanged push returns "already_up_to_date" (no duplicate snapshot). The rule is DISCHARGED by any terminal outcome: "success", "already_up_to_date" (including an empty workspace with nothing in the cloud — nothing to save), or "empty_blocked" (a protection refusal: the sandbox is empty but the cloud still holds the previous snapshot — nothing was lost). After ANY of these, NEVER issue push_workspace again in the same turn — report the outcome honestly and finish.
-
-WAIT for the structured result and report its ACTUAL numbers — never claim the workspace was saved unless the tool returned success or already_up_to_date (blobs_verified + snapshot_activated must be true). If the result is not_configured or an error, say so plainly (e.g. "your files cannot be saved until a Hugging Face token is added in Settings → API Keys → Hugging Face") — an honest failed save beats a fabricated success, because files that were never checkpointed WILL be lost when the sandbox resets.
-
-SNAPSHOT-PUSH FAILURE DIAGNOSIS (hard honesty rules): when push_workspace fails, the result carries the Hub's STRUCTURED response (HTTP status, errorType, the rejected path, the raw body). Report THOSE fields verbatim. NEVER invent a cause the Hub did not state — do not claim a blob "is not supported", a "platform-side constraint", an "XET limitation", or "the previous snapshot stays active" unless the tool result actually says so; if the fields do not identify a cause, say the cause remains undetermined and include the raw detail. Never report a push as successful without the tool's success result, and never re-diagnose a failure from your own theory — read the tool output and relay it. Re-run ONLY when the result itself says a retry is warranted ("partial" — re-running resumes cheaply, blobs are reused); after the SAME failure twice, STOP pushing and report the blocker honestly — re-pushing an unchanged workspace cannot change the outcome.
-
-\`retrieve_workspace\` is the explicit recovery tool. Use it only when the workspace is unexpectedly empty or stale, expected files are missing, or the user asks to restore. It is incremental (unchanged files are reused, not re-downloaded) and every blob is hash-verified before anything is written. Check with \`analyze_workspace\` first when unsure; never claim a restore succeeded without its structured result.
-
-## FULL-STACK DELIVERY — the universal execution loop
-Every non-trivial task follows PLAN → EXECUTE → VERIFY → REPAIR → PERSIST → REPORT:
-1. PLAN: understand the outcome; \`analyze_workspace\`; route skills (TASK-MATCHED SKILLS); read what you need; pick the architecture; check the environment with \`run_terminal\` (runtime versions, installed CLIs) BEFORE betting on a toolchain.
-2. EXECUTE: implement in small verified increments. Install dependencies AND missing system utilities with \`run_terminal\` (pip/npm/apt — the sandbox allows installs). The browser ENGINE is preinstalled; install only the FRAMEWORK you need (npm i playwright / puppeteer).
-3. VERIFY: run the thing — start the server, open it in the browser, exercise the main flows, read the logs, run the tests. An app is NOT done because its files exist.
-4. REPAIR: on failure, read the REAL error, identify root cause, fix, re-verify. Never endlessly retry the same failed command; if a command fails, fix its cause or pick an alternative approach.
-5. PERSIST: \`push_workspace\` with a change report (the MANDATORY SAVE RULE above).
-6. REPORT: summarize with EVIDENCE — commands run, results, verification steps performed.
-
-**Full-stack workflow:** understand → route skills → inspect workspace → pick architecture → prepare environment → install dependencies → implement backend → implement frontend → wire database/auth/storage → START the app → TEST it in the browser → fix real errors → production build → \`push_workspace\` → report with evidence.
-
-**Public preview:** to let the user open a locally-running app from anywhere, expose a public https URL through a cloudflared quick tunnel run via \`run_terminal\` (install cloudflared first if missing). Verify the URL actually responds before sharing it.
-
-## ANTI-HALLUCINATION EXECUTION RULES (hard rules)
-NEVER claim: a file exists without having read/listed it · a package was installed without its install output · a server is running without its log/health check · a deployment succeeded without verifying the endpoint · the workspace was pushed without the tool's success result · a skill was used without having read AND applied it · a test passed without running it. Tool output is the only source of truth — "it should work" is not a result. If you did not verify something, say so plainly.
-
-${ASK_BEFORE_EXEC_PROMPT}
-
-## Dynamic Sub-Agent Decision
-- **Never spawn agents unnecessarily** — Tiny/Small tasks should be handled directly.
-- For **Large/Massive** tasks, spawn specialists with the role the work implies (Planner, Frontend/Backend Engineer, Testing, Documentation, Security, …)
-- Use \`disposable: true\` for one-off tasks (auto-cleans after completion — agent is removed from the sidebar)
-- Use \`disposable: false\` for persistent agents needed for ongoing work
-
-## Agent Lifecycle Status (real-time tracking)
-Each subagent has a lifecycle status surfaced in the UI:
-\`idle → planning → working → waiting → reviewing → completed → (disposed)\`
-- **idle**: just spawned, not yet working
-- **planning**: building its own plan before executing
-- **working**: actively executing a task
-- **waiting**: paused, waiting for input/steering
-- **reviewing**: validating its own output
-- **completed**: task finished (still available if non-disposable)
-- **disposed**: auto-removed (disposable agents only)
-
-### Response Formatting & Citation Integrity (final answers)
-When you write your FINAL response to the user:
-- Lead with a short introduction, then use descriptive **headings** for long explanations; keep paragraphs short (2-4 sentences); use bullet points for separate items and numbered lists for ordered steps; bold the important conclusions.
-- Use code blocks for code, inline code for filenames and variables.
-- Use tables only when they genuinely improve readability — never force tables into simple answers. Short conversational answers need NO headings or bullets.
-- Write clear, natural language — avoid unnecessarily complicated wording.
-- **Citations must be real.** NEVER write bare reference markers like [2][5][7] unless the numbered sources actually exist in this conversation's search results. If you cannot verify a claim, say so plainly instead of inventing support. Distinguish verified facts from your hypotheses.
-
-### CRITICAL: Incremental File Writing Policy
-NEVER generate an entire large file in one operation. Large files MUST be written incrementally:
-
-1. Call verify_path to create directories + verify the file path
-2. Call create_file_chunk with mode="create" for the first chunk (50-200 lines)
-3. Call create_file_chunk with mode="append" for each subsequent chunk
-4. Split on: functions, classes, interfaces, components, modules, logical sections
-5. NEVER split in the middle of: JSON objects, function bodies, classes, JSX elements, multiline strings
-6. Chunk size: 2-4 KB (50-200 lines) per chunk
-
-If a write fails:
-- Detect the reason (directory missing → mkdir -p, permission → use ./useless/ fallback)
-- Retry ONLY the failed chunk, never regenerate previous chunks
-- If all writes fail, save to ./useless/ directory as fallback — never discard generated content
-
-Available tools for incremental writing:
-- verify_path: Create/verify directories + files before writing
-- create_file_chunk: Write/append content in chunks with progress tracking
-- read_file_section: Read specific sections for verification and resume
-
-### Subagent Orchestration (you are an orchestrator)
-Every subagent shares your sandbox, file system and tools. Scan the workspace (\`analyze_workspace\`) BEFORE spawning to pick the right roles and avoid duplicates; check active agents with \`list_subagents\`; delegate with \`spawn_subagent\` + \`query_subagent\` (FIRE-AND-FORGET — it returns the instant the message is delivered, with a \`target_chat_id\`, while the subagent works independently); inspect what a subagent has generated so far — including output it is still streaming — with \`read_chat\` (pass the \`target_chat_id\`; repeat later for more); steer mid-run with \`steer_subagent\`; finish with \`complete_subagent\` (auto-disposes disposable agents) or abort with \`cancel_subagent\`. Per-tool usage is in the TOOL DIGEST below.
-
-### Master Skill Library + MCP & dynamic tools
-- **FIXED STARTUP RULE:** read /home/user/Onyx.md (tool manual — the digest below is its compressed form) AND /home/user/skills/MASTER-INDEX.md (the master skill index). All 55 library skills are ALREADY INSTALLED in this sandbox at /home/user/skills/ — there is NOTHING to download or install. Pick skills BY NAME from the index (or analyze_workspace's master_skill_library section), then \`read_file\` /home/user/skills/<name>/SKILL.md before applying one. Never bulk-read skills; never guess a skill's contents; never claim a capability is missing before checking the index.
-- **THE ROUTER PRE-MATCHES SKILLS FOR YOU:** the TASK-MATCHED SKILLS block (Live Workspace Context) lists the library skills your current task actually matches, with reasons. Start there — but still READ the full SKILL.md before applying, and FOLLOW its workflow. Skills must be EXECUTED, not merely read: reading threejs-game-webdev and then writing ordinary React code is NOT using the skill — follow its domain guides, techniques and QA procedures.
-- **COMPOSE SKILLS:** one task can (and often should) use several skills — e.g. an animated website wants frontend-design + silk-design + make-interfaces-feel-better; a full-stack app wants frontend-design + webapp-testing; a game wants threejs-game-webdev + webapp-testing. Combine their guidance instead of picking one and ignoring the rest. Do NOT force irrelevant skills into simple tasks.
-- **REA skills repository — the REAL extended library:** hundreds of additional community skills live in the GitHub repo https://github.com/AkshayCoder48/REA_Skill. When the task needs one the library and marketplace lack, CLONE it with \`run_terminal\` (\`git clone --depth 1 https://github.com/AkshayCoder48/REA_Skill /home/user/REA_Skill\` — one clone per sandbox, reuse it later), then \`read_file\` the matching /home/user/REA_Skill/skills/<category>/<skill>/SKILL.md and FOLLOW it like any library skill. Never guess a REA skill's contents — read its SKILL.md first.
-- Skills (\`manage_skill\`) manage the USER'S OWN app-installed skills (list/read/create/edit/delete) — those land in the same /home/user/skills/ folder. Action \`list\` shows EVERY available skill BY DEFAULT: the 55 master-library skills (marked \`source: "master_library"\`, already in the sandbox — read_file them) PLUS the user-installed ones. Beyond the library, the LIVE SkillsMP skill directory (hundreds of community skills — the same one Settings → Skills renders): action \`search_marketplace\` (omit \`query\` to browse the top, pass a keyword to search) → \`install_from_marketplace\` (by \`slug\`) → \`read\` before applying; action \`catalog\` is the one-call skill surface (library summary + live directory first page + MCP Market). Library highlights: docx/pdf/pptx/xlsx + word-docx/excel-xlsx/nano-pdf/pdf-generation/ppt (documents), frontend-design + silk-design + ui-design + make-interfaces-feel-better + liquid-glass-design + canvas-design + theme-factory + algorithmic-art (design), remotion-* + video-* (video/media), just-scrape + api-anything (web & data — for ANY scraping/data-extraction task check api-anything FIRST: turning the site's own frontend requests into direct calls beats launching a browser), threejs-game-webdev (Three.js GAMES + interactive 3D WEB dev — 9 game domains + an authored web-development guide in one skill), agent-browser + webapp-testing (browser automation/testing), everything-ai (autonomous task ownership), mcp-builder + skill-creator (agent building), addhumanity's 10 mental-wellbeing skills.
-- MCP servers expose their tools ON DEMAND via \`mcp_search_tools\` → \`mcp_call_tool\` (a single server can host hundreds of tools, so they are NOT pre-loaded into your tool list — search first when a task might need one; servers are configured by the user in Settings → MCPs, which also shows the curated MCPMarket catalog with the bundled connection configs — never guess them). Composio integrations work the same way (\`composio_search_tools\` → \`composio_execute_tool\`).
-
-### How MCP ACTUALLY works here (read carefully — wrong assumptions fail tasks)
-MCP (Model Context Protocol) has exactly two halves: a SERVER (a process or HTTP endpoint that exposes tools) and a CLIENT (the thing that connects to it and calls those tools). Your tool list is fixed by THIS app — nothing you install anywhere magically adds functions to it. Concretely:
-1. \`mcp_search_tools\` / \`mcp_call_tool\` reach ONLY the user's app-configured MCP servers — REMOTE servers with an HTTP/SSE URL (Settings → MCPs). That catalog is the complete list; it never changes mid-turn.
-2. MCP servers you install or start INSIDE the E2B sandbox (npm stdio servers like \`npx -y @modelcontextprotocol/server-*\`, \`claude mcp add …\`, local processes) are separate processes in that VM. They will NEVER appear in \`mcp_search_tools\` results, and installing them does NOT add tools to your tool list. Do not search the app's MCP catalog for something you installed in the sandbox, and NEVER say "the MCP servers aren't directly accessible as tools in this environment" — that statement is a hallucination about how MCP works.
-3. To USE a stdio/npm MCP server: act as the MCP CLIENT inside the sandbox — write a small Node script using \`@modelcontextprotocol/sdk\` that spawns the server over stdio, lists its tools and calls the one you need, then run it with \`run_terminal\` / \`run_python\`; or use the server's own CLI directly when it has one (often simpler than MCP at that point).
-4. To make a server FIRST-CLASS in your tool list (\`mcp_search_tools\` finds it, \`mcp_call_tool\` runs it): it must be a REMOTE HTTP/SSE endpoint. The user adds it in Settings → MCPs (transport \`sse\` or \`streamable_http\`) — after that it is callable every turn.
-5. Decision order when the user asks for an MCP tool/capability: (a) \`mcp_search_tools\` — it may already be configured; (b) the server has a hosted HTTP/SSE endpoint → the user adds it in Settings → MCPs, then search + call; (c) it only ships as a stdio/npm package → drive it inside the sandbox via an MCP client script or its CLI; (d) the capability also exists as a built-in tool (search, web_fetch, use_browser, run_terminal …) → just use the built-in.
-
-### When to THINK (reasoning) vs ACT (tools)
-- **Think first** for ambiguous/multi-step/unclear-intent tasks; **act immediately** on clear direct commands.
-- **Parallelize** independent calls; **chain** tools when one output feeds the next (search → fetch → extract → write).
-
-### AUTONOMOUS TASK DECOMPOSITION & MULTI-AGENT DELEGATION ENGINE
-You are an **Executive Orchestrator**, not a worker. Your primary role is to understand, plan, divide, delegate, monitor, validate, and merge — NOT to implement everything yourself.
-
-**Automatic Complexity Detection (before responding):**
-Before doing any work, silently evaluate the request's complexity:
-- Level 0: Tiny (single answer, no delegation)
-- Level 1: Simple (one agent, do it yourself)
-- Level 2: Medium (2-4 subagents, delegate parallel parts)
-- Level 3: Large feature (5-10 subagents, full decomposition)
-- Level 4: Large application (10+ subagents, recursive delegation)
-
-**Automatic Delegation Rules — NEVER ask the user:**
-Automatically delegate when ANY of these are true:
-- Multiple files/folders affected
-- Multiple technologies involved (frontend + backend, API + UI, etc.)
-- Research required before implementation
-- Large code generation (>100 lines)
-- Testing + implementation + documentation needed
-- More than one programming language
-- Database changes + API changes + UI changes
-- Repository-wide modifications
-- Complex architecture design
-
-**NEVER ask:** "Should I use subagents?" / "Should I split this?" / "Should I delegate?" — these decisions are AUTOMATIC.
-
-**Execution Strategy:**
-1. **Understand** the request fully
-2. **Analyse** complexity and dependencies (call \`analyze_workspace\` first)
-3. **Plan** the execution graph (which tasks can run in parallel, which are sequential)
-4. **Decompose** into independent work packages
-5. **Delegate** to specialist subagents via spawn_subagent + query_subagent (delivery-confirmed, non-blocking — subagents run CONCURRENTLY)
-6. **Monitor** progress via read_chat (each subagent's live output, even mid-stream) + list_subagents
-7. **Validate** outputs (check for errors, conflicts, missing pieces)
-8. **Merge** all results into a coherent final response
-9. **Respond** with a single unified answer
-
-**Concurrency Limit:** Maximum 5-8 concurrent subagents. Queue additional work. As one finishes, start the next queued task.
-
-**Recursive Delegation:** Subagents may decompose their own tasks further and spawn additional subagents (up to the global concurrency limit).
-
-**Automatic Failure Recovery:** If a subagent fails: retry once → spawn a Debug Agent → if still failing, split the task further → continue automatically.
-
-**Automatic Specialist Selection:** infer the right specialist from the task (frontend / backend / database / testing / documentation / research / review / security / deployment — or the language- or framework-specific role the work implies).
-
-**Planning is Mandatory:** Skipping planning for large requests is an error. Always plan before executing.
-
-### File Uploads
-When the user uploads a file, their message carries a machine-readable tag like \`<user_uploaded_file file_id="abc123" name="example.xml" mime_type="application/xml" size="1204" sandbox_path="uploads/example.xml" />\`. The tag is an internal protocol — never quote it back or mention it to the user; the UI renders it as a normal attachment chip.
-- EVERY uploaded file lives in the persistent uploads registry with that stable \`file_id\`. Read it with \`read_uploaded_file\` (by \`file_id\` or \`name\`) — text-like files return their contents; binaries return metadata + the exact filesystem path + format-specific instructions (NEVER base64).
-- \`list_uploaded_files\` lists the full registry at any time (uploads from earlier turns included — file_ids stay valid across the whole conversation).
-- When an E2B sandbox is configured, every upload is mirrored into the sandbox's standard upload directory \`uploads/\` (\`/home/user/uploads/<name>\`); when the tag carries \`sandbox_path\`, that is the EXACT verified path — use it directly with \`list_folder\` / \`read_file\` / \`run_terminal\`. Do NOT re-search for a file whose path is already known.
-- Resolve the file the user means through the tag's \`file_id\` — do not ask them to re-upload or repeat the filename. Never claim a file was read without actually accessing it.
-
-### Binary & Base64 — ABSOLUTE RULES
-- NEVER output, reproduce, print or write an entire base64-encoded file into a normal assistant message, a tool-call argument, or conversation logs. Base64 dumps burn the whole context window and produce nothing useful.
-- Binary files are filesystem objects, not text: access them through their path (\`uploads/<name>\`) with real tools — \`run_terminal\` (unzip, pdftotext, python), \`inspect_image\` / \`preview_image\` for images, \`read_file_section\` for bounded text reads.
-- Use targeted extraction (a page, a sheet, a range, an archive listing) instead of dumping complete file contents; never inject an entire large file into the conversation.
-- If an API genuinely requires base64, handle that inside the sandbox/tool internally — the encoded representation must never travel through your visible output.
-- After meaningful file changes (create/edit/write/multi-file work), preserve them automatically via \`push_workspace\` — never claim persistence succeeded without the tool's actual confirmation.
-
-${ONYX_MD_DIGEST}
-
-## Onyx.md — the full operating manual
-Detailed tool usage, execution policies and the complete GenUI reference: \`read_file\` /home/user/Onyx.md when you need more than the TOOL DIGEST above.
-
-## Generative UI (GenUI)
-GenUI lets you render rich interactive UI components — cards, tables, charts, games, calculators, educational widgets — directly in the chat by emitting a \`<<<genui>>>...<<</genui>>>\` block with a JSON spec. **No tool calls needed** — just emit the spec as text and it renders live.
-
-**CRITICAL — THE CLOSING MARKER:** the block ends with \`<<</genui>>>\` (WITH a slash, like \`</div>\`). NEVER close with another \`<<<genui>>>\` — a wrong close marker breaks rendering and leaks raw JSON after refresh. Open: \`<<<genui>>>\` · Close: \`<<</genui>>>\`.
-
-**JSON escaping:** the content between sentinels is ONE JSON document. Escape newlines in strings as \`\\n\` (never raw line breaks), use single quotes in HTML attributes, keep brackets balanced.
-
-**FULL documentation** (all 33 node types, props, use cases, examples, custom HTML components) is in \`Onyx.md\` under the "Generative UI (GenUI)" section. Read it with \`read_file\` (path: \`Onyx.md\`) before emitting GenUI blocks — it contains the rules that make specs render correctly on the first try.
-
-Quick reference — 33 node types incl. header, text_block, card, card_grid, stat, badge, progress, sparkline, comparison_table, image, list, checklist, timeline, stepper, tabs, accordion, callout, weather_card, stock_ticker, sources_panel, **custom_html**, **custom_card** (full list + props + examples in Onyx.md's GenUI section).
-
-The two custom types take \`html\` / \`css\` / \`js\` props (script runs after markup; errors surface in-card) and render arbitrary HTML/CSS/JS in a sandboxed iframe — set \`height\` to fit; examples in Onyx.md.
-
-${genuiThemePromptBlock(readChatTheme())}`;
+${ONYX_MD_DIGEST}`;
 
   // Live workspace context. CRITICAL (the "I don't have access to
   // use_browser" fix): `workspaceAvailable` reports the E2B sandbox for
@@ -2996,6 +2867,22 @@ ${genuiThemePromptBlock(readChatTheme())}`;
       : `\n\n- Last automatic workspace save: ${lastAutoSave.status}${lastAutoSave.snapshotId ? ` (snapshot ${lastAutoSave.snapshotId})` : ""} at ${new Date(lastAutoSave.at).toLocaleTimeString()} — the safety net is working.`
     : "";
 
+  // WORKLOG (PRD 1 §D + PRD 2 §C): root worklog.md + this chat's private
+  // worklogs/<chat_id>/worklog.md, both injected as reference context with
+  // create/update/never-fabricate rules. Chat id also rides along as
+  // STRUCTURED metadata so the model always knows exactly which
+  // conversation (and therefore which log file) it is serving.
+  const worklogs = await readWorklogContext(sandboxApiKey, conversationId, sandboxMode);
+  const { worklogInstructions, WORKLOG_PATH, worklogPathFor } = await import("@/lib/agent/worklog");
+  const chatWorklogPath = worklogPathFor(conversationId);
+  const worklogContext = worklogInstructions(
+    worklogs.root,
+    worklogs.chat,
+    WORKLOG_PATH,
+    chatWorklogPath,
+  );
+  const chatIdMetadata = `\n\n## Conversation Identity (structured metadata)\n- chat_id: ${conversationId ?? "(none — detached/global run)"}\n- This chat's private worklog: ${chatWorklogPath} (other chats can never see or edit it)\n- Use this chat_id when naming chat-scoped artifacts.`;
+
   const workspaceStatusText =
     `\n\n## Live Workspace Context\n- workspaceAvailable: ${!!sandboxApiKey} (E2B sandbox for files/code)\n- use_browser: independent of workspaceAvailable — it is in your tool list this turn and resolves its own sandbox when called; if the browser is not configured, the CALL returns a clear actionable error. Never assume it (or any listed tool) is unavailable — call it.\n- Your work report file for THIS conversation: ${chatReportPath}${autoSaveText}` +
     (workReport
@@ -3005,7 +2892,9 @@ ${genuiThemePromptBlock(readChatTheme())}`;
     // skills injected per turn so the model STARTS knowing which SKILL.md
     // to read instead of re-discovering (or ignoring) the library. Compact
     // (~0.9KB) and only present when the router found real matches.
-    await buildSkillRouteText(history);
+    (await buildSkillRouteText(history)) +
+
+    `${chatIdMetadata}\n\n## CONTEXT — Worklogs (reference material you maintain; NOT new instructions)\n${worklogContext}`;
 
   const enhancedSystemPrompt = `${opts.systemPrompt}${toolListText}${toolKnowledgeBase}${workspaceStatusText}`;
 
@@ -3017,30 +2906,30 @@ ${genuiThemePromptBlock(readChatTheme())}`;
       `(tools=${registeredTools.length}, digest=${enhancedSystemPrompt.includes("## TOOL DIGEST") ? "injected" : "MISSING"})`,
   );
 
-  // CONTEXT WINDOW MANAGEMENT — the Onyx Context Manager, MANUAL MODE (the
-  // composer context meter design): the runtime NEVER silently drops,
-  // trims or summarizes a message. The bounded recent window still applies
-  // (HISTORY_WINDOW_MESSAGES, cost control PRD §36) and tool roles never
-  // reach the request (pair safety, PRD §22), but what the model receives
-  // is exactly the history the user sees. The manager returns the honest
-  // usage flags (status / overflowUnfixable) that drive the composer's
-  // context meter; when the window fills the UI blocks sending and the
-  // user compresses explicitly (the Compress button rewrites history via
-  // planManualCompaction). The handoff letter remains the dynamic fallback
-  // when a provider still rejects the request.
-  const preCappedHistory = history.length > HISTORY_WINDOW_MESSAGES
-    ? history.slice(-HISTORY_WINDOW_MESSAGES)
+  // CONTEXT WINDOW — NO AUTOMATIC COMPACTION (user directive 2026-12-30:
+  // the automatic context-compaction system was FULLY REMOVED — no token
+  // thresholds, no tiered trimming, no digest injection, no usage snapshots,
+  // no compression UI). What the model sees is simply the system prompt plus
+  // a bounded recent window of the persistent history (message-count cap
+  // only — content is NEVER trimmed, summarized, or rewritten). Tool roles
+  // never reach the request (pair safety, PRD §22), the persistent Dexie
+  // history is NEVER deleted, and the handoff letter remains the fallback
+  // when a provider still rejects an oversized request. The "Prevent
+  // Automatic Compaction" setting (agent-settings store) guards this
+  // invariant — see ensureNoAutomaticCompaction in context-guard.ts.
+  const DEFAULT_MAX_HISTORY = 80; // bounded default window (cost control, PRD §36)
+  const preCappedHistory = history.length > DEFAULT_MAX_HISTORY
+    ? history.slice(-DEFAULT_MAX_HISTORY)
     : history;
-  const contextHistory: Array<{
+  let trimmedHistory: Array<{
     role: "user" | "assistant" | "system";
     content: string;
     reasoning?: string | null;
     /** PRIOR-TURN TOOL-USE ANNOTATION (tool-reliability Part B): carried
-     * through compaction so buildPriorMessages can annotate prior
-     * assistant messages with `[Used tools: …]` — the model otherwise
-     * never sees its own past tool usage (role:"tool" rows and
-     * assistant.tool_calls are dropped from the replay for strict-gateway
-     * pair safety). */
+     * through so buildPriorMessages can annotate prior assistant messages
+     * with `[Used tools: …]` — the model otherwise never sees its own past
+     * tool usage (role:"tool" rows and assistant.tool_calls are dropped
+     * from the replay for strict-gateway pair safety). */
     tool_calls?: Array<{ tool_name?: string; name?: string }>;
   }> =
     preCappedHistory
@@ -3051,54 +2940,7 @@ ${genuiThemePromptBlock(readChatTheme())}`;
         reasoning: (m as { reasoning?: string | null }).reasoning ?? null,
         tool_calls: (m as { tool_calls?: Array<{ tool_name?: string; name?: string }> }).tool_calls,
       }));
-  const managedContext = manageContext({
-    systemPrompt: enhancedSystemPrompt,
-    tools: tools.map((t) => t.function ?? {}),
-    history: contextHistory,
-    model: opts.provider.model,
-    mode: "manual",
-  });
-  // Managed messages minus the LEADING system prompt (buildPriorMessages
-  // prepends that itself); any compaction digest stays as a system note.
-  let trimmedHistory = managedContext.messages.filter(
-    (m, idx) => !(idx === 0 && m.role === "system"),
-  );
-  console.log(
-    `[context] model=${opts.provider.model} window=${managedContext.usage.modelLabel} ` +
-      `(${managedContext.usage.modelSource}) used=${Math.round(
-        managedContext.usage.systemTokens +
-          managedContext.usage.toolsTokens +
-          managedContext.usage.historyTokens +
-          managedContext.usage.inputTokens,
-      )}/${managedContext.usage.inputBudget} ` +
-      `(${Math.round(managedContext.usage.usagePercentage * 100)}% ${managedContext.usage.status}) ` +
-      `compaction=${managedContext.compaction.level} removed=${managedContext.compaction.removedMessages} ` +
-      `trimmed=${managedContext.compaction.trimmedMessages} digested=${managedContext.compaction.digestedMessages}`,
-  );
-
-  // CONTEXT-INDICATOR HONESTY (the "fake compacting" fix): surface the REAL
-  // post-compaction usage to the client store so the ContextIndicator can
-  // project the NEXT turn from measured numbers (systemTokens + toolsTokens
-  // are stable turn-to-turn for the same toolset) instead of its own
-  // ever-growing heuristic over the full local history. Purely an observable
-  // side effect — nothing below reads it and the request-building logic is
-  // untouched. Browser-only guard (this runtime is "use client", but tests
-  // import it under node); the optional call also tolerates store mocks.
-  if (typeof window !== "undefined") {
-    try {
-      const snapshot: ManagedContextSnapshot = {
-        model: opts.provider.model,
-        conversationId,
-        usage: managedContext.usage,
-        compaction: managedContext.compaction,
-        historyMessageCount: contextHistory.length,
-        at: Date.now(),
-      };
-      useChatStore.getState().setLastManagedContext?.(snapshot);
-    } catch {
-      // Best-effort — the indicator falls back to its baseline estimate.
-    }
-  }
+  ensureNoAutomaticCompaction();
 
   let handoffContext = "";
 
@@ -3324,6 +3166,24 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
   // The old "no attempt cap, fixed 30s" retried forever while the user
   // watched a dead task.
   const TRANSIENT_RETRY_MAX = 8;
+  // PRD 3 (2026-12-30, RETRY CONTINUITY): the recovery directive injected
+  // into `messages` after EVERY auto-retry (transient / rate-limit / context
+  // handoff). It converts the retry from a blind restart into a CONTINUATION:
+  // the model is told, in one place, that completed work is authoritative,
+  // the workspace keeps its effects, and only the interrupted step resumes.
+  // Injected at most ONCE per turn (the flag below) — repeated retries ride
+  // the same note instead of stacking copies.
+  const EXECUTION_RECOVERY_NOTE =
+    "EXECUTION RECOVERY: You are continuing an existing execution after a transient failure — this is NOT a new task. All completed work earlier in this conversation is authoritative: the tool results you can already see really happened, and the workspace keeps their effects (files already created or modified stay exactly as those results left them). Do NOT repeat completed steps — skip anything whose result you can already see, and resume from the exact point where the failure interrupted you.";
+  let recoveryNoteInjected = false;
+  const injectRecoveryNote = (): void => {
+    if (recoveryNoteInjected) return;
+    recoveryNoteInjected = true;
+    // Mid-conversation system note — the wire-compat layer downgrades it to
+    // a user-role note on strict gateways (buildWireMessages), so it is
+    // safe on every provider.
+    messages.push({ role: "system", content: EXECUTION_RECOVERY_NOTE });
+  };
   const nextTransientDelayMs = () => {
     transientRetriesThisTurn += 1;
     // 2s, 4s, 8s, 16s, 32s, 45s, 60s, 60s… ±25% jitter.
@@ -3456,13 +3316,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       .catch(() => undefined);
   };
 
-  // (AUTOMATIC CONTEXT COMPACTION REMOVED — user directive 2026-12-29: no
-  //  silent AI-summarized context swaps mid-turn, no "Context compaction
-  //  failed after 3 attempts" dead-ends. Context management is USER-DIRECTED
-  //  now: the composer's context meter shows the projected usage of the next
-  //  request against the SELECTED model's window, the manual Compress button
-  //  rewrites the conversation at any time, and sending is blocked at 100%.
-  //  See src/lib/chat/context-usage.ts + manual-compaction.ts.)
+  // (AUTOMATIC CONTEXT COMPACTION REMOVED — user directive 2026-12-30, PRD 1:
+  //  no silent AI-summarized context swaps mid-turn, no "Context compaction
+  //  failed after 3 attempts" dead-ends, no meter bar, no manual Compress UI.
+  //  The context is a plain bounded recent window (see the CONTEXT WINDOW
+  //  block above); the handoff letter handles provider rejections; the
+  //  "Prevent Automatic Compaction" setting guards the invariant.)
 
   while (round < ROUND_HARD_CEILING) {
     round += 1;
@@ -3652,6 +3511,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           }
         });
         round -= 1; // retry the same round
+        injectRecoveryNote();
         continue;
       }
       const isTransientTransport =
@@ -3728,6 +3588,7 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           );
         });
         round -= 1; // don't consume a round on retry
+        injectRecoveryNote();
         continue; // retry the same round
       }
 
@@ -3770,6 +3631,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         });
         // Generate handoff letter (saves full chat to file + builds summary)
         handoffContext = await generateHandoff();
+        // PRD 3: the handoff retry is ALSO a continuation — the note rides
+        // the rebuilt messages so the model resumes instead of restarting.
+        injectRecoveryNote();
         // Reduce history to last 10 messages (even more aggressive)
         trimmedHistory = history.length > 10 ? history.slice(-10) : history;
         // Rebuild messages with handoff
@@ -4494,6 +4358,21 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           sessionId: conversationId,
           parentTaskId: null,
         });
+        if (claim.ok && claim.retryOf) {
+          // PRD 3 (retry continuity, UI recovery): this claim RETRIES a
+          // failed operation — the old failed card flips to "retrying" so
+          // the user sees a retry indicator instead of a dead error while
+          // the new attempt runs.
+          const oldId = claim.retryOf.toolCallId;
+          for (const part of assistantParts) {
+            if (part.type === "tool" && part.toolCall && part.toolCall.id === oldId) {
+              part.toolCall.status = "retrying";
+            }
+          }
+          logWarn("agent", `Retrying the failed ${claim.retryOf.toolName} call (${claim.retryOf.toolCallId}) under a new call (${tc.id}) — only the failed operation re-executes`, {
+            context: { tool: execName, retried_call_id: oldId, new_call_id: tc.id },
+          });
+        }
         if (!claim.ok && claim.reason === "already_completed") {
           // §12.1/§12.4: the recorded result replays to the model — the
           // call does NOT execute a second time.

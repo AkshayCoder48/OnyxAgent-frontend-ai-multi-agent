@@ -720,7 +720,7 @@ function StreamingCursorSettings() {
           cursor, plus the status pill's morphing glyph so the whole
           liveness language is visible in one place. */}
       <div className="border-border/70 bg-background/40 flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-sm">
-        <MorphGlyph size={13} />
+        <MorphGlyph size={12} />
         <span className="text-muted-foreground">Working…</span>
         <span className="text-foreground/80 ml-2">
           Writing the answer

@@ -50,12 +50,20 @@ export function TimelineStepRow({
     setOpen(v);
     if (v) setMounted(true);
   };
+  // ROW ALIGNMENT (2026-12-30 fix pass): BOTH row flavors carry the same
+  // min-h-7 + px-1 rhythm, so the leading icon sits at the IDENTICAL x/y
+  // position whether or not the row expands — the non-detail rows used to
+  // start their icon 4px left of the detail rows' icons.
   const rowClasses =
-    "fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-foreground/75 flex w-full items-center gap-2 text-sm font-medium duration-300 motion-reduce:animate-none";
+    "fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-foreground/75 flex min-h-7 w-full items-center gap-2 px-1 text-sm font-medium duration-300 motion-reduce:animate-none";
   const rowInner = (
     <>
       <Icon className="text-muted-foreground size-3.5 shrink-0" />
-      <ShimmerLabel active={active} className="relative inline-block leading-none">
+      {/* BASELINE (2026-12-30 fix pass): leading-none squeezed the shimmer
+          label's line box to 16px while settled labels sit on text-sm's
+          20px line — the text jumped when the live→settled swap happened.
+          Both states now share the text-sm line box. */}
+      <ShimmerLabel active={active} className="relative inline-block leading-5">
         {/* LIVE rows speak the present participle ("Fetching …"), settled
             rows keep the past ("Fetched") — 2026-12-19 directive. */}
         {active ? `${gerundOf(step.verb)}…` : step.verb}
@@ -73,7 +81,7 @@ export function TimelineStepRow({
       <CollapsibleTrigger
         data-tool-run-step
         aria-expanded={open}
-        className={`${rowClasses} cursor-pointer rounded-lg px-1 py-1 transition-colors glass-chip-hover`}
+        className={`${rowClasses} cursor-pointer rounded-lg py-1 transition-colors glass-chip-hover`}
       >
         {rowInner}
       </CollapsibleTrigger>
@@ -113,6 +121,8 @@ export function ToolTimeline({
   className,
   icon: Icon,
 }: ToolTimelineProps) {
+  // How many steps actually render — the track only exists when ≥2 are shown.
+  const shownSteps = Math.min(Math.max(visibleSteps, 0), steps.length);
   return (
     <Collapsible
       data-slot="tool-timeline"
@@ -134,7 +144,7 @@ export function ToolTimeline({
         >
           <ShimmerLabel
             active={streaming}
-            className="relative inline-block leading-none"
+            className="relative inline-block leading-5"
           >
             {activeLabel}
           </ShimmerLabel>
@@ -142,7 +152,22 @@ export function ToolTimeline({
         </SwapLabel>
       </CollapsibleTrigger>
       <CollapsibleContent className={cn(collapsePanel, "outline-none")}>
-        <div className="flex flex-col gap-2.5 ps-4 pt-2.5">
+        {/* THE VERTICAL TIMELINE TRACK (2026-12-30 fix pass): one continuous
+            hairline rail behind the step icons, drawn as a SINGLE absolute
+            element so it can never break between rows (the old flex-gap
+            layout left the steps visually disconnected). The rail aligns
+            to the icon centers: ps-4 (16px) + px-1 (4px) + half icon (7px)
+            = 27px; it spans from the first icon's center (row min-h-7 →
+            14px) to the last icon's center (bottom-3.5), and hides for
+            0–1 steps where there is nothing to connect. */}
+        <div className="relative flex flex-col gap-2 ps-4 pt-2">
+          {shownSteps > 1 && (
+            <span
+              aria-hidden
+              data-timeline-track
+              className="from-foreground/[0.02] via-foreground/15 to-foreground/[0.02] pointer-events-none absolute top-3.5 bottom-3.5 left-[26.5px] w-px bg-gradient-to-b"
+            />
+          )}
           {take(steps, visibleSteps).map((step, index, shown) => (
             <TimelineStepRow
               key={step.id ? `id:${step.id}` : index}

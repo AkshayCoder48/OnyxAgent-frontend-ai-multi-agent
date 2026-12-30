@@ -313,6 +313,7 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
   const toolCall = useMemo(() => resolveEffectiveToolCall(rawToolCall), [rawToolCall]);
   const isRunning =
     toolCall.status === "running" || toolCall.status === "pending";
+  const isRetrying = toolCall.status === "retrying";
   const isError = toolCall.status === "error";
   const isCancelled = toolCall.status === "cancelled";
   const isTimedOut = toolCall.status === "timed_out";
@@ -532,6 +533,19 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
             {liveHint ? (
               <span className="font-mono text-xs text-foreground/60 max-w-[45%] truncate">{liveHint}</span>
             ) : null}
+          </>
+        ) : isRetrying ? (
+          // PRD 3 (retry continuity): the failed operation is being
+          // re-attempted — a live "Retrying…" indicator, never a dead
+          // error card while the new attempt runs.
+          <>
+            <span className="text-foreground/75 min-w-0 truncate text-sm font-medium">
+              {step.past} — retrying
+            </span>
+            {step.detail && (
+              <span className="rounded-md bg-foreground/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-foreground/70">{step.detail}</span>
+            )}
+            <span className="text-foreground/55 ml-auto shrink-0 text-xs font-medium">Retrying…</span>
           </>
         ) : (
           <>
