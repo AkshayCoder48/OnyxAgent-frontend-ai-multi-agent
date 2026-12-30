@@ -14,6 +14,7 @@ import React from "react";
 import { GenerativeToolPayload, hasGenerativePayload, parseSearchResultShape } from "./generative-tool-payload";
 import { ToolCallCard } from "./tool-call-card";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
+import { useActivityExpansionStore } from "@/stores/activity-expansion-store";
 import type { ToolCall } from "@/types";
 
 const ddgWebResult = JSON.stringify({
@@ -109,6 +110,10 @@ describe("GenerativeToolPayload (centralized mapping, expanded-only rendering)",
   beforeEach(() => {
     cleanup();
     useToolDisplayStore.setState({ mode: "simple" });
+    // The shared expansion machine is GLOBAL — reset between tests (the
+    // fixtures reuse the same tool-call ids, and a manual-open from one
+    // test must never leak into the next).
+    useActivityExpansionStore.getState().resetExpansion();
   });
   afterEach(() => cleanup());
 

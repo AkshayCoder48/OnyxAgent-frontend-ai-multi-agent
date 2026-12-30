@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useMemo } from "react";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -8,6 +8,7 @@ import {
   ShimmerLabel,
 } from "@/components/assistant-ui/elements/surfaces";
 import { HorizontalReasoningStream } from "@/components/assistant-ui/elements/horizontal-reasoning-stream";
+import { useActivityExpansion } from "@/stores/activity-expansion-store";
 
 /**
  * ThinkingBar — the thin collapsible thinking/reasoning bar (MASTER PRD
@@ -82,30 +83,23 @@ export const ThinkingBar = React.memo(function ThinkingBar({
   startedAt,
   endedAt,
 }: ThinkingBarProps) {
-  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29: "same for
-  // thinking — the thinking is auto enlarged and auto collapse on end"):
-  // a bar that mounts (or flips) into the LIVE state opens so the reasoning
-  // streams visibly; the live→settled transition folds it back into the
-  // thin "Thought for Ns" row. Manual toggles DURING the live run are
-  // honored — the settle only folds bars the auto-expand opened
-  // (manualDuringRun). Render-time "adjust state when a prop changes"
-  // pattern (React docs) — no effect, no cascading renders.
-  const [open, setOpen] = useState(isStreaming);
-  const [prevStreaming, setPrevStreaming] = useState(isStreaming);
-  const [manualDuringRun, setManualDuringRun] = useState(false);
-  if (isStreaming !== prevStreaming) {
-    setPrevStreaming(isStreaming);
-    if (isStreaming) {
-      setManualDuringRun(false);
-      setOpen(true);
-    } else if (!manualDuringRun) {
-      setOpen(false);
-    }
-  }
-  const toggle = () => {
-    if (isStreaming) setManualDuringRun(true);
-    setOpen(!open);
-  };
+  // THE ONE SHARED EXPANSION MACHINE (Critical PRD 2026-12-30 §5) —
+  // replaces the previous LOCAL fold (which also carried a syntax error:
+  // `const anualDuringRun, setManualDuringRun]` — the PRD's "identify
+  // syntax errors, and repair the existing architecture"). Never a
+  // local-only state machine again:
+  //   §5A  new thinking content arrives → auto-expand (the growing run
+  //        stays readable while it streams),
+  //   §5C  a manual collapse ALWAYS wins — stream events never reopen a
+  //        bar the user closed,
+  //   §5D  growth keys on the content signature, so duplicate events /
+  //        re-renders never re-trigger, only genuinely NEW content does,
+  //   §5E  the state lives in the store — synchronized across every
+  //        re-render, remount and the Activity/Modern tool UIs.
+  const { open, toggle } = useActivityExpansion(partId, {
+    active: isStreaming,
+    growthKey: isStreaming ? text.length : undefined,
+  });
 
   const sentences = useMemo(() => splitSentences(text), [text]);
   const joined = useMemo(() => sentences.join(" "), [sentences]);
@@ -187,7 +181,7 @@ export const ThinkingBar = React.memo(function ThinkingBar({
         unmountWhenClosed
         instant
         renderContent={() => (
-          <div className="ps-4 pt-1.5">
+          <div className="border-s border-border/50 ps-4 pt-1.5">
             <HorizontalReasoningStream
               text={joined}
               active={isStreaming}

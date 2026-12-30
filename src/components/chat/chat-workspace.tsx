@@ -23,6 +23,16 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useChatSidebarStore, useConversationStore, useAuthStore, useChatStore } from "@/stores";
 import { useChatHeaderStore } from "@/stores/chat-header-store";
+import { summarizeChat } from "@/lib/chat/summarize-chat";
+import { useProviders } from "@/hooks/use-data";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { MarkdownContent } from "@/components/chat/markdown-content";
 import { useConversations } from "@/hooks";
 import { startNewChatSession } from "@/lib/chat/new-chat";
 import { useSettings } from "@/hooks/use-data";
@@ -240,6 +250,35 @@ export function ChatWorkspace() {
 
   // Export & Move to project dialogs (opened from the chat top bar).
   const [exportOpen, setExportOpen] = useState(false);
+  // ── SUMMARIZE THIS CHAT (PRD 1, 2026-12-30) ──────────────────────────
+  // Runs on the CURRENTLY SELECTED provider through the app's own
+  // chat-proxy relay — the same path every agent turn uses — so it can
+  // never hit the old "failed to fetch" CORS wall.
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [summaryBusy, setSummaryBusy] = useState(false);
+  const [summaryText, setSummaryText] = useState("");
+  const { providers: providerRows } = useProviders();
+
+  const handleSummarizeChat = useCallback(async () => {
+    setSummaryOpen(true);
+    setSummaryBusy(true);
+    setSummaryText("");
+    try {
+      const store = useChatStore.getState();
+      const summary = await summarizeChat({
+        messages: store.messages,
+        providers: providerRows,
+        selectedProviderId: store.selectedProviderId,
+        selectedModel: store.selectedModel,
+      });
+      setSummaryText(summary);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Summarization failed");
+      setSummaryOpen(false);
+    } finally {
+      setSummaryBusy(false);
+    }
+  }, [providerRows]);
   const [moveProjectOpen, setMoveProjectOpen] = useState(false);
   const importChatInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
@@ -627,6 +666,17 @@ export function ChatWorkspace() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-52">
+                {/* SUMMARIZE THIS CHAT (PRD 1, 2026-12-30) — runs on the
+                    currently selected provider via the app's own relay. */}
+                {currentConversationId && (
+                  <DropdownMenuItem
+                    onClick={() => void handleSummarizeChat()}
+                    className="gap-2.5"
+                  >
+                    <ScrollText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="flex-1">Summarize this chat</span>
+                  </DropdownMenuItem>
+                )}
                 {/* Export conversation (only with a conversation to export). */}
                 {currentConversationId && (
                   <DropdownMenuItem
@@ -908,6 +958,27 @@ export function ChatWorkspace() {
         onChange={handleImportChat}
         className="hidden"
       />
+
+      {/* SUMMARIZE THIS CHAT dialog (top-bar entry point). */}
+      <Dialog open={summaryOpen} onOpenChange={setSummaryOpen}>
+        <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Chat summary</DialogTitle>
+            <DialogDescription>
+              Generated with your currently selected provider.
+            </DialogDescription>
+          </DialogHeader>
+          {summaryBusy ? (
+            <p className="text-muted-foreground py-6 text-center text-sm">
+              Summarizing this chat…
+            </p>
+          ) : (
+            <div className="min-w-0">
+              <MarkdownContent content={summaryText} />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Export conversation dialog (top-bar entry point). */}
       <ExportDialog

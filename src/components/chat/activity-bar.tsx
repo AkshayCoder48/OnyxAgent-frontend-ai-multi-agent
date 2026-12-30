@@ -7,8 +7,6 @@ import { Check, ChevronRight, CircleAlert } from "lucide-react";
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
 import { CollapsePanel } from "@/components/assistant-ui/elements";
-import { MorphGlyph } from "@/components/assistant-ui/elements/morph-glyph";
-import { statusCaptionFor } from "@/hooks/use-status-caption";
 
 /**
  * Unified Activity Bar — PRD "Unified Activity Bar & Premium Magic UI
@@ -237,9 +235,7 @@ export const ActivityBar = React.memo(function ActivityBar({
 
   // ── the dynamic summary line ────────────────────────────────────────
   const summary = useMemo(() => {
-    if (live) {
-      return statusCaptionFor(message) ?? "Working";
-    }
+    // (Live turns render no header — see the live branch above.)
     const gen = message.generation;
     let durationMs =
       typeof gen?.durationMs === "number" && Number.isFinite(gen.durationMs) && gen.durationMs >= 0
@@ -280,7 +276,7 @@ export const ActivityBar = React.memo(function ActivityBar({
       return `${durationLabel ? `Failed after ${durationLabel}` : "Failed"}${toolLabel}`;
     }
     return `${durationLabel ? `Worked ${durationLabel}` : "Finished"}${toolLabel}`;
-  }, [live, message, toolUnitCount]);
+  }, [message, toolUnitCount]);
 
   // SINGLE-OPEN ACCORDION: enlarging one work process automatically collapses
   // any previously enlarged work process in the chat so at most one heavy list
@@ -297,8 +293,29 @@ export const ActivityBar = React.memo(function ActivityBar({
   const panelOpen = approvalGated || open;
   const failed = !live && (message.generation?.failed || message.generation?.stopped || false);
 
+  // ── LIVE: NO HEADER AT ALL (user directive 2026-12-30: "remove that
+  // orb and working bar") — the body streams expanded; the settled
+  // "Worked Xm Xs · Used N tools" summary row appears when the turn
+  // settles. Same contract as WorkedProcess. (Hooks all run above — the
+  // early return only varies the JSX, never the hook count.)
+  if (live) {
+    return (
+      <div className="activity-bar w-full">
+        {renderItemAt && getItemKey && typeof itemCount === "number" ? (
+          <VirtualizedActivityItems
+            itemCount={itemCount}
+            getItemKey={getItemKey}
+            renderItemAt={renderItemAt}
+          />
+        ) : (
+          <div className="space-y-0 pt-0.5">{children}</div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className={cn("activity-bar w-full", live && "step-card-in")}>
+    <div className="activity-bar w-full">
       <div
         role="button"
         tabIndex={0}
@@ -313,12 +330,7 @@ export const ActivityBar = React.memo(function ActivityBar({
         }}
         className="mb-press flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors glass-chip-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
-        {live ? (
-          // LIVE GLYPH (user directive 2026-12-20): the old glowing pulse
-          // circle is replaced by the shape-morphing MorphGlyph — a calm
-          // circle→square→triangle "working" animation.
-          <MorphGlyph size={12} />
-        ) : failed ? (
+        {failed ? (
           <CircleAlert className="text-destructive h-3.5 w-3.5 shrink-0" aria-hidden />
         ) : (
           <Check

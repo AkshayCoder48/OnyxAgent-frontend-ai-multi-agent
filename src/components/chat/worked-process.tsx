@@ -5,8 +5,6 @@ import { Check, ChevronRight, CircleAlert } from "lucide-react";
 import type { ChatMessage, ToolCall } from "@/types";
 import { cn } from "@/lib/utils";
 import { CollapsePanel } from "@/components/assistant-ui/elements/surfaces";
-import { MorphGlyph } from "@/components/assistant-ui/elements/morph-glyph";
-import { statusCaptionFor } from "@/hooks/use-status-caption";
 import { formatWorkDuration, type FlowItem } from "./activity-bar";
 
 /**
@@ -168,22 +166,40 @@ export const WorkedProcess = React.memo(function WorkedProcess({
       ),
     [items],
   );
-  const panelOpen = approvalGated || open;
-
   const live = turnLive;
+  const panelOpen = live || approvalGated || open;
+
   const failedGen =
     !live && (message.generation?.failed || message.generation?.stopped || false);
 
-  const summary = live
-    ? statusCaptionFor(message) ?? `Working · ${calls.length} action${calls.length === 1 ? "" : "s"}`
-    : runSummary(message, items);
+  const summary = runSummary(message, items);
 
+  // ── LIVE: NO HEADER AT ALL (user directive 2026-12-30, screenshot
+  // IMG_20261230_103620: "remove that orb and working bar") — the process
+  // body streams EXPANDED with NO orb, NO "Working…" pill. The live
+  // activity rows (shimmering tool labels, the ThinkingBar's own
+  // "Thinking" label) narrate the work; the "Worked Xm Xs" summary row
+  // appears once the turn SETTLES. Same rhythm as the settled body.
+  if (live) {
+    return (
+      <div
+        className="worked-process w-full"
+        data-worked-process={runKey}
+        data-worked-actions={calls.length}
+        data-worked-live="true"
+      >
+        <div className="space-y-2 pt-0.5">{children}</div>
+      </div>
+    );
+  }
+
+  // ── SETTLED: the "Worked Xm Xs, N actions" summary disclosure ──────
   return (
     <div
       className="worked-process w-full"
       data-worked-process={runKey}
       data-worked-actions={calls.length}
-      data-worked-live={live ? "true" : "false"}
+      data-worked-live="false"
     >
       <div
         role="button"
@@ -199,12 +215,7 @@ export const WorkedProcess = React.memo(function WorkedProcess({
         }}
         className="flex min-h-9 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
       >
-        {live ? (
-          // LIVE GLYPH (user directive 2026-12-20): the glowing pulse circle
-          // is replaced by the shape-morphing MorphGlyph (circle → square →
-          // triangle — a calm "working" animation before the summary text).
-          <MorphGlyph size={12} />
-        ) : failedGen ? (
+        {failedGen ? (
           <CircleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden />
         ) : (
           <Check

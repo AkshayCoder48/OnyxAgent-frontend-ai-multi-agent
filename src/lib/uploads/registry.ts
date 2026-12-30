@@ -37,6 +37,7 @@ import {
   deleteFile as opfsDeleteFile,
   isOPFSAvailable,
 } from "@/lib/storage/opfs";
+import { getSessionBlob } from "@/lib/file-api";
 
 // ---------------------------------------------------------------------------
 // Types.
@@ -216,13 +217,18 @@ export async function getUploadByName(
 // Registry reads for the AI (bytes access).
 // ---------------------------------------------------------------------------
 
-/** Read the persisted bytes of an upload. Null when missing/unavailable. */
+/** Read the persisted bytes of an upload. Null when missing/unavailable.
+ *  SESSION FALLBACK (Critical PRD 2026-12-30 §9 — mobile image
+ *  understanding): an upload made while OPFS was unavailable (mobile
+ *  webviews / private mode) resolves from the in-memory session store —
+ *  the model's file tools, the sandbox mirror and the /api/vision path
+ *  keep receiving the REAL image bytes for the session. */
 export async function readUploadBytes(record: UploadedFileRecord): Promise<Blob | null> {
-  if (!isOPFSAvailable()) return null;
+  if (!isOPFSAvailable()) return getSessionBlob(record.fileId);
   try {
     return await opfsReadFile(record.storagePath);
   } catch {
-    return null;
+    return getSessionBlob(record.fileId);
   }
 }
 

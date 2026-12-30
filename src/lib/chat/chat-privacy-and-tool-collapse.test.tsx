@@ -11,6 +11,7 @@ import { createProject } from "@/lib/projects/service";
 import { searchChats } from "@/lib/search/search";
 import { indexConversationMessages } from "@/lib/search/indexer";
 import { useConversationStore } from "@/stores/conversation-store";
+import { useActivityExpansionStore } from "@/stores/activity-expansion-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useResearchStore } from "@/stores/research-store";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
@@ -312,7 +313,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     // A card that first renders while RUNNING (the normal live case) is
     // ENLARGED — the user watches the live output without clicking.
     const { rerender } = render(<ToolCallCard toolCall={webSearchRunning} />);
-    const trigger = screen.getByRole("button");
+    const trigger = screen.getAllByRole("button")[0]!;
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
     // Settling (output done) AUTO-COLLAPSES back to the compact row.
@@ -326,7 +327,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
       }),
     };
     rerender(<ToolCallCard toolCall={webSearchCompleted} />);
-    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getAllByRole("button")[0]!.getAttribute("aria-expanded")).toBe("false");
 
     // Manual click expands, and second click collapses
     const getToggle = () => screen.getAllByRole("button")[0]!;
@@ -336,17 +337,20 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     expect(getToggle().getAttribute("aria-expanded")).toBe("false");
 
     // A manual toggle DURING the run is honored — the settle only folds
-    // cards the auto-expand opened.
+    // cards the auto-expand opened. (Reset the SHARED machine — the ids
+    // are reused across sections and manual intent must never leak.)
     cleanup();
+    useActivityExpansionStore.getState().resetExpansion();
     const { rerender: rerender2 } = render(<ToolCallCard toolCall={webSearchRunning} />);
     fireEvent.click(screen.getAllByRole("button")[0]!); // user closes mid-run
     rerender2(<ToolCallCard toolCall={webSearchCompleted} />);
     // The user's manual close is honored: the settle never forces the card
     // back open (and never re-folds what the user already folded).
-    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getAllByRole("button")[0]!.getAttribute("aria-expanded")).toBe("false");
 
     // Other tools follow the same contract: running = open at mount,
     // settled = collapsed (image/video search, run_terminal).
+    useActivityExpansionStore.getState().resetExpansion();
     for (const tool of [
       { id: "tc_img", name: "image_search", args: { query: "cats" }, status: "completed" as const, result: "{}" },
       { id: "tc_vid", name: "video_search", args: { query: "demo" }, status: "completed" as const, result: "{}" },
@@ -354,7 +358,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     ]) {
       cleanup();
       render(<ToolCallCard toolCall={tool} />);
-      expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe(
+      expect(screen.getAllByRole("button")[0]!.getAttribute("aria-expanded")).toBe(
         tool.status === "running" ? "true" : "false",
       );
     }
@@ -363,7 +367,7 @@ describe("Hidden Chats, Temporary Chats, P0 Keyboard Privacy, and Default-Collap
     cleanup();
     useToolDisplayStore.getState().setMode("simple");
     render(<ToolCallCard toolCall={webSearchCompleted} />);
-    expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getAllByRole("button")[0]!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("moves an existing conversation into a project and back to general chats while blocking temporary chats", async () => {

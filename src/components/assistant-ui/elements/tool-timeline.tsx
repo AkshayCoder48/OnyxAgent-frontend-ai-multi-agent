@@ -160,7 +160,7 @@ export function ToolTimeline({
             = 27px; it spans from the first icon's center (row min-h-7 →
             14px) to the last icon's center (bottom-3.5), and hides for
             0–1 steps where there is nothing to connect. */}
-        <div className="relative flex flex-col gap-2 ps-4 pt-2">
+        <div className="relative flex flex-col gap-2 border-s border-border/50 ps-4 pt-1">
           {shownSteps > 1 && (
             <span
               aria-hidden

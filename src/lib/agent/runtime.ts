@@ -1651,12 +1651,21 @@ async function streamRound(
   // Track whether we've already pre-emitted DSML tool calls (from FreeGPT
   // providers that send tool calls as XML text instead of delta.tool_calls).
   let dsmlPreEmitted = false;
+  // REAL-TIME DSML ARGS (Critical PRD 2026-12-30 §7): the LAST arguments
+  // string already forwarded for each pre-emitted DSML call — every text
+  // delta re-parses the accumulated DSML and streams the NEW argument
+  // fragment via tool_call_delta, so the UI shows the AI WRITING the tool
+  // arguments in real time (never a snapshot frozen at the pre-emit).
+  const dsmlEmittedArgs = new Map<string, string>();
   // FENCE (```tool_call) streaming state — free-gateway upstreams (e.g.
   // freeaixyz4all's toolbaz/ua providers) write tool calls as fenced JSON in
   // the TEXT stream. Once the opener is detected, all text from it onward is
   // swallowed here and parsed into real tool calls after the stream ends.
   let fenceMode = false;
   let fencePreEmitted = false;
+  // The composing card's id — later fence-body text streams into THIS card
+  // via tool_call_delta (real-time §7).
+  let fenceComposingId: string | null = null;
   // BRACKET ("[Calling x with {…}]") streaming state — same swallow
   // machinery as fenceMode, but for wire-compat toolText echoes. The call
   // text never renders; a pending card is pre-emitted as soon as the tool
@@ -1706,6 +1715,19 @@ async function streamRound(
             // Inside a ```tool_call block — swallow the text; the block is
             // parsed into tool calls after the stream ends.
             emittedTextLen = content.length;
+            // REAL-TIME FENCE ARGS (Critical PRD 2026-12-30 §7): the growing
+            // fenced body streams into the composing card via
+            // tool_call_delta — the user sees the AI WRITING the tool call
+            // JSON as it arrives, never a frozen "Composing…" snapshot.
+            if (fenceComposingId && delta.text) {
+              emit({
+                type: "tool_call_delta",
+                data: {
+                  tool_calls: [{ index: 0, id: fenceComposingId, arguments: delta.text }],
+                },
+                timestamp: nowISO(),
+              });
+            }
           } else if (bracketMode) {
             // Inside a bracket call region — same swallow (parsed at end).
             emittedTextLen = content.length;
@@ -1741,12 +1763,13 @@ async function streamRound(
               // immediately (same UX as the DSML path).
               if (!fencePreEmitted) {
                 fencePreEmitted = true;
+                fenceComposingId = `fence_composing_${Date.now()}`;
                 emit({
                   type: "tool_call",
                   data: {
                     tool_name: "tool",
                     args: { _streaming: "Composing tool call…" } as Record<string, unknown>,
-                    tool_call_id: `fence_composing_${Date.now()}`,
+                    tool_call_id: fenceComposingId,
                     _preemit: true,
                   },
                   timestamp: nowISO(),
@@ -1851,20 +1874,50 @@ async function streamRound(
           // this, the tool card only appears after the stream ends.
           // We retry on every text delta because the DSML tags might be
           // incomplete on the first check (streaming — tags arrive in pieces).
-          if (content.includes("DSML") && !dsmlPreEmitted) {
+          if (content.includes("DSML")) {
             const dsmlResult = parseDSMLToolCalls(content);
             if (dsmlResult && dsmlResult.toolCalls.length > 0) {
               for (const tc of dsmlResult.toolCalls) {
-                emit({
-                  type: "tool_call",
-                  data: {
-                    tool_name: tc.name,
-                    args: { _streaming: tc.arguments } as Record<string, unknown>,
-                    tool_call_id: tc.id,
-                    _preemit: true,
-                  },
-                  timestamp: nowISO(),
-                });
+                if (!dsmlPreEmitted) {
+                  // FIRST complete invoke tag(s): pre-emit — this CREATES the
+                  // placeholder card(s) during streaming.
+                  emit({
+                    type: "tool_call",
+                    data: {
+                      tool_name: tc.name,
+                      args: { _streaming: tc.arguments } as Record<string, unknown>,
+                      tool_call_id: tc.id,
+                      _preemit: true,
+                    },
+                    timestamp: nowISO(),
+                  });
+                } else {
+                  // REAL-TIME DSML ARGS (§7): the re-parse found MORE
+                  // argument text — stream ONLY the new fragment (the
+                  // processor's arg buffer APPENDS fragments, matching
+                  // provider-delta semantics exactly).
+                  const last = dsmlEmittedArgs.get(tc.id);
+                  if (
+                    last !== undefined &&
+                    tc.arguments.length > last.length &&
+                    tc.arguments.startsWith(last)
+                  ) {
+                    emit({
+                      type: "tool_call_delta",
+                      data: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: tc.id,
+                            arguments: tc.arguments.slice(last.length),
+                          },
+                        ],
+                      },
+                      timestamp: nowISO(),
+                    });
+                  }
+                }
+                dsmlEmittedArgs.set(tc.id, tc.arguments);
               }
               dsmlPreEmitted = true;
             }

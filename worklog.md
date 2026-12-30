@@ -1715,3 +1715,21 @@ Stage Summary:
 - No automatic compaction anywhere (engine deleted + guard setting default-on); manual Summarize This Chat delivers the 8-section handoff summary through the CURRENT provider without touching the chat; worklogs (root + chat-isolated) are forced, honest, and injected every turn with chat-ID metadata.
 - Both tool UI variants align optically (icons, rail, spacing, baselines, chevrons, working glyph) and auto-expand correctly during streaming while respecting manual folds; the complete instruction set lives in Onyx.md behind a lightweight bootstrap the main agent AND subagents read.
 - Error recovery now RESUMES: only failed operations re-execute, completed ones replay recorded results, the model is explicitly told not to repeat completed work, and retrying states are visible in the UI.
+
+---
+Task ID: 3 (rebase continuation)
+Agent: main (Z.ai Code)
+Task: Critical PRD 2026-12-30 — Tool UI, ThinkingBar, Worked Timeline & Real-Time Streaming Fix — rebased ONTO the local PRD line (bef1cdc/53cb8be)
+
+Work Log:
+- ORB/WORKING-BAR REMOVAL (user-circled screenshot IMG_20261230_103620): AgentStatusLine deleted from message-item (all call sites); WorkedProcess + ActivityBar live turns render the process body EXPANDED with NO header row (no MorphGlyph orb, no live caption) — the settled "Worked Xm Xs" summary appears once the turn settles. MorphGlyph stays available to other tool UIs.
+- SHARED AUTO-EXPANSION MACHINE (PRD §5–§6): new src/stores/activity-expansion-store.ts — ONE remote zustand machine (auto/manual-open/manual-closed) replacing every local-only fold (which also carried the `const anualDuringRun, setManualDuringRun]` syntax errors in ThinkingBar + both ToolCallCard modes — repaired per the PRD's "identify syntax errors, and repair the existing architecture"). §5A flow auto-expand, §5B expand-on-execution, §5C manual-collapse precedence, §5D non-repeating-growth forced expansion (signature-deduped; settled mounts never open), §5E store-synced across remounts + both UIs. Wired into ThinkingBar, ToolRunTimeline groups, both ToolCallCard modes.
+- WEB/IMAGE/VIDEO SEARCH FORMATTED UI ("web search is errored in all tool ui"): errored search-family calls render the clean SearchOutcomeNotice card via a sanitized {error} envelope (never raw dumps); Technical mode gates on the RESOLVED payload node (empty-panel fix); parseRawResultListText ≥1 hit; legacy parseWebSearch envelope fix.
+- TIMELINE: continuous left rail on the step stacks + thinking bodies; unified gap-2/ps-4 rhythm.
+- REAL-TIME STREAMING (§7): DSML args re-parsed per delta — only the NEW fragment streams via tool_call_delta (was: one frozen snapshot at pre-emit); fenced tool_call bodies stream into the composing card.
+- MOBILE IMAGES (§9): OPFS-less mobile browsers fall back to an in-memory session blob store (memory:// paths) resolved by readUploadBytes/readFileBytes — uploads, sandbox mirror and /api/vision keep working for the session.
+- Compaction setting unified onto the existing agent-guard-settings store (Prevent Automatic Compaction, default ON); my duplicate services/UI plumbing removed in favor of the local line's implementation.
+
+VERIFICATION:
+- tsc --noEmit: 0 src errors (after rebase resolution)
+- vitest + eslint + next build re-run after the rebase resolution (see commit)

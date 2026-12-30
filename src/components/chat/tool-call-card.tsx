@@ -22,10 +22,11 @@ import { RunPythonResult } from "./tool-results/run-python";
 import { parseFileDownloadResult } from "./tool-results/file-download";
 import { MemoryResult } from "./tool-results/memory";
 import { mediaOperationLabel } from "./tool-results/media-generation";
-import { GenerativeToolPayload, hasGenerativePayload, useGenerativeToolPayload } from "./generative-tool-payload";
+import { GenerativeToolPayload, useGenerativeToolPayload } from "./generative-tool-payload";
 import { ToolResultBoundary, toSafeText } from "./safe-text";
 import { deriveEditDiff } from "@/lib/agent-tool-steps";
 import { useAuthStore } from "@/stores/auth-store";
+import { useActivityExpansion } from "@/stores/activity-expansion-store";
 import { isComposioToolName, useComposioBranding } from "@/lib/composio/branding";
 import { ComposioToolBadge } from "./tool-results/composio-branding";
 
@@ -443,35 +444,29 @@ function SimpleToolCallCard({ toolCall: rawToolCall, turnId, embedded = false }:
   // duration · arguments · output) exactly like the technical row, just
   // with the friendly sentence as the label.
   //
-  // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29: "make every
-  // tool call at initial to be enlarged and when its output is done it
-  // auto collapse"): the details OPEN the moment the call starts running
-  // (the user watches the live output/args without clicking) and FOLD back
-  // to the compact row the moment the output is done (completed/error).
-  // Manual toggles DURING the run are honored — the settle only folds cards
-  // the auto-expand opened (manualDuringRun), so a user who deliberately
-  // opened/closed keeps their choice. EMBEDDED rows (payload-only contexts)
-  // stay open regardless. Render-time "adjust state when a prop changes"
-  // pattern (React docs) — no effect, no cascading renders.
+  // THE ONE SHARED EXPANSION MACHINE (Critical PRD 2026-12-30 §5/§6) —
+  // replaces the previous LOCAL fold (which also carried a syntax error:
+  // `const anualDuringRun, setManualDuringRun]`). §5B: the card
+  // auto-expands when ITS execution starts and folds back when it
+  // settles; §5C: a manual collapse is ALWAYS sticky; §5E: the state
+  // lives in the store, synchronized across remounts and both tool UIs.
+  // EMBEDDED cards (group step details) seed manual-open once — the same
+  // initial state the old `useState(embedded)` gave them.
   const isRunningNow = toolCall.status === "running" || toolCall.status === "pending";
-  const [detailsOpen, setDetailsOpen] = useState(embedded || isRunningNow);
-  const [prevRunning, setPrevRunning] = useState(isRunningNow);
-  const [manualDuringRun, setManualDuringRun] = useState(false);
-  if (isRunningNow !== prevRunning) {
-    setPrevRunning(isRunningNow);
-    if (isRunningNow) {
-      // Start (idle/pending → running): enlarge.
-      setManualDuringRun(false);
-      setDetailsOpen(true);
-    } else if (!manualDuringRun && !embedded) {
-      // Output done (running → completed/error): collapse back.
-      setDetailsOpen(false);
+  const detailsExpansion = useActivityExpansion(
+    toolCall.id ?? `anon-${toolCall.name}`,
+    { active: isRunningNow },
+  );
+  const detailsOpen = detailsExpansion.open;
+  const embeddedSeededRef = useRef(false);
+  useEffect(() => {
+    if (embedded && !embeddedSeededRef.current) {
+      embeddedSeededRef.current = true;
+      detailsExpansion.setOpen(true);
     }
-  }
-  const toggleDetails = () => {
-    if (isRunningNow) setManualDuringRun(true);
-    setDetailsOpen((v) => !v);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded]);
+  const toggleDetails = detailsExpansion.toggle;
 
   return (
     <div data-slot="tool-call" className={cn(isRunning && "step-card-in", "min-w-0 max-w-full")}>
@@ -763,13 +758,24 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // transition folds auto-opened cards back (below). Only ask_user (the
   // interactive question card must never hide behind the summary row)
   // rests expanded.
-  const [expanded, setExpanded] = useState(
-    toolCall.status === "running" ||
-      toolCall.status === "pending" ||
-      toolCall.name === "ask_user",
-  );
-  const [showRaw, setShowRaw] = useState(false);
   const isRunning = toolCall.status === "running" || toolCall.status === "pending";
+  // THE ONE SHARED EXPANSION MACHINE (Critical PRD 2026-12-30 §5/§6) —
+  // §5B auto-expand on execution start, §5C sticky manual folds, §5E
+  // store-synced state. Replaces the previous LOCAL fold (which carried
+  // the `const anualDuringRun, setManualDuringRun]` syntax error).
+  const expansion = useActivityExpansion(
+    toolCall.id ?? `anon-${toolCall.name}`,
+    { active: isRunning },
+  );
+  const expanded = expansion.open;
+  const [showRaw, setShowRaw] = useState(false);
+  // GENERATIVE PAYLOAD resolved ONCE, SHAPE-keyed (the same single source
+  // of truth Simple mode uses — 2026-12-30 fix): the OLD name-keyed
+  // hasGenerativePayload gate disagreed with the resolver whenever the
+  // payload parse failed → the expanded card rendered an EMPTY panel. The
+  // resolved node is the truth; errored search-family calls resolve to
+  // the clean notice card.
+  const generativeNode = useGenerativeToolPayload(toolCall);
 
   // AUTO-ENLARGE → AUTO-COLLAPSE (user directive 2026-12-29 — the same
   // contract as the simple card): a card that mounts (or transitions) into
@@ -780,17 +786,6 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // (those re-open through the useState initial when they land). Render-
   // time "adjust state when a prop changes" pattern — no effect, no
   // cascading renders.
-  const [prevIsRunning, setPrevIsRunning] = useState(isRunning);
-  const [manualDuringRun, setManualDuringRun] = useState(false);
-  if (isRunning !== prevIsRunning) {
-    setPrevIsRunning(isRunning);
-    if (isRunning) {
-      setManualDuringRun(false);
-      setExpanded(true);
-    } else if (!manualDuringRun) {
-      setExpanded(false);
-    }
-  }
 
   // Short input hint shown in the collapsed bar — the query for search
   // tools, the URL for fetch_url, etc. (any tool with a url/query arg).
@@ -1033,14 +1028,10 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
   // animated only while this execution runs.
 
   const toggleExpanded = () => {
-    // A user toggle DURING the run opts out of the settle auto-collapse
-    // (manualDuringRun — same contract as the simple card).
-    if (isRunning) setManualDuringRun(true);
-    setExpanded((prev) => {
-      const next = !prev;
-      if (!next) setShowRaw(false);
-      return next;
-    });
+    // §5C: the manual toggle always wins (the shared machine records it).
+    const next = !expanded;
+    if (!next) setShowRaw(false);
+    expansion.setOpen(next);
   };
 
   // While still running: narrate what the agent is doing instead of the
@@ -1268,7 +1259,7 @@ function TechnicalToolCallCard({ toolCall: rawToolCall, turnId }: ToolCallCardPr
             // the tool's command/args so the user can see exactly what's
             // executing (e.g. the shell command for `run_terminal`).
             <RunningToolPanel toolCall={toolCall} turnId={turnId ?? undefined} />
-          ) : toolCall.status === "completed" && hasGenerativePayload(toolCall) ? (
+          ) : generativeNode !== null ? (
             // EXPANDED GENERATIVE VIEW (user round 12 + round 14): the
             // formatted card ONLY — the user asked for "proper formatted
             // cards, not cards that contain those raw output", so the raw

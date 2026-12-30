@@ -18,7 +18,6 @@ import { useToolDisplayStore } from "@/stores/tool-display-store";
 // AUTOMATIC CONTEXT COMPACTION (PRD 128K compaction §4): the dedicated
 // activity card rendered at the compaction part's chronological position.
 import { CompactionCard } from "./compaction-card";
-import { deriveAgentPhase } from "@/lib/agent/timeline";
 import { useTypewriter, ANSWER_LETTER_PACING } from "@/components/assistant-ui/elements/letter-stream";
 import { RESEARCH_TOOL_NAMES } from "./research-panel";
 import { MarkdownContent } from "./markdown-content";
@@ -28,7 +27,6 @@ import { Copy, Check, CornerDownLeft, Pencil, Quote, Trash2 } from "lucide-react
 import { getFileUrl, loadFileUrls } from "@/lib/file-api";
 import { extractSources } from "@/lib/chat-sources";
 import type { SourceItem } from "@/lib/chat-sources";
-import { statusCaptionFor } from "@/hooks/use-status-caption";
 import { FileCard, FileCardImage } from "./file-card";
 // CitationsFooter removed (user PRD 2026-12-20 §3) — no source quotation
 // under answers; the website results rectangle on the web_search tool row
@@ -39,7 +37,6 @@ import {
   iconSwapClass,
   iconSwapInClass,
   MessageActions,
-  ThinkingIndicator,
   type Reaction,
 } from "@/components/assistant-ui/elements";
 import { ResearchPanel } from "./research-panel";
@@ -85,46 +82,16 @@ function extractGenUIFromMessage(message: ChatMessage): GenUINode[] | null {
   return extractGenUINodes(text);
 }
 
-/**
- * AgentStatusLine — THE one in-place execution status for a STREAMING
- * assistant message WITHOUT a host panel (pure-text classic flow and the
- * legacy fallback). Exactly one instance per message, rendered at the END
- * of the parts flow; it never stacks with itself across transitions — the
- * label updates in place:
- *
- *   Thinking  — the model is generating (opening text or the answer).
- *   Writing   — the answer text is actively streaming at the tail.
- *
- * ZERO-GENERATION WINDOW (user directive 2026-11-23: "remove the dot
- * thinking … when ai haven't generated anything"): while the turn streams
- * but not one part exists yet, this renders NOTHING (deriveAgentPhase
- * returns null) — the status UI appears only with the first generated
- * content.
- *
- * CAPTION GENERATION (user directive: "re add it into that circle (caption)
- * just like thinking"): the pulsing-dot circle's label is a GENERATED
- * caption derived from the turn's live parts — the circle NEVER disappears
- * and its caption narrates the real activity (Working / Writing / …).
- * 2026-12-20 (user directive): the pill STAYS VISIBLE while the AI thinks
- * for the first time — the open thinking bar's own "Thinking…" label
- * narrates the reasoning below, and this pill says "Working…" above it
- * (never a second "Thinking" — that was the "double thinking bar" bug).
- * Settled messages render nothing.
+/*
+ * AgentStatusLine REMOVED (user directive 2026-12-30, screenshot
+ * IMG_20261230_103620: "remove that orb and working bar") — the live
+ * "Working…" status pill with its morphing orb no longer renders in the
+ * chat's Modern/Activity tool flow. Liveness is narrated by the actual
+ * activity rows (the ThinkingBar's shimmering "Thinking" label and the
+ * live tool rows' own shimmer). The MorphGlyph indicator remains
+ * available to OTHER tool UIs (GenUI creation gate, settings, dev gallery).
  */
-function AgentStatusLine({ message }: { message: ChatMessage }) {
-  const phase = deriveAgentPhase(message);
-  if (!phase) return null;
-  const caption = statusCaptionFor(message) ?? (phase === "working" ? "Working…" : "Thinking…");
-  return (
-    <div
-      className="flex min-h-8 items-center gap-2.5 px-1"
-      role="status"
-      aria-live="polite"
-    >
-      <ThinkingIndicator label={caption} showOrb={false} className="min-w-0" />
-    </div>
-  );
-}
+
 
 /**
  * TaskSummaryLine is RETIRED (user directive 2026-12-19) — the concise
@@ -1540,7 +1507,6 @@ export const MessageItem = React.memo(function MessageItem({
                     through thinking-only legacy turns (it used to hide the
                     moment the first thinking bar appeared); tool turns hand
                     the narration to the WorkedProcess bar. */}
-                {!isUser && !legacyHasTool && <AgentStatusLine message={message} />}
                 {/* The assistant process — inside the ONE disclosure when
                     tools ran, inline (thinking only) otherwise. */}
                 {!isUser && legacyHasTool ? (
@@ -1624,7 +1590,6 @@ export const MessageItem = React.memo(function MessageItem({
           if (displayMode === "modern") {
             return (
               <>
-                {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
                 {showTodoPanel && lastResearchPartId !== null
                   ? renderTodoPanel("todo-plan")
                   : null}
@@ -1651,7 +1616,6 @@ export const MessageItem = React.memo(function MessageItem({
           if (displayMode === "activity") {
             return (
               <>
-                {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
                 {showTodoPanel && lastResearchPartId !== null
                   ? renderTodoPanel("todo-plan")
                   : null}
@@ -1697,7 +1661,6 @@ export const MessageItem = React.memo(function MessageItem({
                   exists. It is the element that converts into the
                   "Worked Xm Xs" bar once real tools run. Once tools exist
                   the WorkedProcess bar (also at top) owns the narration. */}
-              {!isUser && !hasRealTool && <AgentStatusLine message={message} />}
               {/* The inline todo plan (plan → work → answer). */}
               {showTodoPanel && lastResearchPartId !== null
                 ? renderTodoPanel("todo-plan")

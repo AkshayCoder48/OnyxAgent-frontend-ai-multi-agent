@@ -16,11 +16,36 @@ export interface WebSearchPayload {
 }
 
 /** Parse a structured `web_search` tool result, or null if it isn't one
- *  (error string / legacy text → caller falls back to the default renderer). */
+ *  (error string / legacy text → caller falls back to the default renderer).
+ *
+ *  SHAPE FIX (2026-12-30): the real tools emit the `{success, output:{…}}`
+ *  envelope — `output.kind` + `output.results` — while this parser only
+ *  accepted a bare top-level `{kind, results}`, so it ALWAYS returned null
+ *  for every real payload. Both shapes (and a bare `{kind, results}`) now
+ *  parse; the `content` field of legacy LangSearch hits maps onto the card's
+ *  description. */
 export function parseWebSearch(result: string): WebSearchPayload | null {
   try {
     const p = JSON.parse(result);
-    if (p && typeof p === "object" && p.kind === "web_search" && Array.isArray(p.results)) {
+    if (!p || typeof p !== "object") return null;
+    // The `{success, output:{kind, results}}` envelope first…
+    const output =
+      p.output && typeof p.output === "object" && !Array.isArray(p.output)
+        ? p.output
+        : p;
+    if (output && typeof output === "object" && output.kind === "web_search") {
+      const raw = Array.isArray(output.results) ? output.results : [];
+      const results: WebHit[] = raw
+        .filter((r: unknown): r is Record<string, unknown> => !!r && typeof r === "object")
+        .map((r: Record<string, unknown>) => ({
+          title: String(r.title ?? r.domain ?? r.url ?? ""),
+          url: String(r.url ?? ""),
+          content: String(r.description ?? r.snippet ?? r.content ?? ""),
+        }));
+      return { query: String(output.query ?? p.query ?? ""), results };
+    }
+    // …then the legacy bare `{kind, results}` shape.
+    if (p.kind === "web_search" && Array.isArray(p.results)) {
       return { query: String(p.query ?? ""), results: p.results as WebHit[] };
     }
   } catch {

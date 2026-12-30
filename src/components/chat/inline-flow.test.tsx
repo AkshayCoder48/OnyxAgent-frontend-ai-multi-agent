@@ -20,6 +20,7 @@ import React from "react";
 import { MessageItem } from "./message-item";
 import { useToolDisplayStore } from "@/stores/tool-display-store";
 import { useActivityBarStore } from "@/stores/activity-bar-store";
+import { useActivityExpansionStore } from "@/stores/activity-expansion-store";
 import type { ChatMessage } from "@/types";
 
 vi.mock("@/hooks/use-data", () => ({
@@ -249,6 +250,10 @@ async function openGroup(container: HTMLElement, index = 0): Promise<void> {
 beforeEach(() => {
   cleanup();
   useActivityBarStore.getState().closeAll();
+  // The ONE shared expansion machine (Critical PRD 2026-12-30 §5–§6) is
+  // GLOBAL state — reset it between tests so fold intent never leaks
+  // across cases (the same part ids are reused across fixtures).
+  useActivityExpansionStore.getState().resetExpansion();
 });
 
 describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 round 3)", () => {
@@ -437,6 +442,23 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     const bar = container.querySelector("[data-thinking-bar]")!;
     expect(bar).toBeTruthy();
     expect(bar.textContent ?? "").toContain("Thinking");
+    // §5A AUTO-EXPANSION (Critical PRD 2026-12-30): a LIVE thinking run
+    // AUTO-EXPANDS — the growing reasoning stream IS visible while it
+    // streams. (The reveal is letter-paced, so wait for the text.)
+    await waitFor(
+      () => {
+        expect(bar.textContent ?? "").toContain("Planning the implementation");
+      },
+      { timeout: 5000 },
+    );
+    // Manual collapse is honored (§5C) and the collapsed bar NEVER
+    // previews raw thinking text in its label.
+    const trigger = bar.querySelector("button")!;
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    });
+    expect(bar.textContent ?? "").toContain("Thinking");
     expect(bar.textContent ?? "").not.toContain("Planning the implementation");
     cleanup();
 
@@ -495,7 +517,7 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     cleanup();
   });
 
-  it("LIVE turns auto-open the fold; the group keeps its 'Ran …' label and the bar narrates", () => {
+  it("LIVE turns render the process expanded with NO 'Working' orb bar (2026-12-30)", () => {
     const liveTurn = {
       ...settledMsg,
       id: "m-live",
@@ -515,10 +537,14 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     const group = container.querySelector("[data-tool-run-timeline]")!;
     expect(group.textContent ?? "").toContain("Running 2 Web Searches");
     expect(group.textContent ?? "").not.toContain("Worked");
-    // The message-level bar carries the live narration instead.
+    // 2026-12-30 (user directive: "remove that orb and working bar"): a
+    // LIVE turn renders NO "Working…" header row at all — the body
+    // streams expanded; the "Worked Xm Xs" summary row appears only
+    // once the turn SETTLES. The wrapper keeps its data-worked-live flag.
     const header = container.querySelector("[data-worked-process]")!;
     expect(header.getAttribute("data-worked-live")).toBe("true");
-    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[data-worked-process] > [role="button"]')).toBeNull();
+    expect(container.querySelector("[role='status']")).toBeNull();
     cleanup();
   });
 
@@ -584,13 +610,23 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
       React.createElement(MessageItem, { message: approvalMsg }),
     );
     // The disclosure is force-open while the interactive approval card
-    // is up — the card must never hide behind the fold.
-    expect(workedRow(container)?.getAttribute("aria-expanded")).toBe("true");
+    // is up — the card must never hide behind the fold. (2026-12-30: a
+    // live turn renders the process body DIRECTLY — the approval card is
+    // visible with no header row, no clicks.)
     expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBeGreaterThan(0);
+    // The LIVE branch renders NO "Worked …" summary header — the header
+    // would be a DIRECT child of the worked-process wrapper. (Tool-card
+    // rows inside the body also have role=button — the direct-child
+    // selector excludes them.)
+    expect(
+      container.querySelector('[data-worked-process] > [role="button"]'),
+    ).toBeNull();
+    const wrap = container.querySelector("[data-worked-process]")!;
+    expect(wrap.getAttribute("data-worked-live")).toBe("true");
     cleanup();
   });
 
-  it("zero-generation window: no timeline, no 'Thinking' — only the quiet Working status line", () => {
+  it("zero-generation window: no timeline, no 'Thinking', no 'Working' pill — the turn is quiet (2026-12-30)", () => {
     const { container } = render(
       React.createElement(MessageItem, { message: emptyStreamingMsg }),
     );
@@ -598,9 +634,10 @@ describe("SIMPLE Tool UI — the message-level process disclosure (2026-12-19 ro
     expect(workedHeaders(container).length).toBe(0);
     expect(container.querySelectorAll('[data-slot="tool-call"]').length).toBe(0);
     expect(container.textContent ?? "").not.toContain("Thinking");
-    const status = container.querySelector('[role="status"]');
-    expect(status).toBeTruthy();
-    expect(status!.textContent).toContain("Working");
+    // 2026-12-30 (user directive: "remove that orb and working bar"):
+    // the live "Working…" pill is REMOVED from the Modern/Activity tool
+    // UIs — nothing renders until the first real content arrives.
+    expect(container.querySelector('[role="status"]')).toBeNull();
     cleanup();
   });
 });
@@ -783,12 +820,13 @@ describe("Assistant footer — timer + actions (user directive 2026-11-27)", () 
 });
 
 // ── STATUS PILL — top placement while streaming (user bug 2026-12-19) ───
-// The live status line ("Working / Thinking / Writing…") LEADS the
-// message; on non-thinking models it used to sink under the streaming
-// text because the text arrived before any tool existed. It is the
-// element that converts into the "Worked Xm Xs" bar once tools run.
-describe("STATUS PILL — top placement while streaming (user bug 2026-12-19)", () => {
-  it("text-only live turn: the pill precedes the streamed text in the DOM", async () => {
+// The live "Working…" status pill was REMOVED from the Modern/Activity
+// tool UIs (user directive 2026-12-30, screenshot IMG_20261230_103620:
+// "remove that orb and working bar … make it visible in other tool but
+// not in modern and activity tool ui") — liveness is narrated by the
+// actual activity rows (the ThinkingBar's shimmer, the tool rows).
+describe("STATUS PILL — removed from the chat tool flow (user directive 2026-12-30)", () => {
+  it("text-only live turn: NO status pill renders — the streamed text itself is the signal", async () => {
     const textOnlyStreamingMsg = {
       id: "m-pill",
       role: "assistant",
@@ -803,25 +841,20 @@ describe("STATUS PILL — top placement while streaming (user bug 2026-12-19)", 
     const { container } = render(
       React.createElement(MessageItem, { message: textOnlyStreamingMsg }),
     );
-    const pill = container.querySelector('[role="status"]');
-    expect(pill).toBeTruthy();
+    // The orb pill is GONE — no [role=status] element at all.
+    expect(container.querySelector('[role="status"]')).toBeNull();
     // The answer reveals LETTER BY LETTER (user PRD 2026-12-20 §10 — the
     // single-letter streaming engine paces the reveal), so the exact-text
     // element appears once the reveal completes — never an instant dump.
-    let textEl: HTMLElement | undefined;
     await waitFor(
       () => {
-        textEl = Array.from(
+        const textEl = Array.from(
           container.querySelectorAll<HTMLElement>("div,span,p"),
         ).find((el) => el.textContent === "Streaming answer body");
         expect(textEl).toBeTruthy();
       },
       { timeout: 3000 },
     );
-    // DOM order: the pill comes BEFORE the streamed answer text.
-    expect(
-      pill!.compareDocumentPosition(textEl!) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
     cleanup();
   });
 

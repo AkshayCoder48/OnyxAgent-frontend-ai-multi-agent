@@ -123,7 +123,11 @@ function parseRawResultListText(text: string): SearchShapeSpec | null {
     else current.desc.push(t);
   }
   flush();
-  if (items.length < 2) return null;
+  // ≥1 item (was ≥2 — a single-hit web search still deserves its card
+  // instead of the "unreadable payload" notice; user report 2026-12-30:
+  // "web search is errored in all tool ui, none of them showing uis
+  // formatted in video image web search").
+  if (items.length < 1) return null;
 
   const videoHits = items.filter((it) => VIDEO_URL_RE.test(it.url)).length;
   const imageHits = items.filter((it) => IMAGE_URL_RE.test(it.url)).length;
@@ -240,6 +244,40 @@ function searchCardForShape(spec: SearchShapeSpec, result: unknown): React.React
 /** True when the result carries the search-family envelope (shape-driven). */
 function isSearchResultShape(result: unknown): boolean {
   return parseSearchResultShape(result) !== null;
+}
+
+/** The DDG search family — web/image/video search tool names. */
+const SEARCH_FAMILY = new Set(["web_search", "image_search", "video_search"]);
+
+/** Sanitize an ERRORED search result into the `{ error }` envelope the
+ * DDG cards' SearchOutcomeNotice understands — never the raw text dump
+ * (user report 2026-12-30: "the web search is errored in all tool ui,
+ * none of them showing uis formatted in video image web search").
+ * Handles the sandbox lane's plain "error: …" strings, `{success:false,
+ * error}` objects, and any other payload shape. */
+function searchErrorEnvelope(result: unknown): Record<string, unknown> {
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const rec = result as Record<string, unknown>;
+    if (typeof rec.error === "string" && rec.error.trim()) {
+      return { error: rec.error.trim().slice(0, 300) };
+    }
+  }
+  if (typeof result === "string") {
+    const t = result.trim();
+    if (t.startsWith("error:")) {
+      return { error: t.slice(6).trim().slice(0, 300) || "The search failed." };
+    }
+    // A JSON string error envelope — try to preserve the inner message.
+    const parsed = parseLenientJson(t);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.error === "string" && rec.error.trim()) {
+        return { error: rec.error.trim().slice(0, 300) };
+      }
+    }
+    if (t) return { error: t.slice(0, 300) };
+  }
+  return { error: "The search failed." };
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +410,17 @@ export function ImagePreviewResult({ spec }: { spec: ImagePreviewSpec }) {
  *  toolCall identity (the store swaps it immutably on every change). */
 export function useGenerativeToolPayload(toolCall: ToolCall): React.ReactNode {
   return React.useMemo(() => {
-    if (toolCall.status !== "completed") return null;
+    // GATE: completed results render normally. ERRORED search-family
+    // calls ALSO render — the DDG cards degrade to the clean
+    // SearchOutcomeNotice ("never the raw JSON dump for search tools"),
+    // so a failed web/image/video search still shows its formatted card
+    // family instead of the raw error text (user report 2026-12-30).
+    if (
+      toolCall.status !== "completed" &&
+      !(toolCall.status === "error" && SEARCH_FAMILY.has(toolCall.name))
+    ) {
+      return null;
+    }
     switch (toolCall.name) {
       // ── Search results (the "website results rectangle" family) ──────
       case "web_search":
@@ -382,9 +430,21 @@ export function useGenerativeToolPayload(toolCall: ToolCall): React.ReactNode {
         // still render). DDG/LangSearch JSON payload
         // { output: { results, provider } } — the card's own parser
         // handles it. A plain-TEXT result (the raw echo format) still gets
-        // a card through the text parser's synthetic envelope.
+        // a card through the text parser's synthetic envelope. An ERRORED
+        // call (no parseable shape) renders the clean failure notice
+        // envelope — never the raw dump.
         const shape = parseSearchResultShape(toolCall.result);
         if (shape?.synthetic) return searchCardForShape(shape, toolCall.result);
+        if (!shape && toolCall.status === "error") {
+          const envelope = searchErrorEnvelope(toolCall.result);
+          if (toolCall.name === "image_search") {
+            return <DDGImageResults result={envelope} />;
+          }
+          if (toolCall.name === "video_search") {
+            return <DDGVideoResults result={envelope} />;
+          }
+          return <DDGWebResults result={envelope} />;
+        }
         if (toolCall.name === "web_search") return <DDGWebResults result={toolCall.result} />;
         if (toolCall.name === "image_search") return <DDGImageResults result={toolCall.result} />;
         return <DDGVideoResults result={toolCall.result} />;
@@ -514,8 +574,12 @@ export function GenerativeToolPayload({
 
 /** True when the tool's completed result carries a generative payload
  *  (the disclosures use this to switch to the raw view instead of
- *  duplicating the inline card). */
+ *  duplicating the inline card). ERRORED search-family calls count —
+ *  they render the clean notice card, not the raw dump. */
 export function hasGenerativePayload(toolCall: ToolCall): boolean {
+  const statusOk =
+    toolCall.status === "completed" ||
+    (toolCall.status === "error" && SEARCH_FAMILY.has(toolCall.name));
   switch (toolCall.name) {
     case "web_search":
     case "image_search":
@@ -537,10 +601,11 @@ export function hasGenerativePayload(toolCall: ToolCall): boolean {
     case "current_datetime":
     case "search_documents":
     case "ocr_document":
-      return toolCall.status === "completed";
+    case "local_ocr":
+      return statusOk;
     default:
       return (
-        toolCall.status === "completed" &&
+        statusOk &&
         (isSearchResultShape(toolCall.result) ||
           parseDatabaseResult(toolCall.result) !== null ||
           isWorkspaceSyncTool(toolCall.name))

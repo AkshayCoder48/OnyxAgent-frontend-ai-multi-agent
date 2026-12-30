@@ -41,6 +41,33 @@ export interface FileUploadResponse {
 const BLOB_URL_CACHE_MAX = 60;
 const blobURLCache = new Map<string, string>();
 
+// ── SESSION BLOB FALLBACK (Critical PRD 2026-12-30 §9) ─────────────────────
+// In-memory bytes for uploads made while OPFS was unavailable (mobile
+// webviews / private mode). Keyed by fileId; the registry row's
+// storage_path carries the `memory://uploads/<id>/…` marker. Consumers
+// resolve these through getSessionBlob — readUploadBytes
+// (uploads/registry.ts) and readFileBytes fall back to it when the OPFS
+// read fails, so the model's file tools and the vision path keep working
+// for the session even without persistent storage.
+const sessionBlobs = new Map<string, Blob>();
+
+/** Remember an upload's bytes in the session fallback store. */
+export function rememberSessionBlob(fileId: string, blob: Blob): void {
+  // Re-put refreshes nothing (Map keeps the original key position) — but
+  // re-putting the SAME bytes is harmless and keeps the API idempotent.
+  sessionBlobs.set(fileId, blob);
+}
+
+/** The session-fallback bytes for an upload id, or null. */
+export function getSessionBlob(fileId: string): Blob | null {
+  return sessionBlobs.get(fileId) ?? null;
+}
+
+/** True when a storage path is a session-fallback marker. */
+export function isSessionStoragePath(path: string): boolean {
+  return typeof path === "string" && path.startsWith("memory://");
+}
+
 /** Insert/refresh a cache entry, evicting + revoking the LRU entry when
  *  the cap is exceeded. */
 function cacheBlobUrl(fileId: string, url: string): void {
@@ -136,10 +163,25 @@ export async function uploadFile(
     // Report 30% before OPFS write.
     onProgress?.(30);
 
+    // ── MOBILE OPFS FALLBACK (Critical PRD 2026-12-30 §9) ──────────
+    // "The AI sometimes cannot properly see and understand uploaded
+    // images through the mobile viewport": some mobile browsers (in-app
+    // webviews, iOS private mode, older Safari/Chrome) lack OPFS — the
+    // OLD path threw right here, so the attachment NEVER reached the
+    // model even though the preview (blob URL) looked fine. The bytes
+    // now fall back to an IN-MEMORY session store: the upload registers,
+    // the preview renders, and read_uploaded_file / mirrorUploadToSandbox
+    // / /api/vision resolve the bytes through readUploadBytes()'s
+    // fallback — the model receives the image within this session.
+    // (Session-scoped by nature — strictly better than a hard failure.)
+    let storagePath: string;
     if (!isOPFSAvailable()) {
-      throw new Error("Persistent storage (OPFS) is not available in this browser.");
-    }
-
+      rememberSessionBlob(id, new Blob([file], { type: mimeType }));
+      storagePath = `memory://uploads/${id}/${safeName}`;
+      console.info(
+        "[file-api] OPFS unavailable — upload kept in the session fallback (a refresh will not retain it).",
+      );
+    } else {
     // Use the EXACT SAME pattern as the skill installer:
     //   1. Read into ArrayBuffer
     //   2. Copy into a fresh ArrayBuffer (avoids the modern
@@ -151,7 +193,7 @@ export async function uploadFile(
     const buf = new ArrayBuffer(raw.byteLength);
     new Uint8Array(buf).set(raw);
     const blob = new Blob([buf], { type: mimeType });
-    const storagePath = await writeFileAtPath(dirPath, safeName, blob);
+    storagePath = await writeFileAtPath(dirPath, safeName, blob);
 
     // VERIFY PERSISTENCE (PRD §3): the upload only becomes "uploaded" after
     // the stored bytes are read back and their size matches. No fake success.
@@ -183,6 +225,7 @@ export async function uploadFile(
       );
     } catch {
       // best-effort — the canonical copy (files/<id>/) is already verified.
+    }
     }
 
     // Report 70% after OPFS write + verification, before DB insert.
@@ -277,7 +320,9 @@ export async function readFileBytes(fileId: string): Promise<Blob | null> {
   try {
     return await readFile(row.storage_path);
   } catch {
-    return null;
+    // SESSION FALLBACK (2026-12-30 §9): an upload made while OPFS was
+    // unavailable resolves from the in-memory session store.
+    return getSessionBlob(fileId);
   }
 }
 
