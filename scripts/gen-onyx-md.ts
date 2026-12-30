@@ -48,10 +48,21 @@ const escaped = md
 const out = `// AUTO-GENERATED from /Onyx.md — DO NOT EDIT BY HAND.
 // Regenerate with: bun run scripts/gen-onyx-md.ts
 // This module bundles the FULL Onyx.md (Onyx identity + the compressed tool
-// compendium + the complete GenUI reference) so the sandbox always receives
-// the documentation the system prompt promises — including when the repo
-// file isn't readable at runtime (Vercel serverless bundles traced files
-// only).
+// compendium + the execution policies + the complete GenUI reference) so
+// the sandbox always receives the documentation the system prompt promises —
+// including when the repo file isn't readable at runtime (Vercel serverless
+// bundles traced files only).
+/**
+ * Onyx.md content version. Bump when ONYX_MD changes materially. Both
+ * lanes (the app's E2B route AND the Cloudflare Worker's sandbox
+ * bootstrap) stamp this into \`.onyx/onyx-md-version\` inside the sandbox
+ * and only rewrite the document when the stamp is out of date.
+ */
+export const AGENT_MD_VERSION = 14; // 14: PRD 2 §B — execution policies centralized into Onyx.md; the runtime prompt becomes a lightweight bootstrap that points at this file
+
+/** Where the received Onyx.md version is stamped inside every sandbox. */
+export const ONYX_MD_STAMP_PATH = "/home/user/.onyx/onyx-md-version";
+
 export const ONYX_MD = \`${escaped}\`;
 `;
 

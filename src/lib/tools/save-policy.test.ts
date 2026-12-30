@@ -18,6 +18,7 @@ import { resolve } from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getTool } from "./registry";
+import { ONYX_MD } from "@/lib/agent/onyx-md";
 
 // The settings service + auth store are stubbed so the tool module graph
 // loads without IndexedDB (same pattern as subagents.test.ts).
@@ -90,22 +91,24 @@ describe("git_commit alias carries the same mandatory policy", () => {
   });
 });
 
-describe("system prompt (runtime.ts) mandates the end-of-work checkpoint", () => {
+describe("system prompt → Onyx.md (PRD 2 §B migration) mandates the end-of-work checkpoint", () => {
   const prompt = SRC("lib", "agent", "runtime.ts");
+  const onyxMd = ONYX_MD;
 
-  it("contains the MANDATORY SAVE RULE", () => {
-    expect(prompt).toMatch(/MANDATORY SAVE RULE: ANY turn where you created, modified, or deleted files MUST end with ONE/i);
+  it("contains the MANDATORY SAVE RULE (in Onyx.md, the manual the bootstrap points at)", () => {
+    expect(onyxMd).toMatch(/MANDATORY SAVE RULE: ANY turn where you created, modified, or deleted files MUST end with ONE/i);
   });
 
   it("no longer delegates saving solely to the automatic lifecycle", () => {
-    expect(prompt).not.toMatch(/OPTIONAL explicit tool\. Call it only when/i);
-    expect(prompt).not.toMatch(/you do NOT have to save it yourself/i);
+    expect(onyxMd).not.toMatch(/OPTIONAL explicit tool\. Call it only when/i);
+    expect(onyxMd).not.toMatch(/you do NOT have to save it yourself/i);
   });
 
-  it("injects the live auto-save status for the next turn", () => {
+  it("the runtime still injects the live auto-save status + the bootstrap pointer", () => {
     expect(prompt).toMatch(/WORKSPACE AUTO-SAVE STATUS — ACTION NEEDED/i);
-    expect(prompt).toMatch(/getPersistStatus\("auto"\)/);
-    expect(prompt).toMatch(/autoSaveFailed\(\)/);
+    expect(prompt).toMatch(/getPersistStatus\("auto"\)/i);
+    expect(prompt).toMatch(/autoSaveFailed\(\)/i);
+    expect(prompt).toMatch(/ONYX\.MD — YOUR COMPLETE OPERATING MANUAL/i);
   });
 });
 

@@ -73,7 +73,6 @@ import {
   nextStrictGatewayStep,
   wireAllowsTools,
 } from "@/lib/agent/wire-compat";
-import { estimateTokens } from "@/lib/agent/context/token-counter";
 import { logError, logWarn } from "@/lib/client-logger";
 import { extractStreamError, isAbortLikeError } from "@/lib/agent/stream-guards";
 import {

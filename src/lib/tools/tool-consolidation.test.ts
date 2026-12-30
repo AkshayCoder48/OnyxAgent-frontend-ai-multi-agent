@@ -152,7 +152,8 @@ describe("Tool-Consolidation PRD §4 — no removed-tool instructions in the pro
   it("the REA skills repository instruction tells the AI to clone the real skills", () => {
     expect(ONYX_MD).toContain("https://github.com/AkshayCoder48/REA_Skill");
     expect(ONYX_MD).toMatch(/git clone --depth 1 https:\/\/github\.com\/AkshayCoder48\/REA_Skill/);
-    // The runtime prompt carries the same one-line directive.
-    expect(runtimeSource).toContain("https://github.com/AkshayCoder48/REA_Skill");
+    // PRD 2 §B (2026-12-30): the instruction MIGRATED into Onyx.md — the
+    // runtime prompt is now the lightweight bootstrap pointing at the file.
+    expect(runtimeSource).toContain("ONYX.MD — YOUR COMPLETE OPERATING MANUAL");
   });
 });
