@@ -266,7 +266,7 @@ describe("Dexie v3 → v4 upgrade", () => {
     // conversation perf fix); v14 adds skill_registry (unified skill
     // registry), v15 adds workspace_snapshots (Workspace Time Machine) and
     // v16 DROPS the retired runner tables (frontend-only architecture).
-    expect(app.verno).toBe(16);
+    expect(app.verno).toBe(17);
 
     // Existing data survived the upgrade.
     expect((await app.conversations.get("c-legacy"))?.title).toBe("Chat c-legacy");

@@ -264,6 +264,26 @@ export interface SkillRegistryRow {
   updated_at: string;
 }
 
+/** One durable VPS Runner job pointer (Multi-Runner PRD §6): the client's
+ *  re-adoption handle for a job executing on the user's VPS. Written at
+ *  dispatch, updated on progress + terminal. The runner daemon owns the
+ *  authoritative job record; this row only points at it. */
+export interface VpsRunRow {
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  status: "starting" | "running" | "completed" | "failed" | "cancelled";
+  prompt: string;
+  provider_model: string;
+  chat_url: string;
+  started_at: number;
+  updated_at: number;
+  finished_at?: number | null;
+  error?: string | null;
+  /** Dexie message id of the landed assistant result (dedupe guard). */
+  result_message_id?: string | null;
+}
+
 /** Workspace Time Machine snapshot (PRD §5) — the Dexie row; file blobs
  * live in OPFS under users/<uid>/snapshots/<id>/…, addressed by the
  * per-file sha256 manifest so integrity can be re-verified any time. */
@@ -362,6 +382,10 @@ export class AppDatabase extends Dexie {
   // (retired at schema v16) interrupted_turns!: Table<InterruptedTurnRow, string>;
   skill_registry!: Table<SkillRegistryRow, string>;
   workspace_snapshots!: Table<WorkspaceSnapshotRow, string>;
+  /** Multi-Runner PRD (v17): durable VPS Runner job pointers — what a page
+   *  reload re-adopts the live SSE stream from (the frontend is a viewer;
+   *  the job executes independently on the user's VPS). */
+  vps_runs!: Table<VpsRunRow, string>;
 
   constructor(name = "agent-chat-app") {
     super(name);
@@ -639,6 +663,13 @@ export class AppDatabase extends Dexie {
       executions: null,
       scheduled_tasks: null,
       interrupted_turns: null,
+    });
+
+    // Version 17: MULTI-RUNNER ARCHITECTURE — the VPS Runner's durable job
+    // pointers (reconnect-on-return for jobs executing on the user's own
+    // VPS). New table; nothing else moves.
+    this.version(17).stores({
+      vps_runs: "&id, user_id, conversation_id, status, updated_at",
     });
   }
 }

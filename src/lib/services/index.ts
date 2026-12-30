@@ -2428,6 +2428,76 @@ export const settingsService = {
   },
 
   // -------------------------------------------------------------------------
+  // VPS Runner (Multi-Runner PRD) — SSH credentials, vault-encrypted in the
+  // user_settings `extra` JSON column. The BROWSER is the owner (BYOK, same
+  // trust model as the E2B key): the server receives them per call, uses
+  // them, and never persists or echoes them back.
+  // -------------------------------------------------------------------------
+
+  /** Store (or clear, when null) the VPS Runner's SSH config — the full
+   *  VpsStoredConfig blob, vault-encrypted. A non-secret mirror lands in
+   *  `extra.vps_connection_info` so the UI can paint the connection
+   *  without decrypting anything. */
+  async setVpsSshConfig(
+    userId: string,
+    config: import("@/lib/runner/types").VpsStoredConfig | null,
+  ): Promise<void> {
+    let row = await db.user_settings.where("user_id").equals(userId).first();
+    if (!row) {
+      await this.get(userId);
+      row = await db.user_settings.where("user_id").equals(userId).first();
+    }
+    const encrypted = config ? await vaultEncrypt(JSON.stringify(config)) : null;
+    const extra: Record<string, unknown> = { ...(row!.extra ?? {}) };
+    if (encrypted) {
+      extra.vps_ssh_encrypted = encrypted;
+    } else {
+      delete extra.vps_ssh_encrypted;
+      delete extra.vps_connection_info;
+    }
+    if (config?.info) {
+      extra.vps_connection_info = config.info;
+    }
+    await db.user_settings.update(row!.id, { extra, updated_at: nowISO() });
+  },
+
+  /** Decrypt + return the stored VPS SSH config, or null when none is
+   *  stored (browser runner / never connected). Never throws — a locked
+   *  vault degrades to "not connected". */
+  async getDecryptedVpsSshConfig(
+    userId: string,
+  ): Promise<import("@/lib/runner/types").VpsStoredConfig | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const blob = (row?.extra?.vps_ssh_encrypted as string | undefined) ?? null;
+    if (!blob) return null;
+    try {
+      if (!isVaultUnlocked()) {
+        const { restoreVaultFromSession } = await import("@/lib/crypto/vault");
+        await restoreVaultFromSession();
+      }
+      const raw = await vaultDecrypt(blob);
+      const parsed = JSON.parse(raw) as import("@/lib/runner/types").VpsStoredConfig;
+      if (!parsed || typeof parsed.host !== "string" || !parsed.host.trim()) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  },
+
+  /** The non-secret VPS connection mirror (masked host, runner status…) —
+   *  readable without unlocking the vault. */
+  async getVpsConnectionInfo(
+    userId: string,
+  ): Promise<import("@/lib/runner/types").VpsConnectionInfo | null> {
+    const row = await db.user_settings.where("user_id").equals(userId).first();
+    const info = row?.extra?.vps_connection_info;
+    if (!info || typeof (info as { hostMasked?: string }).hostMasked !== "string") {
+      return null;
+    }
+    return info as import("@/lib/runner/types").VpsConnectionInfo;
+  },
+
+  // -------------------------------------------------------------------------
   // Pollinations AI (BYOP — the user's OWN scoped key, vault-encrypted).
   // -------------------------------------------------------------------------
 

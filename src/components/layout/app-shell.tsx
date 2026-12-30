@@ -72,6 +72,18 @@ function MainApp() {
   // settings overlay is closed, so we reopen it on that section).
   const [initialSection, setInitialSection] = React.useState<SettingsSectionId | undefined>(undefined);
 
+  // RUNNER INDICATOR (Multi-Runner PRD §14): the composer's runner chip asks
+  // for Settings → Execution → Runner Service.
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handler = () => {
+      setInitialSection("runner");
+      setSettingsOpen(true);
+    };
+    window.addEventListener("onyx:open-runner-settings", handler);
+    return () => window.removeEventListener("onyx:open-runner-settings", handler);
+  }, []);
+
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);

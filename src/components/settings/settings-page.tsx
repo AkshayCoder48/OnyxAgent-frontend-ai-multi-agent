@@ -10,6 +10,7 @@ import {
   Palette,
   Plug,
   Cloud,
+  Cpu,
   Server,
   Settings as SettingsIcon,
   ShieldCheck,
@@ -73,6 +74,10 @@ const SectionSandbox = dynamic(
   () => import("./section-sandbox").then((m) => m.SectionSandbox),
   { ssr: false, loading: SectionSkeleton },
 );
+const SectionRunner = dynamic(
+  () => import("./section-runner").then((m) => m.SectionRunner),
+  { ssr: false, loading: SectionSkeleton },
+);
 const SectionApprovals = dynamic(
   () => import("./section-approvals").then((m) => m.SectionApprovals),
   { ssr: false, loading: SectionSkeleton },
@@ -92,6 +97,7 @@ export type SettingsSectionId =
   | "tools"
   | "skills"
   | "sandbox"
+  | "runner"
   | "approvals"
   | "appearance";
 
@@ -180,6 +186,18 @@ const NAV_GROUPS: NavGroup[] = [
         label: "Skills",
         description: "Reusable prompt + tool bundles",
         icon: Sparkles,
+      },
+    ],
+  },
+  {
+    id: "execution",
+    label: "Execution",
+    items: [
+      {
+        id: "runner",
+        label: "Runner Service",
+        description: "Where your agent executes: browser or VPS",
+        icon: Cpu,
       },
     ],
   },
@@ -379,6 +397,7 @@ export function SettingsPage({ onClose, initialSection = "apikeys" }: SettingsPa
             {active === "tools" && <SectionCustomTools />}
             {active === "skills" && <SectionSkills />}
             {active === "sandbox" && <SectionSandbox />}
+            {active === "runner" && <SectionRunner />}
             {active === "approvals" && <SectionApprovals />}
             {active === "appearance" && <SectionAppearance />}
           </div>

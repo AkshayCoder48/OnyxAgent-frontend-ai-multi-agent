@@ -47,6 +47,10 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  // ssh2 (the VPS Runner's SSH transport) carries native/dynamic crypto
+  // bindings that bundlers cannot inline — keep it a server runtime
+  // dependency (loaded from node_modules at request time).
+  serverExternalPackages: ["ssh2"],
   // For Capacitor APK builds, uncomment the following line:
   // output: "export",
   typescript: {

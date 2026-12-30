@@ -14,6 +14,7 @@ import type {
   ChatMessageFile,
 } from "@/types";
 import { useConversationStore, useResearchStore } from "@/stores";
+import { useRunnerStore } from "@/stores/runner-store";
 import { messageOwnershipVerified, logChatIntegrity } from "@/lib/chat/integrity";
 import {
   AUTO_ROUTER_PROVIDER_ID,
@@ -597,6 +598,296 @@ export function useChat(options: UseChatOptions = {}) {
     [],
   );
 
+  // ── VPS RUNNER TURN (Multi-Runner PRD §5/§7) ────────────────────────────
+  // The user selected the VPS Runner and a connection exists: the turn
+  // becomes a durable job on their VPS. Execution happens inside the runner
+  // daemon (systemd-supervised, 24/7-capable) — this tab is only a live
+  // viewer: the SSE bridge feeds the runner's events into the SAME
+  // processor/UI the browser loop uses, and refresh/close/offline only
+  // detach the viewer (the mount effect re-adopts from the durable
+  // vps_runs row + stream ref, replaying the event log from the cursor).
+  // Agent capabilities stay shared: providers, model, system prompt +
+  // ONYX.md, tools and workspace rules.
+  const runVpsTurn = useCallback(
+    async (
+      userId: string,
+      convId: string,
+      execution: ExecutionRecord,
+      opts: AgentTurnOptions,
+      fileIds?: string[],
+      stored?: import("@/lib/runner/types").VpsStoredConfig | null,
+    ) => {
+      const { toast } = await import("sonner");
+      const failTurn = (message: string) => {
+        execution.processor.handle({ type: "error", data: { message } });
+        executionHub.finishExecution(execution.id, "failed");
+        void refreshConversationRows(convId, userId);
+      };
+
+      // The stored SSH config (vault) — without it this lane can't run.
+      let vpsStored = stored ?? null;
+      if (!vpsStored) {
+        const { getVpsStoredConfig } = await import("@/lib/runner/vps-config");
+        vpsStored = await getVpsStoredConfig(userId);
+      }
+      if (!vpsStored) {
+        toast.warning("VPS Runner is not connected — running in this tab instead", {
+          description: "Connect your VPS in Settings → Execution → Runner Service.",
+        });
+        execution.processor.handle({
+          type: "model_request_start",
+          data: { round: 1, generation_id: opts.generationId ?? nanoid() },
+        });
+        executionHub.runForeground(execution.id, opts);
+        return;
+      }
+
+      // ONE live VPS job per conversation at a time.
+      const { getVpsRunForConversation } = await import("@/lib/runner/vps-run");
+      const activeRow = await getVpsRunForConversation(userId, convId);
+      if (activeRow && activeRow.status === "running") {
+        failTurn(
+          "A VPS job is already active in this chat — wait for it to finish or press Stop, then send again.",
+        );
+        return;
+      }
+
+      // ── PROVIDER RESOLUTION — the user's BYOK provider, otherwise the
+      // built-in anonymous gateway. The VPS runner calls whichever endpoint
+      // from inside the VPS (no browser-CORS constraints).
+      const provider = opts.provider;
+      let chatUrl: string;
+      let runApiKey: string;
+      let runModel: string;
+      let runFallbackModels: readonly string[] = [];
+      if (opts.providerIsAnonymous || !provider.baseUrl?.trim()) {
+        const kilo = kiloAnonProvider();
+        chatUrl = chatCompletionsUrl(kilo.baseUrl);
+        runApiKey = kilo.apiKey; // anonymous — no Authorization header
+        runModel = kilo.model;
+        runFallbackModels = kilo.fallbackModels;
+      } else {
+        chatUrl = chatCompletionsUrl(provider.baseUrl, provider.noPrefix);
+        runApiKey = provider.apiKey ?? "";
+        runModel = provider.model;
+      }
+
+      // ── THE SEED — the conversation tail (regenerate/edit turns stop at
+      // the reused prompt: everything after it was already deleted).
+      let history: Array<{ role: string; content: string }> = [];
+      let userRowId: string | null =
+        typeof opts.reuseUserMessageId === "string" ? opts.reuseUserMessageId : null;
+      try {
+        const rows = await conversationService.getMessagesTail(convId, 60, userId);
+        history = rows
+          .filter((r) => !userRowId || r.id !== userRowId)
+          .map((r) => ({ role: r.role, content: r.content }));
+      } catch {
+        // empty seed (first message) — fine
+      }
+      if (!userRowId) {
+        try {
+          const added = await conversationService.addMessage(convId, userId, {
+            role: "user",
+            content: opts.userMessage,
+            fileIds,
+          });
+          userRowId = added.id;
+        } catch (err) {
+          console.warn("[useChat] vps: failed to persist the user message", err);
+        }
+      }
+
+      // ── INSTANT WORKING STATE: the placeholder bubble BEFORE dispatch.
+      let bubbleId: string | null = null;
+      try {
+        const placeholder = await conversationService.addMessage(convId, userId, {
+          role: "assistant",
+          content: "",
+          parts: [],
+        });
+        await conversationService.updateMessage(placeholder.id, {
+          is_streaming: true,
+        } as never);
+        bubbleId = placeholder.id;
+      } catch (err) {
+        console.warn("[useChat] vps: placeholder bubble could not be persisted", err);
+      }
+      if (bubbleId) {
+        execution.processor.adoptStreamingMessage(
+          bubbleId,
+          `pending_${convId}_${Date.now()}`,
+        );
+      }
+      const cleanupFailedPlaceholder = async () => {
+        if (!bubbleId) return;
+        execution.store.getState().removeMessage(bubbleId);
+        try {
+          const { getDB } = await import("@/lib/db");
+          await getDB().messages.delete(bubbleId);
+        } catch {
+          // best-effort
+        }
+      };
+
+      // ── DISPATCH to the VPS runner daemon (durable job + event log).
+      const { startVpsRun } = await import("@/lib/runner/vps-run");
+      const started = await startVpsRun({
+        userId,
+        conversationId: convId,
+        prompt: opts.userMessage,
+        systemPrompt: opts.systemPrompt ?? "",
+        chatUrl,
+        apiKey: runApiKey,
+        model: runModel,
+        fallbackModels: runFallbackModels,
+        temperature: opts.temperature ?? null,
+        maxRounds: 400,
+        history,
+      });
+      if (!started.ok) {
+        await cleanupFailedPlaceholder();
+        failTurn(`Failed to start the VPS job: ${started.error ?? "unknown error"}`);
+        return;
+      }
+      const jobId = started.jobId;
+
+      // Re-key the placeholder to the job's generation id — every streamed
+      // round, tool card and token lands in THIS SAME message.
+      if (bubbleId) {
+        execution.processor.adoptStreamingMessage(bubbleId, jobId);
+      }
+      execution.processor.handle({
+        type: "model_request_start",
+        data: { round: 1, generation_id: jobId, model: runModel },
+      });
+
+      // ── LIVE EVENT BRIDGE — the runner emits the SAME event vocabulary
+      // the retired E2B lane used, so the SAME mapper renders the turn:
+      // reasoning blocks, streamed tool args, live text.
+      const { sandboxEventFeeder } = await import("@/lib/agent/sandbox-stream-events");
+      const feed = sandboxEventFeeder(execution.processor, jobId);
+
+      // ── INCREMENTAL CHECKPOINTS — every ~2.5s the streamed state lands
+      // in Dexie so a mid-run refresh renders the partial.
+      let cpDisposed = false;
+      let cpLastAt = 0;
+      let cpChain: Promise<void> = Promise.resolve();
+      const cpWrite = async () => {
+        if (cpDisposed || !bubbleId) return;
+        const msg = execution.store.getState().messages.find((m) => m.id === bubbleId);
+        if (!msg || msg.isStreaming === false) return;
+        try {
+          const row = await conversationService.getMessageById(bubbleId).catch(() => null);
+          if (!row || (row as { is_streaming?: boolean }).is_streaming !== true) return;
+          await conversationService.saveAgentCheckpoint(convId, userId, bubbleId, {
+            content: msg.content ?? "",
+            thinking: msg.thinking || undefined,
+            reasoning: msg.reasoning || undefined,
+            parts: msg.parts ?? [],
+            toolCalls: (msg.toolCalls ?? []).map((tc) => ({
+              id: tc.id,
+              name: tc.name,
+              args: (tc.args ?? {}) as Record<string, unknown>,
+              result: tc.result,
+              status:
+                tc.status === "running"
+                  ? "running"
+                  : tc.status === "error"
+                    ? "error"
+                    : "completed",
+            })),
+            isStreaming: true,
+          });
+        } catch {
+          // non-fatal — the next tick retries
+        }
+      };
+      const cpCheckpoint = () => {
+        const now = Date.now();
+        if (now - cpLastAt < 2_500) return;
+        cpLastAt = now;
+        cpChain = cpChain.then(() => cpWrite()).catch(() => undefined);
+      };
+
+      // ── THE VIEWER LOOP — adoptVpsRun reconnects from the event cursor
+      // on drops; closing this tab never interrupts the job (PRD §5).
+      const { adoptVpsRun } = await import("@/lib/runner/vps-run");
+      const result = await adoptVpsRun({
+        userId,
+        conversationId: convId,
+        messageId: bubbleId,
+        jobId,
+        stored: vpsStored,
+        isCancelled: () => executionHub.getSummary(execution.id)?.status === "stopped",
+        onEvent: (ev) => {
+          feed(ev);
+          cpCheckpoint();
+        },
+        onProgress: async () => {
+          await refreshConversationRows(convId, userId);
+        },
+        flushBeforeLand: async () => {
+          execution.processor.flush();
+          cpDisposed = false;
+          await cpWrite();
+          cpDisposed = true;
+        },
+        getLiveStreamedState: () => {
+          const msgs = execution.store.getState().messages;
+          const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+          if (!mine) return null;
+          return {
+            content: mine.content ?? "",
+            thinking: mine.thinking ?? "",
+            parts: (mine.parts ?? []) as import("@/types").MessagePart[],
+          };
+        },
+      });
+      cpDisposed = true;
+      // Settle the execution store's bubble with the landed row so the
+      // live paint matches the database.
+      if (bubbleId) {
+        try {
+          const landed = await conversationService.getMessageById(bubbleId).catch(() => null);
+          if (landed) {
+            const { conversationMessageToChatMessage } = await import(
+              "@/lib/conversation-to-chat"
+            );
+            const finalMsg = conversationMessageToChatMessage({
+              id: landed.id,
+              conversation_id: landed.conversation_id,
+              role: landed.role,
+              content: landed.content,
+              created_at: landed.created_at,
+              tool_calls: landed.tool_calls,
+              user_rating: landed.user_rating,
+              rating_count: landed.rating_count,
+              files: landed.files,
+              thinking: (landed as { thinking?: string | null }).thinking,
+              reasoning: (landed as { reasoning?: string | null }).reasoning,
+              parts: (landed as { parts?: unknown[] | null }).parts as
+                | import("@/types").MessagePart[]
+                | null
+                | undefined,
+              is_streaming: (landed as { is_streaming?: boolean }).is_streaming,
+              exec_summary: (landed as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
+            } as never);
+            execution.store.getState().updateMessage(bubbleId, () => finalMsg);
+          }
+        } catch {
+          // best-effort — refreshConversationRows reconciles
+        }
+      }
+      executionHub.finishExecution(
+        execution.id,
+        result.status === "completed" ? "completed" : "failed",
+      );
+      await refreshConversationRows(convId, userId);
+    },
+    [],
+  );
+
   const doSend = useCallback(
     async (
       content: string,
@@ -840,18 +1131,28 @@ export function useChat(options: UseChatOptions = {}) {
         opts.reuseUserMessageId = turnOpts.reuseUserMessageId;
       }
 
-      // ── BROWSER-OWNED EXECUTION (frontend-only architecture) ──────────
-      // EVERY turn runs the full agent loop in this browser page: the
-      // fetch lives here, owned by the hub. It survives route changes and
-      // chat switches (nothing aborts it) and ends on completion or the
-      // explicit Stop. Closing the app stops the turn — the interrupted
-      // bubble is settled honestly on the next load (never a false
-      // "completed"). The zero-config anonymous provider runs here too
-      // (routed through the server-side streaming chat proxy).
-      execution.processor.handle({
-        type: "model_request_start",
-        data: { round: 1, generation_id: turnGenerationId },
-      });
+      // ── VPS RUNNER MODE (Multi-Runner PRD §5) — the user selected the VPS
+      // Runner and a connection exists: the turn executes on the user's VPS
+      // as a durable background job. The selection applies to NEW jobs only;
+      // this tab becomes a live viewer — close/refresh just detaches it.
+      let vpsStored: import("@/lib/runner/types").VpsStoredConfig | null = null;
+      if (useRunnerStore.getState().mode === "vps") {
+        const { getVpsStoredConfig } = await import("@/lib/runner/vps-config");
+        vpsStored = await getVpsStoredConfig(userId);
+        if (!vpsStored) {
+          const { toast } = await import("sonner");
+          toast.warning("VPS Runner is not connected — running in this tab instead", {
+            description:
+              "Connect your VPS in Settings → Execution → Runner Service to run jobs in the background.",
+          });
+        }
+      }
+      if (!vpsStored) {
+        execution.processor.handle({
+          type: "model_request_start",
+          data: { round: 1, generation_id: turnGenerationId },
+        });
+      }
       if (!convId) {
         const isTemporary = useConversationStore.getState().isTemporaryMode;
         const collapsed = content.replace(/\s+/g, " ").trim();
@@ -883,9 +1184,24 @@ export function useChat(options: UseChatOptions = {}) {
         }
       }
 
+      // ── VPS RUNNER DISPATCH — the turn executes on the user's VPS as a
+      // persistent background job; this tab becomes a live viewer.
+      if (vpsStored) {
+        await runVpsTurn(userId, convId!, execution, opts, fileIds, vpsStored);
+        return;
+      }
+
+      // ── BROWSER-OWNED EXECUTION (frontend-only architecture) ──────────
+      // EVERY turn runs the full agent loop in this browser page: the
+      // fetch lives here, owned by the hub. It survives route changes and
+      // chat switches (nothing aborts it) and ends on completion or the
+      // explicit Stop. Closing the app stops the turn — the interrupted
+      // bubble is settled honestly on the next load (never a false
+      // "completed"). The zero-config anonymous provider runs here too
+      // (routed through the server-side streaming chat proxy).
       executionHub.runForeground(execution.id, opts);
     },
-    [buildTurnOptions, conversationId, onConversationCreated],
+    [buildTurnOptions, conversationId, onConversationCreated, runVpsTurn],
   );
 
   // ── HONEST TURN-START FAILURE (the eternal "Thinking" fix) ─────────────
@@ -1240,6 +1556,187 @@ export function useChat(options: UseChatOptions = {}) {
         useChatStore.getState().setStreaming(false);
       }
       if (executionHub.getFor(turnId)) return;
+
+      // ── 0) VPS-RUN REATTACH — a VPS Runner job is still in flight ──────
+      // (Multi-Runner PRD §7): the job kept executing on the VPS while the
+      // app was closed; the durable vps_runs row (or the localStorage
+      // stream ref) points at it. Re-adoption hydrate-adopts the streaming
+      // bubble, replays the FULL event log into it (exactly-once — the
+      // processor rebuilds the timeline from scratch, never duplicating)
+      // and resumes the live stream from the cursor.
+      try {
+        const { getVpsRunForConversation, adoptVpsRun, readVpsStreamRef, clearVpsStreamRef } =
+          await import("@/lib/runner/vps-run");
+        const row = await getVpsRunForConversation(userId, turnId);
+        const liveRow = row && row.status === "running" && !row.result_message_id ? row : null;
+        // Ref fallback: the Dexie row write may have failed — the stream
+        // ref (written at dispatch) still points at the job. ALREADY-LANDED
+        // GUARD: a ref pointing at a run the settled row knows must never
+        // re-adopt (double-completion).
+        let fallbackJobId: string | null = null;
+        if (!liveRow) {
+          const ref = readVpsStreamRef(turnId);
+          const fresh = !!ref?.jobId && Date.now() - ref.updatedAt < 60 * 60_000;
+          const refPointsAtLandedRun = !!row && (!ref?.jobId || ref.jobId === row.id);
+          if (fresh && !refPointsAtLandedRun) {
+            fallbackJobId = ref?.jobId ?? null;
+          } else if (ref && refPointsAtLandedRun) {
+            clearVpsStreamRef(turnId);
+          }
+        }
+        const jobId = liveRow?.id ?? fallbackJobId;
+        if (jobId) {
+          const { getVpsStoredConfig } = await import("@/lib/runner/vps-config");
+          const stored = await getVpsStoredConfig(userId);
+          if (stored) {
+            const [rows, { conversationMessageToChatMessage }, { sandboxEventFeeder }] =
+              await Promise.all([
+                conversationService.getMessagesTail(turnId, 60, userId),
+                import("@/lib/conversation-to-chat"),
+                import("@/lib/agent/sandbox-stream-events"),
+              ]);
+            const streamingRows = rows.filter(
+              (r) =>
+                r.role === "assistant" &&
+                (r as { is_streaming?: boolean }).is_streaming === true,
+            );
+            const bubble = streamingRows[streamingRows.length - 1] ?? null;
+
+            // RESUME EXECUTION — register + seed BEFORE opening the stream
+            // so persisted content paints immediately.
+            const execution = executionHub.createExecution({
+              conversationId: turnId,
+              mode: "foreground",
+              trigger: "resume",
+            });
+            useChatStore.getState().setStreaming(true);
+            try {
+              execution.store.getState().replaceAllMessages(
+                rows.map((r) =>
+                  conversationMessageToChatMessage({
+                    id: r.id,
+                    conversation_id: r.conversation_id,
+                    role: r.role,
+                    content: r.content,
+                    created_at: r.created_at,
+                    tool_calls: r.tool_calls,
+                    user_rating: r.user_rating,
+                    rating_count: r.rating_count,
+                    files: r.files,
+                    thinking: (r as { thinking?: string | null }).thinking,
+                    reasoning: (r as { reasoning?: string | null }).reasoning,
+                    parts: (r as { parts?: unknown[] | null }).parts as
+                      | import("@/types").MessagePart[]
+                      | null
+                      | undefined,
+                    is_streaming: (r as { is_streaming?: boolean }).is_streaming,
+                    exec_summary: (r as { exec_summary?: ChatMessage["execSummary"] }).exec_summary,
+                  } as never),
+                ),
+              );
+            } catch {
+              // best-effort — global store fallback remains active
+            }
+            void refreshConversationRows(turnId, userId).catch(() => undefined);
+
+            // Hydrate-adopt: the FULL event replay rebuilds the bubble.
+            if (bubble) {
+              execution.processor.adoptStreamingMessage(bubble.id, jobId, {
+                hydrate: true,
+              });
+            }
+            const feed = sandboxEventFeeder(execution.processor, jobId);
+            let cpLastAt = 0;
+            const result = await adoptVpsRun({
+              userId,
+              conversationId: turnId,
+              messageId: bubble?.id ?? null,
+              jobId,
+              stored,
+              isCancelled: () =>
+                executionHub.getSummary(execution.id)?.status === "stopped",
+              onEvent: (ev) => {
+                feed(ev);
+                // sparse checkpoints on the replayed view
+                const now = Date.now();
+                if (now - cpLastAt > 2_500) {
+                  cpLastAt = now;
+                  const msgs = execution.store.getState().messages;
+                  const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+                  if (bubble && mine) {
+                    void conversationService
+                      .saveAgentCheckpoint(turnId, userId, bubble.id, {
+                        content: mine.content ?? "",
+                        parts: mine.parts ?? [],
+                        isStreaming: true,
+                      })
+                      .catch(() => undefined);
+                  }
+                }
+              },
+              onProgress: async () => {
+                await refreshConversationRows(turnId, userId);
+              },
+              flushBeforeLand: async () => {
+                execution.processor.flush();
+              },
+              getLiveStreamedState: () => {
+                const msgs = execution.store.getState().messages;
+                const mine = [...msgs].reverse().find((m) => m.role === "assistant");
+                if (!mine) return null;
+                return {
+                  content: mine.content ?? "",
+                  thinking: mine.thinking ?? "",
+                  parts: (mine.parts ?? []) as import("@/types").MessagePart[],
+                };
+              },
+            });
+            if (!result.cancelled) {
+              // Sync the exec store's bubble with the landed row.
+              if (bubble) {
+                try {
+                  const landed = await conversationService
+                    .getMessageById(bubble.id)
+                    .catch(() => null);
+                  if (landed) {
+                    const finalMsg = conversationMessageToChatMessage({
+                      id: landed.id,
+                      conversation_id: landed.conversation_id,
+                      role: landed.role,
+                      content: landed.content,
+                      created_at: landed.created_at,
+                      tool_calls: landed.tool_calls,
+                      user_rating: landed.user_rating,
+                      rating_count: landed.rating_count,
+                      files: landed.files,
+                      thinking: (landed as { thinking?: string | null }).thinking,
+                      reasoning: (landed as { reasoning?: string | null }).reasoning,
+                      parts: (landed as { parts?: unknown[] | null }).parts as
+                        | import("@/types").MessagePart[]
+                        | null
+                        | undefined,
+                      is_streaming: (landed as { is_streaming?: boolean }).is_streaming,
+                      exec_summary: (landed as { exec_summary?: ChatMessage["execSummary"] })
+                        .exec_summary,
+                    } as never);
+                    execution.store.getState().updateMessage(bubble.id, () => finalMsg);
+                  }
+                } catch {
+                  // best-effort
+                }
+              }
+              executionHub.finishExecution(
+                execution.id,
+                result.status === "completed" ? "completed" : "failed",
+              );
+            }
+            await refreshConversationRows(turnId, userId);
+            return;
+          }
+        }
+      } catch {
+        // best-effort — fall through to the interrupted-rows settle below
+      }
 
       // ── SETTLE INTERRUPTED STREAMING ROWS ─────────────────────────────
       try {

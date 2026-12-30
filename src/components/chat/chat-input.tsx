@@ -22,6 +22,7 @@ import {
   ComposerVoiceButton,
 } from "@/components/assistant-ui/elements";
 import { ChatControls } from "./chat-controls";
+import { RunnerIndicator } from "./runner-indicator";
 import { useDictation } from "@/hooks/use-dictation";
 import { useMobileKeyboard } from "@/hooks/use-mobile-keyboard";
 import { useQuoteStore } from "@/stores";
@@ -582,6 +583,10 @@ export const ChatInput = memo(function ChatInput({
             Offline
           </span>
         )}
+
+        {/* ACTIVE RUNNER INDICATOR (Multi-Runner PRD §14): where new jobs
+            execute — Browser (default, hidden) or VPS · Connected. */}
+        <RunnerIndicator mobileKeyboardOpen={mobileKeyboardOpen} />
 
         <div className="ml-auto flex min-w-0 shrink items-center gap-1.5">
           <div
