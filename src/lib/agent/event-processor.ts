@@ -3,12 +3,13 @@
 import { nanoid } from "nanoid";
 import type {
   ChatMessage,
+  ExecutionPhaseState,
   ResearchTodo,
   Todo,
   ToolCall,
   WSEvent,
 } from "@/types";
-import { getGenerationId } from "@/types";
+import { getEventId, getGenerationId } from "@/types";
 import { setUrlParam } from "@/lib/utils";
 import { logChatIntegrity } from "@/lib/chat/integrity";
 import { persistTodos } from "@/lib/tools/todos";
@@ -82,6 +83,11 @@ export interface AgentEventProcessorOptions {
   onConversationCreated?: (conversationId: string) => void;
   /** Terminal notification — "completed" (clean done) / "failed" (error). */
   onTurnEnd?: (status: "completed" | "failed") => void;
+  /** EXECUTION-STATE MIRROR (Unified Execution PRD §4): the runtime's
+   *  granular phase transitions (RUNNING → WAITING_FOR_TOOL →
+   *  TOOL_RUNNING → …) forwarded to the hub so the frontend and backend
+   *  share ONE state machine. Never mutates messages. */
+  onExecutionState?: (state: ExecutionPhaseState, detail?: string) => void;
 }
 
 export class AgentEventProcessor {
@@ -100,6 +106,32 @@ export class AgentEventProcessor {
   // ── GENERATION IDENTITY (PRD §19) ─────────────────────────────────────
   private activeGenerationId: string | null = null;
   private currentMessageGeneration: string | null = null;
+
+  // ── SETTLED-GENERATION GUARD (Unified Execution PRD §2) ──────────────
+  /** Generations whose turn already TERMINATED (complete/error/user stop).
+   *  Once settled, any LATE or REPLAYED event carrying that generation id
+   *  is REJECTED — it can never re-seed `activeGenerationId`, spawn a NEW
+   *  assistant message fragment with its own "Worked" bar, or append
+   *  stray text below the settled response (the fragmented-timeline bug:
+   *  one user turn rendering multiple "Worked …" summaries). Cleared by
+   *  adoptStreamingMessage — a reattach's SSE replay legitimately
+   *  re-delivers the SAME generation's events from event 1. */
+  private settledGenerationIds = new Set<string>();
+
+  // ── EVENT DEDUP (Unified Execution PRD §2/§6) ─────────────────────────
+  /** event_ids already applied — a duplicate delivery (SSE replay overlap,
+   *  a racing bridge reopen) applies exactly once. Bounded FIFO: the live
+   *  stream never needs more than a few seconds of history. */
+  private seenEventIds = new Set<string>();
+  private seenEventIdsOrder: string[] = [];
+  private static readonly MAX_SEEN_EVENT_IDS = 2048;
+
+  /** Latest runner-supplied `seq` applied (gap/reorder diagnostics). */
+  lastEventSeq = 0;
+  /** Wall clock of the last applied event — the watchdog's liveness input. */
+  lastEventAt = 0;
+  /** Latest granular execution phase (PRD §4). */
+  lastExecutionState: ExecutionPhaseState | null = null;
 
   // ── ROUND TRACKING (PRD §9–16) ────────────────────────────────────────
   private activeRound = 1;
@@ -517,6 +549,15 @@ export class AgentEventProcessor {
     this.currentMessageId = messageId;
     this.currentMessageGeneration = generationId;
     if (generationId) this.activeGenerationId = generationId;
+    // REATTACH: the SSE bridge re-delivers the SAME generation's events
+    // from event 1 — a previously-settled id becomes live again. Also
+    // reset the dedup window so replayed event_ids re-apply cleanly
+    // after the replay reset clears the message.
+    this.settledGenerationIds.clear();
+    this.seenEventIds.clear();
+    this.seenEventIdsOrder = [];
+    this.lastEventSeq = 0;
+    this.lastExecutionState = null;
     this.preemitPartIds = [];
     this.streamGate = { messageId: null, opened: false };
     this.turnStartedAt = Date.now();
@@ -664,6 +705,10 @@ export class AgentEventProcessor {
   markStoppedByUser(): void {
     this.pendingReplayReset = false;
     this.exitHydration(true);
+    // SETTLED (PRD §2): the user's stop terminates this generation — any
+    // event still in flight for it is stale and must never re-open the
+    // timeline or spawn a new message fragment.
+    if (this.activeGenerationId) this.settledGenerationIds.add(this.activeGenerationId);
     if (this.currentMessageId) {
       const msgId = this.currentMessageId;
       const msg = this.store.getState().messages.find((m) => m.id === msgId);
@@ -717,8 +762,42 @@ export class AgentEventProcessor {
 
   // ── THE EVENT HANDLER ───────────────────────────────────────────────────
   handle = (wsEvent: WSEvent): void => {
+    // EVENT-LEVEL DEDUP (PRD §2/§6): an event_id already applied is a
+    // duplicate delivery (SSE replay overlap, a racing bridge reopen,
+    // a replayed tool result) — it applies EXACTLY once. Events without
+    // an id (legacy lanes, older runners) pass through as before.
+    const dedupId = getEventId(wsEvent);
+    if (dedupId) {
+      if (this.seenEventIds.has(dedupId)) return;
+      this.seenEventIds.add(dedupId);
+      this.seenEventIdsOrder.push(dedupId);
+      if (this.seenEventIdsOrder.length > AgentEventProcessor.MAX_SEEN_EVENT_IDS) {
+        const evict = this.seenEventIdsOrder.shift();
+        if (evict) this.seenEventIds.delete(evict);
+      }
+    }
+    this.lastEventAt = Date.now();
+    const rawSeq =
+      wsEvent.data && typeof wsEvent.data === "object"
+        ? (wsEvent.data as { seq?: unknown }).seq
+        : undefined;
+    if (typeof rawSeq === "number" && rawSeq > this.lastEventSeq) {
+      this.lastEventSeq = rawSeq;
+    }
+
     const eventGenId = getGenerationId(wsEvent);
     const activeGenId = this.activeGenerationId;
+
+    // ── SETTLED-GENERATION REJECT (Unified Execution PRD §2): the turn
+    // for this generation already terminated — a late or replayed event
+    // must NEVER re-open the timeline (no new message fragment, no stray
+    // text below the settled response, no second "Worked" bar).
+    if (eventGenId && this.settledGenerationIds.has(eventGenId)) {
+      timelineDebug(
+        `dropped stale event ${wsEvent.type} from settled generation ${eventGenId}`,
+      );
+      return;
+    }
 
     // ── HYDRATION LIVE-EDGE (the no-recap reattach): the replay burst
     // lands back-to-back on one bridge connect; anything after it is LIVE.
@@ -774,6 +853,7 @@ export class AgentEventProcessor {
 
     const isFromActiveGeneration = (): boolean => {
       if (!eventGenId) return true; // legacy / external event
+      if (this.settledGenerationIds.has(eventGenId)) return false; // settled — stale
       if (!activeGenId) return true; // no active generation — accept
       return eventGenId === activeGenId;
     };
@@ -878,6 +958,9 @@ export class AgentEventProcessor {
           this.currentMessageId === null ||
           (Boolean(eventGenId) && (!activeGenId || activeGenId !== eventGenId));
         if (eventGenId && !activeGenId) {
+          // Re-seed ONLY when this generation is genuinely new — a settled
+          // generation was already rejected at the handler entry, so an
+          // event here belongs to a LIVE turn (or a pre-turn warm-up).
           this.activeGenerationId = eventGenId;
         }
         if (isNewGeneration && this.currentMessageGeneration !== this.activeGenerationId) {
@@ -1449,6 +1532,10 @@ export class AgentEventProcessor {
 
       case "error": {
         if (!isFromActiveGeneration()) break;
+        // SETTLED-GENERATION MARK (PRD §2): a failed turn terminates its
+        // generation just like a completed one — late events are stale.
+        if (activeGenId) this.settledGenerationIds.add(activeGenId);
+        if (eventGenId) this.settledGenerationIds.add(eventGenId);
         this.pendingReplayReset = false;
         this.store.getState().setRateLimitStatus(null);
         this.flush();
@@ -1678,9 +1765,34 @@ export class AgentEventProcessor {
         break;
       }
 
+      case "execution_state": {
+        // EXECUTION-STATE MACHINE MIRROR (Unified Execution PRD §4): the
+        // runtime's granular phase transitions, forwarded to the hub so
+        // frontend and backend share ONE state machine. Pure mirror —
+        // never mutates the streaming message, never gates on the
+        // generation (a late terminal mirror after complete is a no-op).
+        const es = wsEvent.data as { state?: ExecutionPhaseState; detail?: string };
+        if (es && typeof es.state === "string") {
+          const state = es.state as ExecutionPhaseState;
+          this.lastExecutionState = state;
+          this.opts.onExecutionState?.(
+            state,
+            typeof es.detail === "string" ? es.detail : undefined,
+          );
+        }
+        break;
+      }
+
       case "complete": {
         this.store.getState().setRateLimitStatus(null);
         if (!isFromActiveGeneration()) break;
+        // SETTLED-GENERATION MARK (PRD §2): the turn for the active
+        // generation terminated cleanly — every subsequent event carrying
+        // this id is stale and must be dropped at the handler entry.
+        // (Marked AFTER the guard above so this terminal event can never
+        // reject itself.)
+        if (activeGenId) this.settledGenerationIds.add(activeGenId);
+        if (eventGenId) this.settledGenerationIds.add(eventGenId);
         this.pendingReplayReset = false;
         this.flush();
         // HONEST DURATIONS: end the round at the runner's last wall-clock

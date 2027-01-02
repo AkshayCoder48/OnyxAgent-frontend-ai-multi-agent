@@ -288,12 +288,19 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       );
       const lastThink = lastThinkIdx >= 0 ? parts[lastThinkIdx] : undefined;
       const sameRound = lastThink !== undefined && lastThink.round === round;
+      // NO EMPTY REASONING CARDS (Unified Execution PRD §3): a delta that
+      // trims empty and has NO open thinking part this round is held in
+      // the flat aggregate only — the part (the visible card) is created
+      // when real content arrives.
+      const opensEmptyCard =
+        !sameRound && !text.trim() &&
+        !parts.some((p) => p.type === "thinking" && p.round === round);
       if (lastThinkIdx >= 0 && sameRound) {
         parts[lastThinkIdx] = {
           ...lastThink!,
           content: (lastThink!.content ?? "") + text,
         };
-      } else {
+      } else if (!opensEmptyCard) {
         const settled = settleOpenReasoning(parts, at ?? Date.now());
         if (settled.changed) parts = [...settled.parts];
         parts.push({
@@ -329,12 +336,17 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       );
       const lastReason = lastReasonIdx >= 0 ? parts[lastReasonIdx] : undefined;
       const sameRound = lastReason !== undefined && lastReason.round === round;
+      // NO EMPTY REASONING CARDS — same rule as thinking: a whitespace-only
+      // opening delta never creates the visible part.
+      const opensEmptyCard =
+        !sameRound && !text.trim() &&
+        !parts.some((p) => p.type === "reasoning" && p.round === round);
       if (lastReasonIdx >= 0 && sameRound) {
         parts[lastReasonIdx] = {
           ...lastReason!,
           content: (lastReason!.content ?? "") + text,
         };
-      } else {
+      } else if (!opensEmptyCard) {
         const settled = settleOpenReasoning(parts, at ?? Date.now());
         if (settled.changed) parts = [...settled.parts];
         parts.push({
@@ -426,10 +438,24 @@ function buildMessageActions<S extends { messages: ChatMessage[] }>(
       if (!msg.parts) return {} as Partial<S>;
       const at = endedAt ?? Date.now();
       const settled = settleOpenReasoning(msg.parts, at, round);
-      if (!settled.changed) return {} as Partial<S>;
+      // NO EMPTY REASONING CARDS (Unified Execution PRD §3): a reasoning
+      // phase that settles with whitespace-only content was an
+      // insignificant internal state update, never a thinking phase the
+      // user should expand — prune the part instead of leaving an empty
+      // "Thought for a second" card in the timeline.
+      const pruned = settled.parts.filter(
+        (p) =>
+          !(
+            (p.type === "thinking" || p.type === "reasoning") &&
+            p.round === round &&
+            !(p.content ?? "").trim()
+          ),
+      );
+      const partsChanged = pruned.length !== settled.parts.length;
+      if (!settled.changed && !partsChanged) return {} as Partial<S>;
 
       const messages = [...state.messages];
-      messages[idx] = { ...msg, parts: settled.parts };
+      messages[idx] = { ...msg, parts: pruned };
       persist(messages);
       return { messages } as Partial<S>;
     });

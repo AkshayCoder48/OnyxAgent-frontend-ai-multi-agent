@@ -203,12 +203,29 @@ export function mapSandboxStreamEvent(
 }
 
 /** The processor-bound closure: every mapped event flows into the processor
- *  (which owns the streaming UI), unmapped events are dropped. */
+ *  (which owns the streaming UI), unmapped events are dropped.
+ *
+ *  SIBLING-RUN ISOLATION (Unified Execution PRD §6): the legacy SSE lane
+ *  tails the sandbox's SHARED agent_events.jsonl — a scheduler tick, a
+ *  subagent run or a prior execution in the SAME sandbox appends there
+ *  too. An event whose `run_id`/`exec_id` names a DIFFERENT execution is
+ *  dropped before mapping: it must never render into THIS conversation's
+ *  message (extra rounds, stray text, a second "Worked" fragment). Events
+ *  with NO run/exec id (older runners) pass through — indistinguishable
+ *  from our own, accepted for backward compatibility. */
 export function sandboxEventFeeder(
   processor: AgentEventProcessor,
   generationId: string,
+  opts?: { acceptedRunIds?: readonly string[] },
 ): (ev: SandboxStreamEvent) => void {
+  const accepted = new Set<string>(
+    [generationId, ...(opts?.acceptedRunIds ?? [])].filter((id) => typeof id === "string" && id.length > 0),
+  );
   return (ev) => {
+    const evRunId = typeof ev.run_id === "string" ? ev.run_id.trim() : "";
+    const evExecId = typeof ev.exec_id === "string" ? ev.exec_id.trim() : "";
+    if (evRunId && !accepted.has(evRunId)) return;
+    if (evExecId && !accepted.has(evExecId)) return;
     const mapped = mapSandboxStreamEvent(generationId, ev);
     if (mapped) {
       processor.handle(mapped as Parameters<AgentEventProcessor["handle"]>[0]);

@@ -300,7 +300,8 @@ export type WSEventType =
   //  during the retired feature's life keep rendering.)
   | "llm_started"
   | "llm_completed"
-  | "rate_limited";
+  | "rate_limited"
+  | "execution_state";
 
 export interface WSEvent {
   type: WSEventType;
@@ -326,6 +327,29 @@ export function getGenerationId(event: WSEvent): string | null {
   if (!event.data || typeof event.data !== "object") return null;
   const gid = (event.data as { generation_id?: unknown }).generation_id;
   return typeof gid === "string" && gid.length > 0 ? gid : null;
+}
+
+/**
+ * The GRANULAR execution-phase states the runtime broadcasts via
+ * `execution_state` events (Unified Execution Flow PRD §4). The shared
+ * state machine both sides understand — a model response ending is
+ * NEVER confused with the whole agent task completing.
+ */
+export type ExecutionPhaseState =
+  | "INITIALIZING"
+  | "RUNNING"
+  | "WAITING_FOR_TOOL"
+  | "TOOL_RUNNING"
+  | "PAUSED"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+/** Extract a WSEvent's deduplication key (`data.event_id`). */
+export function getEventId(event: WSEvent): string | null {
+  if (!event.data || typeof event.data !== "object") return null;
+  const id = (event.data as { event_id?: unknown }).event_id;
+  return typeof id === "string" && id.length > 0 ? id : null;
 }
 
 export interface TextDeltaEvent {

@@ -72,6 +72,9 @@ export interface ExecutionRecord extends ExecutionSummary {
   store: ExecutionChatStore;
   processor: AgentEventProcessor;
   abortController: AbortController | null;
+  /** WATCHDOG LEASE (PRD §10): refreshes the persisted record's heartbeat
+   *  every 15s while the execution runs; always cleared in finishExecution. */
+  heartbeatTimer?: ReturnType<typeof setInterval> | null;
 }
 
 // ── React-subscribable registry (summaries only; records stay private) ──────
@@ -257,6 +260,23 @@ export const executionHub = {
       onTurnEnd: (status) => {
         this.finishExecution(id, status);
       },
+      // EXECUTION-STATE MIRROR (Unified Execution PRD §4): the runtime's
+      // granular phase transitions drive the hub's lifecycle record so
+      // the frontend and backend share ONE state machine. Terminal states
+      // are NOT forwarded here — the processor's terminal events
+      // (complete/error → onTurnEnd, stopExecution) already own them,
+      // and racing them would settle the message too early.
+      onExecutionState: (state, detail) => {
+        // INITIALIZING is the hub's own birth state — re-asserting it after
+        // runForeground already flipped the record to RUNNING would be a
+        // rejected (noisy) transition; skip it.
+        if (state === "INITIALIZING") return;
+        const lifecycle: ExecutionLifecycleState =
+          state === "WAITING_FOR_TOOL" || state === "TOOL_RUNNING"
+            ? "WAITING_FOR_TOOL"
+            : "RUNNING";
+        this.setLifecycleState(id, lifecycle, detail ?? state.toLowerCase());
+      },
     });
     Object.assign(record, {
       id,
@@ -288,6 +308,21 @@ export const executionHub = {
     useHubStore.getState().upsert(recordToSummary(record));
     mirrorHubRecordToCache(record);
     store.getState().setProcessing(true);
+    // EXECUTION HEARTBEAT (Unified Execution PRD §10): a watchdog lease —
+    // while the execution runs, its persisted record's heartbeat stays
+    // fresh every 15s (mirrorHubRecordToCache stamps lastHeartbeatAt=now),
+    // with the processor's live last-event time/seq in the stage for
+    // staleness diagnosis. Cleared on finish; never throws into the
+    // lifecycle.
+    record.heartbeatTimer = setInterval(() => {
+      try {
+        const r = records.get(id);
+        if (!r || r.status !== "running") return;
+        mirrorHubRecordToCache(r);
+      } catch {
+        // best-effort — the heartbeat must never break the execution
+      }
+    }, 15_000);
     return record;
   },
 
@@ -383,6 +418,11 @@ export const executionHub = {
   finishExecution(executionId: string, status: ExecutionStatus): void {
     const r = records.get(executionId);
     if (!r || r.status !== "running") return; // terminal immutability (idempotent)
+    // WATCHDOG LEASE (PRD §10): terminal — the heartbeat interval stops.
+    if (r.heartbeatTimer) {
+      clearInterval(r.heartbeatTimer);
+      r.heartbeatTimer = null;
+    }
     const now = Date.now();
     let finalLifecycle: ExecutionLifecycleState;
     if (status === "failed") {

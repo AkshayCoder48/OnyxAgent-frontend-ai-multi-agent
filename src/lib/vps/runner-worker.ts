@@ -308,8 +308,22 @@ function runTool(name, args) {
           finishTool({ success: true, output: "todo list updated (" + todos.length + " items)" });
           return;
         }
-        default:
-          finishTool({ success: false, error: "Tool not registered: " + name });
+        default: {
+          // UNKNOWN TOOL (Unified Execution PRD §5): a bare "not registered"
+          // made the model retry name variations for whole rounds. Return a
+          // STRUCTURED corrective payload — the exact active tool names + the
+          // never-invent rule — so the model self-corrects in ONE round.
+          // Never fatal: the loop continues with a valid alternative.
+          var activeNames = TOOLS.map(function (t) { return t.function.name; });
+          finishTool({
+            success: false,
+            error: "Tool '" + name + "' does not exist in this execution. NEVER invent or predict tool names — call ONLY tools from your ACTIVE tool definitions for this turn.",
+            code: "UNKNOWN_TOOL",
+            tool: name,
+            active_tools: activeNames,
+            next_step: "Pick the closest REAL tool from active_tools and call it with valid arguments."
+          });
+        }
       }
     } catch (err) {
       finishTool({ success: false, error: String((err && err.message) || err) });

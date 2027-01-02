@@ -189,6 +189,38 @@ export function normalizeToolCall(
   return { name: rawName, args: cleanArgs };
 }
 
+/**
+ * GRANULAR-NAME → UMBRELLA RESOLUTION (Unified Execution PRD §5 — the
+ * "web_search tool does not exist" fix): the model legitimately calls a
+ * GRANULAR tool name (e.g. `web_search` — exactly what Onyx.md documents)
+ * while the ACTIVE tool surface only exposes the UMBRELLA (`web` with
+ * action "web_search"). Instead of failing with "does not exist", the
+ * call is rewritten to the umbrella invocation and ACTUALLY EXECUTES.
+ *
+ * Matches ONLY exact action-enum values of an action-routed tool — never
+ * a fuzzy guess (an unmatched name still falls through to the rich
+ * unknown-tool corrective result).
+ */
+export function resolveGranularToUmbrella(
+  name: string,
+  tools: readonly ToolLookupTarget[],
+): { name: string; args: Record<string, unknown>; actionParam: string } | null {
+  const rawName = typeof name === "string" ? name.trim() : "";
+  if (!rawName) return null;
+  for (const tool of tools) {
+    if (!tool || typeof tool.name !== "string" || tool.name === rawName) continue;
+    const param = actionParamOf(tool);
+    if (!param) continue;
+    const en = enumOf(tool, param);
+    if (!en || !en.includes(rawName)) continue;
+    // Route to the umbrella with the granular name as the action value.
+    // The CALLER merges this onto the original args — an already-valid
+    // action value in the model's args is never overwritten.
+    return { name: tool.name, args: { [param]: rawName }, actionParam: param };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Suggestions
 // ---------------------------------------------------------------------------

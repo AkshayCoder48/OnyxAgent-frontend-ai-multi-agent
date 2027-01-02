@@ -77,9 +77,19 @@ import { logError, logWarn } from "@/lib/client-logger";
 import { extractStreamError, isAbortLikeError } from "@/lib/agent/stream-guards";
 import {
   normalizeToolCall,
+  resolveGranularToUmbrella,
   unknownToolResult,
   type NormalizedToolCall,
 } from "@/lib/agent/tool-call-normalize";
+import {
+  invalidToolArgsResult,
+  validateToolArgs,
+} from "@/lib/agent/tool-validation";
+import {
+  classifyProviderError,
+  recordTermination,
+  type TerminationClass,
+} from "@/lib/agent/execution-diagnostics";
 import { resolveModelContext } from "@/lib/agent/context/model-context";
 import { ensureNoAutomaticCompaction } from "@/lib/agent/context/context-guard";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
@@ -2407,13 +2417,30 @@ function wrapEmitWithGenerationId(
   emit: (event: WSEvent) => void,
   generationId: string,
 ): (event: WSEvent) => void {
+  // UNIFIED EXECUTION EVENT ENVELOPE (Unified Execution PRD §2/§6): every
+  // event of this execution carries a stable per-execution identity —
+  //   · event_id  — unique, idempotency key (consumers DEDUPLICATE on it:
+  //                 a replayed or re-delivered event applies exactly once)
+  //   · seq      — monotonic sequence (ordering + gap detection on
+  //                 reconnect; the consumer orders by arrival and uses seq
+  //                 to notice missing events)
+  //   · generation_id — the turn identity (existing consumers unchanged)
+  let seq = 0;
   return (event: WSEvent) => {
+    seq += 1;
+    const eventId = `ev_${generationId}_${seq}`;
     if (event.data && typeof event.data === "object") {
-      // Inject generation_id without clobbering any existing field.
-      const patched = { ...(event.data as Record<string, unknown>), generation_id: generationId };
+      // Inject the envelope without clobbering any existing field (a
+      // caller-provided event_id always wins — re-emits keep their id).
+      const patched = {
+        event_id: eventId,
+        seq,
+        ...(event.data as Record<string, unknown>),
+        generation_id: generationId,
+      };
       emit({ ...event, data: patched });
     } else if (event.data === undefined) {
-      emit({ ...event, data: { generation_id: generationId } });
+      emit({ ...event, data: { event_id: eventId, seq, generation_id: generationId } });
     } else {
       // data is a primitive (string/number) — leave it alone, can't add a field.
       emit(event);
@@ -2604,6 +2631,33 @@ export async function runAgentTurn(opts: AgentTurnOptions): Promise<AgentTurnRes
   // stale event is silently dropped.
   const generationId = opts.generationId ?? nanoid();
   const emit = wrapEmitWithGenerationId(opts.emit, generationId);
+
+  // ── EXECUTION-STATE MACHINE (Unified Execution PRD §4) ────────────────
+  // The runtime broadcasts every phase transition so the frontend and the
+  // backend share ONE state machine. A model response ending is NEVER
+  // confused with the whole task completing; a tool dispatch is an
+  // explicit WAITING_FOR_TOOL → TOOL_RUNNING pair the UI can render.
+  const emitExecutionState = (
+    state: "INITIALIZING" | "RUNNING" | "WAITING_FOR_TOOL" | "TOOL_RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED",
+    detail?: string,
+  ): void => {
+    emit({ type: "execution_state", data: { state, ...(detail ? { detail } : {}) }, timestamp: nowISO() });
+  };
+  const recordTurnTermination = (
+    classification: TerminationClass,
+    detail: string,
+    extra?: { atRound?: number; toolCalls?: number },
+  ): void => {
+    recordTermination({
+      executionId: generationId,
+      classification,
+      detail,
+      atRound: extra?.atRound ?? round,
+      model: lastServedModel,
+      toolCalls: extra?.toolCalls ?? allToolCalls.length,
+    });
+  };
+  emitExecutionState("INITIALIZING", "preparing the turn");
 
   // Lazily load the user's decrypted E2B sandbox API key + env-var dict
   // from the settings service. The runtime is the single source of truth
@@ -3415,6 +3469,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     tools = toWireTools(buildScopedTools()).slice(0, MAX_LLM_TOOLS);
 
     if (signal?.aborted) {
+      // CANCELLATION (PRD §8): the user's stop settles in-flight tool
+      // claims honestly and records the termination classification —
+      // never a silent exit, never a "failed" masquerade.
+      executionRegistry.cancelInFlight(generationId);
+      recordTurnTermination("USER_CANCELLED", "user stop observed at the round boundary");
+      turnActive = false;
       return {
         conversationId,
         assistantMessageId,
@@ -3426,6 +3486,9 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         stopReason: "aborted",
       };
     }
+
+    // Phase: the model is generating for this round (PRD §4).
+    emitExecutionState("RUNNING", `round ${round}`);
 
     // AUTO ROUTER: pick THIS round's provider+model. The pick itself is
     // counted as "served" inside pickCandidate; the outcome is reported
@@ -3483,6 +3546,8 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
       // stopReason "aborted" — the hub's stop path already finalized the
       // UI message (markStoppedByUser) before the signal fired.
       if (signal?.aborted) {
+        executionRegistry.cancelInFlight(generationId);
+        recordTurnTermination("USER_CANCELLED", "user stop aborted the provider stream mid-round");
         turnActive = false;
         return {
           conversationId,
@@ -3729,9 +3794,16 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             });
           }
           const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          recordTurnTermination(
+            "MODEL_CONTEXT_ERROR",
+            `context error persisted after the reduced-history retry: ${retryMsg}`,
+          );
           emit({
             type: "error",
-            data: { message: `Context error (retry also failed): ${retryMsg}` },
+            data: {
+              message: `Context error (retry also failed): ${retryMsg}`,
+              termination: { classification: "MODEL_CONTEXT_ERROR", detail: retryMsg },
+            },
             timestamp: nowISO(),
           });
           await conversationService.saveAgentCheckpoint(
@@ -3749,7 +3821,8 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
               generation: generationSummary(true),
             },
           );
-          emit({ type: "complete", timestamp: nowISO() });
+          emit({ type: "complete", data: { termination: { classification: "MODEL_CONTEXT_ERROR" as TerminationClass, detail: "context retry exhausted" } }, timestamp: nowISO() });
+          emitExecutionState("FAILED", "context error persisted after retry");
           turnActive = false;
           return {
             conversationId,
@@ -3782,9 +3855,19 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           return raw;
         };
         const displayMessage = friendlyTransportError(message);
+        // TERMINATION DIAGNOSTICS (PRD §11): classify the provider failure
+        // so the stop is traceable — never a silent death.
+        const terminationClass = classifyProviderError(`${message} ${displayMessage}`);
+        recordTurnTermination(
+          terminationClass,
+          `provider failure ended the turn: ${message}`,
+        );
         emit({
           type: "error",
-          data: { message: displayMessage },
+          data: {
+            message: displayMessage,
+            termination: { classification: terminationClass, detail: message.slice(0, 300) },
+          },
           timestamp: nowISO(),
         });
         // Persist what we have so far before exiting (checkpoint upsert so
@@ -3812,7 +3895,12 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
             generation: generationSummary(true),
           },
         );
-        emit({ type: "complete", timestamp: nowISO() });
+        emit({
+          type: "complete",
+          data: { termination: { classification: terminationClass, detail: message.slice(0, 300) } },
+          timestamp: nowISO(),
+        });
+        emitExecutionState("FAILED", displayMessage.slice(0, 120));
         turnActive = false;
         return {
           conversationId,
@@ -4106,7 +4194,31 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         data: { message_id: savedMessage.id },
         timestamp: nowISO(),
       });
-      emit({ type: "complete", timestamp: nowISO() });
+      // TERMINATION DIAGNOSTICS (PRD §11): a no-tool response accepted
+      // after the completion-challenge budget was exhausted AND it still
+      // doesn't read like a final answer is the classic premature-stop
+      // fingerprint — record it so the stop is traceable. The turn ends
+      // normally with its best final content either way.
+      if (completionChallenges >= 2 && !looksLikeFinalAnswer(roundResult.content)) {
+        recordTurnTermination(
+          "MODEL_FINISHED_EARLY",
+          "no-tool response accepted after exhausting the completion-challenge budget (response does not read as a final answer)",
+        );
+      }
+      emit({
+        type: "complete",
+        data: {
+          termination:
+            loopStopped
+              ? { classification: "ORCHESTRATION_ERROR" as TerminationClass, detail: "repetition loop guard" }
+              : undefined,
+        },
+        timestamp: nowISO(),
+      });
+      emitExecutionState(
+        loopStopped ? "FAILED" : "COMPLETED",
+        loopStopped ? "repetition loop guard" : "task finished",
+      );
       turnActive = false;
       return {
         conversationId,
@@ -4215,7 +4327,18 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         data: { message_id: savedMessage.id },
         timestamp: nowISO(),
       });
-      emit({ type: "complete", timestamp: nowISO() });
+      // TERMINATION DIAGNOSTICS (PRD §11): the repetition-loop guard ended
+      // the turn — classified + recorded, never a silent stop.
+      recordTurnTermination(
+        "ORCHESTRATION_ERROR",
+        `repetition loop guard ended the turn (roundRepeats=${roundRepeats}, narrationRepeats=${narrationRepeats})`,
+      );
+      emit({
+        type: "complete",
+        data: { termination: { classification: "ORCHESTRATION_ERROR" as TerminationClass, detail: "repetition loop guard" } },
+        timestamp: nowISO(),
+      });
+      emitExecutionState("FAILED", "repetition loop guard");
       turnActive = false;
       return {
         conversationId,
@@ -4271,6 +4394,11 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     // shows its result immediately while a slow tool is still running.
     emit({ type: "call_tools_start", timestamp: nowISO() });
 
+    // Phase: the model requested tools — explicit WAITING_FOR_TOOL →
+    // TOOL_RUNNING pair the UI can render (PRD §4/§9: parallel group).
+    emitExecutionState("WAITING_FOR_TOOL", `${roundResult.toolCalls.length} tool call(s) requested`);
+    emitExecutionState("TOOL_RUNNING");
+
     // ANTI-HALLUCINATION NORMALIZATION (user report 2026-10-19): models
     // sometimes emit dotted tool names ("media_generation.operation",
     // "manage_skill.list"), namespace prefixes ("functions.web_search") or
@@ -4286,6 +4414,34 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
         logWarn("agent", `Corrected hallucinated tool name: ${nc.correctionNote}`, {
           context: { tool: nc.name, called_as: nc.correctedFrom, tool_call_id: tc.id },
         });
+        continue;
+      }
+      // GRANULAR-NAME → UMBRELLA FALLBACK (Unified Execution PRD §5 — the
+      // "web_search tool does not exist" fix): the model called a
+      // legitimate granular name that this turn's ACTIVE surface only
+      // exposes through its umbrella. Rewrite the call to the umbrella
+      // invocation so it ACTUALLY EXECUTES instead of failing (Onyx.md
+      // documents `web_search`; the tools array ships the `web` umbrella).
+      if (!getTool(nc.name)) {
+        const visible = listTools(toolCtxForList);
+        const umbrellaFix = resolveGranularToUmbrella(nc.name, visible);
+        if (umbrellaFix) {
+          const existingAction = nc.args?.[umbrellaFix.actionParam];
+          const mergedArgs =
+            typeof existingAction === "string" && existingAction.trim()
+              ? nc.args // an already-valid action value is never overwritten
+              : { ...nc.args, ...umbrellaFix.args };
+          const fixed: NormalizedToolCall = {
+            name: umbrellaFix.name,
+            args: mergedArgs,
+            correctedFrom: tc.name,
+            correctionNote: `"${tc.name}" is the ${umbrellaFix.actionParam} of ${umbrellaFix.name} — routed to the umbrella call`,
+          };
+          toolCorrections.set(tc.id, fixed);
+          logWarn("agent", `Routed granular tool name to its umbrella: ${fixed.correctionNote}`, {
+            context: { tool: fixed.name, called_as: tc.name, tool_call_id: tc.id },
+          });
+        }
       }
     }
 
@@ -4531,6 +4687,65 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
           logWarn("agent", `Tool '${tc.name}' is not registered — returned corrective result with suggestions`, {
             context: { tool: tc.name, tool_call_id: tc.id },
           });
+          // INVALID_TOOL is recorded as a diagnostics class (PRD §11) —
+          // never fatal: the model receives the corrective payload and the
+          // turn continues with a valid alternative when one exists.
+          recordTurnTermination(
+            "INVALID_TOOL",
+            `tool '${tc.name}' is not registered — corrective result returned, turn continues`,
+          );
+          return;
+        }
+
+        // ── ARGUMENT SCHEMA VALIDATION (Unified Execution PRD §5) ─────────
+        // Validate the arguments against the ACTIVE tool definition BEFORE
+        // the handler runs. An invalid call resolves to a STRUCTURED
+        // INVALID_TOOL_ARGUMENTS tool result — never executed, never a
+        // provider error — so the model can re-issue corrected arguments.
+        // One optional tool failing validation NEVER fails the whole turn.
+        const argCheck = validateToolArgs(toolDef.parameters, effectiveArgs);
+        if (!argCheck.ok) {
+          const invalidResult = invalidToolArgsResult(execName, argCheck.issues);
+          const invalidResultStr = JSON.stringify(invalidResult);
+          executionRegistry.settleExecution(tc.id, "failed", invalidResult);
+          for (const part of assistantParts) {
+            if (part.type === "tool" && part.toolCall && part.toolCall.id === tc.id) {
+              part.toolCall.result = invalidResult;
+              part.toolCall.status = "error";
+            }
+          }
+          emit({
+            type: "tool_result",
+            data: { tool_call_id: tc.id, content: invalidResultStr, status: "error" },
+            timestamp: nowISO(),
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: invalidResultStr,
+          });
+          allToolCalls.push({
+            id: tc.id,
+            name: execName,
+            args: execArgs,
+            result: invalidResult,
+            status: "error",
+          });
+          logWarn("agent", `Tool '${execName}' called with invalid arguments (${argCheck.issues.length} issue(s)) — returned structured error (not executed)`, {
+            context: {
+              tool: execName,
+              tool_call_id: tc.id,
+              issues: argCheck.issues
+                .map((i) => `${i.param}: expected ${i.expected}, received ${i.received}`)
+                .join("; ")
+                .slice(0, 400),
+            },
+          });
+          recordTurnTermination(
+            "INVALID_TOOL",
+            `tool '${execName}' arguments failed schema validation — structured error returned, turn continues`,
+          );
           return;
         }
 
@@ -5069,7 +5284,18 @@ ${fileSaved ? `\nIf you need more context, read the full chat file at \`chats/${
     data: { message_id: savedMessage.id },
     timestamp: nowISO(),
   });
-  emit({ type: "complete", timestamp: nowISO() });
+  // TERMINATION DIAGNOSTICS (PRD §11): the hard round ceiling — classified
+  // + recorded, never a silent stop.
+  recordTurnTermination(
+    "ORCHESTRATION_ERROR",
+    `hard ceiling of ${ROUND_HARD_CEILING} rounds reached — the task was halted, not completed`,
+  );
+  emit({
+    type: "complete",
+    data: { termination: { classification: "ORCHESTRATION_ERROR" as TerminationClass, detail: "hard round ceiling reached" } },
+    timestamp: nowISO(),
+  });
+  emitExecutionState("FAILED", "hard round ceiling reached");
   turnActive = false;
   return {
     conversationId,

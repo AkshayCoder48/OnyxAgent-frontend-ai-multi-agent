@@ -21,7 +21,11 @@ import {
   wireAllowsTools,
 } from "@/lib/agent/wire-compat";
 import { stripFunctionCallTags } from "@/lib/text-sanitizer";
-import { normalizeToolCall, unknownToolResult } from "@/lib/agent/tool-call-normalize";
+import {
+  normalizeToolCall,
+  resolveGranularToUmbrella,
+  unknownToolResult,
+} from "@/lib/agent/tool-call-normalize";
 import { maybeGateToolCall, recordApprovalOutcome } from "@/lib/agent/approval-gate";
 import { maybeAskUserGate, withAskUserField } from "@/lib/agent/ask-before-exec";
 import { waitForAskUser, SUBAGENT_ASK_USER_TIMEOUT_MS } from "@/lib/agent/ask-user-wait";
@@ -1391,11 +1395,29 @@ You have the SAME tool access as the main agent — everything granted to it is 
           // resolve against the FULL registry, not just this turn's
           // request-scoped subset (scope is a prompt budget, not a
           // permission; the digest documents every registered tool).
-          const nc = normalizeToolCall(
+          let nc = normalizeToolCall(
             ptc.name,
             ptc.args,
             (n) => allTools.find((t) => t.name === n) ?? getTool(n) ?? undefined,
           );
+          // GRANULAR-NAME → UMBRELLA FALLBACK (Unified Execution PRD §5 —
+          // the "web_search does not exist" fix): route a bare granular
+          // name to its umbrella call instead of failing.
+          if (!nc.correctedFrom && !allTools.some((t) => t.name === nc.name) && !getTool(nc.name)) {
+            const umbrellaFix = resolveGranularToUmbrella(nc.name, allTools);
+            if (umbrellaFix) {
+              const existingAction = nc.args?.[umbrellaFix.actionParam];
+              nc = {
+                name: umbrellaFix.name,
+                args:
+                  typeof existingAction === "string" && existingAction.trim()
+                    ? nc.args
+                    : { ...nc.args, ...umbrellaFix.args },
+                correctedFrom: ptc.name,
+                correctionNote: `"${ptc.name}" is the ${umbrellaFix.actionParam} of ${umbrellaFix.name} — routed to the umbrella call`,
+              };
+            }
+          }
           const tool = allTools.find((t) => t.name === nc.name) ?? (getTool(nc.name) ?? undefined);
           // ROUND-LATCH (main-runtime parity): record the resolved tool for
           // the next round's scope rebuild — it can never be scoped out
@@ -1612,11 +1634,29 @@ async function executeToolCallsParallel(
     // ANTI-HALLUCINATION: rewrite dotted/namespace/invented names to the
     // real tool (+ action/operation argument); resolve against the FULL
     // registry (request scope is a prompt budget, not a permission).
-    const nc = normalizeToolCall(
+    let nc = normalizeToolCall(
       tc.function.name,
       toolArgs,
       (n) => allTools.find((t) => t.name === n) ?? getTool(n) ?? undefined,
     );
+    // GRANULAR-NAME → UMBRELLA FALLBACK (Unified Execution PRD §5): a
+    // bare granular name (e.g. 'web_search') the surface only exposes via
+    // its umbrella is routed to the umbrella call instead of failing.
+    if (!nc.correctedFrom && !allTools.some((t) => t.name === nc.name) && !getTool(nc.name)) {
+      const umbrellaFix = resolveGranularToUmbrella(nc.name, allTools);
+      if (umbrellaFix) {
+        const existingAction = nc.args?.[umbrellaFix.actionParam];
+        nc = {
+          name: umbrellaFix.name,
+          args:
+            typeof existingAction === "string" && existingAction.trim()
+              ? nc.args
+              : { ...nc.args, ...umbrellaFix.args },
+          correctedFrom: tc.function.name,
+          correctionNote: `"${tc.function.name}" is the ${umbrellaFix.actionParam} of ${umbrellaFix.name} — routed to the umbrella call`,
+        };
+      }
+    }
     const tool = allTools.find((t) => t.name === nc.name) ?? (getTool(nc.name) ?? undefined);
     // ROUND-LATCH (main-runtime parity, streaming site latches too): the
     // resolved tool rides along from the next round's scope rebuild.
